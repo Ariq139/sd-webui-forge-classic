@@ -38,6 +38,7 @@ parser.add_argument("--conditioning-reconstruction-cache", action="store_true", 
 parser.add_argument("--pin-quantized-weights", action="store_true", help="Permit eligible packed GGUF and supported Comfy-Kitchen weight storage to use existing shared-memory pinning limits")
 parser.add_argument("--nunchaku-rope-cache", action="store_true", help="Experimental sampling-scoped Nunchaku Z-Image packed rotary reuse; requires invariant cache budget")
 parser.add_argument("--fused-flux-residual", action="store_true", help="Experimental in-place fused FLUX gated residual updates; can change rounding")
+parser.add_argument("--fused-flux-attention-assembly", action="store_true", help="Experimental single Triton text/image QKV assembly launch in native FLUX double blocks on SM86")
 
 parser.add_argument("--text-enc-device", type=str, default=None, metavar="DEVICE", help='Set the device to load text encoder (e.g. "cuda:1")')
 parser.add_argument("--vae-device", type=str, default=None, metavar="DEVICE", help='Set the device to load VAE (e.g. "cuda:1")')

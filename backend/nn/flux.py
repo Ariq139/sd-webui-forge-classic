@@ -17,6 +17,7 @@ from backend.sampling.invariant_cache import cached_invariant
 from backend.activation_quantization import shared_activation_scope
 from backend.weight_prefetch import weight_prefetch_scope
 from backend.fused_pointwise import silu_gate, norm_affine, can_fuse_silu
+from backend.flux_attention_assembly import try_flux_attention_assembly
 from backend.utils import fp16_fix, pad_to_patch_size
 from backend.single_gpu_fastpaths import dense_tokenwise_head, reference_signature, single_gpu_flag
 from backend.sampling.invariant_cache import invariant_scope_active, retain_reference_sources, invariants_enabled
@@ -374,12 +375,19 @@ class DoubleStreamBlock(nn.Module):
             pe = None
         del img_pair, txt_pair
 
-        q = torch.cat((txt_q, img_q), dim=2)
-        del txt_q, img_q
-        k = torch.cat((txt_k, img_k), dim=2)
-        del txt_k, img_k
-        v = torch.cat((txt_v, img_v), dim=2)
-        del txt_v, img_v
+        assembled = (try_flux_attention_assembly(self, (txt_q, txt_k, txt_v), (img_q, img_k, img_v), transformer_options)
+                     if type(self) is DoubleStreamBlock and single_gpu_flag("fused_flux_attention_assembly") else None)
+        if assembled is None:
+            q = torch.cat((txt_q, img_q), dim=2)
+            del txt_q, img_q
+            k = torch.cat((txt_k, img_k), dim=2)
+            del txt_k, img_k
+            v = torch.cat((txt_v, img_v), dim=2)
+            del txt_v, img_v
+        else:
+            q, k, v = assembled
+            del txt_q, img_q, txt_k, img_k, txt_v, img_v
+        del assembled
         # run actual attention
         attn = attention(q, k, v, pe=pe, mask=attn_mask, transformer_options=transformer_options)
         del q, k, v
