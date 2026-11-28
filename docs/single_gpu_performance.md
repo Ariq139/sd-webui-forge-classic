@@ -109,3 +109,10 @@ Added CPU/helper and full-environment compatibility regressions. These changes d
 - Generalized CPU INT8 coalescing to ordered unequal-width projection groups, preserving the existing pair APIs and rejecting partial/aliased/pinned storage. This helper alone does not implement fused QKV dispatch.
 
 Run python -m pytest -q tests/test_next_performance_helpers.py tests/test_krea_cache.py tests/test_single_gpu_integration.py in the full installation. The isolated helper tests cover interval lookup against a linear oracle, DPM coefficients, storage rebinding and group coalescing. Real GPU kernel parity, complete integration and throughput remain unverified. Keep draft.
+
+
+### Packed attention projection groups
+
+New flag: --pack-int8-qkv. Uses load-time CPU INT8 row coalescing for native Anima self-QKV/cross-KV and Krea QKV+gate, including unequal GQA widths. Preserves separate named parameters and scales; one transient combined transfer and CUTLASS GEMM only for eligible pinned-dependency SM86 weight-only INT8. Each individual and combined shape must select the audited CUDA route; contiguous output copies preserve the existing RoPE/attention contract. Incompatible with quantized pinning; tied, patched, partial-storage, unsupported or non-coalesced weights fall back. Runtime checks also reject replaced mixed-precision class forward methods. No permanent duplicate GPU weight. Real GPU tests in tests/test_packed_projection_groups.py are unexecuted here; contiguous output copies and larger GEMM shape may offset benefits. Do not claim a measured speedup.
+
+The sampler's CPU control snapshots and reference signatures also include source storage identity. Anima residual conversion preserves the original block-entry cast dtype even when optional position additions promote the residual. The preceding isolated helper suite actually ran: 6 passed, exact helper/test blob hashes verified. Full-environment Krea, model, CUDA and integration tests remain pending.

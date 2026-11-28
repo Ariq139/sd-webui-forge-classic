@@ -218,7 +218,7 @@ _SAFE_OPTIONS = {"cond_or_uncond", "sigmas", "cond_mark", "cond_indices", "uncon
 _INCOMPATIBLE_FLAGS = ("invariant_cache_mib", "weight_prefetch_mib", "shared_activation_quantization",
                        "fused_denoiser_pointwise", "native_int8_mlp_activation", "flux_fused_qk_rope",
                        "native_lumina_gqa", "native_krea_gqa", "target_only_output_head",
-                       "native_token_assembly", "segmented_int8_linear", "pack_int8_gate_up",
+                       "native_token_assembly", "segmented_int8_linear", "pack_int8_gate_up", "pack_int8_qkv",
                        "fused_flux_residual", "nunchaku_rope_cache", "assembled_condition_cache")
 
 

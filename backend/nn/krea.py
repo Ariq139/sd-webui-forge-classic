@@ -28,7 +28,7 @@ from backend.sampling.invariant_cache import cached_invariant, cache_dependencie
 from backend.single_gpu_fastpaths import single_gpu_flag, reference_signature
 from backend.operations_mixed_precision import try_native_int8_input_act
 from backend.native_gqa import try_flash_gqa
-from backend.gate_up_packing import try_packed_gate_up
+from backend.gate_up_packing import try_packed_gate_up, try_packed_projection_group
 from backend.utils import pad_to_patch_size
 
 
@@ -180,7 +180,8 @@ class Attention(nn.Module):
 
     def forward(self, x, freqs=None, mask=None, transformer_options={}):
         with shared_activation_scope(x, (self.wq, self.wk, self.wv, self.gate)):
-            q, k, v, gate = self.wq(x), self.wk(x), self.wv(x), self.gate(x)
+            packed = try_packed_projection_group(x, self.wq, self.wk, self.wv, self.gate) if type(self) is Attention else None
+            q, k, v, gate = (self.wq(x), self.wk(x), self.wv(x), self.gate(x)) if packed is None else packed
         q = q.unflatten(-1, (self.heads, self.headdim))
         k = k.unflatten(-1, (self.kvheads, self.headdim))
         v = v.unflatten(-1, (self.kvheads, self.headdim))

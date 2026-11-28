@@ -65,12 +65,14 @@ class SigmaControl:
         if not self.enabled:
             return self.sigmas[index]
         try:
-            version = self.sigmas._version
+            version = (self.sigmas._version, self.sigmas.data_ptr(), self.sigmas.dtype,
+                       self.sigmas.device, tuple(self.sigmas.shape), tuple(self.sigmas.stride()))
         except RuntimeError:
             return self.sigmas[index]
         if self.values is None or version != self.version:
             self.values = self.sigmas.detach().cpu().tolist()
             self.version = version
+            self.thresholds.clear()
         return self.values[index]
 
     def in_range(self, index, lower, upper):
@@ -98,7 +100,7 @@ def reference_signature(refs):
             version = ref._version
         except RuntimeError:
             return None
-        result.append((id(ref), version, ref.device, ref.dtype, tuple(ref.shape), tuple(ref.stride())))
+        result.append((id(ref), version, ref.data_ptr(), ref.device, ref.dtype, tuple(ref.shape), tuple(ref.stride())))
     return tuple(result)
 
 
@@ -162,7 +164,8 @@ class AncestralControl:
     def step(self, index, fallback):
         if self.enabled:
             try:
-                version = self.sigmas._version
+                version = (self.sigmas._version, self.sigmas.data_ptr(), self.sigmas.dtype,
+                       self.sigmas.device, tuple(self.sigmas.shape), tuple(self.sigmas.stride()))
             except RuntimeError:
                 version = None
             if version is not None:

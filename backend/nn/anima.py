@@ -28,6 +28,7 @@ from backend.operations import (
 from backend.quant_ops import ck
 from backend.sampling.invariant_cache import cached_invariant, invariants_enabled, call_native_with_options
 from backend.activation_quantization import shared_activation_scope
+from backend.gate_up_packing import try_packed_projection_group
 from backend.weight_prefetch import weight_prefetch_scope
 from backend.fused_pointwise import norm_affine, cast_gated_residual
 from backend.utils import pad_to_patch_size
@@ -156,14 +157,13 @@ class SelfCrossAttention(nn.Module):
     def compute_qkv(self, x: torch.Tensor, context: Optional[torch.Tensor] = None, rope_emb: Optional[torch.Tensor] = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if context is None:
             with shared_activation_scope(x, (self.q_proj, self.k_proj, self.v_proj)):
-                q = self.q_proj(x)
-                k = self.k_proj(x)
-                v = self.v_proj(x)
+                packed = try_packed_projection_group(x, self.q_proj, self.k_proj, self.v_proj) if type(self) is SelfCrossAttention else None
+                q, k, v = (self.q_proj(x), self.k_proj(x), self.v_proj(x)) if packed is None else packed
         else:
             q = self.q_proj(x)
             with shared_activation_scope(context, (self.k_proj, self.v_proj)):
-                k = self.k_proj(context)
-                v = self.v_proj(context)
+                packed = try_packed_projection_group(context, self.k_proj, self.v_proj) if type(self) is SelfCrossAttention else None
+                k, v = (self.k_proj(context), self.v_proj(context)) if packed is None else packed
         q, k, v = map(
             lambda t: rearrange(t, "b ... (h d) -> b ... h d", h=self.n_heads, d=self.head_dim),
             (q, k, v),
@@ -203,8 +203,9 @@ class SelfCrossAttention(nn.Module):
 
             def compute_kv():
                 with shared_activation_scope(context, (self.k_proj, self.v_proj)):
-                    k = project(self.k_proj(context))
-                    v = project(self.v_proj(context))
+                    packed = try_packed_projection_group(context, self.k_proj, self.v_proj) if type(self) is SelfCrossAttention else None
+                    k, v = (self.k_proj(context), self.v_proj(context)) if packed is None else packed
+                    k, v = project(k), project(v)
                 return self.k_norm(k), self.v_norm(v)
 
             q = self.q_norm(project(self.q_proj(x)))
@@ -342,6 +343,7 @@ class Block(nn.Module):
         extra_per_block_pos_emb: Optional[torch.Tensor] = None,
         transformer_options: Optional[dict] = {},
     ) -> torch.Tensor:
+        residual_dtype = x_B_T_H_W_D.dtype
         compute_dtype = emb_B_T_D.dtype
         if extra_per_block_pos_emb is not None:
             x_B_T_H_W_D = x_B_T_H_W_D + extra_per_block_pos_emb
@@ -382,7 +384,7 @@ class Block(nn.Module):
             h=H,
             w=W,
         )
-        x_B_T_H_W_D = cast_gated_residual(x_B_T_H_W_D, gate_self_attn_B_T_1_1_D, result_B_T_H_W_D)
+        x_B_T_H_W_D = cast_gated_residual(x_B_T_H_W_D, gate_self_attn_B_T_1_1_D, result_B_T_H_W_D, residual_dtype)
 
         def _x_fn(_x_B_T_H_W_D: torch.Tensor, layer_norm_cross_attn: Callable, _scale_cross_attn_B_T_1_1_D: torch.Tensor, _shift_cross_attn_B_T_1_1_D: torch.Tensor, transformer_options: Optional[dict] = {}) -> torch.Tensor:
             _normalized_x_B_T_H_W_D = _fn(_x_B_T_H_W_D, layer_norm_cross_attn, _scale_cross_attn_B_T_1_1_D, _shift_cross_attn_B_T_1_1_D)
@@ -407,7 +409,7 @@ class Block(nn.Module):
             shift_cross_attn_B_T_1_1_D,
             transformer_options=transformer_options,
         )
-        x_B_T_H_W_D = cast_gated_residual(x_B_T_H_W_D, gate_cross_attn_B_T_1_1_D, result_B_T_H_W_D)
+        x_B_T_H_W_D = cast_gated_residual(x_B_T_H_W_D, gate_cross_attn_B_T_1_1_D, result_B_T_H_W_D, residual_dtype)
 
         normalized_x_B_T_H_W_D = _fn(
             x_B_T_H_W_D,
@@ -416,7 +418,7 @@ class Block(nn.Module):
             shift_mlp_B_T_1_1_D,
         )
         result_B_T_H_W_D = self.mlp(normalized_x_B_T_H_W_D.to(compute_dtype))
-        x_B_T_H_W_D = cast_gated_residual(x_B_T_H_W_D, gate_mlp_B_T_1_1_D, result_B_T_H_W_D)
+        x_B_T_H_W_D = cast_gated_residual(x_B_T_H_W_D, gate_mlp_B_T_1_1_D, result_B_T_H_W_D, residual_dtype)
         return x_B_T_H_W_D
 
 

@@ -635,7 +635,18 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
 
                 return super().forward(input)
 
+    MixedPrecisionOps.Linear._forge_native_linear_methods = (MixedPrecisionOps.Linear.forward, MixedPrecisionOps.Linear._forward)
     return MixedPrecisionOps
+
+
+def is_native_mixed_linear(layer):
+    cls = type(layer)
+    originals = cls.__dict__.get("_forge_native_linear_methods")
+    return (cls.__module__ == __name__
+            and cls.__qualname__ == "mixed_precision_ops.<locals>.MixedPrecisionOps.Linear"
+            and originals is not None
+            and getattr(layer.forward, "__func__", None) is originals[0]
+            and getattr(layer._forward, "__func__", None) is originals[1])
 
 
 # region ops
@@ -731,8 +742,7 @@ def try_native_int8_input_act(linear, x, input_act):
     if (type(sample) is not torch.Tensor or not sample.is_cuda
             or sample.dtype not in (torch.float16, torch.bfloat16)
             or torch.is_autocast_enabled(sample.device.type)
-            or type(linear).__module__ != __name__
-            or type(linear).__qualname__ != "mixed_precision_ops.<locals>.MixedPrecisionOps.Linear"
+            or not is_native_mixed_linear(linear)
             or not cache_dependencies_safe(linear)
             or linear.weight_function or linear.bias_function
             or linear._full_precision_mm or getattr(linear, "forge_force_cast_weights", False)

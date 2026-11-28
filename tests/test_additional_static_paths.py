@@ -47,6 +47,8 @@ def test_sigma_control_invalidation_and_churn_boundary(monkeypatch):
     assert control.in_range(1, 0.50001, 1.0) == bool(0.50001 <= sigmas[1] <= 1.0)
     sigmas[2] = 0.25
     assert control.value(2) == 0.25
+    sigmas.data = torch.tensor([1.0, 0.5, 0.125], dtype=sigmas.dtype)
+    assert control.value(2) == 0.125
     with torch.inference_mode():
         unversioned = torch.tensor([1.0, 0.0])
         other = fast.SigmaControl(unversioned)
@@ -61,6 +63,9 @@ def test_reference_signature_detects_mutations_and_versions_inference_input(monk
     initial = fast.reference_signature([ref])
     ref.add_(1)
     assert fast.reference_signature([ref]) != initial
+    mutated = fast.reference_signature([ref])
+    ref.data = ref.clone()
+    assert fast.reference_signature([ref]) != mutated
     with torch.inference_mode():
         source = torch.ones_like(ref)
         assert fast.reference_signature([source]) is None
