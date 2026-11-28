@@ -1,7 +1,7 @@
 // Keep split-pane geometry local to each row, including panes in hidden tabs.
 (function () {
     const PAD = 16;
-    const MOBILE = window.matchMedia("(max-width: 768px)");
+    const MOBILE = window.matchMedia("(max-width: 703px)");
     const rows = new Map();
     let active = null;
 
@@ -27,21 +27,21 @@
             finish(state);
             return;
         }
-        const narrow = MOBILE.matches || width < minLeft + minRight + PAD;
+        const narrow = state.flexible && MOBILE.matches;
         parent.classList.toggle("forge-split-narrow", narrow);
         if (narrow || parent.closest(".extra-network-dirs-hidden")) {
             finish(state);
             return;
         }
         const available = width - PAD;
-        if (state.ratio === null) {
+        if (state.ratio === null || available < minLeft + minRight) {
             setTemplate(state, state.original);
         } else {
             const left = Math.round(Math.max(minLeft, Math.min(available - minRight, state.ratio * available)));
-            setTemplate(state, left + "px " + PAD + "px minmax(" + minRight + "px, 1fr)");
+            setTemplate(state, left + "px " + PAD + "px 1fr");
         }
         const left = state.left.offsetWidth;
-        for (const [name, value] of [["min", minLeft], ["max", available - minRight], ["now", left]]) {
+        for (const [name, value] of [["min", minLeft], ["max", Math.max(minLeft, available - minRight)], ["now", left]]) {
             const attr = "aria-value" + name;
             if (handle.getAttribute(attr) !== String(value)) handle.setAttribute(attr, String(value));
         }
@@ -70,9 +70,9 @@
         const fixed = !grow && basis && basis !== "auto";
         const leftTrack = fixed ? basis : (grow || 1) + "fr";
         const rightTrack = (Number(right.style.flexGrow) || 1) + "fr";
-        const minLeft = fixed ? Math.max(100, Math.min(320, /^\d+(\.\d+)?px$/.test(basis) ? parseFloat(basis) / 2 : 160)) : 320;
-        const minRight = fixed ? 240 : 320;
-        const original = "minmax(" + minLeft + "px, " + leftTrack + ") " + PAD + "px minmax(" + minRight + "px, " + rightTrack + ")";
+        const minLeft = fixed ? (parseFloat(basis) || 320) / 2 : 320;
+        const minRight = fixed ? 0 : 320;
+        const original = leftTrack + " " + PAD + "px " + rightTrack;
         const handle = document.createElement("div");
         handle.className = "resize-handle";
         handle.tabIndex = 0;
@@ -82,7 +82,7 @@
         handle.title = "Drag to resize; double-click or Home to reset";
         const state = {
             parent, left, right, handle, original, ratio: null, drag: null,
-            minLeft, minRight, template: null, appliedTemplate: null,
+            minLeft, minRight, flexible: !fixed, template: null, appliedTemplate: null,
         };
         rows.set(parent, state);
         parent.classList.add("forge-resizable");

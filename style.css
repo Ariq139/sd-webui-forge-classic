@@ -1555,7 +1555,7 @@ div.accordions>div.input-accordion.input-accordion-open {
     grid-row: 1;
 }
 
-@media screen and (max-width: 768px) {
+@media screen and (max-width: 700px) {
     div.accordions {
         flex-direction: column;
         flex-wrap: nowrap;
@@ -2261,7 +2261,7 @@ body.resizing .resize-handle {
     }
 }
 
-@media screen and (max-width: 768px) {
+@media screen and (max-width: 700px) {
     .gradio-container {
         padding-left: 0.5rem !important;
         padding-right: 0.5rem !important;
@@ -2530,309 +2530,24 @@ div.xyz_entries button.secondary {
 }
 
 
-/* Responsive interaction layer. Keep Gradio's visibility and job-state styles intact. */
+/* Mobile behavior only: preserve the existing visual layout and sizing. */
 .resize-handle-row.forge-resizable:not(.hidden):not([hidden]) {
     display: grid;
     gap: 0;
+}
+
+.resize-handle-row.forge-split-narrow:not(.hidden):not([hidden]) {
+    display: flex;
+}
+
+.resize-handle-row.forge-split-narrow > .resize-handle {
+    display: none;
 }
 
 .resize-handle {
     touch-action: none;
 }
 
-.resize-handle:focus-visible {
-    outline: 2px solid var(--primary-500);
-    outline-offset: -2px;
-}
-
-.resize-handle-row.forge-split-narrow:not(.hidden):not([hidden]):not([style*="display: none"]):not([style*="display:none"]) {
-    display: flex !important;
-    flex-direction: column !important;
-    gap: 0.75rem !important;
-}
-
-.resize-handle-row.forge-split-narrow > .resize-handle {
-    display: none !important;
-}
-
-.resize-handle-row.forge-split-narrow > :not(.resize-handle) {
-    flex-basis: auto !important;
-    min-width: 0 !important;
-    max-width: 100% !important;
-    width: 100% !important;
-}
-
-.forge-mobile-generation-actions {
-    display: none;
-}
-
-.generate-box.hidden + .forge-mobile-generation-actions,
-.generate-box[hidden] + .forge-mobile-generation-actions,
-.generate-box[style*="display: none"] + .forge-mobile-generation-actions,
-.generate-box[style*="display:none"] + .forge-mobile-generation-actions {
-    display: none !important;
-}
-
-#context-menu {
-    position: fixed;
-    box-sizing: border-box;
-    overflow: auto;
-    overscroll-behavior: contain;
-    background: var(--background-fill-primary);
-}
-
-.context-menu-items button {
-    display: block;
-    width: 100%;
-    padding: 0.6rem 0.75rem;
-    text-align: start;
-    background: transparent;
-    color: inherit;
-    cursor: pointer;
-    white-space: normal;
-    overflow-wrap: anywhere;
-}
-
-.context-menu-items button:hover,
-.context-menu-items button:focus-visible {
-    background: var(--button-secondary-background-fill);
-    color: var(--button-secondary-text-color);
-}
-
-@media (max-width: 768px) {
-    /* Only layout properties: hidden tabs/buttons remain under Gradio's control. */
-    #quicksettings > div,
-    #quicksettings .model_selection,
-    #quicksettings .model_selection input {
-        min-width: 0 !important;
-        max-width: 100% !important;
-    }
-
-    #quicksettings .model_selection li {
-        white-space: normal !important;
-        overflow-wrap: anywhere;
-    }
-
-    #quicksettings > #forge_refresh_checkpoint {
-        min-width: 44px !important;
-        min-height: 44px;
-    }
-
-    #quicksettings > #forge_ui_preset,
-    #quicksettings > #forge_ui_dtype,
-    #quicksettings > #forge_vram_mode {
-        flex: 1 1 9rem !important;
-        min-width: min(100%, 9rem) !important;
-    }
-
-    #quicksettings > #setting_sd_model_checkpoint,
-    #quicksettings > #setting_sd_modules {
-        flex: 1 1 100% !important;
-    }
-
-    #tabs > .tab-wrapper > .tab-container > button {
-        min-height: 44px;
-    }
-
-    #tab_extras, #tab_ltx_video, #tab_ideogram,
-    #tab_pnginfo, #tab_extensions, #tab_modelmerger,
-    .forge-native-split > *, .forge-native-runtime > *,
-    .forge-native-fields > *, #extras_results {
-        min-width: 0 !important;
-        max-width: 100% !important;
-    }
-
-    .forge-native-split {
-        flex-direction: column !important;
-    }
-
-    .forge-native-split > * {
-        width: 100% !important;
-        flex-basis: auto !important;
-    }
-
-    .forge-native-runtime, .forge-native-fields, .forge-native-actions {
-        flex-wrap: wrap !important;
-        gap: 0.5rem !important;
-    }
-
-    .forge-native-runtime > * {
-        flex: 1 1 10rem !important;
-        min-width: min(100%, 10rem) !important;
-    }
-
-    .forge-native-fields > * {
-        flex: 1 1 8rem !important;
-        min-width: min(100%, 8rem) !important;
-    }
-
-    .forge-native-actions > button {
-        flex: 1 1 8rem !important;
-        min-width: min(100%, 8rem) !important;
-    }
-
-    #txt2img_results, #img2img_results, #extras_results {
-        position: static;
-        width: 100% !important;
-        scroll-margin-top: 1rem;
-    }
-
-    #txt2img_generate_box, #img2img_generate_box {
-        scroll-margin-top: 1rem;
-    }
-
-    #txt2img_gallery, #img2img_gallery, #extras_gallery, #ideogram_gallery {
-        min-width: 0 !important;
-        max-width: 100% !important;
-        max-height: max(260px, 60vh) !important;
-        max-height: max(260px, 60svh) !important;
-    }
-
-    #ltx_video_output video, #txt2img_player video, #img2img_player video {
-        max-width: 100%;
-        max-height: 60vh;
-        max-height: 60svh;
-        object-fit: contain;
-    }
-
-    #txt2img_tools, #img2img_tools, .image-buttons, .toprow-compact-stylerow {
-        flex-wrap: wrap !important;
-    }
-
-    div.toprow-compact-tools {
-        min-width: 0 !important;
-        max-width: 100%;
-    }
-
-    .extra-network-pane {
-        min-height: 0;
-        height: clamp(20rem, 70vh, 42rem);
-        height: clamp(20rem, 70svh, 42rem);
-        resize: none;
-    }
-
-    .extra-network-pane .extra-network-tree {
-        flex: 0 1 9rem !important;
-        max-height: 9rem;
-        min-height: 0;
-    }
-
-    .extra-network-pane .extra-network-cards {
-        flex: 1 1 auto !important;
-        min-height: 0;
-    }
-
-    .extra-network-pane .card:not(.extra-network-simple-card) {
-        max-width: calc(100% - 1rem);
-        box-sizing: border-box;
-    }
-
-    .infotext, .html-log, .popup-metadata {
-        overflow-wrap: anywhere;
-    }
-
-    #settings > .tab-wrapper > .settings-sidebar {
-        max-height: 35vh;
-        max-height: 35svh;
-    }
-
-    /* Avoid automatic input-focus zoom in iOS Safari. */
-    #tabs textarea, #quicksettings input,
-    #tabs input[type="text"], #tabs input[type="number"], #tabs input[type="search"] {
-        font-size: 16px !important;
-    }
-}
-
-@media (max-width: 768px), (pointer: coarse) {
-    .forge-mobile-generation-actions {
-        display: flex;
-        flex-wrap: wrap;
-        gap: 0.5rem;
-        width: 100%;
-    }
-
-    .forge-mobile-generation-actions button {
-        flex: 1 1 8rem;
-        min-width: 0;
-        min-height: 44px;
-        padding: 0.5rem;
-        border: 1px solid var(--border-color-primary);
-        border-radius: var(--button-border-radius);
-        background: var(--button-secondary-background-fill);
-        color: var(--button-secondary-text-color);
-    }
-
-    .image-buttons button, #txt2img_tools button, #img2img_tools button,
-    .forge-native-actions button, .forge-native-split button.forge-native-generate,
-    .context-menu-items button {
-        min-height: 44px;
-        min-width: 44px;
-    }
-
-    .extra-network-pane .card .button-row {
-        visibility: visible;
-    }
-
-    .extra-network-pane .card-button {
-        min-width: 44px;
-        min-height: 44px;
-    }
-
-    .forge-toolbar, .forge-toolbar-static {
-        opacity: 1 !important;
-        max-width: 100%;
-        box-sizing: border-box;
-    }
-
-    .forge-toolbar .forge-btn, .forge-toolbar-static .forge-btn {
-        min-height: 44px;
-        min-width: 44px;
-    }
-
-    #lightboxModal {
-        overscroll-behavior: contain;
-        height: 100%;
-        height: 100dvh;
-    }
-
-    #lightboxModal .modalControls {
-        position: sticky;
-        top: 0;
-        flex: 0 0 auto;
-        flex-wrap: wrap;
-        gap: 4px;
-        box-sizing: border-box;
-        width: 100%;
-        max-width: 100%;
-        margin: 0;
-        padding: max(4px, env(safe-area-inset-top)) max(4px, env(safe-area-inset-right)) 4px max(4px, env(safe-area-inset-left)) !important;
-        background: rgba(0, 0, 0, 0.72);
-    }
-
-    #lightboxModal .modalControls .cursor, #lightboxModal .modalPrev, #lightboxModal .modalNext {
-        opacity: 1;
-        min-width: 44px;
-        min-height: 44px;
-        line-height: 44px;
-        text-align: center;
-        box-sizing: border-box;
-        text-shadow: 0 1px 4px black;
-    }
-
-    #lightboxModal .modalPrev, #lightboxModal .modalNext {
-        position: fixed;
-        z-index: 2;
-        padding: 0 8px;
-        margin-top: -22px;
-        background: rgba(0, 0, 0, 0.5);
-    }
-
-    #lightboxModal .modalPrev { left: env(safe-area-inset-left, 0px); }
-    #lightboxModal .modalNext { right: env(safe-area-inset-right, 0px); }
-
-    #lightboxModal > img.modalImageFullscreen {
-        flex: 1 1 auto;
-        min-height: 0;
-        touch-action: pan-y pinch-zoom;
-    }
+#lightboxModal > img.modalImageFullscreen {
+    touch-action: pan-y pinch-zoom;
 }

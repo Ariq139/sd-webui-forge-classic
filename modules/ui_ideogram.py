@@ -431,7 +431,7 @@ def create_ui():
         # This hidden mirror keeps the standalone page on the same selection.
         model_path = gr.Textbox(value=_model_path(), visible=False)
 
-        with gr.Row(elem_classes="forge-native-runtime"):
+        with gr.Row():
             offload = gr.Radio(OFFLOAD_CHOICES, value=_option("ideogram_offload", "model"), label="CPU offload")
             attention_backend = gr.Dropdown(ATTENTION_BACKEND_CHOICES, value=_option("ideogram_attention_backend", "automatic"), label="Attention backend")
             precision = gr.Radio(["automatic", "bfloat16", "float16"], value=_option("ideogram_precision", "automatic"), label="Precision")
@@ -440,33 +440,33 @@ def create_ui():
             prompt_cache = gr.Checkbox(value=_option("ideogram_prompt_cache", True), label="Prompt cache")
             compile_enabled = gr.Checkbox(value=_option("ideogram_compile", False), label="Compile denoiser")
 
-        with gr.Row(elem_classes="forge-native-split"):
+        with gr.Row():
             with gr.Column():
                 prompt = gr.Textbox(label="Prompt", lines=5)
             with gr.Column(scale=1, min_width=180):
-                generate_button = gr.Button("Generate", variant="primary", elem_classes="forge-native-generate")
-                with gr.Row(elem_classes="forge-native-actions"):
+                generate_button = gr.Button("Generate", variant="primary")
+                with gr.Row():
                     interrupt_button = gr.Button("Interrupt", variant="stop")
                     unload_button = gr.Button("Unload", variant="secondary")
                 status = gr.Markdown()
 
-        with gr.Row(elem_classes="forge-native-split"):
+        with gr.Row():
             with gr.Column(scale=2):
-                with gr.Row(elem_classes="forge-native-fields"):
+                with gr.Row():
                     width = gr.Number(value=_option("ideogram_t2i_width", 1024), minimum=64, maximum=2048, step=16, label="Width")
                     height = gr.Number(value=_option("ideogram_t2i_height", 1024), minimum=64, maximum=2048, step=16, label="Height")
-                with gr.Row(elem_classes="forge-native-fields"):
+                with gr.Row():
                     num_images = gr.Number(value=_option("ideogram_t2i_batch_size", 1), minimum=1, maximum=8, step=1, label="Batch size")
                     steps = gr.Number(value=_option("ideogram_t2i_step", 48), minimum=1, maximum=150, step=1, label="Sampling steps")
-                with gr.Row(elem_classes="forge-native-fields"):
+                with gr.Row():
                     guidance = gr.Number(value=_option("ideogram_t2i_cfg", 7.0), minimum=0, maximum=20, step=0.1, label="CFG scale")
                     seed = gr.Number(value=_option("ideogram_seed", -1), minimum=-1, maximum=2**31 - 1, step=1, label="Seed")
 
                 with gr.Accordion("Ideogram options", open=False):
-                    with gr.Row(elem_classes="forge-native-fields"):
+                    with gr.Row():
                         mu = gr.Number(value=_option("ideogram_mu", 0.0), minimum=-10, maximum=10, step=0.1, label="Schedule mu")
                         std = gr.Number(value=_option("ideogram_std", 1.5), minimum=0.01, maximum=10, step=0.1, label="Schedule std")
-                    with gr.Row(elem_classes="forge-native-fields"):
+                    with gr.Row():
                         prompt_upsampling = gr.Checkbox(value=_option("ideogram_prompt_upsampling", False), label="Prompt upsampling")
                         prompt_temperature = gr.Number(value=_option("ideogram_prompt_temperature", 1.0), minimum=0.1, maximum=2, step=0.1, label="Upsampling temperature")
                     polish_guidance = gr.Checkbox(value=_option("ideogram_polish_guidance", True), label="Final CFG polishing", info="Use up to three final steps capped at CFG 3; disable for constant CFG.")

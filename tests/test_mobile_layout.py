@@ -31,6 +31,7 @@ body.resizing * { pointer-events: none !important; }
 body.resizing .resize-handle { pointer-events: initial !important; }
 #context-menu { position: absolute; z-index: 9999; width: 200px; background: white; border: 2px solid black; }
 .context-menu-items { list-style: none; margin: 0; padding: 0; }
+.context-menu-items a { display: block; padding: 5px; cursor: pointer; }
 #lightboxModal { display: none; position: fixed; inset: 0; z-index: 1001; overflow: auto; flex-direction: column; background: black; }
 .modalControls { display: flex; position: absolute; top: 0; left: 0; right: 0; z-index: 1; }
 .modalControls .cursor { color: white; cursor: pointer; }
@@ -40,7 +41,10 @@ body.resizing .resize-handle { pointer-events: initial !important; }
 #lightboxModal > img.modalImageFullscreen { width: 100%; height: 100%; object-fit: contain; min-height: 0; }
 .gradio-gallery img { width: 48px; height: 48px; }
 #txt2img_results { min-height: 420px; }
-@media (max-width: 768px) {
+@media (max-width: 700px) {
+ .resize-handle-row:not(.hidden):not([hidden]):not([style*="display: none"]):not([style*="display:none"]) { display:flex !important; flex-direction:column !important; gap:0.75rem !important; }
+ .resize-handle-row > .resize-handle { display:none !important; }
+ .resize-handle-row > div { min-width:0 !important; }
  #quicksettings { flex-wrap: wrap; }
  #quicksettings > div { flex: 1 1 18rem; }
 }
@@ -113,7 +117,7 @@ class MobileLayoutTests(unittest.TestCase):
         page.set_content(HTML)
         page.add_style_tag(content=BASE_CSS)
         css = (ROOT / "style.css").read_text()
-        page.add_style_tag(content=css[css.index("/* Responsive interaction layer."):])
+        page.add_style_tag(content=css[css.index("/* Mobile behavior only:"):])
         page.add_script_tag(content=BOOTSTRAP)
         js = ROOT / "javascript"
         page.add_script_tag(path=js / "resizeHandle.js")
@@ -133,20 +137,15 @@ class MobileLayoutTests(unittest.TestCase):
         }""")
         return page
 
-    def test_phone_widths_and_native_layout(self):
+    def test_original_breakpoint_and_no_added_controls(self):
         page = self.page()
-        for width in (320, 390, 768, 1024, 1440):
+        for width in (320, 390, 700, 703, 768, 1024, 1440):
             with self.subTest(width=width):
                 page.set_viewport_size({"width": width, "height": 844})
-                page.wait_for_function("w => document.querySelector('#split').classList.contains('forge-split-narrow') === (w <= 768)", arg=width)
-                self.assertEqual(page.locator('#split .resize-handle').is_visible(), width > 768)
-                self.assertEqual(page.locator('#txt2img_mobile_actions').is_visible(), width <= 768)
+                page.wait_for_function("w => document.querySelector('#split').classList.contains('forge-split-narrow') === (w < 704)", arg=width)
+                self.assertEqual(page.locator('#split .resize-handle').is_visible(), width >= 704)
+                self.assertEqual(page.locator('#txt2img_mobile_actions').count(), 0)
                 self.assertFalse(page.locator('#hidden').is_visible())
-                self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
-        page.set_viewport_size({"width": 320, "height": 640})
-        page.evaluate("document.getElementById('tab_txt2img').style.display='none'; document.getElementById('tab_ideogram').style.display='block';")
-        self.assertEqual(page.locator('#native_split').evaluate("el => getComputedStyle(el).flexDirection"), 'column')
-        self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
 
     def test_independent_resize_and_rotation(self):
         page = self.page(width=1200)
@@ -171,14 +170,15 @@ class MobileLayoutTests(unittest.TestCase):
         handle.focus()
         handle.press('Home')
         self.assertAlmostEqual(int(handle.get_attribute('aria-valuenow')), int(before), delta=2)
-        page.locator('#split').evaluate("el => el.style.width='500px'")
-        page.wait_for_function("document.querySelector('#split').classList.contains('forge-split-narrow')")
-        self.assertTrue(page.locator('#split2 .resize-handle').is_visible())
 
     def test_menu_touch_and_job_state(self):
         page = self.page(touch=True)
-        more = page.get_by_role('button', name='More generation actions')
-        more.tap()
+        def two_finger(selector):
+            return page.locator(selector).evaluate("""target => {
+                const touches = [new Touch({identifier:1,target,clientX:380,clientY:830}), new Touch({identifier:2,target,clientX:360,clientY:820})];
+                return !target.dispatchEvent(new TouchEvent('touchstart',{touches,bubbles:true,cancelable:true}));
+            }""")
+        self.assertTrue(two_finger('#txt2img_generate span'))
         menu = page.locator('#context-menu')
         self.assertTrue(menu.is_visible())
         rect = menu.bounding_box()
@@ -190,19 +190,15 @@ class MobileLayoutTests(unittest.TestCase):
         self.assertEqual(page.evaluate('calls.repeat'), 1)
         self.assertFalse(menu.is_visible())
         page.locator('#txt2img_interrupting').evaluate("el => el.style.display='block'")
-        more.tap()
+        self.assertTrue(two_finger('#txt2img_interrupting'))
         self.assertEqual(menu.get_by_role('button').count(), 1)
         self.assertEqual(menu.get_by_role('button').inner_text(), 'Cancel generate forever')
         page.keyboard.press('Escape')
         self.assertEqual(page.evaluate('calls.escape'), 0)
         self.assertFalse(menu.is_visible())
-        self.assertEqual(more.get_attribute('aria-expanded'), 'false')
+        self.assertEqual(page.locator('#txt2img_interrupting').get_attribute('aria-expanded'), 'false')
         page.evaluate('addContextMenuEventListener(); addContextMenuEventListener()')
-        self.assertEqual(more.count(), 1)
-        page.get_by_role('button', name='View results').tap()
-        page.wait_for_function("window.scrollY > 100")
-        page.locator('#txt2img_generate_box').evaluate("el => el.style.display='none'")
-        self.assertFalse(more.is_visible())
+        self.assertEqual(page.locator('#txt2img_mobile_actions').count(), 0)
 
     def test_desktop_right_click_child(self):
         page = self.page(width=1200)
