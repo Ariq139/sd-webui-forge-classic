@@ -12,6 +12,7 @@ import torch
 from backend.args import args
 from backend.packed_weight_identity import TransferSource
 from backend.performance import record_region
+from backend.staging_buffer_pool import StagingBufferPool
 
 _ACTIVE = ContextVar("forge_weight_prefetch", default=None)
 _SAFE_OPTIONS = frozenset({"cond_or_uncond", "sigmas", "cond_mark", "cond_indices",
@@ -25,7 +26,7 @@ def _gguf_metadata(source):
 
 
 class WeightPrefetch:
-    def __init__(self, device, budget):
+    def __init__(self, device, budget, *, reuse_buffers=False):
         self.device = device
         self.budget = budget
         self.stream = None
@@ -35,12 +36,32 @@ class WeightPrefetch:
         self.in_use = {}
         self.retired = []
         self.bytes = 0
+        self.pool = StagingBufferPool(budget) if reuse_buffers else None
+        self._reusable = set()
+        self._completed_consumers = set()
+
+    def _retire(self, entry, event, *, reusable=False):
+        self.retired.append((entry, event))
+        if reusable and self.pool is not None:
+            self._reusable.add(id(entry))
+
+    def mark_native_consumer_completed(self, module):
+        # Only called by the audited dense Linear after its native operation
+        # returns. Packed wrappers handed out to other kernels are not recycled.
+        if self.pool is not None and module in self.in_use:
+            entry, _ = self.in_use[module]
+            if entry[4] is False and type(entry[2]) is torch.Tensor:
+                self._completed_consumers.add(module)
 
     def _reap(self):
         remaining = []
         for entry, event in self.retired:
             if event.query():
                 self.bytes -= entry[-1]
+                if id(entry) in self._reusable:
+                    self._reusable.discard(id(entry))
+                    values = entry[2] if entry[4] == "quantized" else (entry[2],)
+                    self.pool.offer(values, self.budget - self.bytes)
             else:
                 remaining.append((entry, event))
         self.retired = remaining
@@ -103,6 +124,8 @@ class WeightPrefetch:
                 allowance = min(allowance, max(0, free - _MIN_HEADROOM))
                 checked_memory = True
                 if allowance <= 0:
+                    if self.pool is not None:
+                        self.pool.clear()
                     break
                 if size > allowance:
                     continue
@@ -110,7 +133,14 @@ class WeightPrefetch:
                 self.stream = torch.cuda.Stream(device=self.device)
             with torch.cuda.stream(self.stream):
                 try:
-                    values = tuple(torch.empty_like(part, device=self.device) for part in parts)
+                    values = self.pool.take(parts, self.device) if self.pool is not None else None
+                    if values is None:
+                        if self.pool is not None:
+                            self.pool.trim(self.budget - self.bytes - size)
+                        values = tuple(torch.empty_like(part, device=self.device) for part in parts)
+                    else:
+                        with record_region("forge::weight_prefetch_buffer_reuse"):
+                            pass
                     value = values if packed == "quantized" else values[0]
                 except torch.cuda.OutOfMemoryError:
                     # Only a failed speculative allocation is recoverable here.
@@ -146,7 +176,7 @@ class WeightPrefetch:
         incompatible = (dtype not in (None, version.orig_dtype) if packed == "quantized"
                         else dtype is not None if packed else dtype not in (None, value.dtype))
         if not valid or incompatible:
-            self.retired.append((entry, ready))
+            self._retire(entry, ready, reusable=True)
             return None
         current = torch.cuda.current_stream(device)
         with record_region("forge::weight_prefetch_wait"):
@@ -165,15 +195,17 @@ class WeightPrefetch:
         for module in block.modules():
             entry = self.pending.pop(module, None)
             if entry is not None:
-                self.retired.append((entry, entry[3]))
+                self._retire(entry, entry[3], reusable=True)
             used = self.in_use.pop(module, None)
             if used is not None:
                 entry, current = used
-                consumed.setdefault(current, []).append(entry)
+                consumed.setdefault(current, []).append((entry, module in self._completed_consumers))
+            self._completed_consumers.discard(module)
         for current, entries in consumed.items():
             done = torch.cuda.Event()
             done.record(current)
-            self.retired.extend((entry, done) for entry in entries)
+            for entry, reusable in entries:
+                self._retire(entry, done, reusable=reusable)
         self._reap()
 
     def close(self):
@@ -189,6 +221,10 @@ class WeightPrefetch:
         self.pending.clear()
         self.in_use.clear()
         self.retired.clear()
+        self._reusable.clear()
+        self._completed_consumers.clear()
+        if self.pool is not None:
+            self.pool.clear()
         self.bytes = 0
 
 
@@ -202,7 +238,7 @@ def weight_prefetch_scope(device, options, enabled=True):
                and isinstance(options, dict) and options.keys() <= _SAFE_OPTIONS
                and not any(getattr(args, key, None) is not None
                            for key in ("multi_gpu_anima", "parallel_cfg", "parallel_batch")))
-    state = WeightPrefetch(device, budget) if enabled else None
+    state = WeightPrefetch(device, budget, reuse_buffers=getattr(args, "reuse_prefetch_buffers", False)) if enabled else None
     token = _ACTIVE.set(state)
     try:
         yield state
@@ -217,3 +253,9 @@ def weight_prefetch_scope(device, options, enabled=True):
 def take_prefetched_weight(module, source, device, dtype):
     state = _ACTIVE.get()
     return None if state is None else state.take(module, source, device, dtype)
+
+
+def mark_native_prefetch_consumed(module):
+    state = _ACTIVE.get()
+    if state is not None:
+        state.mark_native_consumer_completed(module)

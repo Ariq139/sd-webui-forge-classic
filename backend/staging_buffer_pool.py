@@ -1,0 +1,57 @@
+"""Scope-local cache of completed, exclusively owned staging allocations."""
+from collections import OrderedDict
+
+import torch
+
+
+class StagingBufferPool:
+    def __init__(self, budget):
+        self.budget = max(0, int(budget))
+        self.bytes = 0
+        self.entries = OrderedDict()
+
+    @staticmethod
+    def key(parts):
+        return tuple((tuple(t.shape), t.dtype) for t in parts)
+
+    def take(self, parts, device):
+        key = (device, self.key(parts))
+        entry = self.entries.pop(key, None)
+        if entry is None:
+            return None
+        values, size = entry
+        self.bytes -= size
+        return values
+
+    def trim(self, available):
+        limit = min(self.budget, max(0, available))
+        while self.entries and self.bytes > limit:
+            _, (_, size) = self.entries.popitem(last=False)
+            self.bytes -= size
+
+    def offer(self, values, available):
+        # Only independent full-storage tensors may be written by a later copy.
+        # The caller must already have proved all asynchronous consumers finished.
+        if not values or any(type(t) is not torch.Tensor or not t.is_contiguous()
+                             or t.storage_offset() != 0 or not t.numel()
+                             or t.untyped_storage().nbytes() != t.numel() * t.element_size()
+                             or t.device != values[0].device for t in values):
+            return False
+        if len({t.untyped_storage().data_ptr() for t in values}) != len(values):
+            return False
+        size = sum(t.untyped_storage().nbytes() for t in values)
+        limit = min(self.budget, max(0, available))
+        if size > limit:
+            return False
+        key = (values[0].device, self.key(values))
+        previous = self.entries.pop(key, None)
+        if previous is not None:
+            self.bytes -= previous[1]
+        self.trim(limit - size)
+        self.entries[key] = (values, size)
+        self.bytes += size
+        return True
+
+    def clear(self):
+        self.entries.clear()
+        self.bytes = 0

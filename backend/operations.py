@@ -241,6 +241,10 @@ def weights_manual_cast(
     return weight, bias, (offload_stream, weight_a, bias_a)
 
 
+_NATIVE_WEIGHTS_MANUAL_CAST = weights_manual_cast
+_NATIVE_TORCH_LINEAR = torch.nn.functional.linear
+
+
 def main_stream_worker(weight, bias, offload_stream: tuple[torch.Stream, torch.Tensor, torch.Tensor]):
     if offload_stream is None or offload_stream[0] is None:
         return contextlib.nullcontext()
@@ -300,7 +304,21 @@ class ForgeOperations:
                     output = torch.nn.functional.linear(x, weight, bias)
             if activation_loras is not None:
                 output = apply_activation_space_lora(output, x, activation_loras)
+            if (getattr(args, "reuse_prefetch_buffers", False) and type(self) is ForgeOperations.Linear
+                    and getattr(self.forward, "__func__", None) is ForgeOperations.Linear._forge_native_forward
+                    and weights_manual_cast is _NATIVE_WEIGHTS_MANUAL_CAST
+                    and torch.nn.functional.linear is _NATIVE_TORCH_LINEAR
+                    and self.parameters_manual_cast and not self.training and not torch.is_grad_enabled()
+                    and not self.weight_function and not self.bias_function
+                    and not any(name in vars(self) for name in ("forward", "_forward", "_call_impl"))
+                    and not self._forward_hooks and not self._forward_pre_hooks
+                    and not torch.nn.modules.module._global_forward_hooks
+                    and not torch.nn.modules.module._global_forward_pre_hooks):
+                from backend.weight_prefetch import mark_native_prefetch_consumed
+                mark_native_prefetch_consumed(self)
             return output
+
+        _forge_native_forward = forward
 
     class Conv1d(torch.nn.Conv1d, ForgeWeights):
 

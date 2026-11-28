@@ -3,7 +3,7 @@
 
 import math
 from dataclasses import dataclass
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 
 import torch
 from einops import rearrange, repeat
@@ -677,10 +677,14 @@ class IntegratedFluxTransformer2DModel(nn.Module):
         blocks_replace = patches_replace.get("dit", {})
         transformer_options["total_blocks"] = len(self.double_blocks)
         transformer_options["block_type"] = "double"
-        with weight_prefetch_scope(img.device, transformer_options, enabled=not shard and not patches and not patches_replace and control is None and not self.training) as prefetch:
+        with ExitStack() as prefetch_stack:
+            prefetch = prefetch_stack.enter_context(weight_prefetch_scope(img.device, transformer_options, enabled=not shard and not patches and not patches_replace and control is None and not self.training))
+            bridge_prefetch = prefetch is not None and prefetch.pool is not None and type(self) is IntegratedFluxTransformer2DModel
             for i, block in enumerate(self.double_blocks):
                 if prefetch is not None:
-                    prefetch.stage(self.double_blocks[i + 1] if i + 1 < len(self.double_blocks) else None, img.dtype)
+                    next_block = (self.double_blocks[i + 1] if i + 1 < len(self.double_blocks)
+                                  else self.single_blocks[0] if bridge_prefetch and len(self.single_blocks) else None)
+                    prefetch.stage(next_block, img.dtype)
                 if shard and i == shard[2]:
                     img, txt, vec, pe, attn_mask = (_shard_to(v, shard[1]) for v in (img, txt, vec, pe, attn_mask))
                 transformer_options["block_index"] = i
@@ -707,17 +711,20 @@ class IntegratedFluxTransformer2DModel(nn.Module):
                 if prefetch is not None:
                     prefetch.discard(block)
 
-        img = fp16_fix(img)
-        img = torch.cat((txt, img), 1)
+            if not bridge_prefetch:
+                prefetch_stack.close()
+            img = fp16_fix(img)
+            img = torch.cat((txt, img), 1)
 
-        if self.global_modulation:
-            vec, _ = self.single_stream_modulation(vec_orig)
-            if shard:
-                vec = _shard_to(vec, img.device)
+            if self.global_modulation:
+                vec, _ = self.single_stream_modulation(vec_orig)
+                if shard:
+                    vec = _shard_to(vec, img.device)
 
-        transformer_options["total_blocks"] = len(self.single_blocks)
-        transformer_options["block_type"] = "single"
-        with weight_prefetch_scope(img.device, transformer_options, enabled=not shard and not patches and not patches_replace and control is None and not self.training) as prefetch:
+            transformer_options["total_blocks"] = len(self.single_blocks)
+            transformer_options["block_type"] = "single"
+            if not bridge_prefetch:
+                prefetch = prefetch_stack.enter_context(weight_prefetch_scope(img.device, transformer_options, enabled=not shard and not patches and not patches_replace and control is None and not self.training))
             for i, block in enumerate(self.single_blocks):
                 if prefetch is not None:
                     prefetch.stage(self.single_blocks[i + 1] if i + 1 < len(self.single_blocks) else None, img.dtype)
