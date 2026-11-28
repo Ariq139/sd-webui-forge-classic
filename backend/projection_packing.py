@@ -1,36 +1,50 @@
-"""Bounded, disjoint output views and CPU-only INT8 gate/up coalescing."""
+"""Bounded, disjoint output views and CPU-only INT8 projection coalescing."""
 import torch
 
 MAX_OUTPUT_BYTES = 32 * 1024**2
 MAX_PACK_BYTES = 256 * 1024**2
 
 
-def joined_rows(a, b):
-    """Recognize two contiguous slices covering precisely one packed allocation."""
-    if (type(a) is not torch.Tensor or type(b) is not torch.Tensor
-            or a.ndim != 2 or b.ndim != 2 or a.device != b.device or a.dtype != b.dtype
-            or not a.is_contiguous() or not b.is_contiguous() or a.shape[1] != b.shape[1]
-            or not a.numel() or not b.numel() or a.storage_offset() != 0
-            or b.storage_offset() != a.numel()
-            or a.untyped_storage().data_ptr() != b.untyped_storage().data_ptr()
-            or a.untyped_storage().nbytes() != (a.numel() + b.numel()) * a.element_size()):
+def joined_rows_many(*parts):
+    """Recognize contiguous ordered row slices covering one packed allocation."""
+    if len(parts) < 2 or any(type(t) is not torch.Tensor or t.ndim != 2 for t in parts):
         return None
-    return a.as_strided((a.shape[0] + b.shape[0], a.shape[1]), (a.shape[1], 1), 0)
+    first = parts[0]
+    storage = first.untyped_storage()
+    offset = 0
+    for t in parts:
+        if (t.device != first.device or t.dtype != first.dtype or not t.is_contiguous()
+                or t.shape[1] != first.shape[1] or not t.numel() or t.storage_offset() != offset
+                or t.untyped_storage().data_ptr() != storage.data_ptr()):
+            return None
+        offset += t.numel()
+    if storage.nbytes() != offset * first.element_size():
+        return None
+    return first.as_strided((sum(t.shape[0] for t in parts), first.shape[1]), (first.shape[1], 1), 0)
+
+
+def coalesce_rows_many(*parts):
+    if joined_rows_many(*parts) is not None:
+        return parts
+    if len(parts) < 2 or any(type(t) is not torch.Tensor or t.ndim != 2 for t in parts):
+        return None
+    first = parts[0]
+    if (first.device.type != "cpu" or first.dtype != torch.int8
+            or any(t.device != first.device or t.dtype != first.dtype or t.shape[1] != first.shape[1]
+                   or not t.is_contiguous() or t.storage_offset() != 0 or not t.numel() or t.is_pinned()
+                   or t.untyped_storage().nbytes() != t.numel() * t.element_size() for t in parts)
+            or len({t.untyped_storage().data_ptr() for t in parts}) != len(parts)
+            or sum(t.numel() for t in parts) > MAX_PACK_BYTES):
+        return None
+    return torch.cat(parts, dim=0).split([t.shape[0] for t in parts], dim=0)
+
+
+def joined_rows(a, b):
+    return joined_rows_many(a, b)
 
 
 def coalesce_rows(a, b):
-    if joined_rows(a, b) is not None:
-        return a, b
-    if (a.device.type != "cpu" or b.device != a.device or a.dtype != torch.int8
-            or b.dtype != a.dtype or a.ndim != 2 or b.ndim != 2 or a.shape[1] != b.shape[1]
-            or any(not t.is_contiguous() or t.storage_offset() != 0 or not t.numel()
-                   or t.is_pinned() or t.untyped_storage().nbytes() != t.numel() * t.element_size()
-                   for t in (a, b))
-            or a.untyped_storage().data_ptr() == b.untyped_storage().data_ptr()
-            or a.numel() + b.numel() > MAX_PACK_BYTES):
-        return None
-    packed = torch.cat((a, b), dim=0)
-    return packed[:a.shape[0]], packed[a.shape[0]:]
+    return coalesce_rows_many(a, b)
 
 
 class ProjectionDestinations:

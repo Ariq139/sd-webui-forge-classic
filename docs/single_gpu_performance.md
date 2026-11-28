@@ -98,3 +98,14 @@ Local CPU helper suite: 66 passed, 15 skipped. The three shared-storage tests, t
 - Shared activation storage is limited to 32 MiB across eager, quantized-input and native row caches per projection group. Retained backing storage and scale storage count, including entries from earlier versions. Eager and native admission check CUDA headroom; rejected paths use ordinary quantization/dispatch. Native retention also accounts for actual backing storage. Shared output destinations retain their separate existing budget.
 
 Added CPU/helper and full-environment compatibility regressions. These changes do not demonstrate GPU speedups or full-model parity. Existing pinned-registration overlap protection is retained pending profiling rather than weakening ownership checks. Keep the PR draft until full Forge and actual SM86 tests pass.
+
+
+## Additional single-GPU performance follow-up
+
+- Krea text caching accepts normal sampling_sigmas metadata. Native CFG1 can use its own cache without the invariant-cache flag; immutable native reference editing may reuse prompt-only fusion when krea-reference-cache is enabled. Cache accounting charges backing storage and checks CUDA headroom.
+- Host registration overlap checks use a sorted interval index; mutations are serialized with actual registration/unregistration. Lookup is logarithmic, insertion/deletion still move list entries. No overlap protection removed.
+- The existing static-sigma-control flag batches DPM++ 2M fixed coefficients; changed tensor version/storage or unsupported inference tensors refresh or fall back. Original arithmetic order and callback order are preserved; GPU vector/scalar rounding still needs measurement.
+- The existing fused-denoiser-pointwise flag now permits Anima's dtype-converting gated residual expression to compile, retaining out-of-place accumulation and ordinary eager fallback.
+- Generalized CPU INT8 coalescing to ordered unequal-width projection groups, preserving the existing pair APIs and rejecting partial/aliased/pinned storage. This helper alone does not implement fused QKV dispatch.
+
+Run python -m pytest -q tests/test_next_performance_helpers.py tests/test_krea_cache.py tests/test_single_gpu_integration.py in the full installation. The isolated helper tests cover interval lookup against a linear oracle, DPM coefficients, storage rebinding and group coalescing. Real GPU kernel parity, complete integration and throughput remain unverified. Keep draft.

@@ -81,6 +81,15 @@ def _silu_gate_fp16_fix(x, y):
     return result
 
 
+def _cast_gated_residual(residual, gate, update):
+    # Keep the original accumulation dtype, broadcast and out-of-place ownership.
+    return torch.addcmul(residual, gate.to(residual.dtype), update.to(residual.dtype))
+
+
+def cast_gated_residual(residual, gate, update):
+    return _run(_cast_gated_residual, residual, gate, update)
+
+
 def _affine_modulation(x, scale, shift):
     return torch.addcmul(shift, x, 1 + scale)
 

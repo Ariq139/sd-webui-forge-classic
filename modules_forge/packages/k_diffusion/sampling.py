@@ -10,7 +10,7 @@ from tqdm.auto import trange
 
 from backend.patcher.base import set_model_options_post_cfg_function
 from backend.single_gpu_fastpaths import AncestralControl, SigmaControl, single_gpu_flag, versioned_schedule
-from backend.sampling.sigma_transform import SigmaTransform
+from backend.sampling.sigma_transform import SigmaTransform, dpmpp_2m_coefficients
 
 from . import utils
 
@@ -515,20 +515,31 @@ def sample_dpmpp_2m(model, x, sigmas, extra_args=None, callback=None, disable=No
     old_denoised = None
     sigma_control = SigmaControl(sigmas)
 
-    sigma_transform = SigmaTransform(sigmas, t_fn, single_gpu_flag("static_sigma_control") and sigmas.is_cuda)
+    static_coefficients = single_gpu_flag("static_sigma_control") and sigmas.is_cuda
+    sigma_transform = SigmaTransform(sigmas, t_fn, static_coefficients)
+    coefficients = SigmaTransform(sigmas, dpmpp_2m_coefficients, static_coefficients)
     for i in trange(len(sigmas) - 1, disable=disable):
         denoised = model(x, sigmas[i] * s_in, **extra_args)
         if callback is not None:
             callback({"x": x, "i": i, "sigma": sigmas[i], "sigma_hat": sigmas[i], "denoised": denoised})
-        t, t_next = sigma_transform.value(i), sigma_transform.value(i + 1)
-        h = t_next - t
-        if old_denoised is None or sigma_control.value(i + 1) == 0:
-            x = (sigma_fn(t_next) / sigma_fn(t)) * x - (-h).expm1() * denoised
+        fixed = coefficients.fixed_values()
+        if fixed is not None:
+            ratio, expm1, mix, inv = fixed[i].unbind()
+            if old_denoised is None or sigma_control.value(i + 1) == 0:
+                x = ratio * x - expm1 * denoised
+            else:
+                denoised_d = mix * denoised - inv * old_denoised
+                x = ratio * x - expm1 * denoised_d
         else:
-            h_last = t - sigma_transform.value(i - 1)
-            r = h_last / h
-            denoised_d = (1 + 1 / (2 * r)) * denoised - (1 / (2 * r)) * old_denoised
-            x = (sigma_fn(t_next) / sigma_fn(t)) * x - (-h).expm1() * denoised_d
+            t, t_next = sigma_transform.value(i), sigma_transform.value(i + 1)
+            h = t_next - t
+            if old_denoised is None or sigma_control.value(i + 1) == 0:
+                x = (sigma_fn(t_next) / sigma_fn(t)) * x - (-h).expm1() * denoised
+            else:
+                h_last = t - sigma_transform.value(i - 1)
+                r = h_last / h
+                denoised_d = (1 + 1 / (2 * r)) * denoised - (1 / (2 * r)) * old_denoised
+                x = (sigma_fn(t_next) / sigma_fn(t)) * x - (-h).expm1() * denoised_d
         old_denoised = denoised
     return x
 

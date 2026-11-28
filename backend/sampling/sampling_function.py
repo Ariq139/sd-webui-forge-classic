@@ -576,10 +576,11 @@ def calc_single_condition(model, cond, x, timestep, model_options, condition_cac
         name: value.process_cond(batch_size=x.shape[0], device=x.device, area=area, cache=condition_cache)
         for name, value in item["model_conds"].items()
     }
-    if (_native_full_area_cfg(model, x, model_options, condition_cache)
-            and _standard_condition_fields(item["model_conds"])
-            and _standard_condition_fields(conditioning)
-            and cache_dependencies_safe(model.diffusion_model)):
+    reuse_condition = (_native_full_area_cfg(model, x, model_options, condition_cache)
+                       and _standard_condition_fields(item["model_conds"])
+                       and _standard_condition_fields(conditioning)
+                       and cache_dependencies_safe(model.diffusion_model))
+    if reuse_condition:
         # Do not expose a reused conditioning tensor to extension hooks,
         # subclasses, or custom condition implementations.
         c = {name: value.cond for name, value in conditioning.items()}
@@ -602,7 +603,9 @@ def calc_single_condition(model, cond, x, timestep, model_options, condition_cac
             invariant_key = candidate
         except TypeError:
             pass
-    krea_key = invariant_key if invariant_scope_active() else None
+    # Krea has its own bounded sampling cache. Native CFG1 does not require
+    # the separate opt-in invariant cache to use that existing text cache.
+    krea_key = invariant_key if invariant_scope_active() or reuse_condition else None
     from backend.resident_denoiser_graph import graph_scope_active, graph_candidate
     graph_ok = (graph_scope_active() and _native_full_area_cfg(model, x, model_options, condition_cache)
                 and _unit_full_area(item, x) and _standard_condition_fields(conditioning))

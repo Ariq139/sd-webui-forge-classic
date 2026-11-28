@@ -411,7 +411,8 @@ class SingleStreamDiT(nn.Module):
                 fused = self.txtfusion(source, mask=None, transformer_options=transformer_options)
                 return self.txtmlp(fused)
 
-        if _edit:
+        if _edit and not (ref_key is not None and type(self) is SingleStreamDiT
+                          and single_gpu_flag("krea_reference_cache")):
             context = compute_text_features()
         else:
             context = cached_krea_text_features(self, context, transformer_options, compute_text_features,

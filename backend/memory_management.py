@@ -1760,7 +1760,11 @@ def sync_stream(device: torch.device, stream):
 # region Pin
 
 
-PINNED_MEMORY = {}
+from threading import RLock as _PinLock
+from backend.pin_ranges import PinnedRanges, pin_ranges_overlap
+
+_PIN_LOCK = _PinLock()
+PINNED_MEMORY = PinnedRanges()
 PINNING_ALLOWED_TYPES = "Parameter"
 
 TOTAL_PINNED_MEMORY = 0
@@ -1826,6 +1830,11 @@ def pin_memory(tensor):
 
 
 def pin_raw_memory(tensor):
+    with _PIN_LOCK:
+        return _pin_raw_memory_locked(tensor)
+
+
+def _pin_raw_memory_locked(tensor):
     global TOTAL_PINNED_MEMORY
     if (not PINNING_ENABLED or MAX_PINNED_MEMORY <= 0
             or type(tensor) not in (torch.Tensor, torch.nn.Parameter)):
@@ -1854,7 +1863,7 @@ def pin_raw_memory(tensor):
     if ptr == 0 or ptr in PINNED_MEMORY or size == 0:
         return False
     # Reject overlapping registrations, including distinct views of storage.
-    if any(ptr < other + length and other < ptr + size for other, length in PINNED_MEMORY.items()):
+    if pin_ranges_overlap(PINNED_MEMORY, ptr, size):
         return False
 
     if torch.cuda.cudart().cudaHostRegister(ptr, size, 1) == 0:
@@ -1868,6 +1877,11 @@ def pin_raw_memory(tensor):
 
 
 def unpin_memory(tensor):
+    with _PIN_LOCK:
+        return _unpin_memory_locked(tensor)
+
+
+def _unpin_memory_locked(tensor):
     global TOTAL_PINNED_MEMORY
     if not is_device_cpu(tensor.device):
         return False

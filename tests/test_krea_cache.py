@@ -39,6 +39,15 @@ class KreaTextFusionCacheTests(unittest.TestCase):
         self.assertEqual(self.calls, 1)
         self.assertIs(first, second)
 
+    def test_sampling_sigmas_metadata_does_not_bypass_text_cache(self):
+        context = torch.ones(1, 4, 8)
+        with torch.no_grad(), sampling_krea_cache_scope(("model",)), krea_text_fusion_condition(("prompt",)):
+            a = cached_krea_text_features(self.module, context, {"sampling_sigmas": torch.tensor([1.0, 0.0])}, self.compute)
+            b = cached_krea_text_features(self.module, context.clone(), {"sampling_sigmas": torch.tensor([0.5, 0.0])}, self.compute)
+            self.assertIs(a, b)
+            cached_krea_text_features(self.module, context, {"patches": {}}, self.compute)
+            self.assertEqual(self.calls, 2)
+
     def test_in_place_text_fusion_reuses_only_equivalent_rebuilt_inputs(self):
         options = {"cond_or_uncond": [0]}
 
