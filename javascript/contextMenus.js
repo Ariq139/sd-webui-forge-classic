@@ -25,7 +25,7 @@ let contextMenuInit = function () {
         const contextMenu = document.createElement("nav");
         contextMenu.id = "context-menu";
         contextMenu.setAttribute("aria-label", "Generation actions");
-        contextMenu.style.backgroundColor = baseStyle.backgroundColor;
+        if (baseStyle.backgroundColor !== "rgba(0, 0, 0, 0)") contextMenu.style.backgroundColor = baseStyle.backgroundColor;
         contextMenu.style.color = baseStyle.color;
         contextMenu.style.fontFamily = baseStyle.fontFamily;
         const viewport = window.visualViewport;
@@ -100,7 +100,7 @@ let contextMenuInit = function () {
             jump.textContent = "View results";
             jump.addEventListener("click", () => {
                 closeContextMenu();
-                results.scrollIntoView({block: "start", behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth"});
+                root.getElementById(tab + "_results")?.scrollIntoView({block: "start", behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth"});
             });
             row.append(more, jump);
             box.after(row);

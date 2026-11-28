@@ -13,8 +13,10 @@
     }
 
     function setTemplate(state, value) {
-        if (state.parent.style.gridTemplateColumns !== value) {
+        if (state.template !== value || state.parent.style.gridTemplateColumns !== state.appliedTemplate) {
             state.parent.style.gridTemplateColumns = value;
+            state.template = value;
+            state.appliedTemplate = state.parent.style.gridTemplateColumns;
         }
     }
 
@@ -36,12 +38,13 @@
             setTemplate(state, state.original);
         } else {
             const left = Math.round(Math.max(minLeft, Math.min(available - minRight, state.ratio * available)));
-            setTemplate(state, left + "px " + PAD + "px minmax(0, 1fr)");
+            setTemplate(state, left + "px " + PAD + "px minmax(" + minRight + "px, 1fr)");
         }
         const left = state.left.offsetWidth;
-        handle.setAttribute("aria-valuemin", String(minLeft));
-        handle.setAttribute("aria-valuemax", String(Math.max(minLeft, available - minRight)));
-        handle.setAttribute("aria-valuenow", String(left));
+        for (const [name, value] of [["min", minLeft], ["max", available - minRight], ["now", left]]) {
+            const attr = "aria-value" + name;
+            if (handle.getAttribute(attr) !== String(value)) handle.setAttribute(attr, String(value));
+        }
     }
 
     function resize(state, pixels) {
@@ -67,7 +70,9 @@
         const fixed = !grow && basis && basis !== "auto";
         const leftTrack = fixed ? basis : (grow || 1) + "fr";
         const rightTrack = (Number(right.style.flexGrow) || 1) + "fr";
-        const original = "minmax(0, " + leftTrack + ") " + PAD + "px minmax(0, " + rightTrack + ")";
+        const minLeft = fixed ? Math.max(100, Math.min(320, /^\d+(\.\d+)?px$/.test(basis) ? parseFloat(basis) / 2 : 160)) : 320;
+        const minRight = fixed ? 240 : 320;
+        const original = "minmax(" + minLeft + "px, " + leftTrack + ") " + PAD + "px minmax(" + minRight + "px, " + rightTrack + ")";
         const handle = document.createElement("div");
         handle.className = "resize-handle";
         handle.tabIndex = 0;
@@ -77,8 +82,7 @@
         handle.title = "Drag to resize; double-click or Home to reset";
         const state = {
             parent, left, right, handle, original, ratio: null, drag: null,
-            minLeft: fixed ? Math.max(100, Math.min(320, /^\d+(\.\d+)?px$/.test(basis) ? parseFloat(basis) / 2 : 160)) : 320,
-            minRight: fixed ? 240 : 320,
+            minLeft, minRight, template: null, appliedTemplate: null,
         };
         rows.set(parent, state);
         parent.classList.add("forge-resizable");
@@ -90,7 +94,11 @@
             active = state;
             state.drag = {id: event.pointerId, x: event.clientX, width: left.offsetWidth};
             document.body.classList.add("resizing");
-            handle.setPointerCapture(event.pointerId);
+            try {
+                handle.setPointerCapture(event.pointerId);
+            } catch (error) {
+                finish(state);
+            }
         });
         handle.addEventListener("pointermove", event => {
             if (active === state && state.drag.id === event.pointerId) {
@@ -123,6 +131,7 @@
                 finish(state);
                 observer?.unobserve(parent);
                 state.handle.remove();
+                if (parent.style.gridTemplateColumns === state.appliedTemplate) parent.style.removeProperty("grid-template-columns");
                 rows.delete(parent);
                 parent.classList.remove("forge-resizable", "forge-split-narrow");
             }

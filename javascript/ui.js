@@ -7,30 +7,27 @@ function set_theme(theme) {
     }
 }
 
+function active_gallery() {
+    const root = gradioApp();
+    const tab = root.querySelector('#tabs > .tab-wrapper > .tab-container > [role="tab"][aria-selected="true"], #tabs > .tab-container > [role="tab"][aria-selected="true"]');
+    const id = tab?.getAttribute("data-tab-id");
+    const gallery = id && root.getElementById(id + "_gallery");
+    if (gallery?.getClientRects().length) return gallery;
+    const scope = (id && root.getElementById("tab_" + id)) || root.getElementById("tabs");
+    return Array.from(scope?.querySelectorAll("div[id$=_gallery].gradio-gallery") || []).find(el => el.getClientRects().length && getComputedStyle(el).visibility !== "hidden") || null;
+}
+
 function all_gallery_buttons() {
-    const allGalleryButtons = gradioApp().querySelectorAll(
-        '#tabs div[id$=_gallery].gradio-gallery .thumbnails > .thumbnail-item.thumbnail-small',
-    );
-    const visibleGalleryButtons = [];
-    allGalleryButtons.forEach(function (elem) {
-        if (elem.getClientRects().length && getComputedStyle(elem).visibility !== "hidden") {
-            visibleGalleryButtons.push(elem);
-        }
-    });
-    return visibleGalleryButtons;
+    return Array.from(active_gallery()?.querySelectorAll(".thumbnails > .thumbnail-item.thumbnail-small") || [])
+        .filter(el => el.getClientRects().length && getComputedStyle(el).visibility !== "hidden");
 }
 
 function selected_gallery_button() {
-    return all_gallery_buttons().find((elem) => elem.classList.contains("selected")) ?? null;
+    return all_gallery_buttons().find(elem => elem.classList.contains("selected")) ?? null;
 }
 
 function selected_gallery_index() {
-    const selectedTab = gradioApp().querySelector('#tabs > .tab-wrapper > .tab-container > [role="tab"][aria-selected="true"], #tabs > .tab-container > [role="tab"][aria-selected="true"]');
-    const tabName = selectedTab?.getAttribute("data-tab-id");
-    if (tabName && gradioApp().getElementById(`${tabName}_gallery`)) {
-        return selected_gallery_index_id(`${tabName}_gallery`);
-    }
-    return all_gallery_buttons().findIndex((elem) => elem.classList.contains("selected"));
+    return all_gallery_buttons().findIndex(elem => elem.classList.contains("selected"));
 }
 
 function gallery_container_buttons(gallery_container) {

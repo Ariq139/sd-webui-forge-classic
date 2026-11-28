@@ -1,6 +1,16 @@
 // A full size 'lightbox' preview modal shown when left clicking on gallery previews
+let modalGallery = null;
+
 function closeModal() {
     gradioApp().getElementById("lightboxModal").style.display = "none";
+    modalGallery = null;
+}
+
+function modalGalleryButtons() {
+    if (modalGallery?.isConnected) {
+        return Array.from(modalGallery.querySelectorAll(".thumbnails > .thumbnail-item.thumbnail-small"));
+    }
+    return all_gallery_buttons();
 }
 
 let modalLivePreviewEnabled = null;
@@ -15,6 +25,7 @@ function isModalLivePreviewEnabled() {
 
 function showModal(event) {
     const source = event.target || event.srcElement;
+    modalGallery = source.closest(".gradio-gallery") || active_gallery();
     const modalImage = gradioApp().getElementById("modalImage");
     const modalToggleLivePreviewBtn = gradioApp().getElementById("modal_toggle_live_preview");
     modalToggleLivePreviewBtn.innerHTML = isModalLivePreviewEnabled() ? "&#x1F5C7;" : "&#x1F5C6;";
@@ -44,8 +55,8 @@ function negmod(n, m) {
 function updateOnBackgroundChange() {
     const modalImage = gradioApp().getElementById("modalImage");
     if (modalImage && modalImage.offsetParent) {
-        let currentButton = selected_gallery_button();
-        let preview = gradioApp().querySelectorAll(".livePreview > img");
+        let currentButton = modalGalleryButtons().find(button => button.classList.contains("selected"));
+        let preview = modalGallery?.querySelectorAll(".livePreview > img") || [];
         if (isModalLivePreviewEnabled() && preview.length > 0) {
             // show preview image if available
             modalImage.src = preview[preview.length - 1].src;
@@ -60,10 +71,10 @@ function updateOnBackgroundChange() {
 }
 
 function modalImageSwitch(offset) {
-    let galleryButtons = all_gallery_buttons();
+    let galleryButtons = modalGalleryButtons();
 
     if (galleryButtons.length > 1) {
-        let result = selected_gallery_index();
+        let result = galleryButtons.findIndex(button => button.classList.contains("selected"));
 
         if (result != -1) {
             let nextButton = galleryButtons[negmod(result + offset, galleryButtons.length)];
@@ -112,7 +123,9 @@ function modalPrevImage(event) {
 function modalKeyHandler(event) {
     switch (event.key) {
         case "s":
-            saveImage();
+            if (gradioApp().getElementById("modal_save")?.getClientRects().length) saveImage();
+            event.stopPropagation();
+            event.preventDefault();
             break;
         case "ArrowLeft":
             modalPrevImage(event);
@@ -122,6 +135,8 @@ function modalKeyHandler(event) {
             break;
         case "Escape":
             closeModal();
+            event.stopPropagation();
+            event.preventDefault();
             break;
     }
 }
@@ -305,13 +320,8 @@ function createLightboxModal() {
         });
     }
 
-    try {
-        gradioApp().appendChild(modal);
-    } catch (e) {
-        gradioApp().body.appendChild(modal);
-    }
-
-    document.body.appendChild(modal);
+    const root = gradioApp();
+    (root instanceof ShadowRoot ? root : document.body).appendChild(modal);
 }
 
 if (document.readyState === "loading") {

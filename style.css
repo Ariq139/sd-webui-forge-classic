@@ -2531,7 +2531,7 @@ div.xyz_entries button.secondary {
 
 
 /* Responsive interaction layer. Keep Gradio's visibility and job-state styles intact. */
-.resize-handle-row.forge-resizable {
+.resize-handle-row.forge-resizable:not(.hidden):not([hidden]) {
     display: grid;
     gap: 0;
 }
@@ -2564,6 +2564,13 @@ div.xyz_entries button.secondary {
 
 .forge-mobile-generation-actions {
     display: none;
+}
+
+.generate-box.hidden + .forge-mobile-generation-actions,
+.generate-box[hidden] + .forge-mobile-generation-actions,
+.generate-box[style*="display: none"] + .forge-mobile-generation-actions,
+.generate-box[style*="display:none"] + .forge-mobile-generation-actions {
+    display: none !important;
 }
 
 #context-menu {
@@ -2609,6 +2616,18 @@ div.xyz_entries button.secondary {
     #quicksettings > #forge_refresh_checkpoint {
         min-width: 44px !important;
         min-height: 44px;
+    }
+
+    #quicksettings > #forge_ui_preset,
+    #quicksettings > #forge_ui_dtype,
+    #quicksettings > #forge_vram_mode {
+        flex: 1 1 9rem !important;
+        min-width: min(100%, 9rem) !important;
+    }
+
+    #quicksettings > #setting_sd_model_checkpoint,
+    #quicksettings > #setting_sd_modules {
+        flex: 1 1 100% !important;
     }
 
     #tabs > .tab-wrapper > .tab-container > button {
