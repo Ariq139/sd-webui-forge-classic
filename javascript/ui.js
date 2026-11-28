@@ -9,11 +9,11 @@ function set_theme(theme) {
 
 function all_gallery_buttons() {
     const allGalleryButtons = gradioApp().querySelectorAll(
-        '#tabs > .tabitem[id^=tab_]:not([style*="display: none"]) div[id$=_gallery].gradio-gallery .thumbnails > .thumbnail-item.thumbnail-small',
+        '#tabs div[id$=_gallery].gradio-gallery .thumbnails > .thumbnail-item.thumbnail-small',
     );
     const visibleGalleryButtons = [];
     allGalleryButtons.forEach(function (elem) {
-        if (elem.parentElement.offsetParent) {
+        if (elem.getClientRects().length && getComputedStyle(elem).visibility !== "hidden") {
             visibleGalleryButtons.push(elem);
         }
     });
@@ -25,7 +25,7 @@ function selected_gallery_button() {
 }
 
 function selected_gallery_index() {
-    const selectedTab = gradioApp().querySelector('#tabs [role="tab"][aria-selected="true"]');
+    const selectedTab = gradioApp().querySelector('#tabs > .tab-wrapper > .tab-container > [role="tab"][aria-selected="true"], #tabs > .tab-container > [role="tab"][aria-selected="true"]');
     const tabName = selectedTab?.getAttribute("data-tab-id");
     if (tabName && gradioApp().getElementById(`${tabName}_gallery`)) {
         return selected_gallery_index_id(`${tabName}_gallery`);

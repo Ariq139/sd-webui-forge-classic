@@ -29,7 +29,7 @@ function showModal(event) {
     const tabTxt2Img = gradioApp().getElementById("tab_txt2img");
     const tabImg2Img = gradioApp().getElementById("tab_img2img");
     // show the save button in modal only on txt2img or img2img tabs
-    if (tabTxt2Img.style.display != "none" || tabImg2Img.style.display != "none") {
+    if (tabTxt2Img?.getClientRects().length || tabImg2Img?.getClientRects().length) {
         gradioApp().getElementById("modal_save").style.display = "inline";
     } else {
         gradioApp().getElementById("modal_save").style.display = "none";
@@ -67,10 +67,11 @@ function modalImageSwitch(offset) {
 
         if (result != -1) {
             let nextButton = galleryButtons[negmod(result + offset, galleryButtons.length)];
+            if (!nextButton?.querySelector("img")) return;
             nextButton.click();
             const modalImage = gradioApp().getElementById("modalImage");
             const modal = gradioApp().getElementById("lightboxModal");
-            modalImage.src = nextButton.children[0].src;
+            modalImage.src = nextButton.querySelector("img").src;
             if (modalImage.style.display === "none") {
                 modal.style.setProperty("background-image", `url(${modalImage.src})`);
             }
@@ -86,12 +87,10 @@ function saveImage() {
     const tabImg2Img = gradioApp().getElementById("tab_img2img");
     const saveTxt2Img = "save_txt2img";
     const saveImg2Img = "save_img2img";
-    if (tabTxt2Img.style.display != "none") {
-        gradioApp().getElementById(saveTxt2Img).click();
-    } else if (tabImg2Img.style.display != "none") {
-        gradioApp().getElementById(saveImg2Img).click();
-    } else {
-        console.error("missing implementation for saving modal of this type");
+    if (tabTxt2Img?.getClientRects().length) {
+        gradioApp().getElementById(saveTxt2Img)?.click();
+    } else if (tabImg2Img?.getClientRects().length) {
+        gradioApp().getElementById(saveImg2Img)?.click();
     }
 }
 
@@ -207,7 +206,7 @@ onAfterUiUpdate(function () {
 function createLightboxModal() {
     //const modalFragment = document.createDocumentFragment();
     const modal = document.createElement("div");
-    modal.onclick = closeModal;
+    modal.onclick = event => { if (event.target === modal) closeModal(); };
     modal.id = "lightboxModal";
     modal.tabIndex = 0;
     modal.addEventListener("keydown", modalKeyHandler, true);
@@ -255,7 +254,24 @@ function createLightboxModal() {
 
     const modalImage = document.createElement("img");
     modalImage.id = "modalImage";
-    modalImage.onclick = closeModal;
+    modalImage.onclick = event => {
+        // Touch users can inspect or swipe without an incidental tap closing the viewer.
+        if (event.pointerType === "mouse" || (!event.pointerType && !matchMedia("(pointer: coarse)").matches)) closeModal();
+    };
+    let swipe = null;
+    modalImage.addEventListener("touchstart", event => {
+        swipe = event.touches.length === 1 && modalImage.classList.contains("modalImageFullscreen")
+            ? {x: event.touches[0].clientX, y: event.touches[0].clientY} : null;
+    }, {passive: true});
+    modalImage.addEventListener("touchcancel", () => { swipe = null; });
+    modalImage.addEventListener("touchend", event => {
+        if (swipe && event.touches.length === 0 && event.changedTouches.length === 1) {
+            const point = event.changedTouches[0];
+            const dx = point.clientX - swipe.x, dy = point.clientY - swipe.y;
+            if (Math.abs(dx) >= 60 && Math.abs(dx) > 1.5 * Math.abs(dy)) modalImageSwitch(dx < 0 ? 1 : -1);
+        }
+        swipe = null;
+    }, {passive: true});
     modalImage.tabIndex = 0;
     modalImage.addEventListener("keydown", modalKeyHandler, true);
     modal.appendChild(modalImage);
@@ -276,6 +292,18 @@ function createLightboxModal() {
     modalNext.addEventListener("keydown", modalKeyHandler, true);
 
     modal.appendChild(modalNext);
+
+    for (const control of [...modalControls.children, modalPrev, modalNext]) {
+        control.setAttribute("role", "button");
+        control.tabIndex = 0;
+        control.setAttribute("aria-label", control.title || (control === modalPrev ? "Previous image" : "Next image"));
+        control.addEventListener("keydown", event => {
+            if (event.key !== "Enter" && event.key !== " ") return;
+            event.preventDefault();
+            event.stopPropagation();
+            control.click();
+        });
+    }
 
     try {
         gradioApp().appendChild(modal);

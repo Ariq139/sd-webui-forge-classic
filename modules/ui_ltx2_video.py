@@ -648,7 +648,7 @@ def create_ui():
         model_path = gr.Textbox(value=_model_path(), visible=False)
         prunavaed_path = gr.Textbox(value=_prunavaed_value() or "", visible=False)
 
-        with gr.Row():
+        with gr.Row(elem_classes="forge-native-runtime"):
             offload = gr.Radio(OFFLOAD_CHOICES, value=_option("ltx2_offload", "model"), label="CPU offload")
             attention_backend = gr.Dropdown(ATTENTION_BACKEND_CHOICES, value=_option("ltx2_attention_backend", "automatic"), label="Attention backend")
             precision = gr.Radio(["automatic", "bfloat16", "float16"], value=_option("ltx2_precision", "automatic"), label="Precision")
@@ -657,40 +657,40 @@ def create_ui():
             prompt_cache = gr.Checkbox(value=_option("ltx2_prompt_cache", True), label="Prompt cache")
             compile_enabled = gr.Checkbox(value=_option("ltx2_compile", False), label="Compile denoiser")
 
-        with gr.Row():
+        with gr.Row(elem_classes="forge-native-split"):
             with gr.Column(scale=3):
                 prompt = gr.Textbox(label="Prompt", lines=5)
                 negative_prompt = gr.Textbox(label="Negative prompt", lines=3)
                 image = gr.Image(label="Image condition (optional)", type="pil")
             with gr.Column(scale=1, min_width=180):
-                generate_button = gr.Button("Generate", variant="primary")
-                with gr.Row():
+                generate_button = gr.Button("Generate", variant="primary", elem_classes="forge-native-generate")
+                with gr.Row(elem_classes="forge-native-actions"):
                     interrupt_button = gr.Button("Interrupt", variant="stop")
                     unload_button = gr.Button("Unload", variant="secondary")
                 status = gr.Markdown()
 
-        with gr.Row():
+        with gr.Row(elem_classes="forge-native-split"):
             with gr.Column(scale=2):
-                with gr.Row():
+                with gr.Row(elem_classes="forge-native-fields"):
                     width = gr.Number(value=_option("ltx2_t2i_width", 768), minimum=64, maximum=2048, step=32, label="Width")
                     height = gr.Number(value=_option("ltx2_t2i_height", 512), minimum=64, maximum=2048, step=32, label="Height")
                     frames = gr.Number(value=_option("ltx2_t2i_batch_size", 121), minimum=9, maximum=241, step=8, label="Frames")
                     fps = gr.Number(value=_option("ltx2_fps", 24), minimum=1, maximum=60, step=1, label="FPS")
-                with gr.Row():
+                with gr.Row(elem_classes="forge-native-fields"):
                     steps = gr.Number(value=_option("ltx2_t2i_step", 30), minimum=1, maximum=100, step=1, label="Sampling steps")
                     guidance = gr.Number(value=_option("ltx2_t2i_cfg", 3.0), minimum=0, maximum=20, step=0.1, label="CFG scale")
                     seed = gr.Number(value=_option("ltx2_seed", -1), minimum=-1, maximum=2**31 - 1, step=1, label="Seed")
 
                 with gr.Accordion("LTX-2.3 options", open=False):
-                    with gr.Row():
+                    with gr.Row(elem_classes="forge-native-fields"):
                         stg = gr.Number(value=_option("ltx2_stg", 1.0), minimum=0, maximum=10, step=0.1, label="Video STG")
                         modality = gr.Number(value=_option("ltx2_modality", 3.0), minimum=0, maximum=10, step=0.1, label="Video modality")
                         guidance_rescale = gr.Number(value=_option("ltx2_guidance_rescale", 0.7), minimum=0, maximum=1, step=0.05, label="Guidance rescale")
-                    with gr.Row():
+                    with gr.Row(elem_classes="forge-native-fields"):
                         audio_guidance = gr.Number(value=_option("ltx2_audio_guidance", 7.0), minimum=0, maximum=20, step=0.1, label="Audio CFG")
                         audio_stg = gr.Number(value=_option("ltx2_audio_stg", 1.0), minimum=0, maximum=10, step=0.1, label="Audio STG")
                         audio_modality = gr.Number(value=_option("ltx2_audio_modality", 3.0), minimum=0, maximum=10, step=0.1, label="Audio modality")
-                    with gr.Row():
+                    with gr.Row(elem_classes="forge-native-fields"):
                         guidance_blocks = gr.Textbox(value=_option("ltx2_guidance_blocks", "28"), label="Spatio-temporal guidance blocks")
                         include_audio = gr.Checkbox(value=_option("ltx2_include_audio", True), label="Include generated audio", info="Controls exported audio, not joint denoising.")
                     cross_timestep_mode = gr.Dropdown(choices=["Automatic", "LTX-2.3", "LTX-2.0"], value=_option("ltx2_cross_timestep_mode", "Automatic"), label="Cross timestep mode", info="Automatic detects prompt modulation in the transformer config.")
@@ -699,7 +699,7 @@ def create_ui():
                     upsampler_path = gr.Textbox(value=_option("ltx2_upsampler_path", ""), label="Local latent upsampler", info="Leave blank to use the checkpoint's latent_upsampler directory.")
                     refine_lora = gr.Textbox(value=_option("ltx2_refine_lora", ""), label="Local distilled refinement LoRA", info="Required for Full + refine 2x.")
             with gr.Column(scale=2):
-                video_output = gr.Video(label="Output", autoplay=True, include_audio=True)
+                video_output = gr.Video(label="Output", autoplay=True, include_audio=True, elem_id="ltx_video_output")
 
         _ltx_components = [
             model_path,
