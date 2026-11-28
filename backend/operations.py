@@ -13,7 +13,7 @@ from backend import memory_management, stream, utils
 from backend.args import args, dynamic_args
 from backend.operations_lora import activation_space_lora_patches, apply_activation_space_lora
 from backend.weight_prefetch import take_prefetched_weight
-from backend.performance import record_region
+from backend.performance import record_region, record_module_region
 
 
 def gqa_repeat_factor(query_heads: int, key_heads: int, value_heads: int) -> int:
@@ -192,7 +192,7 @@ def weights_manual_cast(
 
     if layer.weight is not None and weight is None:
         region = "forge::weight_transfer" if layer.weight.device != target_device else "forge::weight_prepare"
-        with record_region(region):
+        with record_module_region(region, layer, "weight"):
             weight = memory_management.cast_to(
                 layer.weight,
                 **weight_args,
@@ -202,7 +202,7 @@ def weights_manual_cast(
 
     if layer.bias is not None:
         region = "forge::weight_transfer" if layer.bias.device != target_device else "forge::weight_prepare"
-        with record_region(region):
+        with record_module_region(region, layer, "bias"):
             bias = memory_management.cast_to(
                 layer.bias,
                 **bias_args,
@@ -293,14 +293,14 @@ class ForgeOperations:
             if self.parameters_manual_cast:
                 weight, bias, signal = weights_manual_cast(self, x, skip_weight_functions=activation_loras is not None)
                 with main_stream_worker(weight, bias, signal):
-                    with record_region("forge::linear"):
+                    with record_module_region("forge::linear", self, "compute"):
                         output = torch.nn.functional.linear(x, weight, bias)
             else:
                 if activation_loras is None:
                     weight, bias = get_weight_and_bias(self)
                 else:
                     weight, bias = self.weight, self.bias
-                with record_region("forge::linear"):
+                with record_module_region("forge::linear", self, "compute"):
                     output = torch.nn.functional.linear(x, weight, bias)
             if activation_loras is not None:
                 output = apply_activation_space_lora(output, x, activation_loras)

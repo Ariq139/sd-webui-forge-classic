@@ -11,7 +11,7 @@ import torch
 
 from backend.args import args
 from backend.packed_weight_identity import TransferSource
-from backend.performance import record_region
+from backend.performance import record_region, record_module_region
 from backend.staging_buffer_pool import StagingBufferPool
 
 _ACTIVE = ContextVar("forge_weight_prefetch", default=None)
@@ -148,7 +148,7 @@ class WeightPrefetch:
                 ready = torch.cuda.Event()
                 self.last_copy = None  # close must synchronize if recording fails
                 self.copy_owners = (parts, values)
-                with record_region("forge::weight_prefetch_copy"):
+                with record_module_region("forge::weight_prefetch_copy", module, "packed" if packed else "weight"):
                     for dst, src in zip(values, parts):
                         dst.copy_(src, non_blocking=True)
                     ready.record(self.stream)
@@ -179,7 +179,7 @@ class WeightPrefetch:
             self._retire(entry, ready, reusable=True)
             return None
         current = torch.cuda.current_stream(device)
-        with record_region("forge::weight_prefetch_wait"):
+        with record_module_region("forge::weight_prefetch_wait", module, "packed" if packed else "weight"):
             current.wait_event(ready)
         for part in value if packed == "quantized" else (value,):
             part.record_stream(current)

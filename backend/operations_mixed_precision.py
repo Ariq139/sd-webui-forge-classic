@@ -9,7 +9,7 @@ from backend.args import args as cli_args
 from backend.memory_management import cast_to_device, logger
 from backend.operations_lora import activation_space_lora_patches, apply_activation_space_lora
 from backend.activation_quantization import quantize_shared_activation, try_shared_int8_linear
-from backend.performance import record_region
+from backend.performance import record_region, record_module_region
 
 from .operations import (
     ForgeOperations,
@@ -401,7 +401,7 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
 
                 with main_stream_worker(weight, bias, signal):
                     region = "forge::quantized_linear" if isinstance(weight, QuantizedTensor) and not self._full_precision_mm else "forge::linear"
-                    with record_region(region):
+                    with record_module_region(region, self, "compute"):
                         if self._full_precision_mm and isinstance(weight, QuantizedTensor):
                             weight = weight.dequantize()
                         output = None

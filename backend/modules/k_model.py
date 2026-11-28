@@ -5,6 +5,7 @@ import torch
 
 from backend import args, attention, memory_management
 from backend.modules.k_prediction import k_prediction_from_diffusers_scheduler
+from backend.performance import register_profile_model
 
 
 def _release_shards_after_oom(shard):
@@ -51,6 +52,7 @@ class KModel(torch.nn.Module):
             self.predictor = k_predictor
 
     def apply_model(self, x, t, c_concat=None, c_crossattn=None, control=None, transformer_options={}, **kwargs):
+        register_profile_model(self.diffusion_model)
         shard = getattr(self.diffusion_model, "_anima_shard_devices", None)
         if shard:
             from backend.multi_gpu.patches import device_aware_options, restore_patch_devices
