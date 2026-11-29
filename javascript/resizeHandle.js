@@ -1,206 +1,152 @@
+// Keep split-pane geometry local to each row, including panes in hidden tabs.
 (function () {
-    const GRADIO_MIN_WIDTH = 320;
     const PAD = 16;
-    const DEBOUNCE_TIME = 100;
-    const DOUBLE_TAP_DELAY = 200; //ms
+    const MOBILE = window.matchMedia("(max-width: 703px)");
+    const rows = new Map();
+    let active = null;
 
-    const R = {
-        tracking: false,
-        parent: null,
-        parentWidth: null,
-        leftCol: null,
-        leftColStartWidth: null,
-        screenX: null,
-        lastTapTime: null,
-    };
-
-    let resizeTimer;
-    let parents = [];
-
-    function setLeftColGridTemplate(el, width) {
-        el.style.gridTemplateColumns = `${width}px 16px 1fr`;
+    function finish(state) {
+        if (active !== state) return;
+        active = null;
+        state.drag = null;
+        document.body.classList.remove("resizing");
     }
 
-    function displayResizeHandle(parent) {
-        if (!parent.needHideOnMoblie) {
-            return true;
+    function setTemplate(state, value) {
+        if (state.template !== value || state.parent.style.gridTemplateColumns !== state.appliedTemplate) {
+            state.parent.style.gridTemplateColumns = value;
+            state.template = value;
+            state.appliedTemplate = state.parent.style.gridTemplateColumns;
         }
-        if (window.innerWidth < GRADIO_MIN_WIDTH * 2 + PAD * 4) {
-            parent.style.display = "flex";
-            parent.resizeHandle.style.display = "none";
-            return false;
+    }
+
+    function apply(state) {
+        const {parent, handle, minLeft, minRight} = state;
+        const width = parent.clientWidth;
+        if (!width || !parent.isConnected) {
+            finish(state);
+            return;
+        }
+        const narrow = state.flexible && MOBILE.matches;
+        parent.classList.toggle("forge-split-narrow", narrow);
+        if (narrow || parent.closest(".extra-network-dirs-hidden")) {
+            finish(state);
+            return;
+        }
+        const available = width - PAD;
+        if (state.ratio === null || available < minLeft + minRight) {
+            setTemplate(state, state.original);
         } else {
-            parent.style.display = "grid";
-            parent.resizeHandle.style.display = "block";
-            return true;
+            const left = Math.round(Math.max(minLeft, Math.min(available - minRight, state.ratio * available)));
+            setTemplate(state, left + "px " + PAD + "px 1fr");
+        }
+        const left = state.left.offsetWidth;
+        for (const [name, value] of [["min", minLeft], ["max", Math.max(minLeft, available - minRight)], ["now", left]]) {
+            const attr = "aria-value" + name;
+            if (handle.getAttribute(attr) !== String(value)) handle.setAttribute(attr, String(value));
         }
     }
 
-    function afterResize(parent) {
-        if (displayResizeHandle(parent) && parent.style.gridTemplateColumns != parent.style.originalGridTemplateColumns) {
-            const oldParentWidth = R.parentWidth;
-            const newParentWidth = parent.offsetWidth;
-            const widthL = parseInt(parent.style.gridTemplateColumns.split(" ")[0]);
-
-            const ratio = newParentWidth / oldParentWidth;
-
-            const newWidthL = Math.max(Math.floor(ratio * widthL), parent.minLeftColWidth);
-            setLeftColGridTemplate(parent, newWidthL);
-
-            R.parentWidth = newParentWidth;
-        }
+    function resize(state, pixels) {
+        const available = state.parent.clientWidth - PAD;
+        if (available < state.minLeft + state.minRight || !Number.isFinite(pixels)) return;
+        state.ratio = Math.max(state.minLeft, Math.min(available - state.minRight, pixels)) / available;
+        apply(state);
     }
+
+    const observer = typeof ResizeObserver === "function" ? new ResizeObserver(entries => {
+        for (const entry of entries) {
+            const state = rows.get(entry.target);
+            if (state) apply(state);
+        }
+    }) : null;
 
     function setup(parent) {
-        function onDoubleClick(evt) {
-            evt.preventDefault();
-            evt.stopPropagation();
+        if (rows.has(parent) || parent.children.length !== 2 || parent.matches(".hidden, [hidden]") || parent.style.display === "none") return;
+        const [left, right] = parent.children;
+        if (left.classList.contains("hidden")) return;
+        const grow = Number(left.style.flexGrow);
+        const basis = left.style.flexBasis;
+        const fixed = !grow && basis && basis !== "auto";
+        const leftTrack = fixed ? basis : (grow || 1) + "fr";
+        const rightTrack = (Number(right.style.flexGrow) || 1) + "fr";
+        const minLeft = fixed ? (parseFloat(basis) || 320) / 2 : 320;
+        const minRight = fixed ? 0 : 320;
+        const original = leftTrack + " " + PAD + "px " + rightTrack;
+        const handle = document.createElement("div");
+        handle.className = "resize-handle";
+        handle.tabIndex = 0;
+        handle.setAttribute("role", "separator");
+        handle.setAttribute("aria-orientation", "vertical");
+        handle.setAttribute("aria-label", "Resize panels");
+        handle.title = "Drag to resize; double-click or Home to reset";
+        const state = {
+            parent, left, right, handle, original, ratio: null, drag: null,
+            minLeft, minRight, flexible: !fixed, template: null, appliedTemplate: null,
+        };
+        rows.set(parent, state);
+        parent.classList.add("forge-resizable");
+        parent.insertBefore(handle, right);
 
-            parent.style.gridTemplateColumns = parent.style.originalGridTemplateColumns;
-        }
-
-        const leftCol = parent.firstElementChild;
-        const rightCol = parent.lastElementChild;
-
-        parents.push(parent);
-
-        parent.style.display = "grid";
-        parent.style.gap = "0";
-        let leftColTemplate = "";
-        if (parent.children[0].style.flexGrow) {
-            leftColTemplate = `${parent.children[0].style.flexGrow}fr`;
-            parent.minLeftColWidth = GRADIO_MIN_WIDTH;
-            parent.minRightColWidth = GRADIO_MIN_WIDTH;
-            parent.needHideOnMoblie = true;
-        } else {
-            leftColTemplate = parent.children[0].style.flexBasis;
-            parent.minLeftColWidth = parent.children[0].style.flexBasis.slice(0, -2) / 2;
-            parent.minRightColWidth = 0;
-            parent.needHideOnMoblie = false;
-        }
-
-        if (!leftColTemplate) {
-            leftColTemplate = "1fr";
-        }
-
-        const gridTemplateColumns = `${leftColTemplate} ${PAD}px ${parent.children[1].style.flexGrow}fr`;
-        parent.style.gridTemplateColumns = gridTemplateColumns;
-        parent.style.originalGridTemplateColumns = gridTemplateColumns;
-
-        const resizeHandle = document.createElement("div");
-        resizeHandle.classList.add("resize-handle");
-        parent.insertBefore(resizeHandle, rightCol);
-        parent.resizeHandle = resizeHandle;
-
-        ["mousedown", "touchstart"].forEach((eventType) => {
-            resizeHandle.addEventListener(eventType, (evt) => {
-                if (eventType.startsWith("mouse")) {
-                    if (evt.button !== 0) return;
-                } else {
-                    if (evt.changedTouches.length !== 1) return;
-
-                    const currentTime = new Date().getTime();
-                    if (R.lastTapTime && currentTime - R.lastTapTime <= DOUBLE_TAP_DELAY) {
-                        onDoubleClick(evt);
-                        return;
-                    }
-
-                    R.lastTapTime = currentTime;
-                }
-
-                evt.preventDefault();
-                evt.stopPropagation();
-
-                document.body.classList.add("resizing");
-
-                R.tracking = true;
-                R.parent = parent;
-                R.parentWidth = parent.offsetWidth;
-                R.leftCol = leftCol;
-                R.leftColStartWidth = leftCol.offsetWidth;
-                if (eventType.startsWith("mouse")) {
-                    R.screenX = evt.screenX;
-                } else {
-                    R.screenX = evt.changedTouches[0].screenX;
-                }
+        handle.addEventListener("pointerdown", event => {
+            if (!event.isPrimary || event.button !== 0 || active || parent.classList.contains("forge-split-narrow")) return;
+            event.preventDefault();
+            active = state;
+            state.drag = {id: event.pointerId, x: event.clientX, width: left.offsetWidth};
+            document.body.classList.add("resizing");
+            try {
+                handle.setPointerCapture(event.pointerId);
+            } catch (error) {
+                finish(state);
+            }
+        });
+        handle.addEventListener("pointermove", event => {
+            if (active === state && state.drag.id === event.pointerId) {
+                resize(state, state.drag.width + event.clientX - state.drag.x);
+            }
+        });
+        for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
+            handle.addEventListener(type, event => {
+                if (state.drag?.id === event.pointerId) finish(state);
             });
+        }
+        function reset() {
+            state.ratio = null;
+            apply(state);
+        }
+        handle.addEventListener("dblclick", reset);
+        handle.addEventListener("keydown", event => {
+            if (event.key === "Home") reset();
+            else if (event.key === "ArrowLeft" || event.key === "ArrowRight") resize(state, left.offsetWidth + (event.key === "ArrowLeft" ? -24 : 24));
+            else return;
+            event.preventDefault();
         });
-
-        resizeHandle.addEventListener("dblclick", onDoubleClick);
-
-        afterResize(parent);
+        observer?.observe(parent);
+        apply(state);
     }
 
-    ["mousemove", "touchmove"].forEach((eventType) => {
-        window.addEventListener(eventType, (evt) => {
-            if (eventType.startsWith("mouse")) {
-                if (evt.button !== 0) return;
-            } else {
-                if (evt.changedTouches.length !== 1) return;
+    function refresh() {
+        for (const [parent, state] of rows) {
+            if (!parent.isConnected || state.handle.parentElement !== parent || state.left.parentElement !== parent || state.right.parentElement !== parent) {
+                finish(state);
+                observer?.unobserve(parent);
+                state.handle.remove();
+                if (parent.style.gridTemplateColumns === state.appliedTemplate) parent.style.removeProperty("grid-template-columns");
+                rows.delete(parent);
+                parent.classList.remove("forge-resizable", "forge-split-narrow");
             }
-
-            if (R.tracking) {
-                if (eventType.startsWith("mouse")) {
-                    evt.preventDefault();
-                }
-                evt.stopPropagation();
-
-                let delta = 0;
-                if (eventType.startsWith("mouse")) {
-                    delta = R.screenX - evt.screenX;
-                } else {
-                    delta = R.screenX - evt.changedTouches[0].screenX;
-                }
-                const leftColWidth = Math.max(
-                    Math.min(R.leftColStartWidth - delta, R.parent.offsetWidth - R.parent.minRightColWidth - PAD),
-                    R.parent.minLeftColWidth,
-                );
-                setLeftColGridTemplate(R.parent, leftColWidth);
-            }
-        });
-    });
-
-    ["mouseup", "touchend"].forEach((eventType) => {
-        window.addEventListener(eventType, (evt) => {
-            if (eventType.startsWith("mouse")) {
-                if (evt.button !== 0) return;
-            } else {
-                if (evt.changedTouches.length !== 1) return;
-            }
-
-            if (R.tracking) {
-                evt.preventDefault();
-                evt.stopPropagation();
-
-                R.tracking = false;
-
-                document.body.classList.remove("resizing");
-            }
-        });
-    });
-
-    window.addEventListener("resize", () => {
-        clearTimeout(resizeTimer);
-
-        resizeTimer = setTimeout(function () {
-            for (const parent of parents) {
-                afterResize(parent);
-            }
-        }, DEBOUNCE_TIME);
-    });
-
-    setupResizeHandle = setup;
-})();
-
-function setupAllResizeHandles() {
-    for (let elem of gradioApp().querySelectorAll(".resize-handle-row")) {
-        if (!elem.querySelector(".resize-handle") && !elem.children[0].classList.contains("hidden")) {
-            setupResizeHandle(elem);
+        }
+        for (const parent of gradioApp().querySelectorAll(".resize-handle-row")) {
+            setup(parent);
+            const state = rows.get(parent);
+            if (state) apply(state);
         }
     }
-}
 
-onUiLoaded(setupAllResizeHandles);
-
-// Gradio 5 resolves component _js callbacks from window.
-window.setupAllResizeHandles = setupAllResizeHandles;
+    window.addEventListener("resize", refresh);
+    window.addEventListener("blur", () => { if (active) finish(active); });
+    onUiLoaded(refresh);
+    onAfterUiUpdate(refresh);
+    window.setupResizeHandle = setup;
+    window.setupAllResizeHandles = refresh;
+})();

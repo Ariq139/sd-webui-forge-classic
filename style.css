@@ -2453,7 +2453,7 @@ body.resizing .resize-handle {
         width: 100% !important;
     }
 
-    .resize-handle-row {
+    .resize-handle-row:not(.hidden):not([hidden]):not([style*="display: none"]):not([style*="display:none"]) {
         display: flex !important;
         flex-direction: column !important;
         gap: 0.75rem !important;
@@ -2527,4 +2527,27 @@ div.xyz_entries button.secondary {
 
 #swap_axes button {
     border-radius: 8px;
+}
+
+
+/* Mobile behavior only: preserve the existing visual layout and sizing. */
+.resize-handle-row.forge-resizable:not(.hidden):not([hidden]) {
+    display: grid;
+    gap: 0;
+}
+
+.resize-handle-row.forge-split-narrow:not(.hidden):not([hidden]) {
+    display: flex;
+}
+
+.resize-handle-row.forge-split-narrow > .resize-handle {
+    display: none;
+}
+
+.resize-handle {
+    touch-action: none;
+}
+
+#lightboxModal > img.modalImageFullscreen {
+    touch-action: pan-y pinch-zoom;
 }

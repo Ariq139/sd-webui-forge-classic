@@ -6,36 +6,72 @@ let contextMenuInit = function () {
         return Date.now().toString(36) + Math.random().toString(36).substring(2);
     };
 
-    function showContextMenu(event, element, menuEntries) {
-        let oldMenu = gradioApp().querySelector("#context-menu");
-        if (oldMenu) {
-            oldMenu.remove();
+    let trigger = null;
+
+    function closeContextMenu(restoreFocus = false) {
+        const menu = gradioApp().querySelector("#context-menu");
+        if (menu) menu.remove();
+        if (trigger) {
+            trigger.setAttribute("aria-expanded", "false");
+            if (restoreFocus && trigger.isConnected) trigger.focus({preventScroll: true});
         }
+        trigger = null;
+    }
 
-        let baseStyle = window.getComputedStyle(uiCurrentTab);
-
+    function showContextMenu(event, element, menuEntries) {
+        closeContextMenu();
+        if (!menuEntries.length) return;
+        const baseStyle = window.getComputedStyle(uiCurrentTab || element);
         const contextMenu = document.createElement("nav");
         contextMenu.id = "context-menu";
+        contextMenu.setAttribute("aria-label", "Generation actions");
         contextMenu.style.background = baseStyle.background;
+        contextMenu.style.position = "fixed";
+        contextMenu.style.boxSizing = "border-box";
+        contextMenu.style.overflow = "auto";
         contextMenu.style.color = baseStyle.color;
         contextMenu.style.fontFamily = baseStyle.fontFamily;
-        contextMenu.style.top = event.pageY + "px";
-        contextMenu.style.left = event.pageX + "px";
+        const viewport = window.visualViewport;
+        const left = viewport?.offsetLeft ?? 0;
+        const top = viewport?.offsetTop ?? 0;
+        const width = viewport?.width ?? document.documentElement.clientWidth;
+        const height = viewport?.height ?? document.documentElement.clientHeight;
+        contextMenu.style.maxWidth = Math.max(1, width - 16) + "px";
+        contextMenu.style.maxHeight = Math.max(1, height - 16) + "px";
 
         const contextMenuList = document.createElement("ul");
         contextMenuList.className = "context-menu-items";
         contextMenu.append(contextMenuList);
-
-        menuEntries.forEach(function (entry) {
-            let contextMenuEntry = document.createElement("a");
-            contextMenuEntry.innerHTML = entry["name"];
-            contextMenuEntry.addEventListener("click", function () {
-                entry["func"]();
+        for (const entry of menuEntries) {
+            const action = document.createElement("a");
+            action.tabIndex = 0;
+            action.setAttribute("role", "button");
+            action.innerHTML = entry.name;
+            action.addEventListener("click", function (e) {
+                e.stopPropagation();
+                closeContextMenu(true);
+                entry.func();
             });
-            contextMenuList.append(contextMenuEntry);
-        });
-
+            action.addEventListener("keydown", e => {
+                if (e.key !== "Enter" && e.key !== " ") return;
+                e.preventDefault();
+                e.stopPropagation();
+                action.click();
+            });
+            contextMenuList.append(action);
+        }
         gradioApp().appendChild(contextMenu);
+
+        const x = event.clientX ?? left;
+        const y = event.clientY ?? top;
+        const bounds = contextMenu.getBoundingClientRect();
+        const maxX = Math.max(left + 8, left + width - bounds.width - 8);
+        const maxY = Math.max(top + 8, top + height - bounds.height - 8);
+        contextMenu.style.left = Math.max(left + 8, Math.min(x, maxX)) + "px";
+        contextMenu.style.top = Math.max(top + 8, Math.min(y, maxY)) + "px";
+        trigger = element;
+        if (trigger) trigger.setAttribute("aria-expanded", "true");
+        contextMenu.querySelector("a")?.focus({preventScroll: true});
     }
 
     function appendContextMenuOption(targetElementSelector, entryName, entryFunction) {
@@ -71,38 +107,41 @@ let contextMenuInit = function () {
     }
 
     function addContextMenuEventListener() {
-        if (eventListenerApplied) {
-            return;
-        }
-        gradioApp().addEventListener("click", function (e) {
-            if (!e.isTrusted) {
-                return;
-            }
-
-            let oldMenu = gradioApp().querySelector("#context-menu");
-            if (oldMenu) {
-                oldMenu.remove();
-            }
+        if (eventListenerApplied) return;
+        const root = gradioApp();
+        root.addEventListener("click", function (e) {
+            if (e.isTrusted && !e.composedPath().includes(root.querySelector("#context-menu"))) closeContextMenu();
         });
-        ["contextmenu", "touchstart"].forEach((eventType) => {
-            gradioApp().addEventListener(eventType, function (e) {
-                let ev = e;
-                if (eventType.startsWith("touch")) {
-                    if (e.touches.length !== 2) return;
-                    ev = e.touches[0];
+        function openMenu(e) {
+            if (e.type === "touchstart" && e.touches.length !== 2) return;
+            const entries = [];
+            let target = null;
+            menuSpecs.forEach(function (items, selector) {
+                const element = e.composedPath().find(node => node.matches?.(selector));
+                if (element && items.length) {
+                    target = element;
+                    entries.push(...items);
                 }
-                let oldMenu = gradioApp().querySelector("#context-menu");
-                if (oldMenu) {
-                    oldMenu.remove();
-                }
-                menuSpecs.forEach(function (v, k) {
-                    if (e.composedPath()[0].matches(k)) {
-                        showContextMenu(ev, e.composedPath()[0], v);
-                        e.preventDefault();
-                    }
-                });
             });
-        });
+            if (target) {
+                e.preventDefault();
+                showContextMenu(e.type === "touchstart" ? e.touches[0] : e, target, entries);
+            } else {
+                closeContextMenu();
+            }
+        }
+        root.addEventListener("contextmenu", openMenu);
+        root.addEventListener("touchstart", openMenu, {passive: false});
+        root.addEventListener("keydown", e => {
+            if (e.key === "Escape" && root.querySelector("#context-menu")) {
+                e.preventDefault();
+                e.stopPropagation();
+                closeContextMenu(true);
+            }
+        }, true);
+        window.addEventListener("resize", () => closeContextMenu());
+        window.visualViewport?.addEventListener("resize", () => closeContextMenu());
+        window.visualViewport?.addEventListener("scroll", () => closeContextMenu());
         eventListenerApplied = true;
     }
 
