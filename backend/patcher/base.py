@@ -584,6 +584,26 @@ class ModelPatcher:
         offloaded = []
         offload_buffer = 0
         loading.sort(reverse=True)
+        # Only reorder size-identical groups in a fresh, unpatched single-GPU
+        # load. The original scratch-reserve arithmetic and unload order stay.
+        from backend.single_gpu_fastpaths import single_gpu_flag
+        if (single_gpu_flag("residency_plan") and not full_load and not force_patch_weights
+                and getattr(device_to, "type", None) == "cuda"
+                and not self.force_cast_weights and not self.patches and not self.object_patches
+                and not self.weight_wrapper_patches and not self.backup
+                and not getattr(self, "extra_model_patchers_during_sampling", None)):
+            from backend.args import args
+            from backend.modules.k_model import KModel
+            from backend.residency_policy import load_plan, fresh_load_order
+            from backend.sampling.invariant_cache import cache_dependencies_safe
+            if (type(self.model) is KModel
+                    and not getattr(self.model.diffusion_model, "_anima_shard_devices", None)
+                    and cache_dependencies_safe(self.model.diffusion_model)):
+                evidence = load_plan(args.residency_plan, self.model.diffusion_model)
+                ordered = fresh_load_order(loading, evidence)
+                if [item[2] for item in ordered] != [item[2] for item in loading]:
+                    logger.info("Applying measured residency priority within equal-size groups")
+                    loading = ordered
         for i, x in enumerate(loading):
             module_offload_mem, module_mem, n, m, params = x
 

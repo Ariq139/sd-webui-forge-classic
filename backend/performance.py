@@ -37,6 +37,13 @@ def register_profile_model(model):
         return
     _state.profile_model = ref(model)
     _state.module_names = {id(module): name or type(model).__name__ for name, module in model.named_modules()}
+    from backend.residency_policy import model_signature
+    try:
+        signature = model_signature(model)
+    except (ValueError, TypeError, RuntimeError, AttributeError):
+        return
+    with torch.profiler.record_function("forge::residency_model::" + signature):
+        pass
 
 
 @contextmanager

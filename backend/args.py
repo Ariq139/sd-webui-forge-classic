@@ -19,6 +19,7 @@ parser.add_argument("--segmented-int8-linear", action="store_true", help="Experi
 parser.add_argument("--resident-denoiser-graph-mib", type=int, default=0, metavar="MIB", help="Experimental resident CFG1 FLUX/Z-Image CUDA graph admission/retention budget; 0 disables; requires --direct-full-area-cfg")
 parser.add_argument("--weight-prefetch-mib", type=int, default=0, metavar="MIB", help="Experimental bounded pinned CPU weight look-ahead for Anima, FLUX, Z-Image and Krea; 0 disables")
 parser.add_argument("--reuse-prefetch-buffers", action="store_true", help="Reuse completed eligible staging allocations within the existing prefetch budget; bridge native FLUX block groups")
+parser.add_argument("--residency-plan", type=str, default=None, metavar="JSON", help="Experimental GPU-trace-guided equal-size residency tie breaking for fresh native model loads")
 parser.add_argument("--fused-denoiser-pointwise", action="store_true", help="Experimentally compile pure denoiser modulation and gated-MLP expressions; may slightly change rounding")
 parser.add_argument("--native-lumina-gqa", action="store_true", help="Use native PyTorch flash grouped-query attention in compatible unmasked Lumina/Z-Image layers")
 parser.add_argument("--native-krea-gqa", action="store_true", help="Avoid expanding Krea KV heads when native PyTorch flash GQA is available")
