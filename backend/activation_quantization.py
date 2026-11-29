@@ -195,9 +195,13 @@ def try_shared_int8_linear(source, weight, weight_scale, bias, *, convrot=False,
             return None
         with record_region("forge::shared_int8_cuda_linear"):
             destinations = active[1].get(_DESTINATIONS)
-            return try_native_cutlass(source, weight, weight_scale, bias, convrot, native_cache, cuda,
-                                      destination_factory=None if destinations is None else lambda: destinations.take(module),
-                                      budget=max(0, MAX_SHARED_BYTES - _retained_bytes(active[1], include_native=False)))
+            output = try_native_cutlass(source, weight, weight_scale, bias, convrot, native_cache, cuda,
+                                        destination_factory=None if destinations is None else lambda: destinations.take(module),
+                                        budget=max(0, MAX_SHARED_BYTES - _retained_bytes(active[1], include_native=False)))
+            if output is not None and getattr(args, "reuse_prefetch_buffers", False):
+                from backend.weight_prefetch import mark_native_int8_prefetch_consumed
+                mark_native_int8_prefetch_consumed(module, weight, weight_scale, torch.cuda.current_stream(source.device))
+            return output
     if selected != "eager" or convrot:
         return None
     with record_region("forge::shared_int8_eager_linear"):

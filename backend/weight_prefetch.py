@@ -53,6 +53,24 @@ class WeightPrefetch:
             if entry[4] is False and type(entry[2]) is torch.Tensor:
                 self._completed_consumers.add(module)
 
+    def mark_native_int8_completed(self, module, weight, scale, stream):
+        # The pinned CUTLASS epilogue consumes raw INT8/scale on its explicit
+        # CUDA stream. Do not acknowledge other packed dispatches or casts.
+        if self.pool is None or module not in self.in_use:
+            return False
+        entry, consumer_stream = self.in_use[module]
+        if (entry[4] != "quantized" or consumer_stream != stream
+                or getattr(entry[0], "_layout_cls", None) != "TensorWiseINT8Layout"
+                or type(entry[2]) is not tuple or len(entry[2]) != 2):
+            return False
+        for actual, staged in zip((weight, scale), entry[2]):
+            if (type(actual) is not torch.Tensor or actual.device != staged.device
+                    or actual.dtype != staged.dtype or actual.data_ptr() != staged.data_ptr()
+                    or actual.numel() != staged.numel() or not actual.is_contiguous()):
+                return False
+        self._completed_consumers.add(module)
+        return True
+
     def _reap(self):
         remaining = []
         for entry, event in self.retired:
@@ -259,3 +277,14 @@ def mark_native_prefetch_consumed(module):
     state = _ACTIVE.get()
     if state is not None:
         state.mark_native_consumer_completed(module)
+
+
+def mark_native_int8_prefetch_consumed(module, weight, scale, stream):
+    state = _ACTIVE.get()
+    if state is None or state.pool is None or module is None:
+        return False
+    from backend.operations_mixed_precision import is_native_mixed_linear
+    from backend.sampling.invariant_cache import cache_dependencies_safe
+    if not is_native_mixed_linear(module) or not cache_dependencies_safe(module):
+        return False
+    return state.mark_native_int8_completed(module, weight, scale, stream)

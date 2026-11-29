@@ -141,3 +141,8 @@ python -m pytest -q tests/test_next_performance_helpers.py tests/test_next_cache
 ```
 
 Profile/benchmark each flag independently before combining them: --pack-int8-qkv, --fused-flux-attention-assembly, --weight-prefetch-mib 64 --reuse-prefetch-buffers, --static-sigma-control and --fused-denoiser-pointwise. Krea cache and host registration corrections use their existing scopes. Compare against the same commit with experiment flags disabled, including model loads, denoising, peak VRAM, LoRA, interrupt and OOM recovery. Full adaptive residency, packed-consumer recycling and fused QK normalization/RoPE into assembly are not implemented by this batch.
+
+
+### Native INT8 packed staging reuse
+
+The existing --reuse-prefetch-buffers path can now recycle consumed TensorWiseINT8Layout raw/scale allocations when the pinned native shared-row CUTLASS path succeeds. Requires --pin-quantized-weights --shared-activation-quantization --native-shared-int8-rows and a nonzero prefetch budget. The original mixed-precision methods, exact staged storage, matching compute stream and completed retirement event are mandatory. Rebuilt/cast allocations and unsuccessful native dispatches decline. GGUF, other quantization formats and arbitrary external consumers remain excluded. The isolated prefetch pool tests ran on CPU (2 passed); real CUDA reuse and parity are unverified.
