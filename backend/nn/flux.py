@@ -17,7 +17,8 @@ from backend.sampling.invariant_cache import cached_invariant
 from backend.activation_quantization import shared_activation_scope
 from backend.weight_prefetch import weight_prefetch_scope
 from backend.fused_pointwise import silu_gate, norm_affine, can_fuse_silu
-from backend.flux_attention_assembly import try_flux_attention_assembly
+from backend.flux_attention_assembly import try_flux_attention_assembly, _SAFE_OPTIONS as _ASSEMBLY_SAFE_OPTIONS
+from backend.flux_rope_assembly import try_flux_rms_rope_assembly
 from backend.utils import fp16_fix, pad_to_patch_size
 from backend.single_gpu_fastpaths import dense_tokenwise_head, reference_signature, single_gpu_flag
 from backend.sampling.invariant_cache import invariant_scope_active, retain_reference_sources, invariants_enabled
@@ -219,6 +220,17 @@ class QKNorm(nn.Module):
         return ck.rms_rope(q, k, pe, scales[0], scales[1], eps[0])
 
 
+_NATIVE_QKNORM_FORWARD = QKNorm.forward
+_NATIVE_RMS_TYPE = torch.nn.modules.normalization.RMSNorm
+_NATIVE_LAYER_TYPE = torch.nn.modules.normalization.LayerNorm
+_NATIVE_LINEAR_TYPE = torch.nn.modules.linear.Linear
+_NATIVE_RMS_FORWARD = _NATIVE_RMS_TYPE.forward
+_NATIVE_LAYER_FORWARD = _NATIVE_LAYER_TYPE.forward
+_NATIVE_LINEAR_FORWARD = _NATIVE_LINEAR_TYPE.forward
+_NATIVE_RMS_FUNCTION = torch.nn.functional.rms_norm
+_NATIVE_LAYER_FUNCTION = torch.nn.functional.layer_norm
+
+
 class SelfAttention(nn.Module):
     def __init__(self, dim: int, num_heads: int = 8, qkv_bias: bool = False, proj_bias: bool = True):
         super().__init__()
@@ -310,6 +322,64 @@ class SiLUActivation(nn.Module):
         return silu_gate(x1, x2) if can_fuse_silu(self.gate_fn, x1) else self.gate_fn(x1) * x2
 
 
+def _rope_assembly_spec(block, q, pe, text_tokens, options):
+    # Delaying image normalization until both projections exist must not
+    # reorder custom forward behavior. Require the original native operators.
+    if (not single_gpu_flag("fused_flux_rms_rope_assembly") or single_gpu_flag("flux_fused_qk_rope")
+            or type(q) is not torch.Tensor or not q.is_cuda or q.requires_grad
+            or q.dtype not in (torch.float16, torch.bfloat16) or q.shape[-1] not in (32, 64, 128, 256)
+            or torch.is_grad_enabled() or torch.compiler.is_compiling()
+            or torch.is_autocast_enabled(q.device.type)
+            or torch.cuda.get_device_capability(q.device) != (8, 6)
+            or type(options) is not dict or options.keys() - _ASSEMBLY_SAFE_OPTIONS
+            or type(pe) is not torch.Tensor or pe.device != q.device or pe.dtype != torch.float32
+            or pe.requires_grad or pe.ndim != 6 or pe.shape[0] not in (1, q.shape[0])
+            or tuple(pe.shape[1:]) != (1, q.shape[2] + text_tokens, q.shape[-1] // 2, 2, 2)
+            or not cache_dependencies_safe(block)):
+        return None
+    from backend.operations import ForgeOperations, weights_manual_cast, _NATIVE_WEIGHTS_MANUAL_CAST, _NATIVE_TORCH_LINEAR
+    from backend.operations_mixed_precision import is_native_mixed_linear
+    if (weights_manual_cast is not _NATIVE_WEIGHTS_MANUAL_CAST
+            or torch.nn.functional.linear is not _NATIVE_TORCH_LINEAR
+            or torch.nn.functional.rms_norm is not _NATIVE_RMS_FUNCTION
+            or torch.nn.functional.layer_norm is not _NATIVE_LAYER_FUNCTION):
+        return None
+
+    def original(layer, native_type, native_forward, forge_type):
+        if type(layer) is native_type:
+            return native_bound_method(layer.forward, native_forward)
+        return type(layer) is forge_type and native_bound_method(layer.forward, forge_type._forge_native_forward)
+
+    def plain(layer):
+        return (not getattr(layer, "weight_function", None)
+                and not getattr(layer, "bias_function", None)
+                and getattr(layer, "weight_scale", None) is None
+                and not getattr(layer, "forge_force_cast_weights", False))
+
+    if (not original(block.txt_norm1, _NATIVE_LAYER_TYPE, _NATIVE_LAYER_FORWARD, ForgeOperations.LayerNorm)
+            or not plain(block.txt_norm1)):
+        return None
+    scales, eps = [], []
+    for attn in (block.txt_attn, block.img_attn):
+        if (type(attn) is not SelfAttention or type(attn.norm) is not QKNorm
+                or not native_bound_method(attn.norm.forward, _NATIVE_QKNORM_FORWARD)
+                or not plain(attn.qkv)
+                or not (original(attn.qkv, _NATIVE_LINEAR_TYPE, _NATIVE_LINEAR_FORWARD, ForgeOperations.Linear)
+                        or is_native_mixed_linear(attn.qkv))):
+            return None
+        for norm in (attn.norm.query_norm, attn.norm.key_norm):
+            if (not original(norm, _NATIVE_RMS_TYPE, _NATIVE_RMS_FORWARD, ForgeOperations.RMSNorm)
+                    or not plain(norm) or getattr(norm, "add", False)
+                    or tuple(norm.normalized_shape) != (q.shape[-1],)
+                    or type(norm.weight) is not torch.nn.Parameter or norm.weight.requires_grad
+                    or norm.weight.device != q.device or norm.weight.dtype != q.dtype
+                    or not norm.weight.is_contiguous()):
+                return None
+            scales.append(norm.weight)
+            eps.append(norm.eps if norm.eps is not None else torch.finfo(torch.float32).eps)
+    return tuple(scales), tuple(eps)
+
+
 class DoubleStreamBlock(nn.Module):
     def __init__(self, hidden_size: int, num_heads: int, mlp_ratio: float, qkv_bias: bool = False, modulation=True, mlp_silu_act=False, proj_bias=True, yak_mlp=False):
         super().__init__()
@@ -352,9 +422,14 @@ class DoubleStreamBlock(nn.Module):
         del img_modulated
         img_q, img_k, img_v = img_qkv.view(img_qkv.shape[0], img_qkv.shape[1], 3, self.num_heads, -1).permute(2, 0, 3, 1, 4)
         del img_qkv
-        img_pair = (self.img_attn.norm.try_fused_rope(img_q, img_k, img_v, pe[:, :, txt.shape[1]:], transformer_options)
-                    if single_gpu_flag("flux_fused_qk_rope") and pe is not None and type(self.img_attn.norm) is QKNorm else None)
-        img_q, img_k = self.img_attn.norm(img_q, img_k, img_v) if img_pair is None else img_pair
+        rope_spec = (_rope_assembly_spec(self, img_q, pe, txt.shape[1], transformer_options)
+                     if type(self) is DoubleStreamBlock and single_gpu_flag("fused_flux_rms_rope_assembly")
+                     and modulation_dims_img is None and modulation_dims_txt is None else None)
+        img_pair = None
+        if rope_spec is None:
+            img_pair = (self.img_attn.norm.try_fused_rope(img_q, img_k, img_v, pe[:, :, txt.shape[1]:], transformer_options)
+                        if single_gpu_flag("flux_fused_qk_rope") and pe is not None and type(self.img_attn.norm) is QKNorm else None)
+            img_q, img_k = self.img_attn.norm(img_q, img_k, img_v) if img_pair is None else img_pair
 
         # prepare txt for attention
         txt_modulated = apply_norm_scale_shift(self.txt_norm1, txt, txt_mod1.scale, txt_mod1.shift, modulation_dims_txt)
@@ -362,32 +437,44 @@ class DoubleStreamBlock(nn.Module):
         del txt_modulated
         txt_q, txt_k, txt_v = txt_qkv.view(txt_qkv.shape[0], txt_qkv.shape[1], 3, self.num_heads, -1).permute(2, 0, 3, 1, 4)
         del txt_qkv
-        txt_pair = (self.txt_attn.norm.try_fused_rope(txt_q, txt_k, txt_v, pe[:, :, :txt.shape[1]], transformer_options)
-                    if single_gpu_flag("flux_fused_qk_rope") and pe is not None and type(self.txt_attn.norm) is QKNorm else None)
-        txt_q, txt_k = self.txt_attn.norm(txt_q, txt_k, txt_v) if txt_pair is None else txt_pair
-
-        if img_pair is not None or txt_pair is not None:
-            # Exactly one rotation per stream, even if only one fused kernel is eligible.
-            if img_pair is None:
-                img_q, img_k = ck.apply_rope(img_q, img_k, pe[:, :, txt.shape[1]:])
-            if txt_pair is None:
-                txt_q, txt_k = ck.apply_rope(txt_q, txt_k, pe[:, :, :txt.shape[1]])
+        fused_rope = None
+        if rope_spec is not None:
+            fused_rope = try_flux_rms_rope_assembly((txt_q, txt_k, txt_v), (img_q, img_k, img_v),
+                                                    pe, *rope_spec, transformer_options)
+            if fused_rope is None:
+                img_q, img_k = self.img_attn.norm(img_q, img_k, img_v)
+        if fused_rope is not None:
+            q, k, v = fused_rope
             pe = None
-        del img_pair, txt_pair
-
-        assembled = (try_flux_attention_assembly(self, (txt_q, txt_k, txt_v), (img_q, img_k, img_v), transformer_options)
-                     if type(self) is DoubleStreamBlock and single_gpu_flag("fused_flux_attention_assembly") else None)
-        if assembled is None:
-            q = torch.cat((txt_q, img_q), dim=2)
-            del txt_q, img_q
-            k = torch.cat((txt_k, img_k), dim=2)
-            del txt_k, img_k
-            v = torch.cat((txt_v, img_v), dim=2)
-            del txt_v, img_v
-        else:
-            q, k, v = assembled
             del txt_q, img_q, txt_k, img_k, txt_v, img_v
-        del assembled
+        else:
+            txt_pair = (self.txt_attn.norm.try_fused_rope(txt_q, txt_k, txt_v, pe[:, :, :txt.shape[1]], transformer_options)
+                        if single_gpu_flag("flux_fused_qk_rope") and pe is not None and type(self.txt_attn.norm) is QKNorm else None)
+            txt_q, txt_k = self.txt_attn.norm(txt_q, txt_k, txt_v) if txt_pair is None else txt_pair
+
+            if img_pair is not None or txt_pair is not None:
+                # Exactly one rotation per stream, even if only one fused kernel is eligible.
+                if img_pair is None:
+                    img_q, img_k = ck.apply_rope(img_q, img_k, pe[:, :, txt.shape[1]:])
+                if txt_pair is None:
+                    txt_q, txt_k = ck.apply_rope(txt_q, txt_k, pe[:, :, :txt.shape[1]])
+                pe = None
+            del img_pair, txt_pair
+
+            assembled = (try_flux_attention_assembly(self, (txt_q, txt_k, txt_v), (img_q, img_k, img_v), transformer_options)
+                         if type(self) is DoubleStreamBlock and single_gpu_flag("fused_flux_attention_assembly") else None)
+            if assembled is None:
+                q = torch.cat((txt_q, img_q), dim=2)
+                del txt_q, img_q
+                k = torch.cat((txt_k, img_k), dim=2)
+                del txt_k, img_k
+                v = torch.cat((txt_v, img_v), dim=2)
+                del txt_v, img_v
+            else:
+                q, k, v = assembled
+                del txt_q, img_q, txt_k, img_k, txt_v, img_v
+            del assembled
+        del fused_rope
         # run actual attention
         attn = attention(q, k, v, pe=pe, mask=attn_mask, transformer_options=transformer_options)
         del q, k, v

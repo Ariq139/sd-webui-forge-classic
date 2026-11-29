@@ -119,7 +119,7 @@ def load_plan(path, model):
                 or type(plan.get("modules")) is not dict):
             return None
         return plan["modules"]
-    except (OSError, ValueError, TypeError, RuntimeError, OverflowError):
+    except (OSError, ValueError, TypeError, RuntimeError, OverflowError, AttributeError):
         return None
 
 

@@ -429,6 +429,8 @@ class ForgeOperations:
             else:
                 return super().forward(x)
 
+        _forge_native_forward = forward
+
     class RMSNorm(torch.nn.RMSNorm, ForgeWeights):
 
         def __init__(self, *args, add=False, **kwargs):
@@ -457,6 +459,8 @@ class ForgeOperations:
                 return torch.nn.functional.rms_norm(x, self.normalized_shape, self.weight + 1.0, self.eps)
             else:
                 return super().forward(x)
+
+        _forge_native_forward = forward
 
     class Embedding(torch.nn.Embedding, ForgeWeights):
 
