@@ -8,6 +8,7 @@ from weakref import WeakSet
 import torch
 
 from backend.performance import record_region
+from backend.sampling.invariant_cache import cache_dependencies_safe
 
 
 _MAX_CACHE_BYTES = 16 * 1024 * 1024
@@ -33,15 +34,16 @@ class _SamplingCache:
     def put(self, key, value):
         if not isinstance(value, torch.Tensor) or value.device.type == "meta":
             return
-        size = value.numel() * value.element_size()
-        if size <= 0 or size > self.max_bytes:
+        size = value.untyped_storage().nbytes()
+        if (size <= 0 or size > self.max_bytes
+                or (value.is_cuda and torch.cuda.mem_get_info(value.device)[0] < 256 * 1024**2 + size)):
             return
         previous = self.entries.pop(key, None)
         if previous is not None:
-            self.bytes_used -= previous.numel() * previous.element_size()
+            self.bytes_used -= previous.untyped_storage().nbytes()
         while self.entries and self.bytes_used + size > self.max_bytes:
             _, evicted = self.entries.popitem(last=False)
-            self.bytes_used -= evicted.numel() * evicted.element_size()
+            self.bytes_used -= evicted.untyped_storage().nbytes()
         self.entries[key] = value
         self.bytes_used += size
 
@@ -108,16 +110,21 @@ def _safe_transformer_options(options):
     # These fields describe the current sampler grouping. Krea's text fusion
     # does not use them. Any other field may carry an extension or attention
     # override that changes the result, so cache conservatively bypasses it.
-    allowed = {"cond_or_uncond", "sigmas", "cond_mark", "cond_indices", "uncond_indices"}
+    allowed = {"cond_or_uncond", "sigmas", "cond_mark", "cond_indices", "uncond_indices", "sampling_sigmas"}
     return options.keys() <= allowed
 
 
-def cached_krea_text_features(module, context, transformer_options, compute):
+def cached_krea_text_features(module, context, transformer_options, compute, *, dependencies=()):
     """Return cached Krea text features when the semantic conditioning key is stable."""
     cache = _CACHE.get()
     condition_key = _CONDITION_KEY.get()
     if (cache is None or condition_key is None or not isinstance(context, torch.Tensor)
             or torch.is_grad_enabled() or module.training or not _safe_transformer_options(transformer_options)):
+        return compute()
+    if (module._forward_hooks or module._forward_pre_hooks or torch.is_autocast_enabled(context.device.type)
+            or any(name in vars(module) for name in ("forward", "_forward", "_call_impl"))
+            or not cache_dependencies_safe(*dependencies)):
+        cache.clear()
         return compute()
 
     try:

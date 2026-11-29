@@ -12,7 +12,8 @@ import torch
 from backend import memory_management, stream, utils
 from backend.args import args, dynamic_args
 from backend.operations_lora import activation_space_lora_patches, apply_activation_space_lora
-from backend.performance import record_region
+from backend.weight_prefetch import take_prefetched_weight
+from backend.performance import record_region, record_module_region
 
 
 def gqa_repeat_factor(query_heads: int, key_heads: int, value_heads: int) -> int:
@@ -175,8 +176,11 @@ def weights_manual_cast(
     if skip_bias_dtype or bias_has_function:
         bias_args.pop("dtype")
 
+    if layer.weight is not None and not layer.weight_function and not layer.bias_function and fp8_scale is None:
+        weight = take_prefetched_weight(layer, layer.weight, target_device, weight_args.get("dtype"))
+
     needs_offload_transfer = (
-        layer.weight is not None and layer.weight.device != target_device
+        weight is None and layer.weight is not None and layer.weight.device != target_device
         or layer.bias is not None and layer.bias.device != target_device
     )
     if needs_offload_transfer and stream.should_use_stream():
@@ -186,9 +190,9 @@ def weights_manual_cast(
         offload_stream = None
         context = None
 
-    if layer.weight is not None:
+    if layer.weight is not None and weight is None:
         region = "forge::weight_transfer" if layer.weight.device != target_device else "forge::weight_prepare"
-        with record_region(region):
+        with record_module_region(region, layer, "weight"):
             weight = memory_management.cast_to(
                 layer.weight,
                 **weight_args,
@@ -198,7 +202,7 @@ def weights_manual_cast(
 
     if layer.bias is not None:
         region = "forge::weight_transfer" if layer.bias.device != target_device else "forge::weight_prepare"
-        with record_region(region):
+        with record_module_region(region, layer, "bias"):
             bias = memory_management.cast_to(
                 layer.bias,
                 **bias_args,
@@ -237,6 +241,10 @@ def weights_manual_cast(
     return weight, bias, (offload_stream, weight_a, bias_a)
 
 
+_NATIVE_WEIGHTS_MANUAL_CAST = weights_manual_cast
+_NATIVE_TORCH_LINEAR = torch.nn.functional.linear
+
+
 def main_stream_worker(weight, bias, offload_stream: tuple[torch.Stream, torch.Tensor, torch.Tensor]):
     if offload_stream is None or offload_stream[0] is None:
         return contextlib.nullcontext()
@@ -245,16 +253,14 @@ def main_stream_worker(weight, bias, offload_stream: tuple[torch.Stream, torch.T
 
 @contextlib.contextmanager
 def _main_stream_worker_offload(weight, bias, offload_stream):
-    yield
-    os, weight_a, bias_a = offload_stream
-    if weight_a is not None:
-        device = weight_a.device
-    elif bias_a is not None:
-        device = bias_a.device
-    else:
-        return
-    with record_region("forge::weight_transfer_wait"):
-        os.wait_stream(memory_management.current_stream(device))
+    try:
+        yield
+    finally:
+        os, weight_a, bias_a = offload_stream
+        source = weight_a if weight_a is not None else bias_a
+        if source is not None:
+            with record_region("forge::weight_transfer_wait"):
+                os.wait_stream(memory_management.current_stream(source.device))
 
 
 current_device: torch.device = None
@@ -287,18 +293,32 @@ class ForgeOperations:
             if self.parameters_manual_cast:
                 weight, bias, signal = weights_manual_cast(self, x, skip_weight_functions=activation_loras is not None)
                 with main_stream_worker(weight, bias, signal):
-                    with record_region("forge::linear"):
+                    with record_module_region("forge::linear", self, "compute"):
                         output = torch.nn.functional.linear(x, weight, bias)
             else:
                 if activation_loras is None:
                     weight, bias = get_weight_and_bias(self)
                 else:
                     weight, bias = self.weight, self.bias
-                with record_region("forge::linear"):
+                with record_module_region("forge::linear", self, "compute"):
                     output = torch.nn.functional.linear(x, weight, bias)
             if activation_loras is not None:
                 output = apply_activation_space_lora(output, x, activation_loras)
+            if (getattr(args, "reuse_prefetch_buffers", False) and type(self) is ForgeOperations.Linear
+                    and getattr(self.forward, "__func__", None) is ForgeOperations.Linear._forge_native_forward
+                    and weights_manual_cast is _NATIVE_WEIGHTS_MANUAL_CAST
+                    and torch.nn.functional.linear is _NATIVE_TORCH_LINEAR
+                    and self.parameters_manual_cast and not self.training and not torch.is_grad_enabled()
+                    and not self.weight_function and not self.bias_function
+                    and not any(name in vars(self) for name in ("forward", "_forward", "_call_impl"))
+                    and not self._forward_hooks and not self._forward_pre_hooks
+                    and not torch.nn.modules.module._global_forward_hooks
+                    and not torch.nn.modules.module._global_forward_pre_hooks):
+                from backend.weight_prefetch import mark_native_prefetch_consumed
+                mark_native_prefetch_consumed(self)
             return output
+
+        _forge_native_forward = forward
 
     class Conv1d(torch.nn.Conv1d, ForgeWeights):
 
@@ -409,6 +429,8 @@ class ForgeOperations:
             else:
                 return super().forward(x)
 
+        _forge_native_forward = forward
+
     class RMSNorm(torch.nn.RMSNorm, ForgeWeights):
 
         def __init__(self, *args, add=False, **kwargs):
@@ -437,6 +459,8 @@ class ForgeOperations:
                 return torch.nn.functional.rms_norm(x, self.normalized_shape, self.weight + 1.0, self.eps)
             else:
                 return super().forward(x)
+
+        _forge_native_forward = forward
 
     class Embedding(torch.nn.Embedding, ForgeWeights):
 
@@ -530,7 +554,15 @@ class ForgeOperationsGGUF(ForgeOperations):
             if self.weight is not None and self.weight.dtype != x.dtype and getattr(self.weight, "gguf_cls", None) is None:
                 self.weight = utils.tensor2parameter(self.weight.to(x.dtype))
 
-            if isinstance(self.weight, QuantizedTensor) and not self.weight_function and not self.bias_function and x.ndim >= 2:
+            activation_loras = None
+            if (args.activation_space_lora and self.weight is not None and len(self.weight.shape) == 2
+                    and not getattr(self, "forge_force_cast_weights", False)
+                    and not isinstance(x, QuantizedTensor)):
+                activation_loras = activation_space_lora_patches(
+                    self.weight_function, self.bias_function, self.weight.shape[1], self.weight.shape[0])
+            base_only = not self.weight_function or activation_loras is not None
+
+            if isinstance(self.weight, QuantizedTensor) and base_only and not self.bias_function and x.ndim >= 2:
                 input_shape = x.shape
                 input_reshaped = x.reshape(-1, input_shape[-1]) if x.ndim >= 3 else x
                 quantized_input = QuantizedTensor.from_float(input_reshaped, self.weight._layout_cls)
@@ -539,38 +571,42 @@ class ForgeOperationsGGUF(ForgeOperations):
                     quantized_input,
                     skip_weight_dtype=True,
                     skip_bias_dtype=True,
+                    skip_weight_functions=activation_loras is not None,
                 )
                 with main_stream_worker(weight, bias, signal):
                     output = torch.nn.functional.linear(quantized_input, weight, bias)
                 if x.ndim >= 3:
                     output = output.reshape((*input_shape[:-1], self.weight.shape[0]))
-                return output
+                return apply_activation_space_lora(output, x, activation_loras)
 
             if (
                 getattr(self.weight, "gguf_cls", None) is not None
-                and not self.weight_function
+                and base_only
                 and not self.bias_function
                 and can_use_llamacpp_cuda_linear(self.weight, x, self.bias)
             ):
                 # Keep the transferred copy packed and byte-exact. The copy is
                 # temporary, so a failed kernel can bake/dequantize it in place.
                 weight, bias, signal = weights_manual_cast(
-                    self, x, weight_fn=lambda value: value, skip_weight_dtype=True, skip_bias_dtype=True
+                    self, x, weight_fn=lambda value: value, skip_weight_dtype=True, skip_bias_dtype=True,
+                    skip_weight_functions=activation_loras is not None
                 )
-                fast_output = try_llamacpp_cuda_linear(weight, x, bias)
-                if fast_output is not None:
-                    with main_stream_worker(weight, bias, signal):
-                        return fast_output
-                with record_region("forge::gguf_dequantize_fallback"):
-                    weight = dequantize_tensor(weight, input=x) if args.enable_triton_backend else dequantize_tensor(weight)
                 with main_stream_worker(weight, bias, signal):
-                    return torch.nn.functional.linear(x, weight, bias)
+                    fast_output = try_llamacpp_cuda_linear(weight, x, bias)
+                    if fast_output is not None:
+                        return apply_activation_space_lora(fast_output, x, activation_loras)
+                    with record_region("forge::gguf_dequantize_fallback"):
+                        weight = dequantize_tensor(weight, input=x) if args.enable_triton_backend else dequantize_tensor(weight)
+                    output = torch.nn.functional.linear(x, weight, bias)
+                    return apply_activation_space_lora(output, x, activation_loras)
 
             weight_fn = (lambda weight: dequantize_tensor(weight, input=x)) if args.enable_triton_backend else dequantize_tensor
-            weight, bias, signal = weights_manual_cast(self, x, weight_fn=weight_fn, skip_bias_dtype=True)
+            weight, bias, signal = weights_manual_cast(self, x, weight_fn=weight_fn, skip_bias_dtype=True,
+                                                       skip_weight_functions=activation_loras is not None)
             with main_stream_worker(weight, bias, signal):
                 with record_region("forge::gguf_dequantized_linear"):
-                    return torch.nn.functional.linear(x, weight, bias)
+                    output = torch.nn.functional.linear(x, weight, bias)
+            return apply_activation_space_lora(output, x, activation_loras)
 
     class Conv2d(torch.nn.Conv2d, ForgeWeights):
         def __init__(self, *args, **kwargs):

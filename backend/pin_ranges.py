@@ -1,0 +1,49 @@
+"""Non-overlapping host registrations with logarithmic overlap queries."""
+from bisect import bisect_left
+from collections.abc import MutableMapping
+
+
+class PinnedRanges(MutableMapping):
+    def __init__(self):
+        self._sizes = {}
+        self._starts = []
+
+    def __getitem__(self, start):
+        return self._sizes[start]
+
+    def __iter__(self):
+        return iter(self._sizes)
+
+    def __len__(self):
+        return len(self._sizes)
+
+    def overlaps(self, start, size):
+        if size <= 0:
+            return False
+        i = bisect_left(self._starts, start)
+        return ((i > 0 and self._starts[i - 1] + self._sizes[self._starts[i - 1]] > start)
+                or (i < len(self._starts) and self._starts[i] < start + size))
+
+    def __setitem__(self, start, size):
+        if start in self._sizes and self._sizes[start] == size:
+            return
+        if start <= 0 or size <= 0 or self.overlaps(start, size):
+            raise ValueError("invalid or overlapping host registration")
+        self._starts.insert(bisect_left(self._starts, start), start)
+        self._sizes[start] = size
+
+    def __delitem__(self, start):
+        del self._sizes[start]
+        self._starts.pop(bisect_left(self._starts, start))
+
+    def clear(self):
+        self._sizes.clear()
+        self._starts.clear()
+
+
+def pin_ranges_overlap(ranges, start, size):
+    # Preserve compatibility with tests/extensions supplying a plain mapping.
+    if type(ranges) is PinnedRanges:
+        return ranges.overlaps(start, size)
+    return any(start < other + length and other < start + size
+               for other, length in ranges.items())

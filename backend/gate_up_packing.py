@@ -1,0 +1,193 @@
+"""Load-time CPU INT8 coalescing; combined GPU execution is transient."""
+from collections import Counter
+
+import torch
+
+from backend.projection_packing import coalesce_rows_many, joined_rows_many, MAX_PACK_BYTES
+
+
+def _operand(layer):
+    from backend.quant_ops import QUANT_ALGOS, QuantizedTensor, TensorWiseINT8Layout
+    from backend.sampling.invariant_cache import cache_dependencies_safe
+    from backend.operations_mixed_precision import is_native_mixed_linear
+    if (not is_native_mixed_linear(layer)
+            or getattr(layer, "layout_type", None) != "TensorWiseINT8Layout"
+            or not cache_dependencies_safe(layer)
+            or layer.weight_function or layer.bias_function or layer._full_precision_mm
+            or getattr(layer, "forge_force_cast_weights", False)
+            or getattr(layer, "input_scale", None) is not None
+            or QUANT_ALGOS.get(getattr(layer, "quant_format", None), {}).get("quantize_input", True)):
+        return None
+    w = layer.weight
+    if (type(w) is not QuantizedTensor or w.device.type != "cpu"
+            or w._layout_cls != "TensorWiseINT8Layout" or type(w._params) is not TensorWiseINT8Layout.Params):
+        return None
+    p = w._params
+    q, s = w._qdata, p.scale
+    if (not p.is_weight or p.transposed or p.convrot_groupsize != 256
+            or p.orig_dtype not in (torch.bfloat16, torch.float16)
+            or type(q) is not torch.Tensor or q.dtype != torch.int8 or q.device.type != "cpu"
+            or not q.is_contiguous() or tuple(q.shape) != (layer.out_features, layer.in_features)
+            or not all(n > 0 and n % 16 == 0 for n in q.shape)
+            or type(s) is not torch.Tensor or s.device.type != "cpu" or s.dtype != torch.float32
+            or not s.is_contiguous() or s.numel() not in (1, q.shape[0])):
+        return None
+    bias = layer.bias
+    if bias is not None and (type(bias) is not torch.nn.Parameter or bias.device.type != "cpu"
+                             or bias.dtype != p.orig_dtype or tuple(bias.shape) != (q.shape[0],)):
+        return None
+    return w, q, s, bias
+
+
+def _group(layers, *, equal_width=False):
+    group = tuple(_operand(layer) for layer in layers)
+    if len(group) < 2 or any(item is None for item in group):
+        return None
+    first = group[0]
+    params = first[0]._params
+    for w, q, _, bias in group[1:]:
+        if (q.shape[1] != first[1].shape[1] or (equal_width and q.shape != first[1].shape)
+                or w._params.orig_dtype != params.orig_dtype or w._params.convrot != params.convrot
+                or (bias is None) != (first[3] is None)):
+            return None
+    return group
+
+
+def _pair(first, second):
+    return _group((first, second), equal_width=True)
+
+
+def pack_offloaded_gate_up(patcher, offloaded):
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    from backend.args import args
+    pack_mlp = single_gpu_flag("pack_int8_gate_up")
+    pack_attention = single_gpu_flag("pack_int8_qkv")
+    if (not (pack_mlp or pack_attention) or getattr(args, "pin_quantized_weights", False)
+            or patcher.force_cast_weights or patcher.object_patches or patcher.weight_wrapper_patches):
+        return
+    from backend.nn.lumina import FeedForward, NextDiT
+    from backend.nn.flux import YakMLP, IntegratedFluxTransformer2DModel
+    from backend.nn.krea import Attention as KreaAttention, SwiGLU, SingleStreamDiT
+    from backend.nn.anima import Anima, SelfCrossAttention
+    from backend.quantized_storage import _layout_types
+    from backend.modules.k_model import KModel
+    from backend.sampling.invariant_cache import cache_dependencies_safe
+    layout_types = _layout_types()
+    if (type(patcher.model) is not KModel
+            or type(patcher.model.diffusion_model) not in (Anima, IntegratedFluxTransformer2DModel, NextDiT, SingleStreamDiT)
+            or not cache_dependencies_safe(patcher.model.diffusion_model) or layout_types is None):
+        return
+    offloaded_names = {entry[1] for entry in offloaded}
+    pairs = {FeedForward: ("w1", "w3"), YakMLP: ("gate_proj", "up_proj"), SwiGLU: ("gate", "up")} if pack_mlp else {}
+    if pack_attention:
+        pairs[KreaAttention] = ("wq", "wk", "wv", "gate")
+    named = list(patcher.model.named_parameters(remove_duplicate=False))
+    identities = Counter(id(p) for _, p in named)
+    storage_counts = Counter(p._qdata.untyped_storage().data_ptr() for _, p in named
+                             if type(p) is layout_types[0] and p.device.type == "cpu")
+    del named
+    for name, parent in patcher.model.named_modules():
+        is_anima_attention = pack_attention and type(parent) is SelfCrossAttention
+        names = (("q_proj", "k_proj", "v_proj") if parent.is_SelfAttn else ("k_proj", "v_proj")) if is_anima_attention else pairs.get(type(parent))
+        if names is None:
+            continue
+        full_names = [f"{name}.{n}" if name else n for n in names]
+        keys = [f"{n}.{key}" for n in full_names for key in ("weight", "bias")]
+        if (not all(n in offloaded_names for n in full_names)
+                or any(key in patcher.pinned or key in patcher.patches or key in patcher.backup for key in keys)):
+            continue
+        layers = tuple(getattr(parent, n) for n in names)
+        group = _group(layers, equal_width=not is_anima_attention and type(parent) is not KreaAttention)
+        if group is None:
+            continue
+        raw_parts = tuple(item[1] for item in group)
+        if joined_rows_many(*raw_parts) is not None:
+            continue
+        if any(identities[id(w)] != 1 or storage_counts[q.untyped_storage().data_ptr()] != 1
+               for w, q, _, _ in group):
+            continue
+        import psutil
+        if psutil.virtual_memory().available < 1024**3 + sum(q.numel() for q in raw_parts):
+            continue
+        views = coalesce_rows_many(*raw_parts)
+        if views is None:
+            continue
+        new = [torch.nn.Parameter(type(w)(view, w._layout_cls, w._params), requires_grad=False)
+               for (w, _, _, _), view in zip(group, views)]
+        if joined_rows_many(*(w._qdata for w in new)) is None:
+            continue
+        # Native Parameter detach clones scale metadata, not the qdata view.
+        # No packed GPU weight is retained, and the named parameter keys remain.
+        for layer, weight in zip(layers, new):
+            layer.weight = weight
+
+
+def try_packed_gate_up(source, first, second):
+    return _try_packed(source, (first, second), "pack_int8_gate_up", equal_width=True)
+
+
+def try_packed_projection_group(source, *layers):
+    return _try_packed(source, layers, "pack_int8_qkv", contiguous_outputs=True)
+
+
+def _try_packed(source, layers, flag, *, equal_width=False, contiguous_outputs=False):
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    from backend.args import args
+    if (not single_gpu_flag(flag) or getattr(args, "pin_quantized_weights", False)
+            or type(source) is not torch.Tensor or not source.is_cuda or not source.is_contiguous()
+            or source.ndim < 2 or not source.shape[-1] or source.requires_grad or torch.is_grad_enabled()
+            or torch.is_autocast_enabled(source.device.type) or torch.compiler.is_compiling()
+            or torch.cuda.get_device_capability(source.device) != (8, 6)):
+        return None
+    group = _group(layers, equal_width=equal_width)
+    if group is None:
+        return None
+    first = group[0]
+    raw = joined_rows_many(*(item[1] for item in group))
+    m = source.numel() // source.shape[-1]
+    widths = tuple(item[1].shape[0] for item in group)
+    n, k = sum(widths), first[1].shape[1]
+    # Charge the combined output and any copies needed to preserve independent
+    # contiguous Q/K/V destinations. No permanently duplicated GPU weights.
+    output_bytes = m * n * source.element_size() * (2 if contiguous_outputs else 1)
+    required = n * k + m * (k + 4) + output_bytes + n * (4 + source.element_size())
+    if (raw is None or raw.numel() > MAX_PACK_BYTES or source.shape[-1] != k or m <= 2
+            or source.dtype != first[0]._params.orig_dtype
+            or torch.cuda.mem_get_info(source.device)[0] < 512 * 1024**2 + required):
+        return None
+    from backend.native_int8_rows import _cuda_backend, cutlass_eligible, try_native_cutlass
+    cuda = _cuda_backend()
+    if cuda is None or not all(cutlass_eligible(source, m, width, k, cuda) for width in (*widths, n)):
+        return None
+    from comfy_kitchen import registry
+    from comfy_kitchen.exceptions import NoCapableBackendError
+    convrot = first[0]._params.convrot
+    weight = raw.to(source.device)
+    scale = torch.cat([s.reshape(-1).expand(width) for (_, _, s, _), width in zip(group, widths)]).to(source.device)
+    bias = None if first[3] is None else torch.cat([item[3] for item in group]).to(source.device)
+    offset = 0
+    checks = []
+    for width in widths:
+        checks.append((weight[offset:offset + width], scale[offset:offset + width],
+                       None if bias is None else bias[offset:offset + width]))
+        offset += width
+    checks.append((weight, scale, bias))
+    try:
+        for w, s, z in checks:
+            kw = dict(x=source, weight=w, weight_scale=s, bias=z, out_dtype=source.dtype,
+                      convrot=convrot, convrot_groupsize=256, input_act=None, input_act_weight=None,
+                      input_act_eps=0.0, residual=None, residual_scale=None)
+            if registry.get_capable_backend("int8_linear", kw) != "cuda":
+                return None
+            kw["x"] = source.reshape(m, k)
+            if registry.get_capable_backend("int8_linear", kw) != "cuda":
+                return None
+    except NoCapableBackendError:
+        return None
+    from backend.performance import record_region
+    with record_region("forge::packed_qkv" if contiguous_outputs else "forge::packed_gate_up"):
+        out = try_native_cutlass(source, weight, scale, bias, convrot, {}, cuda)
+    if out is None:
+        return None
+    parts = out.split(widths, dim=-1)
+    return tuple(part.contiguous() for part in parts) if contiguous_outputs else parts
