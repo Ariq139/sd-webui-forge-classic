@@ -7,6 +7,7 @@ from backend import memory_management as mm
 from backend.args import args
 from backend.multi_gpu.planner import Budget, InsufficientDeviceMemory, contiguous_split, contiguous_split_with_offload
 from backend.multi_gpu.residency import Residency
+from backend.multi_gpu.placement_policy import estimate_compute_rates, peer_access
 from backend.patcher.base import key_param_name_to_key, low_vram_patch_estimate_vram, wipe_lowvram_weight
 from backend.patcher.unet import UnetPatcher
 
@@ -210,15 +211,22 @@ class ShardedModelPatcher(UnetPatcher):
         scratch = max(runtime_reserve, patch_reserve)
         primary_budget = Budget(primary_free, int(reserve) + scratch + self._offload_retry_margin)
         secondary_budget = Budget(secondary_free, int(reserve) + scratch + self._offload_retry_margin)
+        compute_rates = None
+        if getattr(args, "experimental_performance", False) and not getattr(args, "disable_auto_performance", False):
+            compute_rates = estimate_compute_rates(torch.cuda, self.load_device, self.secondary_device)
+        if not getattr(self, "_peer_access_reported", False):
+            access = peer_access(torch.cuda, self.load_device, self.secondary_device)
+            mm.logger.info("Multi-GPU peer access %s -> %s / reverse: %s", self.load_device, self.secondary_device, access)
+            self._peer_access_reported = True
         try:
             if self._offload_retry_margin:
                 raise InsufficientDeviceMemory("Retrying with CPU-offloaded stages")
-            split = contiguous_split(sizes, primary_budget, secondary_budget, first_fixed=fixed, policy=args.multi_gpu_split)
+            split = contiguous_split(sizes, primary_budget, secondary_budget, first_fixed=fixed, policy=args.multi_gpu_split, compute_rates=compute_rates)
             offloaded, staging = frozenset(), (0, 0)
         except InsufficientDeviceMemory:
             if not (allow_offload or self._offload_retry_margin) or not self._supports_cpu_offload():
                 raise
-            split, offloaded, staging = contiguous_split_with_offload(sizes, primary_budget, secondary_budget, first_fixed=fixed, policy=args.multi_gpu_split)
+            split, offloaded, staging = contiguous_split_with_offload(sizes, primary_budget, secondary_budget, first_fixed=fixed, policy=args.multi_gpu_split, compute_rates=compute_rates)
             if self._offload_retry_margin and not offloaded:
                 raise InsufficientDeviceMemory("CPU offloading could not increase the available GPU headroom")
             if offloaded:
