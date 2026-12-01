@@ -774,7 +774,7 @@ def load_huggingface_component(guess, component_name, lib_name, cls_name, repo_p
                     with using_forge_operations(
                         **to_args, manual_cast_enabled=need_manual_cast, sd_dtype=state_dict_dtype,
                         extra_dtype=quant_config, quant_compute_dtype=computation_dtype if multi_device_model else None,
-                        quant_devices=quant_devices,
+                        quant_devices=quant_devices, sharded_quant_dispatch=sharded_model,
                     ):
                         model = model_loader(unet_config)
 
