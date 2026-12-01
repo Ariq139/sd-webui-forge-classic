@@ -56,3 +56,16 @@ def residency_prefixes(model):
 
 def has_legacy_prefetch(model):
     return bool(stage_roots(model)) and type(model).__module__ in _LEGACY_PREFETCH
+
+
+def speculative_prefetch_safe(model, device):
+    """Reject observable model hooks and capture before staging immutable CPU weights."""
+    if device.type != "cuda" or not ordered_stages(model, include_fixed=True):
+        return False
+    from backend.multi_gpu.krea_stage_pipeline import model_hooks_safe
+    import torch
+
+    if not model_hooks_safe(model, {}, ()):
+        return False
+    with torch.cuda.device(device):
+        return not torch.cuda.is_current_stream_capturing()

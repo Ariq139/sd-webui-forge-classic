@@ -47,3 +47,33 @@ def test_duplicate_stages_and_unknown_models_decline(monkeypatch):
     model.blocks.append(model.blocks[0])
     assert not ordered_stages(model)
     assert not ordered_stages(torch.nn.Module())
+
+
+def test_prefetch_declines_ancestor_hooks_and_capture(monkeypatch):
+    from contextlib import nullcontext
+    from backend.stage_architectures import speculative_prefetch_safe
+    from backend.packed_weight_identity import TransferSource
+
+    model = native(monkeypatch, "backend.nn.wan", "WanModel",
+                   blocks=torch.nn.ModuleList([torch.nn.Sequential(torch.nn.Linear(2, 2))])).eval()
+    device = torch.device("cuda:0")
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    assert speculative_prefetch_safe(model, device)
+    weight = model.blocks[0][0].weight
+    stamp = TransferSource(weight, weight)
+    staged = weight.detach().clone()
+    def mutate(module, inputs):
+        weight.data.add_(1)
+    handle = model.blocks[0].register_forward_pre_hook(mutate)
+    # The old per-leaf hook check admitted this weight; data writes also
+    # bypass the version check, so the immutable-owner guard is necessary.
+    model.blocks[0](torch.ones(1, 2))
+    assert stamp.matches(weight, weight) and not torch.equal(staged, weight)
+    assert not speculative_prefetch_safe(model, device)
+    handle.remove()
+    assert speculative_prefetch_safe(model, device)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    assert not speculative_prefetch_safe(model, device)
+    assert not speculative_prefetch_safe(model, torch.device("cpu"))
+    assert not speculative_prefetch_safe(torch.nn.Module(), device)
