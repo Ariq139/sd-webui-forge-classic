@@ -1033,7 +1033,15 @@ def _load_parallel_cfg(unet, cond, uncond, model_options, x, batch_mode=False):
             _fallback_after_replica_load_failure(unet, x)
             return None
         if batch_mode:
-            adapter = adapter_type(unet.model, replica.model, (unet.load_device, replica.load_device), adaptive=args.parallel_batch_adaptive)
+            split_cache = None
+            if args.parallel_batch_adaptive:
+                from backend.multi_gpu.batch_split_cache import BatchSplitCache
+                revision = (unet.patches_uuid, str(unet.load_device), str(replica.load_device))
+                if getattr(replica, "_batch_split_revision", None) != revision:
+                    replica._batch_split_cache = BatchSplitCache()
+                    replica._batch_split_revision = revision
+                split_cache = replica._batch_split_cache
+            adapter = adapter_type(unet.model, replica.model, (unet.load_device, replica.load_device), adaptive=args.parallel_batch_adaptive, split_cache=split_cache)
         else:
             adapter = adapter_type(unet.model, replica.model, (unet.load_device, replica.load_device))
         unet._experimental_parallel_cfg = adapter
