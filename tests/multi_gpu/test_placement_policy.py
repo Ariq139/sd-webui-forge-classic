@@ -37,3 +37,18 @@ def test_peer_access_checks_both_directions_and_handles_failure():
     assert peer_access(cuda, a, b) == (True, False)
     cuda.can_device_access_peer.side_effect = RuntimeError("unavailable")
     assert peer_access(cuda, a, b) is None
+
+
+def test_expand_staging_window_uses_only_spare_capacity():
+    from backend.multi_gpu.placement_policy import expand_staging_window
+    sizes = [40, 40, 20, 30, 30, 10]
+    offloaded = {0, 1, 3, 4}
+    assert expand_staging_window(sizes, 3, offloaded, (100, 70), (40, 30)) == (80, 60)
+    assert expand_staging_window(sizes, 3, offloaded, (75, 45), (40, 30)) == (55, 35)
+    assert expand_staging_window(sizes, 3, offloaded, (60, 40), (40, 30)) == (40, 30)
+
+
+def test_expand_staging_window_never_increases_single_stage_reserve():
+    from backend.multi_gpu.placement_policy import expand_staging_window
+    assert expand_staging_window([40, 20, 30, 10], 2, {0, 2}, (1000, 1000), (40, 30)) == (40, 30)
+    assert expand_staging_window([40, 20, 30, 10], 2, set(), (1000, 1000), (0, 0)) == (0, 0)

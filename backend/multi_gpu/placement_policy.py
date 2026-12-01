@@ -50,3 +50,20 @@ def compute_aware_split(candidates, block_sizes, rates):
     eligible = (row for row in candidates if row[0] <= baseline[0] + 0.10)
     best = min(eligible, key=lambda row: (cost(row[1]), *row))
     return best[1] if cost(best[1]) < 0.95 * cost(baseline[1]) else baseline[1]
+
+
+def expand_staging_window(block_sizes, split, offloaded, available, staging):
+    """Use spare capacity for two staged blocks, never change placement.
+
+    available excludes fixed weights and mandatory activation/scratch reserves.
+    The baseline staging reservation stays authoritative when overlap cannot fit.
+    """
+    result = list(staging)
+    for device, indices in enumerate((range(split), range(split, len(block_sizes)))):
+        resident = sum(block_sizes[i] for i in indices if i not in offloaded)
+        staged = sorted((block_sizes[i] for i in indices if i in offloaded), reverse=True)
+        if len(staged) < 2:
+            continue
+        limit = min(sum(staged[:2]), available[device] - resident)
+        result[device] = max(result[device], limit)
+    return tuple(result)

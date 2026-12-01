@@ -7,7 +7,7 @@ from backend import memory_management as mm
 from backend.args import args
 from backend.multi_gpu.planner import Budget, InsufficientDeviceMemory, contiguous_split, contiguous_split_with_offload
 from backend.multi_gpu.residency import Residency
-from backend.multi_gpu.placement_policy import estimate_compute_rates, peer_access
+from backend.multi_gpu.placement_policy import estimate_compute_rates, expand_staging_window, peer_access
 from backend.patcher.base import key_param_name_to_key, low_vram_patch_estimate_vram, wipe_lowvram_weight
 from backend.patcher.unet import UnetPatcher
 
@@ -94,21 +94,25 @@ class ShardedModelPatcher(UnetPatcher):
         if hasattr(dit, "_forge_krea_stage_specs"):
             del dit._forge_krea_stage_specs
 
+    def _readonly_staging_enabled(self):
+        from backend.stage_architectures import ordered_stages
+        return (getattr(args, "experimental_performance", False)
+                and not getattr(args, "disable_auto_performance", False)
+                and not getattr(args, "deterministic", False)
+                and not self.patches and not self.backup and not self.object_patches
+                and not self.weight_wrapper_patches and not self.force_cast_weights
+                and not getattr(self, "extra_model_patchers_during_sampling", None)
+                and bool(ordered_stages(self.model.diffusion_model)))
+
     def _install_offload_hooks(self, stages, split, offloaded):
         self._remove_offload_hooks()
         handles = self.model._multi_gpu_offload_hooks
         from backend.multi_gpu.krea_stage_pipeline import StageSpec, is_temporary_stage
         specs = {}
-        readonly = False
-        if (offloaded and getattr(args, "experimental_performance", False)
-                and not getattr(args, "disable_auto_performance", False)
-                and not getattr(args, "deterministic", False)
-                and not self.patches and not self.backup and not self.object_patches
-                and not self.weight_wrapper_patches and not self.force_cast_weights
-                and not getattr(self, "extra_model_patchers_during_sampling", None)):
+        readonly = bool(offloaded) and self._readonly_staging_enabled()
+        if readonly:
             from backend.stage_architectures import ordered_stages
-            native_stages = ordered_stages(self.model.diffusion_model)
-            readonly = bool(native_stages) and tuple(stages) == native_stages
+            readonly = tuple(stages) == ordered_stages(self.model.diffusion_model)
         for index in offloaded:
             block = stages[index][1]
             device = self.load_device if index < split else self.secondary_device
@@ -262,6 +266,13 @@ class ShardedModelPatcher(UnetPatcher):
                 raise InsufficientDeviceMemory("CPU offloading could not increase the available GPU headroom")
             if offloaded:
                 self._check_offload_aliases(self._stages(), split, offloaded)
+                if self._readonly_staging_enabled():
+                    expanded = expand_staging_window(
+                        sizes, split, offloaded,
+                        (primary_budget.available - fixed, secondary_budget.available), staging)
+                    if expanded != staging:
+                        mm.logger.info("Experimental staging window %s -> %s bytes (no additional CPU offload)", staging, expanded)
+                    staging = expanded
             # Merged patches can leave an original CPU backup alongside the
             # offloaded patched weights. Reserve space for that second copy.
             if offloaded and self.patches:
