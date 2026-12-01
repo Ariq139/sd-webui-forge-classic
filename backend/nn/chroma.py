@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from contextlib import nullcontext
 
 import torch
+from backend.stage_runtime import run_stage
 from einops import rearrange, repeat
 from torch import nn
 
@@ -203,7 +204,7 @@ class IntegratedChromaTransformer2DModel(nn.Module):
                     img = out["img"]
                 else:
                     with torch.cuda.device(img.device) if shard else nullcontext():
-                        img, txt = block(img=img, txt=txt, vec=double_mod, pe=pe, attn_mask=attn_mask, transformer_options=transformer_options)
+                        img, txt = run_stage(block, img, img=img, txt=txt, vec=double_mod, pe=pe, attn_mask=attn_mask, transformer_options=transformer_options)
 
                 if control is not None:  # ControlNet
                     control_i = control.get("input")
@@ -234,7 +235,7 @@ class IntegratedChromaTransformer2DModel(nn.Module):
                     img = out["img"]
                 else:
                     with torch.cuda.device(img.device) if shard else nullcontext():
-                        img = block(img, vec=single_mod, pe=pe, attn_mask=attn_mask, transformer_options=transformer_options)
+                        img = run_stage(block, img, img, vec=single_mod, pe=pe, attn_mask=attn_mask, transformer_options=transformer_options)
 
                 if control is not None:  # ControlNet
                     control_o = control.get("output")

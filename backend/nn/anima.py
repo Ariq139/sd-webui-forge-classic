@@ -10,6 +10,7 @@ from contextlib import nullcontext
 from typing import Callable, Final, Optional
 
 import torch
+from backend.stage_runtime import run_stage
 from einops import rearrange, repeat
 from einops.layers.torch import Rearrange
 from torch import nn
@@ -567,7 +568,7 @@ class Anima(nn.Module):
                         if value is not None:
                             block_kwargs[name] = value.to(secondary)
                 with torch.cuda.device(x_B_T_H_W_D.device) if shard else nullcontext():
-                    x_B_T_H_W_D = block(
+                    x_B_T_H_W_D = run_stage(block, x_B_T_H_W_D,
                         x_B_T_H_W_D,
                         t_embedding_B_T_D,
                         crossattn_emb,

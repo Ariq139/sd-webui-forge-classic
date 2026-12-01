@@ -21,7 +21,7 @@ from backend.operations import repeat_kv_for_gqa
 from backend.performance import record_region
 from backend.quant_ops import ck
 from backend.weight_prefetch import weight_prefetch_scope
-from backend.multi_gpu.krea_stage_pipeline import krea_stage_scope
+from backend.stage_runtime import run_stage
 from backend.activation_quantization import shared_activation_scope
 from backend.fused_pointwise import silu_gate, fusion_enabled
 from backend.sampling.krea_cache import cached_krea_text_features
@@ -437,8 +437,7 @@ class SingleStreamDiT(nn.Module):
                          and single_gpu_flag("krea_edit_prefetch") and cache_dependencies_safe(self))
         with weight_prefetch_scope(combined.device, transformer_options,
                                    enabled=not shard and (not _edit or edit_prefetch) and not self.training,
-                                   owner=self, signature=(tuple(combined.shape), combined.dtype)) as prefetch, \
-                krea_stage_scope(self, transformer_options, enabled=bool(shard) and type(self) is SingleStreamDiT) as pipeline:
+                                   owner=self, signature=(tuple(combined.shape), combined.dtype)) as prefetch:
             for index, block in enumerate(self.blocks):
                 if prefetch is not None:
                     prefetch.stage_ahead(self.blocks, index, combined.dtype)
@@ -448,10 +447,7 @@ class SingleStreamDiT(nn.Module):
                     freqs = freqs.to(shard[1])
                 with torch.cuda.device(combined.device) if shard else nullcontext():
                     with prefetch.compute_scope() if prefetch is not None else nullcontext():
-                        if pipeline is not None:
-                            combined = pipeline.run(index, combined, tvec, freqs, None, transformer_options=transformer_options)
-                        else:
-                            combined = block(combined, tvec, freqs, None, transformer_options=transformer_options)
+                        combined = run_stage(block, combined, combined, tvec, freqs, None, transformer_options=transformer_options)
                 if prefetch is not None:
                     prefetch.discard(block)
 

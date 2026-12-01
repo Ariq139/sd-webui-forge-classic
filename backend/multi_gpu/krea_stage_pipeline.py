@@ -1,21 +1,18 @@
-"""Experimental read-only CPU backing for audited sharded Krea stages.
+"""Experimental read-only CPU backing for audited native sharded stages.
 
 Temporary GPU replacements are used only inside functional_call. Original
 parameters never undergo a GPU-to-CPU copy. A per-device staging ceiling
 includes pending and compute-retired copies, not just the next block.
 """
-from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+import sys
 
 import torch
 
 from backend.packed_weight_identity import TransferSource
 
 _TEMPORARY = ContextVar("forge_temporary_krea_stage", default=None)
-_SAFE_OPTIONS = frozenset({"cond_or_uncond", "sigmas", "cond_mark", "cond_indices",
-                           "uncond_indices", "sampling_sigmas", "total_blocks",
-                           "block_type", "block_index"})
 _MIN_HEADROOM = 384 * 1024**2
 
 
@@ -39,11 +36,12 @@ def invoke_temporary(block, values, args, kwargs):
         _TEMPORARY.reset(token)
 
 
-def model_hooks_safe(model, specs):
+def model_hooks_safe(model, specs, blocks=None):
     """Do not prefetch across external hooks, even on resident stages."""
     if torch.nn.modules.module._global_forward_hooks or torch.nn.modules.module._global_forward_pre_hooks:
         return False
-    own = {id(model.blocks[index]): spec for index, spec in specs.items()}
+    blocks = model.blocks if blocks is None else blocks
+    own = {id(blocks[index]): spec for index, spec in specs.items()}
     for module in model.modules():
         spec = own.get(id(module))
         if (module.training or set(module._forward_pre_hooks) != ({spec.pre_hook} if spec else set())
@@ -53,13 +51,48 @@ def model_hooks_safe(model, specs):
     return True
 
 
-def native_stage_safe(block, spec):
-    from backend.nn.krea import SingleStreamBlock, Attention, SwiGLU, QKNorm, RMSNorm, DoubleSharedModulation
-    from backend.operations import ForgeOperations
+# Exact classes whose native stage calls are routed through the dispatcher.
+_NATIVE_CHILDREN = {
+    "backend.nn.krea": "SingleStreamBlock Attention SwiGLU QKNorm RMSNorm DoubleSharedModulation",
+    "backend.nn.flux": "DoubleStreamBlock SingleStreamBlock SelfAttention QKNorm Modulation SiLUActivation YakMLP",
+    "backend.nn.lumina": "JointTransformerBlock JointAttention FeedForward",
+    "backend.nn.anima": "Block SelfCrossAttention GPT2FeedForward",
+    "backend.nn.qwen": "QwenImageTransformerBlock Attention FeedForward GELU",
+    "backend.nn.qwen21": "QwenImage21TransformerBlock Attention SwiGLUFeedForward ZeroCenteredRMSNorm",
+    "backend.nn.moss_image": "Block",
+    "backend.nn.wan": "WanAttentionBlock WanSelfAttention WanT2VCrossAttention WanI2VCrossAttention",
+    "backend.nn.unet": "TimestepEmbedSequential ResBlock SpatialTransformer BasicTransformerBlock CrossAttention FeedForward GEGLU Upsample Downsample",
+    "backend.nn.pixeldit.model": "MMDiTBlockT2I MMDiTJointAttention",
+    "backend.nn.pixeldit.modules": "PiTBlock RotaryAttention",
+    "backend.nn.pixeldit.mmdit": "Mlp FeedForwardSwiGLU",
+}
+_TORCH_CHILDREN = (torch.nn.Sequential, torch.nn.ModuleList, torch.nn.ModuleDict,
+                   torch.nn.Identity, torch.nn.GELU, torch.nn.SiLU, torch.nn.Dropout,
+                   torch.nn.ReLU, torch.nn.Linear, torch.nn.Conv1d, torch.nn.Conv2d,
+                   torch.nn.Conv3d, torch.nn.LayerNorm, torch.nn.RMSNorm, torch.nn.GroupNorm,
+                   torch.nn.AvgPool2d, torch.nn.AvgPool3d)
+
+
+def native_child_safe(module):
+    from backend.operations import ForgeOperations, ForgeOperationsFP8
     from backend.operations_mixed_precision import is_native_mixed_linear
 
-    if (type(block) is not SingleStreamBlock or torch.nn.modules.module._global_forward_hooks
-            or torch.nn.modules.module._global_forward_pre_hooks):
+    cls = type(module)
+    if cls in _TORCH_CHILDREN:
+        return True
+    if cls.__name__ in _NATIVE_CHILDREN.get(cls.__module__, "").split():
+        return getattr(sys.modules.get(cls.__module__), cls.__name__, None) is cls
+    if cls is ForgeOperations.Linear:
+        return getattr(module.forward, "__func__", None) is ForgeOperations.Linear._forge_native_forward
+    if cls in (ForgeOperations.Conv1d, ForgeOperations.Conv2d, ForgeOperations.Conv3d,
+               ForgeOperations.LayerNorm, ForgeOperations.RMSNorm, ForgeOperations.GroupNorm,
+               ForgeOperationsFP8.Linear):
+        return True
+    return is_native_mixed_linear(module)
+
+
+def native_stage_safe(block, spec):
+    if torch.nn.modules.module._global_forward_hooks or torch.nn.modules.module._global_forward_pre_hooks:
         return False
     for module in block.modules():
         root = module is block
@@ -67,16 +100,9 @@ def native_stage_safe(block, spec):
                 or set(module._forward_hooks) != ({spec.post_hook} if root else set())
                 or any(name in vars(module) for name in ("forward", "_forward", "_call_impl"))
                 or getattr(module, "weight_function", None) or getattr(module, "bias_function", None)
-                or getattr(module, "forge_force_cast_weights", False)):
+                or getattr(module, "forge_force_cast_weights", False)
+                or not native_child_safe(module)):
             return False
-        if type(module) in (SingleStreamBlock, Attention, SwiGLU, QKNorm, RMSNorm, DoubleSharedModulation):
-            continue
-        if (type(module) is ForgeOperations.Linear
-                and getattr(module.forward, "__func__", None) is ForgeOperations.Linear._forge_native_forward):
-            continue
-        if is_native_mixed_linear(module):
-            continue
-        return False
     return True
 
 
@@ -111,8 +137,8 @@ def snapshot_sources(block):
                 stamp = TransferSource(value, value)
                 source = Source(name, stamp, (stamp.raw,))
             else:
-                from backend.quantized_storage import int8_storage
-                stamp = int8_storage(value)
+                from backend.quantized_storage import packed_storage
+                stamp = packed_storage(value)
                 if stamp is None or None in stamp.versions:
                     return None
                 source = Source(name, stamp, stamp.transfer_parts, True)
@@ -213,6 +239,9 @@ class StagePipeline:
         self.retired = remaining
 
     def run(self, index, *args, **kwargs):
+        return self.run_on(index, args[0].device, *args, **kwargs)
+
+    def run_on(self, index, device, *args, **kwargs):
         block = self.blocks[index]
         spec = self.specs.get(index)
         if spec is None:
@@ -223,7 +252,7 @@ class StagePipeline:
             if not self.stage(index):
                 return block(*args, **kwargs)
         copy = self.pending[index]
-        if (args[0].device != spec.device or not native_stage_safe(block, spec) or not copy.valid(block)):
+        if (device != spec.device or not native_stage_safe(block, spec) or not copy.valid(block)):
             del copy  # Do not retain a stale GPU allocation during fallback.
             self.drain(spec.device)
             return block(*args, **kwargs)
@@ -259,21 +288,3 @@ class StagePipeline:
         if error is not None:
             raise error
 
-
-@contextmanager
-def krea_stage_scope(model, options, enabled):
-    from backend.args import args
-    specs = getattr(model, "_forge_krea_stage_specs", None)
-    state = None
-    if (enabled and specs and getattr(args, "experimental_performance", False)
-            and not getattr(args, "disable_auto_performance", False) and not getattr(args, "deterministic", False)
-            and not model.training and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
-            and not torch.cuda.is_current_stream_capturing()
-            and type(options) is dict and options.keys() <= _SAFE_OPTIONS
-            and model_hooks_safe(model, specs)):
-        state = StagePipeline(model.blocks, specs)
-    try:
-        yield state
-    finally:
-        if state is not None:
-            state.close()

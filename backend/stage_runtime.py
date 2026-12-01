@@ -1,0 +1,91 @@
+"""One native-stage dispatcher; model adapters retain activation/device routing."""
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
+
+import torch
+
+from backend.stage_architectures import has_legacy_prefetch, ordered_stages
+
+_ACTIVE = ContextVar("forge_native_stages", default=None)
+_SAFE_OPTIONS = frozenset({"cond_or_uncond", "sigmas", "cond_mark", "cond_indices",
+                           "uncond_indices", "sampling_sigmas", "total_blocks", "block_type", "block_index"})
+
+
+class StageDispatch:
+    def __init__(self, stages, *, prefetch=None, pipeline=None):
+        self.blocks = tuple(block for _, block in stages)
+        self.indices = {id(block): i for i, block in enumerate(self.blocks)}
+        self.prefetch, self.pipeline = prefetch, pipeline
+        self.next_index = 0
+        self.disabled = False
+
+    def disable(self):
+        self.disabled = True
+        if self.pipeline is not None:
+            for device in {spec.device for spec in self.pipeline.specs.values()}:
+                self.pipeline.drain(device)
+        if self.prefetch is not None:
+            self.prefetch.close()
+
+    def run(self, block, activation, *args, **kwargs):
+        index = self.indices.get(id(block))
+        if self.disabled or index is None:
+            return block(*args, **kwargs)
+        if (index != self.next_index or (self.prefetch is not None and activation.device != self.prefetch.device)):
+            self.disable()
+            return block(*args, **kwargs)
+        self.next_index += 1
+        if self.pipeline is not None:
+            return self.pipeline.run_on(index, activation.device, *args, **kwargs)
+        if self.prefetch is None:
+            return block(*args, **kwargs)
+        self.prefetch.stage_ahead(self.blocks, index, activation.dtype)
+        with self.prefetch.compute_scope():
+            result = block(*args, **kwargs)
+        self.prefetch.discard(block)
+        return result
+
+
+def run_stage(block, activation, *args, **kwargs):
+    runtime = _ACTIVE.get()
+    if runtime is None:
+        return block(*args, **kwargs)
+    return runtime.run(block, activation, *args, **kwargs)
+
+
+@contextmanager
+def native_stage_scope(model, x, options, *, enabled):
+    from backend.args import args, dynamic_args
+    runtime = None
+    scope = nullcontext(None)
+    if (enabled and getattr(args, "experimental_performance", False)
+            and not getattr(args, "disable_auto_performance", False) and not getattr(args, "deterministic", False)
+            and x.device.type == "cuda" and not model.training and not torch.is_grad_enabled()
+            and not torch.is_autocast_enabled(x.device.type) and not torch.compiler.is_compiling()
+            and not torch.cuda.is_current_stream_capturing() and _ACTIVE.get() is None
+            and not dynamic_args.ref_latents and dynamic_args.context_handler is None
+            and type(options) is dict and options.keys() <= _SAFE_OPTIONS):
+        from backend.multi_gpu.krea_stage_pipeline import StagePipeline, model_hooks_safe
+        shard = getattr(model, "_anima_shard_devices", None)
+        stages = ordered_stages(model, include_fixed=not shard)
+        blocks = tuple(block for _, block in stages)
+        if stages:
+            if shard:
+                specs = getattr(model, "_forge_krea_stage_specs", None)
+                if specs and all(0 <= index < len(blocks) for index in specs) and model_hooks_safe(model, specs, blocks):
+                    runtime = StageDispatch(stages, pipeline=StagePipeline(blocks, specs))
+            elif not has_legacy_prefetch(model) and model_hooks_safe(model, {}, blocks):
+                from backend.weight_prefetch import weight_prefetch_scope
+                scope = weight_prefetch_scope(x.device, options, owner=model, signature=(tuple(x.shape), x.dtype))
+    with scope as prefetch:
+        if prefetch is not None:
+            runtime = StageDispatch(stages, prefetch=prefetch)
+        token = _ACTIVE.set(runtime)
+        try:
+            yield
+        finally:
+            try:
+                if runtime is not None and runtime.pipeline is not None:
+                    runtime.pipeline.close()
+            finally:
+                _ACTIVE.reset(token)

@@ -4,6 +4,7 @@ from abc import abstractmethod
 from contextlib import nullcontext
 
 import torch
+from backend.stage_runtime import run_stage
 import torch.nn as nn
 import torch.nn.functional as F
 
@@ -213,7 +214,7 @@ class PixDiT_T2I(nn.Module):
         s = self.s_embedder(x_patches)
         for i, blk in enumerate(self.patch_blocks):
             s = self._pre_patch_block(s, i, **kwargs)
-            s, y_emb = blk(s, y_emb, condition, pos_img, pos_txt, None, transformer_options=transformer_options)
+            s, y_emb = run_stage(blk, s, s, y_emb, condition, pos_img, pos_txt, None, transformer_options=transformer_options)
         s = F.silu(t_emb + s)
 
         s = self._pre_pixel_blocks(s, **kwargs)
@@ -224,7 +225,7 @@ class PixDiT_T2I(nn.Module):
             if shard and i == shard[2]:
                 x_pixels, s_cond = x_pixels.to(shard[1]), s_cond.to(shard[1])
             with torch.cuda.device(x_pixels.device) if shard else nullcontext():
-                x_pixels = blk(x_pixels, s_cond, H, W, self.patch_size, mask=None, transformer_options=transformer_options)
+                x_pixels = run_stage(blk, x_pixels, x_pixels, s_cond, H, W, self.patch_size, mask=None, transformer_options=transformer_options)
 
         if shard:
             x_pixels = x_pixels.to(shard[0])

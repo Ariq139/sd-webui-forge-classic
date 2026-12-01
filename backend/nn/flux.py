@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from contextlib import ExitStack, nullcontext
 
 import torch
+from backend.stage_runtime import run_stage
 from einops import rearrange, repeat
 from torch import nn
 
@@ -791,7 +792,7 @@ class IntegratedFluxTransformer2DModel(nn.Module):
                     img = out["img"]
                 else:
                     with torch.cuda.device(img.device) if shard else nullcontext():
-                        img, txt = block(img=img, txt=txt, vec=vec, pe=pe, attn_mask=attn_mask, transformer_options=transformer_options)
+                        img, txt = run_stage(block, img, img=img, txt=txt, vec=vec, pe=pe, attn_mask=attn_mask, transformer_options=transformer_options)
 
                 if control is not None:  # Controlnet
                     control_i = control.get("input")
@@ -833,7 +834,7 @@ class IntegratedFluxTransformer2DModel(nn.Module):
                     img = out["img"]
                 else:
                     with torch.cuda.device(img.device) if shard else nullcontext():
-                        img = block(img, vec=vec, pe=pe, attn_mask=attn_mask, transformer_options=transformer_options)
+                        img = run_stage(block, img, img, vec=vec, pe=pe, attn_mask=attn_mask, transformer_options=transformer_options)
 
                 if control is not None:  # Controlnet
                     control_o = control.get("output")

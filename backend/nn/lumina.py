@@ -5,6 +5,7 @@ import math
 from contextlib import nullcontext
 
 import torch
+from backend.stage_runtime import run_stage
 import torch.nn as nn
 import torch.nn.functional as F
 from einops import repeat
@@ -516,7 +517,7 @@ class NextDiT(nn.Module):
                     freqs_cis = freqs_cis.to(shard[1])
                     adaln_input = adaln_input.to(shard[1])
                 with torch.cuda.device(x.device) if shard else nullcontext():
-                    x = layer(x, mask, freqs_cis, adaln_input, transformer_options=transformer_options)
+                    x = run_stage(layer, x, x, mask, freqs_cis, adaln_input, transformer_options=transformer_options)
                 if prefetch is not None:
                     prefetch.discard(layer)
 

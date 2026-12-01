@@ -106,8 +106,9 @@ class ShardedModelPatcher(UnetPatcher):
                 and not self.patches and not self.backup and not self.object_patches
                 and not self.weight_wrapper_patches and not self.force_cast_weights
                 and not getattr(self, "extra_model_patchers_during_sampling", None)):
-            from backend.nn.krea import SingleStreamDiT
-            readonly = type(self.model.diffusion_model) is SingleStreamDiT
+            from backend.stage_architectures import ordered_stages
+            native_stages = ordered_stages(self.model.diffusion_model)
+            readonly = bool(native_stages) and tuple(stages) == native_stages
         for index in offloaded:
             block = stages[index][1]
             device = self.load_device if index < split else self.secondary_device
@@ -139,7 +140,8 @@ class ShardedModelPatcher(UnetPatcher):
                 specs[index] = StageSpec(device, self._planned_staging[0 if index < split else 1], pre.id, post.id)
         if specs:
             self.model.diffusion_model._forge_krea_stage_specs = specs
-            mm.logger.info("Experimental read-only Krea staging available for %d CPU-offloaded stages", len(specs))
+            mm.logger.info("Experimental read-only %s staging available for %d CPU-offloaded stages",
+                           type(self.model.diffusion_model).__name__, len(specs))
 
     def _stages(self):
         dit = self.model.diffusion_model

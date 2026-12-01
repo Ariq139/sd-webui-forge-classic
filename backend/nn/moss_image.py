@@ -3,6 +3,7 @@
 from contextlib import nullcontext
 
 import torch
+from backend.stage_runtime import run_stage
 import torch.nn as nn
 
 from backend.args import dynamic_args
@@ -228,7 +229,7 @@ class MOSSImage(nn.Module):
                 x = blocks_replace[("single_block", i)]({"img": x, "vec": vec, "mod": mod, "pe": pe, "ref": ref, "ref_kv": ref_kv_i, "transformer_options": transformer_options}, {"original_block": block_wrap})["img"]
             else:
                 with torch.cuda.device(x.device) if shard else nullcontext():
-                    x = block(x, mod, pe, transformer_options, ref, ref_kv_i)
+                    x = run_stage(block, x, x, mod, pe, transformer_options, ref, ref_kv_i)
 
         if shard:
             x = x.to(shard[0])

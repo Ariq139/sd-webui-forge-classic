@@ -3,6 +3,7 @@
 from contextlib import nullcontext
 
 import torch
+from backend.stage_runtime import run_stage
 import torch.nn as nn
 import torch.nn.functional as F
 
@@ -248,7 +249,7 @@ class QwenImage21Transformer2DModel(nn.Module):
                 hidden_states = blocks_replace[("single_block", i)](args, {"original_block": block_wrap})["img"]
             else:
                 with torch.cuda.device(hidden_states.device) if shard else nullcontext():
-                    hidden_states = block(hidden_states, mod, pe, attn_fn, prefix_len, transformer_options)
+                    hidden_states = run_stage(block, hidden_states, hidden_states, mod, pe, attn_fn, prefix_len, transformer_options)
             for p in patches.get("single_block", []):
                 hidden_states = p({"img": hidden_states, "x": x.to(hidden_states.device) if shard else x, "block_index": i, "transformer_options": transformer_options})["img"]
 
