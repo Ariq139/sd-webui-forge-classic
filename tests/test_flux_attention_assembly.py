@@ -29,8 +29,8 @@ def test_geometry_accepts_realistic_strided_views_and_rejects_mismatch(monkeypat
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_single_launch_assembly_matches_cat(dtype):
     pytest.importorskip("triton")
-    if torch.cuda.get_device_capability() != (8, 6):
-        pytest.skip("requires SM86")
+    if torch.cuda.get_device_capability() < (8, 0):
+        pytest.skip("requires SM80+")
     from backend.flux_attention_assembly_kernel import launch
     text, image = inputs("cuda", dtype)
     geometry = assembly_geometry(text, image)

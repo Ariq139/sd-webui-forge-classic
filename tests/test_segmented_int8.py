@@ -31,8 +31,8 @@ def test_segmented_kernel_matches_pinned_cuda(dtype):
     pytest.importorskip('triton')
     from backend.native_int8_rows import _cuda_backend
     cuda = _cuda_backend()
-    if cuda is None or torch.cuda.get_device_capability() != (8, 6):
-        pytest.skip('requires pinned Comfy-Kitchen and SM86')
+    if cuda is None or torch.cuda.get_device_capability() < (8, 0):
+        pytest.skip('requires pinned Comfy-Kitchen and SM80+')
     from backend.segmented_int8_kernel import launch
     a = torch.randn(7, 256, dtype=dtype, device='cuda')
     b = torch.randn(7, 384, dtype=dtype, device='cuda')

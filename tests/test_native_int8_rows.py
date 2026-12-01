@@ -34,10 +34,10 @@ def test_row_cache_budget_and_cpu_dispatch(monkeypatch):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("convrot", [False, True])
-def test_pinned_sm86_native_epilogue_matches_original(convrot):
+def test_pinned_sm80_plus_native_epilogue_matches_original(convrot):
     cuda = rows._cuda_backend()
-    if cuda is None or torch.cuda.get_device_capability() != (8, 6):
-        pytest.skip("requires Comfy-Kitchen 0.2.40 and SM86")
+    if cuda is None or torch.cuda.get_device_capability() < (8, 0):
+        pytest.skip("requires Comfy-Kitchen 0.2.40 and SM80+")
     x = torch.randn(1, 256, 256, device="cuda", dtype=torch.bfloat16)
     weight = torch.randint(-127, 128, (256, 256), device="cuda", dtype=torch.int8)
     scale = torch.rand(256, device="cuda")
@@ -54,7 +54,8 @@ def test_pinned_sm86_native_epilogue_matches_original(convrot):
 
 
 @pytest.mark.parametrize("convrot", [False, True])
-def test_mocked_native_dispatch_reuses_rows_and_discards_on_decline(monkeypatch, convrot):
+@pytest.mark.parametrize("capability", [(8, 0), (8, 6), (8, 9), (9, 0), (12, 0)])
+def test_mocked_native_dispatch_reuses_rows_and_discards_on_decline(monkeypatch, convrot, capability):
     from types import SimpleNamespace
     from unittest.mock import Mock
 
@@ -68,7 +69,7 @@ def test_mocked_native_dispatch_reuses_rows_and_discards_on_decline(monkeypatch,
             return 0
 
     source = SimulatedDeviceTensor()
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (8, 6))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: capability)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda device: SimpleNamespace(cuda_stream=12))
     producer = Mock(side_effect=lambda flat: (flat.to(torch.int8), torch.ones(flat.shape[0], 1)))
     def rotated(flat, q, scales, group, stochastic, act, seed, act_weight, eps, stream):
@@ -107,3 +108,18 @@ def test_mocked_native_dispatch_reuses_rows_and_discards_on_decline(monkeypatch,
     decline[0] = True
     assert rows.try_native_cutlass(source, w, scale, None, convrot, cache, cuda) is None
     assert not cache
+
+
+
+@pytest.mark.parametrize("capability", [(6, 1), (7, 5), (8, 0), (8, 6), (8, 9), (12, 0)])
+def test_cutlass_capability_and_dependency_predicate_are_both_required(monkeypatch, capability):
+    from types import SimpleNamespace
+    source = SimpleNamespace(is_cuda=True, dtype=torch.float16, device="cuda:0", get_device=lambda: 0)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: capability)
+    cuda = SimpleNamespace(_DISABLE_CUTLASS_INT8=False,
+                           _cuda_device_supports_cutlass_int8_dequant=lambda source: True,
+                           _prefer_cublas_int8_fallback=lambda *args: False,
+                           _prefer_turing_fused_int8=lambda *args: False)
+    assert rows.cutlass_eligible(source, 256, 256, 256, cuda) == (capability >= (8, 0))
+    cuda._cuda_device_supports_cutlass_int8_dequant = lambda source: False
+    assert not rows.cutlass_eligible(source, 256, 256, 256, cuda)

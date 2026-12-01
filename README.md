@@ -323,7 +323,7 @@ The name "Forge" is inspired by "Minecraft Forge". This project aims to become t
 
 #### by. Neo
 
-- Eligible single SM86 GPUs with 6–12 GiB VRAM and at least 24 GiB RAM automatically use bounded asynchronous/pinned weight transfers and guarded native fast paths.
+- Automatic single-device optimizations are selected independently by backend, compute capability, available runtime facilities, VRAM and RAM (including compatible older CUDA GPUs); unsupported features retain their original path.
 - `--disable-auto-performance`: Disable the automatic profile if it causes memory pressure, compatibility issues or slower generation.
 - `--experimental-performance [balanced|packed|compiled|graph]`: Select a guarded experimental profile; no individual experimental kernel flags.
 - `--cuda-allocator {native,async,expandable}`: Choose one allocator override; default leaves PyTorch's allocator unchanged.

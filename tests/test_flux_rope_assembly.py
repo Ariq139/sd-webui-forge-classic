@@ -43,8 +43,8 @@ def test_tiled_kernel_against_pinned_comfy_kitchen(dtype, batch_freqs):
     from importlib.metadata import version
     pytest.importorskip("triton")
     ck = pytest.importorskip("comfy_kitchen")
-    if torch.cuda.get_device_capability() != (8, 6) or version("comfy-kitchen") != "0.2.40":
-        pytest.skip("requires SM86 and pinned Comfy-Kitchen")
+    if torch.cuda.get_device_capability() < (8, 0) or version("comfy-kitchen") != "0.2.40":
+        pytest.skip("requires SM80+ and pinned Comfy-Kitchen")
     from backend.flux_rope_assembly_kernel import launch
     text, image, pe, scales, eps = inputs("cuda", dtype, batch_freqs)
     geometry = rope_geometry(text, image, pe, scales, eps)

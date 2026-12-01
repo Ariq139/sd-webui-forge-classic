@@ -330,7 +330,7 @@ def _rope_assembly_spec(block, q, pe, text_tokens, options):
             or q.dtype not in (torch.float16, torch.bfloat16) or q.shape[-1] not in (32, 64, 128, 256)
             or torch.is_grad_enabled() or torch.compiler.is_compiling()
             or torch.is_autocast_enabled(q.device.type)
-            or torch.cuda.get_device_capability(q.device) != (8, 6)
+            or torch.cuda.get_device_capability(q.device) < (8, 0)
             or type(options) is not dict or options.keys() - _ASSEMBLY_SAFE_OPTIONS
             or type(pe) is not torch.Tensor or pe.device != q.device or pe.dtype != torch.float32
             or pe.requires_grad or pe.ndim != 6 or pe.shape[0] not in (1, q.shape[0])

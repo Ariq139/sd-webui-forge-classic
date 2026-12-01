@@ -1,7 +1,8 @@
 """Scoped reuse of the pinned CUDA INT8 producer and CUTLASS epilogue.
 
 This is not a new GEMM or a packed-weight replacement. Only the ordinary
-SM86 CUTLASS route of Comfy-Kitchen 0.2.40 is eligible.
+Ampere-and-newer CUTLASS route of Comfy-Kitchen 0.2.40 is eligible,
+subject to the dependency's actual device/shape/backend checks.
 """
 from functools import lru_cache
 from importlib.metadata import PackageNotFoundError, version
@@ -84,7 +85,7 @@ def _native_rows(cuda, flat, convrot, stream):
 
 def cutlass_eligible(source, m, n, k, cuda):
     return (source.is_cuda and source.dtype in (torch.float16, torch.bfloat16)
-            and torch.cuda.get_device_capability(source.device) == (8, 6)
+            and torch.cuda.get_device_capability(source.device) >= (8, 0)
             and m > 2 and k > 0 and n > 0 and k % 16 == n % 16 == 0
             and not cuda._DISABLE_CUTLASS_INT8
             and cuda._cuda_device_supports_cutlass_int8_dequant(source)

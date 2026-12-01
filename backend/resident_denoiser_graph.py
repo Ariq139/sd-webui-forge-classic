@@ -242,7 +242,7 @@ def try_resident_graph(model, x, t, context, options, extra):
             or type(x) is not torch.Tensor or not x.is_cuda or x.ndim != 4 or x.shape[0] != 1
             or x.dtype not in (torch.float16, torch.bfloat16) or torch.is_grad_enabled()
             or torch.is_autocast_enabled(x.device.type) or torch.compiler.is_compiling()
-            or torch.cuda.is_current_stream_capturing() or torch.cuda.get_device_capability(x.device) != (8, 6)
+            or torch.cuda.is_current_stream_capturing() or torch.cuda.get_device_capability(x.device) < (8, 0)
             or profiler_enabled() or dynamic_args.ref_latents or dynamic_args.context_handler is not None
             or getattr(model, "_anima_shard_devices", None) or attention.attention_function is not attention.attention_pytorch
             or any(getattr(args, flag, False) for flag in _INCOMPATIBLE_FLAGS)

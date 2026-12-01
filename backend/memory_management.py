@@ -233,23 +233,20 @@ logger.info("Total VRAM {:0.0f} MB, total RAM {:0.0f} MB".format(total_vram, tot
 
 # Device visibility is settled and CUDA allocator selection has already happened.
 # Resolve internal defaults before stream count and pinning globals are initialized.
-from backend.performance_profile import configure_performance
+from backend.performance_profile import configure_performance, detect_hardware
 
-if is_nvidia() and not is_intel_xpu() and get_torch_device().type == "cuda":
-    try:
-        profile = configure_performance(
-            args, capability=torch.cuda.get_device_capability(get_torch_device()),
-            vram_bytes=int(total_vram * 1024**2), ram_bytes=int(total_ram * 1024**2),
-            gpu_count=torch.cuda.device_count(), nvidia=True,
-        )
-        if profile is not None:
-            logger.info("Single-GPU performance profile: %s", profile)
-        elif args.experimental_performance is not None:
-            logger.warning("Experimental performance profile not admitted by hardware or execution mode")
-    except (RuntimeError, AttributeError):
-        logger.warning("Unable to detect eligible CUDA performance profile; retaining baseline defaults")
+hardware = detect_hardware(torch, ck, get_torch_device(),
+                           vram_bytes=int(total_vram * 1024**2), ram_bytes=int(total_ram * 1024**2))
+profile = configure_performance(args, **hardware)
+if profile is not None:
+    logger.info("Single-device performance profile: %s (backend=%s, capability=%s, streams=%s, "
+                "pin limit=%d MiB, prefetch=%d MiB, Flash GQA=%s)",
+                profile, hardware["backend"], hardware["capability"], args.cuda_stream or 0,
+                args.pin_memory_limit_bytes // 1024**2, args.weight_prefetch_mib, args.native_krea_gqa)
+    if args.experimental_performance is not None and profile != args.experimental_performance:
+        logger.warning("Requested experimental profile unavailable; using %s instead", profile)
 elif args.experimental_performance is not None:
-    logger.warning("Experimental performance profiles require a compatible NVIDIA CUDA device")
+    logger.warning("Experimental performance profile not admitted by hardware or execution mode")
 
 try:
     logger.info("PyTorch Version: {}".format(torch_version))
@@ -1793,10 +1790,9 @@ PINNING_ENABLED = bool(args.pin_shared_memory)
 
 if args.pin_shared_memory:
     if is_nvidia() or is_amd():
-        if WINDOWS:
-            MAX_PINNED_MEMORY = get_total_memory(torch.device("cpu")) * 0.45  # Windows limit is apparently 50%
-        else:
-            MAX_PINNED_MEMORY = get_total_memory(torch.device("cpu")) * 0.95
+        # Conservative profile cap, with the existing platform limits as an upper bound.
+        platform_limit = get_total_memory(torch.device("cpu")) * (0.45 if WINDOWS else 0.95)
+        MAX_PINNED_MEMORY = min(platform_limit, args.pin_memory_limit_bytes)
         logger.info("Pinned Memory: {} MB".format(round(MAX_PINNED_MEMORY / (1024 * 1024))))
 
 

@@ -143,7 +143,7 @@ def _try_packed(source, layers, flag, *, equal_width=False, contiguous_outputs=F
             or type(source) is not torch.Tensor or not source.is_cuda or not source.is_contiguous()
             or source.ndim < 2 or not source.shape[-1] or source.requires_grad or torch.is_grad_enabled()
             or torch.is_autocast_enabled(source.device.type) or torch.compiler.is_compiling()
-            or torch.cuda.get_device_capability(source.device) != (8, 6)):
+            or torch.cuda.get_device_capability(source.device) < (8, 0)):
         return None
     group = _group(layers, equal_width=equal_width)
     if group is None:
