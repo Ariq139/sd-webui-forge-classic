@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from backend.residency_policy import fresh_load_order, load_plan, model_signature, trace_plan
+from backend.residency_policy import fresh_load_order, hot_krea_load_order, load_plan, model_signature, trace_plan
 
 
 def _event(name, cat, ts, dur, **args):
@@ -56,3 +56,19 @@ def test_plan_structure_matches_and_malformed_plan_declines(tmp_path):
     assert load_plan(path, torch.nn.Sequential(torch.nn.Linear(3, 2))) is None
     path.write_text("not json")
     assert load_plan(path, model) is None
+
+
+
+def test_hot_krea_ties_keep_scratch_order_and_decline_live_models():
+    def entry(name, offload, size):
+        return (offload, size, "diffusion_model." + name,
+                SimpleNamespace(parameters_manual_cast=True), {"weight": torch.empty(1)})
+    loading = [entry("txtfusion.0", 40, 20), entry("blocks.0", 40, 20),
+               entry("txtmlp.0", 20, 10), entry("blocks.1", 20, 10)]
+    ordered = hot_krea_load_order(loading)
+    assert [item[2] for item in ordered] == [
+        "diffusion_model.blocks.0", "diffusion_model.txtfusion.0",
+        "diffusion_model.blocks.1", "diffusion_model.txtmlp.0"]
+    assert [item[:2] for item in ordered] == [item[:2] for item in loading]
+    loading[0][3].forge_patched_weights = True
+    assert hot_krea_load_order(loading) is loading

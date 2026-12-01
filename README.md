@@ -323,10 +323,11 @@ The name "Forge" is inspired by "Minecraft Forge". This project aims to become t
 
 #### by. Neo
 
-- `--cuda-malloc`: Improve memory allocation
-- `--cuda-stream`: Enable async weight offloading
-- `--pin-shared-memory`: Improve RAM utilization
-- `--expandable-segments`: Enable experimental PyTorch allocator *(may prevent `OutOfMemory` errors on certain platforms)*
+- Eligible single SM86 GPUs with 6–12 GiB VRAM and at least 24 GiB RAM automatically use bounded asynchronous/pinned weight transfers and guarded native fast paths.
+- `--disable-auto-performance`: Disable the automatic profile if it causes memory pressure, compatibility issues or slower generation.
+- `--experimental-performance [balanced|packed|compiled|graph]`: Select a guarded experimental profile; no individual experimental kernel flags.
+- `--cuda-allocator {native,async,expandable}`: Choose one allocator override; default leaves PyTorch's allocator unchanged.
+- `--residency-plan PATH`: Optional checkpoint-specific GPU-trace residency plan. See [Single-GPU performance](docs/single_gpu_performance.md).
 
 <br>
 

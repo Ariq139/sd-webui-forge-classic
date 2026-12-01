@@ -475,7 +475,7 @@ class Llama2_(nn.Module):
 
         stop = None
         if (intermediate_only and not final_layer_norm_intermediate and not torch.is_grad_enabled()
-                and type(self.config) in (Qwen3_4BConfig, Qwen3_8BConfig)
+                and type(self.config) in (Qwen3_4BConfig, Qwen3_8BConfig, Qwen3VL_4BConfig)
                 and deepstack_embeds is None and visual_pos_masks is None
                 and cache_dependencies_safe(self)):
             stop = requested_layer_stop(intermediate_output, len(self.layers))

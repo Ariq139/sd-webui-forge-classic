@@ -178,6 +178,8 @@ class ModelPatcher:
         self.parent = None
         self.pinned = set()
         self.pinned_quantized_sources = {}
+        from backend.projection_pinning import ProjectionPins
+        self.projection_pins = ProjectionPins()
 
         if not hasattr(self.model, "model_loaded_weight_memory"):
             self.model.model_loaded_weight_memory = 0
@@ -223,6 +225,7 @@ class ModelPatcher:
         n.object_patches_backup = self.object_patches_backup
         n.pinned = self.pinned
         n.pinned_quantized_sources = self.pinned_quantized_sources
+        n.projection_pins = self.projection_pins
 
         return n
 
@@ -523,8 +526,14 @@ class ModelPatcher:
             if raw is not None:
                 self.pinned_quantized_sources[key] = [raw]
 
+    def pin_projection_group(self, keys, raw):
+        # A whole-allocation registration is shared by every projection member.
+        return self.projection_pins.register(keys, raw.detach(), self.pinned, memory_management.pin_raw_memory)
+
     def unpin_weight(self, key):
         if key in self.pinned:
+            if self.projection_pins.release(key, self.pinned, memory_management.unpin_memory):
+                return
             raw = self.pinned_quantized_sources.get(key)
             if raw is not None:
                 # Retain the original registration owner even if the module's
@@ -587,22 +596,29 @@ class ModelPatcher:
         # Only reorder size-identical groups in a fresh, unpatched single-GPU
         # load. The original scratch-reserve arithmetic and unload order stay.
         from backend.single_gpu_fastpaths import single_gpu_flag
-        if (single_gpu_flag("residency_plan") and not full_load and not force_patch_weights
+        if ((single_gpu_flag("residency_plan") or single_gpu_flag("krea_hot_residency"))
+                and not full_load and not force_patch_weights
                 and getattr(device_to, "type", None) == "cuda"
                 and not self.force_cast_weights and not self.patches and not self.object_patches
                 and not self.weight_wrapper_patches and not self.backup
                 and not getattr(self, "extra_model_patchers_during_sampling", None)):
             from backend.args import args
             from backend.modules.k_model import KModel
-            from backend.residency_policy import load_plan, fresh_load_order
+            from backend.residency_policy import load_plan, fresh_load_order, hot_krea_load_order
             from backend.sampling.invariant_cache import cache_dependencies_safe
             if (type(self.model) is KModel
                     and not getattr(self.model.diffusion_model, "_anima_shard_devices", None)
                     and cache_dependencies_safe(self.model.diffusion_model)):
-                evidence = load_plan(args.residency_plan, self.model.diffusion_model)
-                ordered = fresh_load_order(loading, evidence)
+                evidence = load_plan(args.residency_plan, self.model.diffusion_model) if args.residency_plan else None
+                ordered = loading
+                if evidence:
+                    ordered = fresh_load_order(loading, evidence)
+                elif single_gpu_flag("krea_hot_residency"):
+                    from backend.nn.krea import SingleStreamDiT
+                    if type(self.model.diffusion_model) is SingleStreamDiT:
+                        ordered = hot_krea_load_order(loading)
                 if [item[2] for item in ordered] != [item[2] for item in loading]:
-                    logger.info("Applying measured residency priority within equal-size groups")
+                    logger.info("Applying %s residency priority within equal-size groups", "measured" if evidence else "Krea frequency")
                     loading = ordered
         for i, x in enumerate(loading):
             module_offload_mem, module_mem, n, m, params = x

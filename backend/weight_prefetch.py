@@ -84,6 +84,17 @@ class WeightPrefetch:
                 remaining.append((entry, event))
         self.retired = remaining
 
+    def stage_ahead(self, blocks, index, dtype):
+        """One-block overlap by default; admit a second only with spare budget."""
+        if index + 1 >= len(blocks):
+            return
+        first = blocks[index + 1]
+        self.stage(first, dtype)
+        if (getattr(args, "adaptive_prefetch", False) and index + 2 < len(blocks)):
+            from backend.performance_profile import should_stage_second
+            if should_stage_second(self.budget, self.bytes, any(m in self.pending for m in first.modules())):
+                self.stage(blocks[index + 2], dtype)
+
     def stage(self, block, dtype):
         if block is None:
             return
@@ -104,6 +115,7 @@ class WeightPrefetch:
                     or getattr(module, "weight_scale", None) is not None
                     or getattr(module, "_forward_hooks", None)
                     or getattr(module, "_forward_pre_hooks", None)
+                    or any(name in vars(module) for name in ("forward", "_forward", "_call_impl"))
                     or module in self.pending or module in self.in_use):
                 continue
             packed = (type(source) is ParameterGGUF

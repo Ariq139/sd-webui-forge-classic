@@ -231,6 +231,26 @@ total_vram = get_total_memory(get_torch_device()) / (1024 * 1024)
 total_ram = psutil.virtual_memory().total / (1024 * 1024)
 logger.info("Total VRAM {:0.0f} MB, total RAM {:0.0f} MB".format(total_vram, total_ram))
 
+# Device visibility is settled and CUDA allocator selection has already happened.
+# Resolve internal defaults before stream count and pinning globals are initialized.
+from backend.performance_profile import configure_performance
+
+if is_nvidia() and not is_intel_xpu() and get_torch_device().type == "cuda":
+    try:
+        profile = configure_performance(
+            args, capability=torch.cuda.get_device_capability(get_torch_device()),
+            vram_bytes=int(total_vram * 1024**2), ram_bytes=int(total_ram * 1024**2),
+            gpu_count=torch.cuda.device_count(), nvidia=True,
+        )
+        if profile is not None:
+            logger.info("Single-GPU performance profile: %s", profile)
+        elif args.experimental_performance is not None:
+            logger.warning("Experimental performance profile not admitted by hardware or execution mode")
+    except (RuntimeError, AttributeError):
+        logger.warning("Unable to detect eligible CUDA performance profile; retaining baseline defaults")
+elif args.experimental_performance is not None:
+    logger.warning("Experimental performance profiles require a compatible NVIDIA CUDA device")
+
 try:
     logger.info("PyTorch Version: {}".format(torch_version))
     if (mac_ver := mac_version()) is not None:

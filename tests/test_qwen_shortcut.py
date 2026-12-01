@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from backend.nn.llm.llama import Llama2_, Qwen3_4BConfig
+from backend.nn.llm.llama import Llama2_, Qwen3_4BConfig, Qwen3VL_4BConfig
 
 
 class Layer(torch.nn.Module):
@@ -17,8 +17,9 @@ class Layer(torch.nn.Module):
 
 
 @pytest.mark.parametrize("requested,expected_calls", [([1, 3, 5], 5), (-2, 7)])
-def test_qwen_intermediate_only_returns_same_selected_states(requested, expected_calls):
-    config = Qwen3_4BConfig()
+@pytest.mark.parametrize("config_cls", [Qwen3_4BConfig, Qwen3VL_4BConfig])
+def test_qwen_intermediate_only_returns_same_selected_states(requested, expected_calls, config_cls):
+    config = config_cls()
     # Construct a small model without loading actual encoder weights.
     model = Llama2_.__new__(Llama2_)
     torch.nn.Module.__init__(model)

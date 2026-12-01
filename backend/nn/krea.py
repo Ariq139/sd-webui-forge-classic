@@ -431,10 +431,14 @@ class SingleStreamDiT(nn.Module):
         freqs = krea_position_frequencies(self.pe_embedder, txtlen, h_, w_, ref_grids if _edit else (), device)
 
         shard = getattr(self, "_anima_shard_devices", None)
-        with weight_prefetch_scope(combined.device, transformer_options, enabled=not shard and not _edit and not self.training) as prefetch:
+        # Reference edits are admitted only on the audited immutable native path.
+        edit_prefetch = (_edit and ref_key is not None and type(self) is SingleStreamDiT
+                         and single_gpu_flag("krea_edit_prefetch") and cache_dependencies_safe(self))
+        with weight_prefetch_scope(combined.device, transformer_options,
+                                   enabled=not shard and (not _edit or edit_prefetch) and not self.training) as prefetch:
             for index, block in enumerate(self.blocks):
                 if prefetch is not None:
-                    prefetch.stage(self.blocks[index + 1] if index + 1 < len(self.blocks) else None, combined.dtype)
+                    prefetch.stage_ahead(self.blocks, index, combined.dtype)
                 if shard and index == shard[2]:
                     combined = combined.to(shard[1])
                     tvec = tvec.to(shard[1])
