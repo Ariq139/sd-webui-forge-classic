@@ -194,7 +194,7 @@ class BatchSplitProfile:
 class ParallelBatch:
     """Split a simple CFG 1 prediction across two independent replicas."""
 
-    def __init__(self, primary, secondary, devices, adaptive=False):
+    def __init__(self, primary, secondary, devices, adaptive=False, split_cache=None):
         self.primary = primary
         self.secondary = secondary
         self.devices = tuple(torch.device(device) for device in devices)
@@ -205,6 +205,8 @@ class ParallelBatch:
         self._primary_sources = ()
         self._secondary_sources = ()
         self._adaptive = adaptive
+        self._split_cache = split_cache
+        self._workload_key = None
         self._profile = None
         self._profile_shape = None
         self._pending_timings = []
@@ -268,12 +270,20 @@ class ParallelBatch:
         except Exception:
             return False
 
-    def _choose_split(self, x):
-        shape = tuple(x.shape)
+    def _choose_split(self, x, cond=None):
+        from backend.multi_gpu.batch_split_cache import workload_key
+        key = workload_key(x, cond)
+        shape = (tuple(x.shape), str(x.dtype), key)
         if shape != self._profile_shape:
             self._profile_shape = shape
+            self._workload_key = key
             self._profile = BatchSplitProfile(x.shape[0])
             self._pending_timings.clear()
+            if self._split_cache is not None and key is not None:
+                cached = self._split_cache.lookup(key, lambda n: self._fits_split(n, x))
+                if cached is not None:
+                    self._profile.selected = cached
+                    return cached
         remaining = []
         for split, left, right in self._pending_timings:
             if left[1].query() and right[1].query():
@@ -284,6 +294,15 @@ class ParallelBatch:
         previous_candidate = self._profile.candidate
         previous_selection = self._profile.selected
         split = self._profile.choose(lambda candidate: self._fits_split(candidate, x))
+        if split != self._profile.balanced and not self._fits_split(split, x):
+            if self._split_cache is not None:
+                self._split_cache.discard(key)
+            self._profile = BatchSplitProfile(x.shape[0])
+            self._profile.selected = self._profile.balanced
+            self._pending_timings.clear()
+            split = self._profile.balanced
+        if self._split_cache is not None and previous_selection is None:
+            self._split_cache.remember(key, self._profile)
         if self._profile.candidate != previous_candidate or self._profile.selected != previous_selection:
             from backend import memory_management
             memory_management.logger.info("Adaptive parallel batch %s split: %s + %s", "selected" if self._profile.selected is not None else "testing", split, x.shape[0] - split)
@@ -294,7 +313,7 @@ class ParallelBatch:
             raise ValueError("Latents must be on the primary replica device")
         if timestep.ndim == 0 or timestep.shape[0] not in (1, x.shape[0]):
             raise ValueError("Unsupported timestep batch")
-        split = self._choose_split(x) if self._adaptive else (x.shape[0] + 1) // 2
+        split = self._choose_split(x, cond) if self._adaptive else (x.shape[0] + 1) // 2
         # Track the unsliced sources: newly created views have different object
         # identities each step, even when the underlying conditioning is stable.
         primary_cache = ParallelCFG._condition_cache(self, cond, "primary")
@@ -309,6 +328,8 @@ class ParallelBatch:
             (left, left_time), (right, right_time) = run(split)
         except Exception as error:
             from backend import memory_management
+            if self._adaptive and self._split_cache is not None and memory_management.is_oom(error):
+                self._split_cache.discard(self._workload_key)
             if not self._adaptive or split == self._profile.balanced or not memory_management.is_oom(error):
                 raise
             retry = True

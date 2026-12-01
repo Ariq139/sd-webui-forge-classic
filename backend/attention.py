@@ -809,7 +809,16 @@ def attention_radial(q, k, v, heads, mask=None, attn_precision=None, skip_reshap
     return out.to(output_dtype)
 
 
-if memory_management.ck_enabled():
+# Automatic third-party attention selection is process-global; heterogeneous
+# selected cards may not share the same kernels. Prefer per-call SDPA dispatch
+# on such jobs, without overriding an explicit Comfy-Kitchen request.
+_selected_cuda_caps = {policy["capability"] for policy in getattr(args, "performance_devices", {}).values()
+                       if policy["backend"] == "cuda"}
+if (len(_selected_cuda_caps) > 1 and memory_management.pytorch_attention_enabled()
+        and not args.use_ck_attention and args.sage_function.value == "auto"):
+    logger.info("Using PyTorch Cross Attention for heterogeneous CUDA devices")
+    _automatic_attention_function = attention_pytorch
+elif memory_management.ck_enabled():
     logger.info("Using Comfy-Kitchen Attention")
     _automatic_attention_function = attention_comfy_kitchen_int8
 elif memory_management.sage_enabled():

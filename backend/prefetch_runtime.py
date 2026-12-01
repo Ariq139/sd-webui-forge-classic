@@ -1,0 +1,160 @@
+"""Request-scoped timing and idle staging storage; no global GPU allocations."""
+from collections import deque
+from contextlib import contextmanager
+from contextvars import ContextVar
+import math
+
+from backend.staging_buffer_pool import StagingBufferPool
+
+_SESSION = ContextVar("forge_prefetch_session", default=None)
+_MAX_PENDING = 16
+_MAX_IDLE = 64 * 1024**2
+_MIB = 1024**2
+
+
+class TransferHeadroom:
+    """Back off speculative allocations after an OOM; never reduce the safety floor."""
+
+    def __init__(self, floor=384 * _MIB, ceiling=2048 * _MIB):
+        self.floor = max(0, floor)
+        self.ceiling = max(self.floor, ceiling)
+        self.margin = self.floor
+        self.successes = 0
+
+    def allowance(self, free, budget, charged):
+        return max(0, min(budget - charged, free - self.margin))
+
+    def failed(self):
+        self.margin = min(self.ceiling, self.margin + 128 * _MIB)
+        self.successes = 0
+
+    def succeeded(self):
+        self.successes += 1
+        if self.successes >= 16:
+            self.margin = max(self.floor, self.margin - 32 * _MIB)
+            self.successes = 0
+
+
+class TransferTiming:
+    """Compare completed copy-stream intervals to compute-stream intervals."""
+
+    def __init__(self):
+        self.pending = deque()
+        self.copy_ms = self.compute_ms = 0.0
+        self.samples = 0
+        self.deep = True
+
+    def submit(self, copy, compute):
+        if len(self.pending) < _MAX_PENDING:
+            self.pending.append((copy, compute))
+
+    def poll(self):
+        remaining = deque()
+        for copy, compute in self.pending:
+            if not (copy[1].query() and compute[1].query()):
+                remaining.append((copy, compute))
+                continue
+            a, b = copy[0].elapsed_time(copy[1]), compute[0].elapsed_time(compute[1])
+            if not (math.isfinite(a) and math.isfinite(b) and a > 0 and b > 0):
+                continue
+            alpha = 1.0 if not self.samples else 0.25
+            self.copy_ms += alpha * (a - self.copy_ms)
+            self.compute_ms += alpha * (b - self.compute_ms)
+            self.samples += 1
+        self.pending = remaining
+        if self.samples >= 3:
+            # Hysteresis avoids alternating look-ahead when durations are close.
+            if self.copy_ms < 0.60 * self.compute_ms:
+                self.deep = False
+            elif self.copy_ms > 0.85 * self.compute_ms:
+                self.deep = True
+        return self.deep
+
+
+class PrefetchSession:
+    def __init__(self):
+        self.key = self.owner = None
+        self.pool = None
+        self.timing = None
+        self.headroom = None
+        self.stage_key = self.stage_owner = None
+        self.stage_pools = {}
+        self.stage_headrooms = {}
+
+    def acquire(self, owner, device, signature, budget, persistent):
+        key = (id(owner), device, signature, budget, persistent)
+        if self.key != key or self.owner is not owner:
+            self.release_weight_idle()
+            self.key, self.owner = key, owner
+            self.timing = TransferTiming()
+            self.pool = None
+            self.headroom = TransferHeadroom()
+            if persistent:
+                self.pool = StagingBufferPool(budget)
+        return self.timing, self.pool
+
+    def trim_idle(self):
+        if self.pool is not None:
+            self.pool.trim(min(_MAX_IDLE, self.pool.budget // 2))
+
+    def acquire_stage_pools(self, owner, signature, budgets):
+        key = (id(owner), signature, tuple(sorted((str(device), budget) for device, budget in budgets.items())))
+        if self.stage_key != key or self.stage_owner is not owner:
+            self.reset_stages()
+            self.stage_key, self.stage_owner = key, owner
+            self.stage_pools = {device: StagingBufferPool(budget) for device, budget in budgets.items()}
+            self.stage_headrooms = {device: TransferHeadroom() for device in budgets}
+        return self.stage_pools, self.stage_headrooms
+
+    def trim_stage_idle(self):
+        cap = _MAX_IDLE // max(1, len(self.stage_pools))
+        for pool in self.stage_pools.values():
+            pool.trim(min(cap, pool.budget // 2))
+
+    def release_weight_idle(self):
+        if self.pool is not None:
+            self.pool.clear()
+
+    def release_idle(self):
+        self.release_weight_idle()
+        for pool in self.stage_pools.values():
+            pool.clear()
+
+    def reset_stages(self):
+        for pool in self.stage_pools.values():
+            pool.clear()
+        self.stage_key = self.stage_owner = None
+        self.stage_pools = {}
+        self.stage_headrooms = {}
+
+    def reset(self):
+        self.release_weight_idle()
+        self.key = self.owner = self.pool = self.timing = self.headroom = None
+        self.reset_stages()
+
+
+@contextmanager
+def sampling_prefetch_scope():
+    session = PrefetchSession()
+    token = _SESSION.set(session)
+    try:
+        yield session
+    finally:
+        session.reset()
+        _SESSION.reset(token)
+
+
+def current_prefetch_session():
+    return _SESSION.get()
+
+
+def release_idle_prefetch():
+    session = _SESSION.get()
+    if session is not None:
+        session.release_idle()
+
+
+def reset_sampling_prefetch():
+    session = _SESSION.get()
+    if session is not None:
+        session.reset()

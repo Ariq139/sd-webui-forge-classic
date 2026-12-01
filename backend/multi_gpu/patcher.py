@@ -7,6 +7,7 @@ from backend import memory_management as mm
 from backend.args import args
 from backend.multi_gpu.planner import Budget, InsufficientDeviceMemory, contiguous_split, contiguous_split_with_offload
 from backend.multi_gpu.residency import Residency
+from backend.multi_gpu.placement_policy import estimate_compute_rates, expand_staging_window, peer_access
 from backend.patcher.base import key_param_name_to_key, low_vram_patch_estimate_vram, wipe_lowvram_weight
 from backend.patcher.unet import UnetPatcher
 
@@ -89,15 +90,36 @@ class ShardedModelPatcher(UnetPatcher):
         for handle in getattr(self.model, "_multi_gpu_offload_hooks", ()):
             handle.remove()
         self.model._multi_gpu_offload_hooks = []
+        dit = self.model.diffusion_model
+        if hasattr(dit, "_forge_krea_stage_specs"):
+            del dit._forge_krea_stage_specs
+
+    def _readonly_staging_enabled(self):
+        from backend.stage_architectures import ordered_stages
+        return (getattr(args, "experimental_performance", False)
+                and not getattr(args, "disable_auto_performance", False)
+                and not getattr(args, "deterministic", False)
+                and not self.patches and not self.backup and not self.object_patches
+                and not self.weight_wrapper_patches and not self.force_cast_weights
+                and not getattr(self, "extra_model_patchers_during_sampling", None)
+                and bool(ordered_stages(self.model.diffusion_model)))
 
     def _install_offload_hooks(self, stages, split, offloaded):
         self._remove_offload_hooks()
         handles = self.model._multi_gpu_offload_hooks
+        from backend.multi_gpu.krea_stage_pipeline import StageSpec, is_temporary_stage
+        specs = {}
+        readonly = bool(offloaded) and self._readonly_staging_enabled()
+        if readonly:
+            from backend.stage_architectures import ordered_stages
+            readonly = tuple(stages) == ordered_stages(self.model.diffusion_model)
         for index in offloaded:
             block = stages[index][1]
             device = self.load_device if index < split else self.secondary_device
 
             def load_block(module, inputs, target=device):
+                if is_temporary_stage(module):
+                    return
                 try:
                     with torch.cuda.device(target):
                         module.to(target)
@@ -109,14 +131,28 @@ class ShardedModelPatcher(UnetPatcher):
                     raise
 
             def unload_block(module, inputs, output, target=device):
+                if is_temporary_stage(module):
+                    return
                 with torch.cuda.device(target):
                     module.to(torch.device("cpu"))
 
-            handles.append(block.register_forward_pre_hook(load_block))
-            handles.append(block.register_forward_hook(unload_block, always_call=True))
+            pre = block.register_forward_pre_hook(load_block)
+            handles.append(pre)
+            post = block.register_forward_hook(unload_block, always_call=True)
+            handles.append(post)
+            if readonly:
+                specs[index] = StageSpec(device, self._planned_staging[0 if index < split else 1], pre.id, post.id)
+        if specs:
+            self.model.diffusion_model._forge_krea_stage_specs = specs
+            mm.logger.info("Experimental read-only %s staging available for %d CPU-offloaded stages",
+                           type(self.model.diffusion_model).__name__, len(specs))
 
     def _stages(self):
         dit = self.model.diffusion_model
+        from backend.stage_architectures import ordered_stages
+        stages = ordered_stages(dit)
+        if stages:
+            return list(stages)
         if hasattr(dit, "double_blocks") and hasattr(dit, "single_blocks"):
             return [(f"double_blocks.{i}", block) for i, block in enumerate(dit.double_blocks)] + [(f"single_blocks.{i}", block) for i, block in enumerate(dit.single_blocks)]
         if hasattr(dit, "input_blocks") and hasattr(dit, "output_blocks"):
@@ -210,19 +246,33 @@ class ShardedModelPatcher(UnetPatcher):
         scratch = max(runtime_reserve, patch_reserve)
         primary_budget = Budget(primary_free, int(reserve) + scratch + self._offload_retry_margin)
         secondary_budget = Budget(secondary_free, int(reserve) + scratch + self._offload_retry_margin)
+        compute_rates = None
+        if getattr(args, "experimental_performance", False) and not getattr(args, "disable_auto_performance", False):
+            compute_rates = estimate_compute_rates(torch.cuda, self.load_device, self.secondary_device)
+        if not getattr(self, "_peer_access_reported", False):
+            access = peer_access(torch.cuda, self.load_device, self.secondary_device)
+            mm.logger.info("Multi-GPU peer access %s -> %s / reverse: %s", self.load_device, self.secondary_device, access)
+            self._peer_access_reported = True
         try:
             if self._offload_retry_margin:
                 raise InsufficientDeviceMemory("Retrying with CPU-offloaded stages")
-            split = contiguous_split(sizes, primary_budget, secondary_budget, first_fixed=fixed, policy=args.multi_gpu_split)
+            split = contiguous_split(sizes, primary_budget, secondary_budget, first_fixed=fixed, policy=args.multi_gpu_split, compute_rates=compute_rates)
             offloaded, staging = frozenset(), (0, 0)
         except InsufficientDeviceMemory:
             if not (allow_offload or self._offload_retry_margin) or not self._supports_cpu_offload():
                 raise
-            split, offloaded, staging = contiguous_split_with_offload(sizes, primary_budget, secondary_budget, first_fixed=fixed, policy=args.multi_gpu_split)
+            split, offloaded, staging = contiguous_split_with_offload(sizes, primary_budget, secondary_budget, first_fixed=fixed, policy=args.multi_gpu_split, compute_rates=compute_rates)
             if self._offload_retry_margin and not offloaded:
                 raise InsufficientDeviceMemory("CPU offloading could not increase the available GPU headroom")
             if offloaded:
                 self._check_offload_aliases(self._stages(), split, offloaded)
+                if self._readonly_staging_enabled():
+                    expanded = expand_staging_window(
+                        sizes, split, offloaded,
+                        (primary_budget.available - fixed, secondary_budget.available), staging)
+                    if expanded != staging:
+                        mm.logger.info("Experimental staging window %s -> %s bytes (no additional CPU offload)", staging, expanded)
+                    staging = expanded
             # Merged patches can leave an original CPU backup alongside the
             # offloaded patched weights. Reserve space for that second copy.
             if offloaded and self.patches:

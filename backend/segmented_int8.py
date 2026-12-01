@@ -23,7 +23,7 @@ def try_segmented_int8_linear(linear, a, b):
             or a.ndim < 2 or a.shape[:-1] != b.shape[:-1] or not a.is_contiguous()
             or not b.is_contiguous() or not a.numel() or not b.numel()
             or torch.is_grad_enabled() or torch.is_autocast_enabled(a.device.type)
-            or torch.compiler.is_compiling() or torch.cuda.get_device_capability(a.device) != (8, 6)):
+            or torch.compiler.is_compiling() or torch.cuda.get_device_capability(a.device) < (8, 0)):
         return None
     from backend.quant_ops import QUANT_ALGOS, QuantizedTensor, TensorWiseINT8Layout
     from backend.sampling.invariant_cache import cache_dependencies_safe

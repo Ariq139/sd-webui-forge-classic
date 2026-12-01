@@ -10,6 +10,7 @@ from contextlib import nullcontext
 from typing import Callable, Final, Optional
 
 import torch
+from backend.stage_runtime import run_stage
 from einops import rearrange, repeat
 from einops.layers.torch import Rearrange
 from torch import nn
@@ -553,10 +554,12 @@ class Anima(nn.Module):
 
         shard = getattr(self, "_anima_shard_devices", None)
 
-        with weight_prefetch_scope(x_B_T_H_W_D.device, block_kwargs['transformer_options'], enabled=not shard and not self.training) as prefetch:
+        with weight_prefetch_scope(x_B_T_H_W_D.device, block_kwargs['transformer_options'], enabled=not shard and not self.training,
+                                   owner=self if type(self) is Anima else None,
+                                   signature=(tuple(x_B_T_H_W_D.shape), t_embedding_B_T_D.dtype)) as prefetch:
             for index, block in enumerate(self.blocks):
                 if prefetch is not None:
-                    prefetch.stage(self.blocks[index + 1] if index + 1 < len(self.blocks) else None, t_embedding_B_T_D.dtype)
+                    prefetch.stage_ahead(self.blocks, index, t_embedding_B_T_D.dtype)
                 if shard and index == shard[2]:
                     secondary = shard[1]
                     x_B_T_H_W_D = x_B_T_H_W_D.to(secondary)
@@ -567,12 +570,13 @@ class Anima(nn.Module):
                         if value is not None:
                             block_kwargs[name] = value.to(secondary)
                 with torch.cuda.device(x_B_T_H_W_D.device) if shard else nullcontext():
-                    x_B_T_H_W_D = block(
-                        x_B_T_H_W_D,
-                        t_embedding_B_T_D,
-                        crossattn_emb,
-                        **block_kwargs,
-                    )
+                    with prefetch.compute_scope() if prefetch is not None else nullcontext():
+                        x_B_T_H_W_D = run_stage(block, x_B_T_H_W_D,
+                            x_B_T_H_W_D,
+                            t_embedding_B_T_D,
+                            crossattn_emb,
+                            **block_kwargs,
+                        )
                 if prefetch is not None:
                     prefetch.discard(block)
 

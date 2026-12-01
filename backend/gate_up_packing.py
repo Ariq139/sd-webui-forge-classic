@@ -62,7 +62,7 @@ def pack_offloaded_gate_up(patcher, offloaded):
     from backend.args import args
     pack_mlp = single_gpu_flag("pack_int8_gate_up")
     pack_attention = single_gpu_flag("pack_int8_qkv")
-    if (not (pack_mlp or pack_attention) or getattr(args, "pin_quantized_weights", False)
+    if (not (pack_mlp or pack_attention)
             or patcher.force_cast_weights or patcher.object_patches or patcher.weight_wrapper_patches):
         return
     from backend.nn.lumina import FeedForward, NextDiT
@@ -101,7 +101,11 @@ def pack_offloaded_gate_up(patcher, offloaded):
         if group is None:
             continue
         raw_parts = tuple(item[1] for item in group)
-        if joined_rows_many(*raw_parts) is not None:
+        weight_keys = tuple(f"{n}.weight" for n in full_names)
+        joined = joined_rows_many(*raw_parts)
+        if joined is not None:
+            if getattr(args, "pin_quantized_weights", False):
+                patcher.pin_projection_group(weight_keys, joined)
             continue
         if any(identities[id(w)] != 1 or storage_counts[q.untyped_storage().data_ptr()] != 1
                for w, q, _, _ in group):
@@ -120,6 +124,8 @@ def pack_offloaded_gate_up(patcher, offloaded):
         # No packed GPU weight is retained, and the named parameter keys remain.
         for layer, weight in zip(layers, new):
             layer.weight = weight
+        if getattr(args, "pin_quantized_weights", False):
+            patcher.pin_projection_group(weight_keys, joined_rows_many(*(w._qdata for w in new)))
 
 
 def try_packed_gate_up(source, first, second):
@@ -133,11 +139,11 @@ def try_packed_projection_group(source, *layers):
 def _try_packed(source, layers, flag, *, equal_width=False, contiguous_outputs=False):
     from backend.single_gpu_fastpaths import single_gpu_flag
     from backend.args import args
-    if (not single_gpu_flag(flag) or getattr(args, "pin_quantized_weights", False)
+    if (not single_gpu_flag(flag)
             or type(source) is not torch.Tensor or not source.is_cuda or not source.is_contiguous()
             or source.ndim < 2 or not source.shape[-1] or source.requires_grad or torch.is_grad_enabled()
             or torch.is_autocast_enabled(source.device.type) or torch.compiler.is_compiling()
-            or torch.cuda.get_device_capability(source.device) != (8, 6)):
+            or torch.cuda.get_device_capability(source.device) < (8, 0)):
         return None
     group = _group(layers, equal_width=equal_width)
     if group is None:

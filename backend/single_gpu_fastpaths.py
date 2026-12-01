@@ -1,12 +1,17 @@
-"""Small, opt-in native single-GPU sampling fast paths."""
+"""Guarded native sampling fast paths."""
 import torch
+
+from backend.performance_profile import device_feature_enabled, distributed_execution, feature_value
 
 
 def single_gpu_flag(name):
     from backend.args import args
-    return (getattr(args, name, False)
-            and not any(getattr(args, key, None) is not None
-                        for key in ("multi_gpu_anima", "parallel_cfg", "parallel_batch")))
+    return feature_value(args, name) and not distributed_execution(args)
+
+
+def device_flag(name, device):
+    from backend.args import args
+    return device_feature_enabled(args, name, device)
 
 
 def schedule_options_safe(options):

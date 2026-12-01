@@ -809,9 +809,37 @@ def sampling_function(self, denoiser_params, cond_scale, cond_composition, extra
                     and not any(script_callbacks.callback_map.get(key) for key in
                                 ("callbacks_cfg_denoiser", "callbacks_cfg_denoised", "callbacks_cfg_after_cfg"))):
                 invariant_revision_key = (revision, ref_signature) if ref_signature is not None else revision
-        with krea_text_fusion_revision(revision), invariant_revision(invariant_revision_key):
+        residency_capture = contextlib.nullcontext()
+        if (getattr(args, "experimental_performance", False)
+                and single_gpu_flag("krea_hot_residency") and x.device.type == "cuda"
+                and not dynamic_args.ref_latents and not torch.is_grad_enabled()
+                and not torch.is_autocast_enabled(x.device.type) and not torch.compiler.is_compiling()
+                and getattr(model, "model_lowvram", False) and control is None and extra_concat_condition is None
+                and not unet_patcher.patches and not unet_patcher.force_cast_weights
+                and not unet_patcher.object_patches and not unet_patcher.weight_wrapper_patches
+                and not unet_patcher.extra_model_patchers_during_sampling and not unet_patcher.backup
+                and parallel_cfg is None and dynamic_args.context_handler is None
+                and model_options.keys() <= {"transformer_options"}
+                and model_options.get("transformer_options", {}).keys() <= {
+                    "cond_or_uncond", "sigmas", "cond_mark", "cond_indices", "uncond_indices", "sampling_sigmas"}):
+            from backend.modules.k_model import KModel
+            from backend.performance import profiler_enabled
+            from backend.runtime_residency import capture_residency
+            from backend.stage_architectures import residency_prefixes
+            from modules import script_callbacks
+            if (type(model) is KModel and not getattr(model.diffusion_model, "_anima_shard_devices", None)
+                    and not profiler_enabled() and not torch.cuda.is_current_stream_capturing()
+                    and not any(script_callbacks.callback_map.get(key) for key in
+                                ("callbacks_cfg_denoiser", "callbacks_cfg_denoised", "callbacks_cfg_after_cfg"))
+                    and cache_dependencies_safe(model.diffusion_model)):
+                prefixes = residency_prefixes(model.diffusion_model)
+                if prefixes:
+                    residency_capture = capture_residency(model.diffusion_model, x.device, unet_patcher.patches_uuid, prefixes)
+        with krea_text_fusion_revision(revision), invariant_revision(invariant_revision_key), residency_capture:
             return sampling_function_inner(model, x, timestep, uncond, cond, cond_scale, model_options, seed, return_full=return_full, condition_cache=condition_cache, parallel_cfg=parallel_cfg)
     except BaseException as error:
+        from backend.prefetch_runtime import reset_sampling_prefetch
+        reset_sampling_prefetch()
         clear_current_krea_cache()
         clear_invariants()
         _release_parallel_cfg(unet_patcher)
@@ -1031,7 +1059,15 @@ def _load_parallel_cfg(unet, cond, uncond, model_options, x, batch_mode=False):
             _fallback_after_replica_load_failure(unet, x)
             return None
         if batch_mode:
-            adapter = adapter_type(unet.model, replica.model, (unet.load_device, replica.load_device), adaptive=args.parallel_batch_adaptive)
+            split_cache = None
+            if args.parallel_batch_adaptive:
+                from backend.multi_gpu.batch_split_cache import BatchSplitCache
+                revision = (unet.patches_uuid, str(unet.load_device), str(replica.load_device))
+                if getattr(replica, "_batch_split_revision", None) != revision:
+                    replica._batch_split_cache = BatchSplitCache()
+                    replica._batch_split_revision = revision
+                split_cache = replica._batch_split_cache
+            adapter = adapter_type(unet.model, replica.model, (unet.load_device, replica.load_device), adaptive=args.parallel_batch_adaptive, split_cache=split_cache)
         else:
             adapter = adapter_type(unet.model, replica.model, (unet.load_device, replica.load_device))
         unet._experimental_parallel_cfg = adapter
@@ -1050,6 +1086,8 @@ def _load_parallel_cfg(unet, cond, uncond, model_options, x, batch_mode=False):
 
 def sampling_prepare(unet: "UnetPatcher", x: torch.Tensor, cfg_scale=None, cfg1_single_condition=False):
     global _parallel_cfg_cache
+    from backend.prefetch_runtime import reset_sampling_prefetch
+    reset_sampling_prefetch()
     _release_parallel_cfg(unet)
     batch_mode = (cfg1_single_condition and cfg_scale == 1.0 and x.shape[0] > 1 and args.parallel_batch is not None
                   and (args.parallel_cfg is None or args.parallel_cfg == args.parallel_batch)
@@ -1186,6 +1224,8 @@ def sampling_prepare(unet: "UnetPatcher", x: torch.Tensor, cfg_scale=None, cfg1_
 
 
 def sampling_cleanup(unet: "UnetPatcher"):
+    from backend.prefetch_runtime import reset_sampling_prefetch
+    reset_sampling_prefetch()
     _release_parallel_cfg(unet, preserve_cpu=True)
     for cnet in unet.list_controlnets():
         cnet.cleanup()

@@ -11,8 +11,8 @@ from backend.projection_packing import coalesce_rows_many, joined_rows_many
 def test_offloaded_packed_attention_matches_original(widths, convrot):
     from backend.quantized_storage import _layout_types
     from backend.native_int8_rows import _cuda_backend
-    if _layout_types() is None or _cuda_backend() is None or torch.cuda.get_device_capability() != (8, 6):
-        pytest.skip("requires SM86 and pinned Comfy-Kitchen 0.2.40")
+    if _layout_types() is None or _cuda_backend() is None or torch.cuda.get_device_capability() < (8, 0):
+        pytest.skip("requires SM80+ and pinned Comfy-Kitchen 0.2.40")
     from backend.operations_mixed_precision import mixed_precision_ops
     from backend.gate_up_packing import try_packed_projection_group
     from backend.args import args

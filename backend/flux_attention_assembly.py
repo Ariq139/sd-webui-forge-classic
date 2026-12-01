@@ -38,7 +38,7 @@ def try_flux_attention_assembly(module, text, image, options):
         return None
     x = text[0]
     if (not x.is_cuda or torch.is_autocast_enabled(x.device.type)
-            or torch.cuda.get_device_capability(x.device) != (8, 6)
+            or torch.cuda.get_device_capability(x.device) < (8, 0)
             or torch.cuda.mem_get_info(x.device)[0] < 384 * 1024**2 + geometry[-1]):
         return None
     from backend.sampling.invariant_cache import cache_dependencies_safe

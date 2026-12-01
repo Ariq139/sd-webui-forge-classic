@@ -13,6 +13,8 @@ from backend.args import args
 from backend.packed_weight_identity import TransferSource
 from backend.performance import record_region, record_module_region
 from backend.staging_buffer_pool import StagingBufferPool
+from backend.prefetch_runtime import current_prefetch_session
+from backend.runtime_residency import begin_transfer
 
 _ACTIVE = ContextVar("forge_weight_prefetch", default=None)
 _SAFE_OPTIONS = frozenset({"cond_or_uncond", "sigmas", "cond_mark", "cond_indices",
@@ -26,7 +28,7 @@ def _gguf_metadata(source):
 
 
 class WeightPrefetch:
-    def __init__(self, device, budget, *, reuse_buffers=False):
+    def __init__(self, device, budget, *, reuse_buffers=False, pool=None, timing=None, headroom=None):
         self.device = device
         self.budget = budget
         self.stream = None
@@ -36,9 +38,13 @@ class WeightPrefetch:
         self.in_use = {}
         self.retired = []
         self.bytes = 0
-        self.pool = StagingBufferPool(budget) if reuse_buffers else None
+        self.pool = pool if pool is not None else StagingBufferPool(budget) if reuse_buffers else None
+        self.timing = timing
+        self.headroom = headroom
+        self._timing_copy = None
         self._reusable = set()
         self._completed_consumers = set()
+        self._residency_samples = {}
 
     def _retire(self, entry, event, *, reusable=False):
         self.retired.append((entry, event))
@@ -84,7 +90,36 @@ class WeightPrefetch:
                 remaining.append((entry, event))
         self.retired = remaining
 
-    def stage(self, block, dtype):
+    def stage_ahead(self, blocks, index, dtype):
+        """One-block overlap by default; admit a second only with spare budget."""
+        self._timing_copy = None
+        deep = self.timing.poll() if self.timing is not None else True
+        if index + 1 >= len(blocks):
+            return
+        first = blocks[index + 1]
+        # Sample one block in four; do not synchronize to obtain measurements.
+        measure = self.timing is not None and index % 4 == 0 and len(self.timing.pending) < 16
+        self.stage(first, dtype, measure=measure)
+        if (deep and getattr(args, "adaptive_prefetch", False) and index + 2 < len(blocks)):
+            from backend.performance_profile import should_stage_second
+            if should_stage_second(self.budget, self.bytes, any(m in self.pending for m in first.modules())):
+                self.stage(blocks[index + 2], dtype)
+
+    @contextmanager
+    def compute_scope(self):
+        copy = self._timing_copy
+        if copy is None:
+            yield
+            return
+        current = torch.cuda.current_stream(self.device)
+        start = torch.cuda.Event(enable_timing=True)
+        end = torch.cuda.Event(enable_timing=True)
+        start.record(current)
+        yield
+        end.record(current)
+        self.timing.submit(copy, (start, end))
+
+    def stage(self, block, dtype, *, measure=False):
         if block is None:
             return
         self._reap()
@@ -96,6 +131,7 @@ class WeightPrefetch:
         from backend.operations_gguf import ParameterGGUF
 
         checked_memory = False
+        copy_start = None
         for module in block.modules():
             source = getattr(module, "weight", None)
             if (not isinstance(source, torch.Tensor) or source.device.type != "cpu"
@@ -104,6 +140,7 @@ class WeightPrefetch:
                     or getattr(module, "weight_scale", None) is not None
                     or getattr(module, "_forward_hooks", None)
                     or getattr(module, "_forward_pre_hooks", None)
+                    or any(name in vars(module) for name in ("forward", "_forward", "_call_impl"))
                     or module in self.pending or module in self.in_use):
                 continue
             packed = (type(source) is ParameterGGUF
@@ -139,7 +176,8 @@ class WeightPrefetch:
             # Fully resident blocks should not create a stream or query VRAM.
             if not checked_memory:
                 free, _ = torch.cuda.mem_get_info(self.device)
-                allowance = min(allowance, max(0, free - _MIN_HEADROOM))
+                margin = self.headroom.margin if self.headroom is not None else _MIN_HEADROOM
+                allowance = min(allowance, max(0, free - margin))
                 checked_memory = True
                 if allowance <= 0:
                     if self.pool is not None:
@@ -162,26 +200,44 @@ class WeightPrefetch:
                     value = values if packed == "quantized" else values[0]
                 except torch.cuda.OutOfMemoryError:
                     # Only a failed speculative allocation is recoverable here.
+                    if self.headroom is not None:
+                        self.headroom.failed()
+                    if self.pool is not None:
+                        self.pool.clear()
                     break
                 ready = torch.cuda.Event()
                 self.last_copy = None  # close must synchronize if recording fails
                 self.copy_owners = (parts, values)
+                if measure and copy_start is None:
+                    copy_start = torch.cuda.Event(enable_timing=True)
+                    copy_start.record(self.stream)
                 with record_module_region("forge::weight_prefetch_copy", module, "packed" if packed else "weight"):
+                    ticket = begin_transfer(module, self.device, self.stream)
                     for dst, src in zip(values, parts):
                         dst.copy_(src, non_blocking=True)
+                    if ticket is not None:
+                        ticket.finish()
+                        self._residency_samples[module] = ticket
                     ready.record(self.stream)
                 self.last_copy = ready
             self.pending[module] = (source, version, value, ready, packed, size)
             self.copy_owners = None
             self.bytes += size
+            if self.headroom is not None:
+                self.headroom.succeeded()
             allowance -= size
             if allowance <= 0:
                 break
+        if copy_start is not None:
+            copy_end = torch.cuda.Event(enable_timing=True)
+            copy_end.record(self.stream)
+            self._timing_copy = (copy_start, copy_end)
 
     def take(self, module, source, device, dtype):
         if device != self.device:
             return None
         entry = self.pending.pop(module, None)
+        ticket = self._residency_samples.pop(module, None)
         if entry is None:
             return None
         original, version, value, ready, packed, _ = entry
@@ -202,6 +258,8 @@ class WeightPrefetch:
         for part in value if packed == "quantized" else (value,):
             part.record_stream(current)
         self.in_use[module] = (entry, current)
+        if ticket is not None:
+            ticket.accept()
         if packed == "quantized":
             return version.rebuild(value)
         return source.copy_with_data(value) if packed else value
@@ -211,6 +269,7 @@ class WeightPrefetch:
         # have been submitted. Do not uncharge consumed or unused copies early.
         consumed = {}
         for module in block.modules():
+            self._residency_samples.pop(module, None)
             entry = self.pending.pop(module, None)
             if entry is not None:
                 self._retire(entry, entry[3], reusable=True)
@@ -226,7 +285,7 @@ class WeightPrefetch:
                 self._retire(entry, done, reusable=reusable)
         self._reap()
 
-    def close(self):
+    def close(self, *, preserve_pool=False):
         # CPU weight owners may be unpinned immediately after a failed or
         # completed forward. Wait only for outstanding H2D work, not compute.
         # record_stream protects consumed GPU storage after this scope exits.
@@ -235,36 +294,68 @@ class WeightPrefetch:
                 self.stream.synchronize()
             elif not self.last_copy.query():
                 self.last_copy.synchronize()
+        if preserve_pool:
+            # Only already completed, audited allocations enter the shared
+            # idle pool; unfinished consumers remain protected by record_stream.
+            self._reap()
         self.copy_owners = None
         self.pending.clear()
         self.in_use.clear()
         self.retired.clear()
         self._reusable.clear()
         self._completed_consumers.clear()
-        if self.pool is not None:
+        self._residency_samples.clear()
+        if self.pool is not None and not preserve_pool:
             self.pool.clear()
         self.bytes = 0
 
 
 @contextmanager
-def weight_prefetch_scope(device, options, enabled=True):
-    budget = getattr(args, "weight_prefetch_mib", 0) * 1024 * 1024
+def weight_prefetch_scope(device, options, enabled=True, *, owner=None, signature=None):
+    from backend.performance_profile import feature_value
+    budget = feature_value(args, "weight_prefetch_mib", 0) * 1024 * 1024
     enabled = (enabled and budget > 0 and device.type == "cuda"
-               and not torch.is_grad_enabled()
+               and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
+               and not torch.is_autocast_enabled(device.type)
                and not torch.nn.modules.module._global_forward_hooks
                and not torch.nn.modules.module._global_forward_pre_hooks
                and isinstance(options, dict) and options.keys() <= _SAFE_OPTIONS
                and not any(getattr(args, key, None) is not None
                            for key in ("multi_gpu_anima", "parallel_cfg", "parallel_batch")))
-    state = WeightPrefetch(device, budget, reuse_buffers=getattr(args, "reuse_prefetch_buffers", False)) if enabled else None
+    if enabled:
+        from backend.stage_architectures import speculative_prefetch_safe
+        enabled = speculative_prefetch_safe(owner, device)
+    session = current_prefetch_session()
+    timing = pool = None
+    reuse = feature_value(args, "reuse_prefetch_buffers")
+    shared = enabled and owner is not None and session is not None and _ACTIVE.get() is None
+    if shared:
+        timing, pool = session.acquire(owner, device, signature, budget,
+                                       bool(reuse and getattr(args, "experimental_performance", False)))
+        if not feature_value(args, "adaptive_prefetch"):
+            timing = None
+    elif not enabled and session is not None:
+        session.release_weight_idle()
+    headroom = session.headroom if shared else None
+    state = WeightPrefetch(device, budget, reuse_buffers=reuse, pool=pool, timing=timing, headroom=headroom) if enabled else None
     token = _ACTIVE.set(state)
+    completed = False
     try:
         yield state
+        completed = True
     finally:
         try:
             if state is not None:
-                state.close()
+                state.close(preserve_pool=completed and pool is not None)
+            if shared and completed:
+                session.trim_idle()
+        except BaseException:
+            if shared:
+                session.reset()
+            raise
         finally:
+            if shared and not completed:
+                session.reset()
             _ACTIVE.reset(token)
 
 

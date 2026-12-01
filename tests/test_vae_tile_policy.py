@@ -1,0 +1,43 @@
+from backend.vae_tile_policy import fit_tiles, tile_memory
+
+
+def test_tiled_estimate_uses_maximum_clipped_orientation():
+    estimate = lambda shape, dtype: shape[0] * shape[2] * shape[3]
+    assert tile_memory((3, 4, 512, 512), 64, 64, estimate, None,
+                       output_scale=8, output_channels=3, output_on_device=False) == 4096
+    assert tile_memory((3, 4, 16, 512), 64, 64, estimate, None,
+                       output_scale=8, output_channels=3, output_on_device=False) == 2048
+
+
+def test_output_buffers_are_reserved_only_on_vae_device():
+    estimate = lambda shape, dtype: 100
+    args = dict(output_scale=2, output_channels=3)
+    assert tile_memory((2, 4, 8, 8), 64, 64, estimate, None, output_on_device=True, **args) == 100 + 16 * 16 * 3 * 4 * 10
+    assert tile_memory((2, 4, 8, 8), 64, 64, estimate, None, output_on_device=False, **args) == 100
+
+
+def test_oom_retry_preserves_valid_overlap_and_alignment():
+    estimate = lambda x, y: x * y
+    assert fit_tiles(64, 64, 16, estimate, 4096) == (64, 64, 16)
+    assert fit_tiles(64, 64, 16, estimate, 1000) == (16, 16, 4)
+    assert fit_tiles(512, 512, 64, estimate, 20000, alignment=16, minimum=64) == (128, 128, 16)
+    assert fit_tiles(64, 64, 16, estimate, 0) == (16, 16, 4)
+
+
+def test_video_estimate_uses_actual_spatial_and_temporal_tile():
+    from backend.vae_tile_policy import video_tile_memory
+    estimate = lambda shape, dtype: shape[0] * shape[2] * shape[3] * shape[4]
+    kwargs = dict(output_scale=(lambda t: t * 4 - 3, 8, 8), output_channels=3)
+    shape = (2, 16, 9, 64, 96)
+    work = 4 * 16 * 32
+    assert video_tile_memory(shape, 4, 16, 32, estimate, None, output_on_device=False, **kwargs) == work
+    output_bytes = 33 * 512 * 768 * 3 * 4
+    assert video_tile_memory(shape, 4, 16, 32, estimate, None, output_on_device=True, **kwargs) == work + 6 * output_bytes
+
+
+def test_video_encoder_retains_temporal_scale_formula():
+    from backend.vae_tile_policy import video_tile_memory
+    estimate = lambda shape, dtype: shape[2] * shape[3] * shape[4]
+    shape = (1, 3, 17, 128, 256)
+    kwargs = dict(output_scale=(lambda t: (t + 3) // 4, 8, 8), output_channels=16, output_on_device=True, downscale=True)
+    assert video_tile_memory(shape, 999, 64, 128, estimate, None, **kwargs) == 17 * 64 * 128 + 5 * 16 * 32 * 16 * 4 * 5

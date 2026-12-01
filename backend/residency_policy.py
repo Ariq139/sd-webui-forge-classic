@@ -153,6 +153,32 @@ def fresh_load_order(loading, evidence):
     return result
 
 
+def hot_krea_load_order(loading):
+    """Prefer repeatedly executed main blocks over cached text fusion in size ties.
+
+    This is a frequency heuristic, not measured transfer latency. Keep size
+    ordering and the original scratch reserve identical; never migrate live weights.
+    """
+    if any(getattr(item[3], "forge_patched_weights", False)
+           or any(param.device.type != "cpu" for param in item[4].values()) for item in loading):
+        return loading
+
+    def priority(item):
+        name = item[2]
+        if not hasattr(item[3], "parameters_manual_cast"):
+            return 1
+        if name.startswith("diffusion_model.blocks."):
+            return 2
+        if name.startswith(("diffusion_model.txtfusion.", "diffusion_model.txtmlp.")):
+            return 0
+        return 1
+
+    result = []
+    for _, entries in groupby(loading, key=lambda item: item[:2]):
+        result.extend(sorted(entries, key=priority, reverse=True))
+    return result
+
+
 def main():
     import argparse
     import gzip

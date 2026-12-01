@@ -13,6 +13,7 @@ from backend import memory_management, stream, utils
 from backend.args import args, dynamic_args
 from backend.operations_lora import activation_space_lora_patches, apply_activation_space_lora
 from backend.weight_prefetch import take_prefetched_weight
+from backend.runtime_residency import begin_transfer
 from backend.performance import record_region, record_module_region
 
 
@@ -185,7 +186,7 @@ def weights_manual_cast(
     )
     if needs_offload_transfer and stream.should_use_stream():
         offload_stream = memory_management.get_offload_stream(target_device)
-        context = stream.stream_context()(offload_stream)
+        context = stream.stream_context()(offload_stream) if offload_stream is not None else None
     else:
         offload_stream = None
         context = None
@@ -193,12 +194,21 @@ def weights_manual_cast(
     if layer.weight is not None and weight is None:
         region = "forge::weight_transfer" if layer.weight.device != target_device else "forge::weight_prepare"
         with record_module_region(region, layer, "weight"):
+            ticket = None
+            if (layer.weight.device.type == "cpu" and target_device.type == "cuda"
+                    and not weight_has_function and not bias_has_function
+                    and not layer.weight_function and not layer.bias_function
+                    and weight_args.get("dtype") in (None, layer.weight.dtype)):
+                ticket = begin_transfer(layer, target_device, offload_stream if context is not None else None)
             weight = memory_management.cast_to(
                 layer.weight,
                 **weight_args,
                 copy=weight_has_function,
                 context=context if layer.weight.device != target_device else None,
             )
+            if ticket is not None:
+                ticket.finish()
+                ticket.accept()
 
     if layer.bias is not None:
         region = "forge::weight_transfer" if layer.bias.device != target_device else "forge::weight_prepare"
@@ -831,6 +841,7 @@ def using_forge_operations(
     extra_dtype: str | dict = None,
     quant_compute_dtype: torch.dtype = None,
     quant_devices: tuple = (),
+    sharded_quant_dispatch: bool = False,
 ):
 
     if extra_dtype is None and dtype == sd_dtype and memory_management.is_device_cpu(device):
@@ -846,11 +857,27 @@ def using_forge_operations(
         _device = memory_management.get_torch_device()
         _dtype = quant_compute_dtype or (torch.bfloat16 if memory_management.should_use_bf16(_device) else torch.float32)
         disabled = _get_disabled_quants(_device)
+        device_disabled = {_device: set(disabled)}
         for quant_device in quant_devices:
-            disabled.update(_get_disabled_quants(quant_device))
+            local_disabled = _get_disabled_quants(quant_device)
+            device_disabled[quant_device] = local_disabled
+            disabled.update(local_disabled)
+
+        local_formats = {}
+        if (sharded_quant_dispatch and quant_devices and args.experimental_performance
+                and not args.disable_auto_performance and not args.deterministic
+                and _dtype in (torch.float16, torch.bfloat16) and torch.version.cuda is not None):
+            from backend.multi_gpu.quant_policy import eligible_formats
+            from backend.quant_ops import ck
+            if ck.registry.is_available("cuda"):
+                for target, local_disabled in device_disabled.items():
+                    if target.type == "cuda":
+                        capability = torch.cuda.get_device_capability(target)
+                        local_formats[str(target)] = eligible_formats(capability, local_disabled, cuda_available=True)
 
         _full: bool = extra_dtype.pop("TE", False)  # https://github.com/Comfy-Org/ComfyUI/blob/v0.16.4/comfy/sd1_clip.py#L114
-        operations = mixed_precision_ops(quant_config=extra_dtype, compute_dtype=_dtype, full_precision_mm=_full, disabled=disabled)
+        operations = mixed_precision_ops(quant_config=extra_dtype, compute_dtype=_dtype, full_precision_mm=_full,
+                                         disabled=disabled, device_quant_formats=local_formats)
 
     if operations is None:
         if extra_dtype in ["gguf"]:

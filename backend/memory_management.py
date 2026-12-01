@@ -231,6 +231,44 @@ total_vram = get_total_memory(get_torch_device()) / (1024 * 1024)
 total_ram = psutil.virtual_memory().total / (1024 * 1024)
 logger.info("Total VRAM {:0.0f} MB, total RAM {:0.0f} MB".format(total_vram, total_ram))
 
+# Device visibility is settled and CUDA allocator selection has already happened.
+# Resolve internal defaults before stream count and pinning globals are initialized.
+from backend.performance_profile import configure_performance, detect_hardware, device_stream_count
+
+primary_device = get_torch_device()
+hardware = detect_hardware(torch, ck, primary_device,
+                           vram_bytes=int(total_vram * 1024**2), ram_bytes=int(total_ram * 1024**2))
+additional_devices = {}
+if not args.disable_auto_performance and not args.deterministic and primary_device.type in ("cuda", "xpu"):
+    # Probe only the devices selected for this job, never enlist an idle GPU.
+    requested = [("cuda", index) for index in (args.multi_gpu_anima, args.parallel_cfg, args.parallel_batch)
+                 if index is not None]
+    requested.extend(value for value in (args.text_enc_device, args.vae_device) if value is not None)
+    for value in requested:
+        try:
+            device = torch.device(*value) if isinstance(value, tuple) else torch.device(value)
+            if device.type not in ("cuda", "xpu"):
+                continue
+            api = torch.cuda if device.type == "cuda" else torch.xpu
+            if device.index is None:
+                device = torch.device(device.type, api.current_device())
+            if device == primary_device or str(device) in additional_devices or not 0 <= device.index < api.device_count():
+                continue
+            additional_devices[str(device)] = detect_hardware(
+                torch, ck, device, vram_bytes=get_total_memory(device), ram_bytes=int(total_ram * 1024**2))
+        except (RuntimeError, AttributeError, TypeError, ValueError, AssertionError):
+            logger.warning("Performance capability probe unavailable for %s; retaining baseline on that device", value)
+profile = configure_performance(args, **hardware, device_key=str(primary_device), additional_devices=additional_devices)
+if profile is not None:
+    logger.info("Automatic performance: %s (pin limit=%d MiB, prefetch=%d MiB)",
+                profile, args.pin_memory_limit_bytes // 1024**2, args.weight_prefetch_mib)
+    for key, device_policy in args.performance_devices.items():
+        logger.info("Performance device %s: backend=%s, capability=%s, streams=%d, Flash GQA=%s",
+                    key, device_policy["backend"], device_policy["capability"],
+                    device_policy["streams"], device_policy["native_krea_gqa"])
+elif args.experimental_performance:
+    logger.warning("Experimental performance not admitted by hardware or execution mode")
+
 try:
     logger.info("PyTorch Version: {}".format(torch_version))
     if (mac_ver := mac_version()) is not None:
@@ -658,6 +696,8 @@ def minimum_inference_memory() -> float:
 
 
 def free_memory(memory_required: float, device: torch.device, keep_loaded: list["LoadedModel"] = []):
+    from backend.prefetch_runtime import release_idle_prefetch
+    release_idle_prefetch()
     cleanup_models_gc()
     unloaded_model = []
     can_unload = []
@@ -1563,6 +1603,8 @@ def soft_empty_cache(force=True):
     if not requested:
         return
 
+    from backend.prefetch_runtime import release_idle_prefetch
+    release_idle_prefetch()
     if cpu_state is CPUState.MPS:
         torch.mps.empty_cache()
     elif is_intel_xpu():
@@ -1704,7 +1746,8 @@ def w4a16_embedding_rowwise_enabled() -> bool:
 def get_offload_stream(device: torch.device):
     if device is None or not (is_device_cuda(device) or is_device_xpu(device)):
         return None
-    if NUM_STREAMS == 0:
+    count = min(NUM_STREAMS, device_stream_count(args, device, NUM_STREAMS))
+    if count == 0:
         return None
     if torch.compiler.is_compiling():
         return None
@@ -1712,7 +1755,7 @@ def get_offload_stream(device: torch.device):
     stream_counter = stream_counters.get(device, 0)
 
     streams = STREAMS.get(device)
-    if streams is not None and len(streams) != NUM_STREAMS:
+    if streams is not None and len(streams) != count:
         # Keep old streams alive until this call finishes.
         del STREAMS[device]
         stream_counters.pop(device, None)
@@ -1727,7 +1770,7 @@ def get_offload_stream(device: torch.device):
         return selected
     if is_device_cuda(device):
         ss = []
-        for _ in range(NUM_STREAMS):
+        for _ in range(count):
             s1 = torch.cuda.Stream(device=device, priority=0)
             ss.append(s1)
         STREAMS[device] = ss
@@ -1737,7 +1780,7 @@ def get_offload_stream(device: torch.device):
         return s
     elif is_device_xpu(device):
         ss = []
-        for _ in range(NUM_STREAMS):
+        for _ in range(count):
             s1 = torch.xpu.Stream(device=device, priority=0)
             ss.append(s1)
         STREAMS[device] = ss
@@ -1773,10 +1816,9 @@ PINNING_ENABLED = bool(args.pin_shared_memory)
 
 if args.pin_shared_memory:
     if is_nvidia() or is_amd():
-        if WINDOWS:
-            MAX_PINNED_MEMORY = get_total_memory(torch.device("cpu")) * 0.45  # Windows limit is apparently 50%
-        else:
-            MAX_PINNED_MEMORY = get_total_memory(torch.device("cpu")) * 0.95
+        # Conservative profile cap, with the existing platform limits as an upper bound.
+        platform_limit = get_total_memory(torch.device("cpu")) * (0.45 if WINDOWS else 0.95)
+        MAX_PINNED_MEMORY = min(platform_limit, args.pin_memory_limit_bytes)
         logger.info("Pinned Memory: {} MB".format(round(MAX_PINNED_MEMORY / (1024 * 1024))))
 
 
