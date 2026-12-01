@@ -812,6 +812,8 @@ def sampling_function(self, denoiser_params, cond_scale, cond_composition, extra
         with krea_text_fusion_revision(revision), invariant_revision(invariant_revision_key):
             return sampling_function_inner(model, x, timestep, uncond, cond, cond_scale, model_options, seed, return_full=return_full, condition_cache=condition_cache, parallel_cfg=parallel_cfg)
     except BaseException as error:
+        from backend.prefetch_runtime import reset_sampling_prefetch
+        reset_sampling_prefetch()
         clear_current_krea_cache()
         clear_invariants()
         _release_parallel_cfg(unet_patcher)
@@ -1050,6 +1052,8 @@ def _load_parallel_cfg(unet, cond, uncond, model_options, x, batch_mode=False):
 
 def sampling_prepare(unet: "UnetPatcher", x: torch.Tensor, cfg_scale=None, cfg1_single_condition=False):
     global _parallel_cfg_cache
+    from backend.prefetch_runtime import reset_sampling_prefetch
+    reset_sampling_prefetch()
     _release_parallel_cfg(unet)
     batch_mode = (cfg1_single_condition and cfg_scale == 1.0 and x.shape[0] > 1 and args.parallel_batch is not None
                   and (args.parallel_cfg is None or args.parallel_cfg == args.parallel_batch)
@@ -1186,6 +1190,8 @@ def sampling_prepare(unet: "UnetPatcher", x: torch.Tensor, cfg_scale=None, cfg1_
 
 
 def sampling_cleanup(unet: "UnetPatcher"):
+    from backend.prefetch_runtime import reset_sampling_prefetch
+    reset_sampling_prefetch()
     _release_parallel_cfg(unet, preserve_cpu=True)
     for cnet in unet.list_controlnets():
         cnet.cleanup()

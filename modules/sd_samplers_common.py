@@ -528,8 +528,9 @@ class Sampler:
         state.preview_step = 0
 
         from backend.resident_denoiser_graph import sampling_graph_scope
+        from backend.prefetch_runtime import sampling_prefetch_scope
         try:
-            with sampling_graph_scope():
+            with sampling_graph_scope(), sampling_prefetch_scope():
                 return func()
         except RecursionError:
             print("Encountered RecursionError during sampling; try to use a smaller rho value instead")

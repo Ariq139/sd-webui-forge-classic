@@ -435,7 +435,8 @@ class SingleStreamDiT(nn.Module):
         edit_prefetch = (_edit and ref_key is not None and type(self) is SingleStreamDiT
                          and single_gpu_flag("krea_edit_prefetch") and cache_dependencies_safe(self))
         with weight_prefetch_scope(combined.device, transformer_options,
-                                   enabled=not shard and (not _edit or edit_prefetch) and not self.training) as prefetch:
+                                   enabled=not shard and (not _edit or edit_prefetch) and not self.training,
+                                   owner=self, signature=(tuple(combined.shape), combined.dtype)) as prefetch:
             for index, block in enumerate(self.blocks):
                 if prefetch is not None:
                     prefetch.stage_ahead(self.blocks, index, combined.dtype)
@@ -444,7 +445,8 @@ class SingleStreamDiT(nn.Module):
                     tvec = tvec.to(shard[1])
                     freqs = freqs.to(shard[1])
                 with torch.cuda.device(combined.device) if shard else nullcontext():
-                    combined = block(combined, tvec, freqs, None, transformer_options=transformer_options)
+                    with prefetch.compute_scope() if prefetch is not None else nullcontext():
+                        combined = block(combined, tvec, freqs, None, transformer_options=transformer_options)
                 if prefetch is not None:
                     prefetch.discard(block)
 

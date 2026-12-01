@@ -696,6 +696,8 @@ def minimum_inference_memory() -> float:
 
 
 def free_memory(memory_required: float, device: torch.device, keep_loaded: list["LoadedModel"] = []):
+    from backend.prefetch_runtime import release_idle_prefetch
+    release_idle_prefetch()
     cleanup_models_gc()
     unloaded_model = []
     can_unload = []
@@ -1601,6 +1603,8 @@ def soft_empty_cache(force=True):
     if not requested:
         return
 
+    from backend.prefetch_runtime import release_idle_prefetch
+    release_idle_prefetch()
     if cpu_state is CPUState.MPS:
         torch.mps.empty_cache()
     elif is_intel_xpu():
