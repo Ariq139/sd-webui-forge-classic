@@ -325,7 +325,7 @@ class SiLUActivation(nn.Module):
 def _rope_assembly_spec(block, q, pe, text_tokens, options):
     # Delaying image normalization until both projections exist must not
     # reorder custom forward behavior. Require the original native operators.
-    if (not single_gpu_flag("fused_flux_rms_rope_assembly") or single_gpu_flag("flux_fused_qk_rope")
+    if (not single_gpu_flag("fused_flux_rms_rope_assembly")
             or type(q) is not torch.Tensor or not q.is_cuda or q.requires_grad
             or q.dtype not in (torch.float16, torch.bfloat16) or q.shape[-1] not in (32, 64, 128, 256)
             or torch.is_grad_enabled() or torch.compiler.is_compiling()
@@ -442,7 +442,11 @@ class DoubleStreamBlock(nn.Module):
             fused_rope = try_flux_rms_rope_assembly((txt_q, txt_k, txt_v), (img_q, img_k, img_v),
                                                     pe, *rope_spec, transformer_options)
             if fused_rope is None:
-                img_q, img_k = self.img_attn.norm(img_q, img_k, img_v)
+                # Prefer the combined assembly, then fall back to the earlier
+                # per-stream fused RoPE, and finally ordinary normalization.
+                img_pair = (self.img_attn.norm.try_fused_rope(img_q, img_k, img_v, pe[:, :, txt.shape[1]:], transformer_options)
+                            if single_gpu_flag("flux_fused_qk_rope") and pe is not None and type(self.img_attn.norm) is QKNorm else None)
+                img_q, img_k = self.img_attn.norm(img_q, img_k, img_v) if img_pair is None else img_pair
         if fused_rope is not None:
             q, k, v = fused_rope
             pe = None

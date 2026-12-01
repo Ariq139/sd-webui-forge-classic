@@ -8,6 +8,7 @@ import torch
 
 from backend.args import args
 from backend.performance import record_region
+from backend.performance_profile import feature_value
 
 _ACTIVE = ContextVar("forge_shared_activation_quantization", default=None)
 _NATIVE_CACHE = object()
@@ -49,7 +50,7 @@ def _retain(cache, source, key, value):
 
 @contextmanager
 def shared_activation_scope(source, modules=()):
-    enabled = (getattr(args, "shared_activation_quantization", False)
+    enabled = (feature_value(args, "shared_activation_quantization")
                and type(source) is torch.Tensor and source.is_cuda
                and not torch.is_grad_enabled()
                and not torch.is_autocast_enabled(source.device.type)

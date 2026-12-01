@@ -9,8 +9,8 @@ parser.add_argument("--loglevel", type=str, default=None, choices=["DEBUG", "INF
 parser.add_argument("--gpu-device-id", type=int, default=None, metavar="DEVICE_ID", help="Set the id of device to use (all other devices will not be visible)")
 parser.add_argument("--disable-gpu-warning", action="store_true", help="Disable the low VRAM warnings")
 performance_group = parser.add_mutually_exclusive_group()
-performance_group.add_argument("--disable-auto-performance", action="store_true", help="Disable the automatic single-GPU profile if it causes memory pressure or regressions")
-performance_group.add_argument("--experimental-performance", nargs="?", const="balanced", choices=("balanced", "packed", "compiled", "graph"), help="Select one guarded experimental single-GPU performance profile (default: balanced)")
+performance_group.add_argument("--disable-auto-performance", action="store_true", help="Disable automatic performance optimizations for troubleshooting")
+performance_group.add_argument("--experimental-performance", action="store_true", help="Enable compatible experimental performance optimizations; hardware and workload select the paths")
 parser.add_argument("--residency-plan", type=str, default=None, metavar="JSON", help="Optional trace-guided residency plan for the same checkpoint")
 
 parser.add_argument("--text-enc-device", type=str, default=None, metavar="DEVICE", help='Set the device to load text encoder (e.g. "cuda:1")')

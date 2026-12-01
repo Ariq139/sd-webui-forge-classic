@@ -323,9 +323,9 @@ The name "Forge" is inspired by "Minecraft Forge". This project aims to become t
 
 #### by. Neo
 
-- Automatic single-device optimizations are selected independently by backend, compute capability, available runtime facilities, VRAM and RAM (including compatible older CUDA GPUs); unsupported features retain their original path.
+- Automatic optimizations are selected independently by backend, compute capability, runtime facilities, VRAM and RAM (including older CUDA GPUs). Multiple visible GPUs do not disable single-device optimizations; selected multi-GPU jobs use device-local policies and existing placement planning.
 - `--disable-auto-performance`: Disable the automatic profile if it causes memory pressure, compatibility issues or slower generation.
-- `--experimental-performance [balanced|packed|compiled|graph]`: Select a guarded experimental profile; no individual experimental kernel flags.
+- `--experimental-performance`: Enable compatible experimental optimizations; hardware and workload resolve competing implementations.
 - `--cuda-allocator {native,async,expandable}`: Choose one allocator override; default leaves PyTorch's allocator unchanged.
 - `--residency-plan PATH`: Optional checkpoint-specific GPU-trace residency plan. See [Single-GPU performance](docs/single_gpu_performance.md).
 

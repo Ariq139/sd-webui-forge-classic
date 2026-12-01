@@ -18,7 +18,7 @@ from backend.sampling.invariant_cache import cached_invariant, invariants_enable
 from backend.activation_quantization import shared_activation_scope
 from backend.weight_prefetch import weight_prefetch_scope
 from backend.fused_pointwise import silu_gate, scale_modulation, norm_scale
-from backend.single_gpu_fastpaths import dense_tokenwise_head, single_gpu_flag, uniform_unpatchify
+from backend.single_gpu_fastpaths import dense_tokenwise_head, device_flag, single_gpu_flag, uniform_unpatchify
 from backend.sampling.invariant_cache import cache_dependencies_safe
 from backend.operations_mixed_precision import try_native_int8_input_act
 from backend.native_gqa import try_flash_gqa
@@ -117,7 +117,7 @@ class JointAttention(nn.Module):
 
         n_rep = self.n_local_heads // self.n_local_kv_heads
         output = None
-        if (n_rep > 1 and single_gpu_flag("native_lumina_gqa")
+        if (n_rep > 1 and device_flag("native_lumina_gqa", xq.device)
                 and type(self) is JointAttention and attention_function is attention_pytorch):
             output = try_flash_gqa(xq.movedim(1, 2), xk.movedim(1, 2), xv.movedim(1, 2),
                                    x_mask, transformer_options)

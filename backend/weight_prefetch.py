@@ -260,7 +260,8 @@ class WeightPrefetch:
 
 @contextmanager
 def weight_prefetch_scope(device, options, enabled=True):
-    budget = getattr(args, "weight_prefetch_mib", 0) * 1024 * 1024
+    from backend.performance_profile import feature_value
+    budget = feature_value(args, "weight_prefetch_mib", 0) * 1024 * 1024
     enabled = (enabled and budget > 0 and device.type == "cuda"
                and not torch.is_grad_enabled()
                and not torch.nn.modules.module._global_forward_hooks

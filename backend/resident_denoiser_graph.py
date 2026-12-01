@@ -245,7 +245,6 @@ def try_resident_graph(model, x, t, context, options, extra):
             or torch.cuda.is_current_stream_capturing() or torch.cuda.get_device_capability(x.device) < (8, 0)
             or profiler_enabled() or dynamic_args.ref_latents or dynamic_args.context_handler is not None
             or getattr(model, "_anima_shard_devices", None) or attention.attention_function is not attention.attention_pytorch
-            or any(getattr(args, flag, False) for flag in _INCOMPATIBLE_FLAGS)
             or type(options) is not dict or options.keys() - _SAFE_OPTIONS or extra.keys() - {"y", "guidance"}):
         return decline()
     values = dict(x=x, t=t, context=context, **extra)
@@ -264,8 +263,14 @@ def try_resident_graph(model, x, t, context, options, extra):
     def invoke(inputs):
         kwargs = {k: inputs[k] for k in extra}
         transformer_options = {k: inputs["option:" + k] for k in options}
-        return model(inputs["x"], inputs["t"], context=inputs["context"], control=None,
-                     transformer_options=transformer_options, **kwargs)
+        from backend.performance_profile import suppress_features
+        from backend.sampling.invariant_cache import sampling_invariant_scope
+        # Graph capture must not observe a cached tensor from another step,
+        # a prefetch stream or a compiler/quantization experiment. Suppression
+        # is local to this invocation, not a mutation of process-wide flags.
+        with suppress_features(_INCOMPATIBLE_FLAGS), sampling_invariant_scope(0):
+            return model(inputs["x"], inputs["t"], context=inputs["context"], control=None,
+                         transformer_options=transformer_options, **kwargs)
 
     with record_region("forge::resident_denoiser_graph"):
         return slot.run(key, x.device, values, invoke, owners=owners)

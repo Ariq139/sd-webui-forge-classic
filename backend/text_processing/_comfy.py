@@ -6,7 +6,7 @@ from typing import Final, TypeAlias
 import torch
 
 from backend import memory_management
-from backend.single_gpu_fastpaths import single_gpu_flag
+from backend.single_gpu_fastpaths import device_flag, single_gpu_flag
 
 EMBEDDINGS: TypeAlias = list[int]
 TOKEN_WEIGHTS: TypeAlias = list[list[tuple[int, float]]]
@@ -229,7 +229,7 @@ class SDClipModel(torch.nn.Module, ClipTokenWeightEncoder):
 
         extra_options = {}
         if (getattr(self, "intermediate_only", False) and self.layer != "last"
-                and not self.layer_norm_hidden_state and single_gpu_flag("qwen_intermediate_only")):
+                and not self.layer_norm_hidden_state and device_flag("qwen_intermediate_only", embeds.device)):
             from backend.nn.llm.llama import Qwen3_4B, Qwen3_8B, Qwen3VL
             from backend.sampling.invariant_cache import cache_dependencies_safe
             if type(self.transformer) in (Qwen3_4B, Qwen3_8B, Qwen3VL) and cache_dependencies_safe(self.transformer):

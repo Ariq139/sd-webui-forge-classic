@@ -185,7 +185,7 @@ def weights_manual_cast(
     )
     if needs_offload_transfer and stream.should_use_stream():
         offload_stream = memory_management.get_offload_stream(target_device)
-        context = stream.stream_context()(offload_stream)
+        context = stream.stream_context()(offload_stream) if offload_stream is not None else None
     else:
         offload_stream = None
         context = None

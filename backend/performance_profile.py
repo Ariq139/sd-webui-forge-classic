@@ -1,4 +1,6 @@
-"""Hardware-adaptive single-device performance policy; no CUDA imports at parse time."""
+"""Hardware-adaptive performance policy; no CUDA imports at parse time."""
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 _GIB = 1024 ** 3
 
@@ -28,6 +30,7 @@ def initialize_performance_fields(args):
         setattr(args, name, False)
     args.invariant_cache_mib = args.weight_prefetch_mib = args.resident_denoiser_graph_mib = 0
     args.pin_memory_limit_bytes = 0
+    args.performance_devices = {}
     args.cuda_stream = None
     args.cuda_malloc = args.cuda_allocator == "async"
     args.expandable_segments = args.cuda_allocator == "expandable"
@@ -87,61 +90,120 @@ def prefetch_budget_mib(vram_bytes):
     return 512
 
 
+_DEVICE_LOCAL = frozenset(("native_krea_gqa", "native_lumina_gqa", "qwen_intermediate_only"))
+_SUPPRESSED = ContextVar("forge_suppressed_features", default=frozenset())
+
+
+@contextmanager
+def suppress_features(names):
+    token = _SUPPRESSED.set(_SUPPRESSED.get() | frozenset(names))
+    try:
+        yield
+    finally:
+        _SUPPRESSED.reset(token)
+
+
+def feature_value(args, name, default=False):
+    return default if name in _SUPPRESSED.get() else getattr(args, name, default)
+
+
+def distributed_execution(args):
+    return any(getattr(args, key, None) is not None for key in
+               ("multi_gpu_anima", "parallel_cfg", "parallel_batch", "text_enc_device", "vae_device"))
+
+
+def device_feature_enabled(args, name, device):
+    if name not in _DEVICE_LOCAL or name in _SUPPRESSED.get():
+        return False
+    policies = getattr(args, "performance_devices", {})
+    policy = policies.get(str(device))
+    if policy is not None:
+        return policy.get(name, False)
+    # Preserve CPU text-encoder shortcuts for an ordinary single-device job.
+    return not distributed_execution(args) and (not policies or name == "qwen_intermediate_only" and str(device) == "cpu") and feature_value(args, name)
+
+
+def device_stream_count(args, device, default=0):
+    policies = getattr(args, "performance_devices", {})
+    return policies.get(str(device), {}).get("streams", 0) if policies else default
+
+
+def _local_policy(args, hw):
+    backend = hw["backend"]
+    supported = backend in ("cuda", "rocm", "xpu", "mps") and hw["gpu_count"] > 0
+    fp32 = getattr(args, "force_fp32", False) or getattr(args, "fp32_unet", False)
+    flash = supported and hw.get("flash_supported", False) and not fp32
+    budget = prefetch_budget_mib(hw["vram_bytes"])
+    transfer = not any(getattr(args, key, False) for key in ("gpu_only", "highvram", "novram"))
+    streams = 0
+    if (supported and transfer and backend in ("cuda", "rocm", "xpu")
+            and hw.get("stream_supported", False) and budget and hw["ram_bytes"] >= 8 * _GIB):
+        streams = 1 if budget <= 32 or hw["ram_bytes"] < 12 * _GIB else 2
+    return {"backend": backend, "capability": hw["capability"], "streams": streams,
+            "native_krea_gqa": bool(flash), "native_lumina_gqa": bool(flash),
+            "qwen_intermediate_only": supported}
+
+
 def configure_performance(args, *, backend, capability, vram_bytes, ram_bytes, gpu_count,
                           stream_supported=False, pin_supported=False, flash_supported=False,
-                          cuda_kernels=False, triton_supported=False, graph_supported=False):
-    """Select features independently, before streams and pin globals initialize."""
+                          cuda_kernels=False, triton_supported=False, graph_supported=False,
+                          device_key=None, additional_devices=None):
+    """Select one automatic or experimental policy, with local device capabilities."""
     initialize_performance_fields(args)
     if (args.disable_auto_performance or backend not in ("cuda", "rocm", "xpu", "mps")
-            or gpu_count != 1 or getattr(args, "cpu", False) or getattr(args, "deterministic", False)
-            or any(getattr(args, key, None) is not None for key in
-                   ("multi_gpu_anima", "parallel_cfg", "parallel_batch", "text_enc_device", "vae_device"))):
+            or gpu_count < 1 or getattr(args, "cpu", False) or getattr(args, "deterministic", False)):
         return None
-    experiment = args.experimental_performance
+    experimental = bool(args.experimental_performance)
     fp32 = getattr(args, "force_fp32", False) or getattr(args, "fp32_unet", False)
     ampere_plus = backend == "cuda" and capability is not None and capability >= (8, 0)
     tensor_int8 = backend == "cuda" and capability is not None and capability >= (7, 5)
-    if experiment == "graph" and ampere_plus and graph_supported and not fp32:
-        args.direct_full_area_cfg = True
-        args.resident_denoiser_graph_mib = 512
-        return "graph"
-    if experiment == "graph":
-        experiment = None  # Unsupported graph request falls back to the ordinary automatic profile.
+    hw = dict(backend=backend, capability=capability, vram_bytes=vram_bytes, ram_bytes=ram_bytes,
+              gpu_count=gpu_count, stream_supported=stream_supported, flash_supported=flash_supported)
+    local = _local_policy(args, hw)
+    if device_key is not None:
+        args.performance_devices[device_key] = local
+    for key, device_hw in (additional_devices or {}).items():
+        args.performance_devices[key] = _local_policy(args, device_hw)
+    # Keep a conservative maximum for existing scratch-buffer accounting.
+    args.cuda_stream = max([local["streams"], *(p["streams"] for p in args.performance_devices.values())]) or None
+    for name in _DEVICE_LOCAL:
+        setattr(args, name, local[name])
+    if distributed_execution(args):
+        # Model-wide caches, packing, prefetch and graph ownership are not yet
+        # validated across shards/replicas. Only device-local paths are admitted.
+        return "experimental-distributed" if experimental else "auto-distributed"
 
-    # Pure model shortcuts do not require Tensor Cores or any vendor-specific kernel.
-    args.direct_full_area_cfg = args.qwen_intermediate_only = args.native_token_assembly = True
-    args.native_krea_gqa = args.native_lumina_gqa = bool(flash_supported and not fp32)
+    args.direct_full_area_cfg = args.native_token_assembly = True
     transfer_mode = not any(getattr(args, key, False) for key in ("gpu_only", "highvram", "novram"))
     if transfer_mode and backend in ("cuda", "rocm", "xpu"):
         args.krea_hot_residency = backend in ("cuda", "rocm")
         budget = prefetch_budget_mib(vram_bytes)
-        if stream_supported and budget and ram_bytes >= 8 * _GIB:
-            args.cuda_stream = 1 if budget <= 32 or ram_bytes < 12 * _GIB else 2
-            if backend == "cuda" and pin_supported and ram_bytes >= 12 * _GIB:
-                args.pin_shared_memory = args.pin_quantized_weights = True
-                args.pin_memory_limit_bytes = ram_bytes * (25 if ram_bytes < 24 * _GIB else 45) // 100
-                args.weight_prefetch_mib = min(budget, 64) if ram_bytes < 24 * _GIB else budget
-                args.reuse_prefetch_buffers = args.adaptive_prefetch = True
+        if local["streams"] and backend == "cuda" and pin_supported and ram_bytes >= 12 * _GIB:
+            args.pin_shared_memory = args.pin_quantized_weights = True
+            args.pin_memory_limit_bytes = ram_bytes * (25 if ram_bytes < 24 * _GIB else 45) // 100
+            args.weight_prefetch_mib = min(budget, 64) if ram_bytes < 24 * _GIB else budget
+            args.reuse_prefetch_buffers = args.adaptive_prefetch = True
 
-    if experiment in ("balanced", "packed", "compiled"):
+    if experimental:
         args.invariant_cache_mib = 16 if vram_bytes < 6 * _GIB else 32
         for name in _COMMON_EXPERIMENTS:
             setattr(args, name, True)
         args.krea_edit_prefetch = bool(args.weight_prefetch_mib)
         args.static_sigma_control = backend in ("cuda", "rocm")
-        # Preserve the ordinary eager backend's dispatch, and do not select native INT8 on Pascal.
         args.shared_activation_quantization = bool(tensor_int8 and not fp32)
         args.native_shared_int8_rows = args.shared_qkv_output = bool(ampere_plus and cuda_kernels and not fp32)
         args.nunchaku_rope_cache = bool(ampere_plus and not fp32)
-    if experiment == "packed":
         args.pack_int8_gate_up = args.pack_int8_qkv = bool(ampere_plus and cuda_kernels and transfer_mode and not fp32)
-    if experiment == "compiled":
         args.fused_flux_residual = True
         args.fused_denoiser_pointwise = bool(triton_supported and (ampere_plus or backend == "rocm") and not fp32)
         args.native_int8_mlp_activation = bool(tensor_int8 and cuda_kernels and not fp32)
         args.fused_flux_rms_rope_assembly = args.fused_flux_attention_assembly = bool(ampere_plus and triton_supported and not fp32)
+        args.flux_fused_qk_rope = bool((cuda_kernels or triton_supported) and backend in ("cuda", "rocm") and not fp32)
         args.segmented_int8_linear = bool(ampere_plus and cuda_kernels and triton_supported and not fp32)
-    return experiment or f"auto-{backend}"
+        # Actual graph admission requires a resident native CFG1 model. Its
+        # forward temporarily suppresses incompatible paths without mutating args.
+        args.resident_denoiser_graph_mib = 512 if ampere_plus and graph_supported and not fp32 else 0
+    return "experimental" if experimental else f"auto-{backend}"
 
 
 def should_stage_second(budget, charged, first_pending):

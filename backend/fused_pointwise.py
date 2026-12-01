@@ -6,6 +6,7 @@ import torch
 import torch.nn.functional as F
 
 from backend.args import args
+from backend.performance_profile import feature_value
 
 logger = logging.getLogger(__name__)
 _FAILED = set()
@@ -17,7 +18,7 @@ def _compile(fn):
 
 
 def fusion_enabled(x):
-    return (getattr(args, "fused_denoiser_pointwise", False)
+    return (feature_value(args, "fused_denoiser_pointwise")
             and x.device.type == "cuda" and not torch.is_grad_enabled()
             and not torch.compiler.is_compiling()
             and not torch.is_autocast_enabled(x.device.type)

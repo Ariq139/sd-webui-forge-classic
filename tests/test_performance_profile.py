@@ -3,15 +3,17 @@ from unittest.mock import Mock
 
 import pytest
 
-from backend.performance_profile import configure_performance, detect_hardware, prefetch_budget_mib, should_stage_second
+from backend.performance_profile import (configure_performance, detect_hardware, device_feature_enabled,
+    device_stream_count, feature_value, prefetch_budget_mib, should_stage_second, suppress_features)
 
 GIB = 1024 ** 3
 
 
-def profile(experiment=None, **kwargs):
+def profile(experiment=False, **kwargs):
     args = NS(disable_auto_performance=False, experimental_performance=experiment, cuda_allocator="native")
     hardware = dict(backend="cuda", capability=(8, 6), vram_bytes=8 * GIB, ram_bytes=32 * GIB,
                     gpu_count=1, stream_supported=True, pin_supported=True, flash_supported=True,
+                    device_key="cuda:0", additional_devices=None,
                     cuda_kernels=True, triton_supported=True, graph_supported=True)
     for key, value in kwargs.items():
         if key in hardware:
@@ -36,17 +38,16 @@ def test_cuda_auto_features_do_not_require_specific_gpu(cap, vram, budget, flash
 
 @pytest.mark.parametrize("backend", ["rocm", "xpu", "mps"])
 def test_other_gpu_backends_keep_compatible_shortcuts_only(backend):
-    a, name = profile("compiled", backend=backend, capability=None, flash_supported=backend == "rocm")
-    assert name == "compiled" and a.direct_full_area_cfg and a.qwen_intermediate_only
+    a, name = profile(True, backend=backend, capability=None, flash_supported=backend == "rocm")
+    assert name == "experimental" and a.direct_full_area_cfg and a.qwen_intermediate_only
     assert not a.pin_shared_memory and not a.weight_prefetch_mib and not a.native_shared_int8_rows
     assert not a.pack_int8_qkv and not a.segmented_int8_linear and not a.native_int8_mlp_activation
     assert a.cuda_stream == (None if backend == "mps" else 2)
     assert a.native_krea_gqa == (backend == "rocm")
 
 
-@pytest.mark.parametrize("override", [dict(gpu_count=2), dict(backend="cpu"), dict(backend="unknown"),
-    dict(disable_auto_performance=True), dict(cpu=True), dict(deterministic=True), dict(parallel_cfg=0),
-    dict(text_enc_device="cuda:1"), dict(vae_device="cuda:1")])
+@pytest.mark.parametrize("override", [dict(gpu_count=0), dict(backend="cpu"), dict(backend="unknown"),
+    dict(disable_auto_performance=True), dict(cpu=True), dict(deterministic=True)])
 def test_distributed_optout_and_unsupported_execution_keep_baseline(override):
     a, name = profile(**override)
     assert name is None and not a.pin_shared_memory and a.cuda_stream is None
@@ -55,8 +56,8 @@ def test_distributed_optout_and_unsupported_execution_keep_baseline(override):
 
 @pytest.mark.parametrize("mode", ["gpu_only", "highvram", "novram"])
 def test_explicit_memory_modes_keep_nontransfer_shortcuts(mode):
-    a, name = profile("packed", **{mode: True})
-    assert name == "packed" and a.direct_full_area_cfg and a.qwen_intermediate_only
+    a, name = profile(True, **{mode: True})
+    assert name == "experimental" and a.direct_full_area_cfg and a.qwen_intermediate_only
     assert not a.pin_shared_memory and not a.weight_prefetch_mib and a.cuda_stream is None
     assert not a.pack_int8_qkv and not a.krea_hot_residency
 
@@ -81,30 +82,27 @@ def test_ram_pressure_and_missing_facilities_are_independent():
 
 @pytest.mark.parametrize("cap", [(6, 1), (7, 5), (8, 0), (8, 6), (8, 9), (12, 0)])
 def test_experiments_use_individual_kernel_requirements(cap):
-    a, name = profile("packed", capability=cap)
-    assert name == "packed" and a.invariant_cache_mib and a.pin_shared_memory
+    a, name = profile(True, capability=cap)
+    assert name == "experimental" and a.invariant_cache_mib and a.pin_shared_memory
     assert a.shared_activation_quantization == (cap >= (7, 5))
     assert a.native_shared_int8_rows == a.shared_qkv_output == a.pack_int8_qkv == (cap >= (8, 0))
-    a, _ = profile("compiled", capability=cap)
+    a, _ = profile(True, capability=cap)
     assert a.native_int8_mlp_activation == (cap >= (7, 5))
     assert a.segmented_int8_linear == a.fused_flux_rms_rope_assembly == (cap >= (8, 0))
-    a, name = profile("graph", capability=cap)
-    if cap >= (8, 0):
-        assert name == "graph" and a.resident_denoiser_graph_mib and not a.weight_prefetch_mib
-        assert not a.invariant_cache_mib and not a.native_krea_gqa
-    else:
-        assert name == "auto-cuda" and a.weight_prefetch_mib and not a.resident_denoiser_graph_mib
+    assert a.resident_denoiser_graph_mib == (512 if cap >= (8, 0) else 0)
+    assert a.weight_prefetch_mib and a.invariant_cache_mib
+    assert a.flux_fused_qk_rope
 
 
 def test_unavailable_native_backend_and_fp32_keep_compatible_defaults():
-    a, _ = profile("compiled", cuda_kernels=False, triton_supported=False)
+    a, _ = profile(True, cuda_kernels=False, triton_supported=False)
     assert a.weight_prefetch_mib and not a.native_shared_int8_rows and not a.native_int8_mlp_activation
     assert not a.segmented_int8_linear and not a.fused_denoiser_pointwise
-    a, _ = profile("packed", force_fp32=True)
+    a, _ = profile(True, force_fp32=True)
     assert a.weight_prefetch_mib and not a.pack_int8_qkv and not a.native_krea_gqa
-    a, name = profile("graph", graph_supported=False)
-    assert name == "auto-cuda" and not a.resident_denoiser_graph_mib
-    a, _ = profile("compiled", cuda_allocator="expandable")
+    a, name = profile(True, graph_supported=False)
+    assert name == "experimental" and not a.resident_denoiser_graph_mib and a.pack_int8_qkv
+    a, _ = profile(True, cuda_allocator="expandable")
     assert a.expandable_segments and not a.cuda_malloc
 
 
@@ -136,3 +134,44 @@ def test_deeper_prefetch_requires_budget_and_an_actual_first_copy():
     assert not should_stage_second(128, 65, True)
     assert not should_stage_second(128, 1, False)
     assert not should_stage_second(0, 0, True)
+
+
+
+def test_multiple_visible_devices_do_not_disable_primary_optimizations():
+    a, name = profile(gpu_count=2)
+    assert name == "auto-cuda" and a.pin_quantized_weights and a.weight_prefetch_mib
+    assert device_stream_count(a, "cuda:0") == 2
+    assert device_stream_count(a, "cuda:1") == 0
+
+
+@pytest.mark.parametrize("key", ["multi_gpu_anima", "parallel_cfg", "parallel_batch", "text_enc_device", "vae_device"])
+def test_mixed_devices_keep_only_local_paths(key):
+    secondary = dict(backend="cuda", capability=(6, 1), vram_bytes=4 * GIB, ram_bytes=32 * GIB,
+                     gpu_count=2, stream_supported=True, flash_supported=False)
+    a, name = profile(True, gpu_count=2, additional_devices={"cuda:1": secondary}, **{key: 1})
+    assert name == "experimental-distributed"
+    assert device_stream_count(a, "cuda:0") == 2 and device_stream_count(a, "cuda:1") == 1
+    assert device_feature_enabled(a, "native_krea_gqa", "cuda:0")
+    assert not device_feature_enabled(a, "native_krea_gqa", "cuda:1")
+    assert device_feature_enabled(a, "qwen_intermediate_only", "cuda:1")
+    assert not device_feature_enabled(a, "native_krea_gqa", "cuda:2")
+    assert not a.pin_shared_memory and not a.weight_prefetch_mib and not a.invariant_cache_mib
+    assert not a.pack_int8_qkv and not a.resident_denoiser_graph_mib and not a.direct_full_area_cfg
+
+
+def test_graph_suppression_is_nested_exception_safe_and_thread_local():
+    from concurrent.futures import ThreadPoolExecutor
+    a, _ = profile(True)
+    assert feature_value(a, "native_krea_gqa") and a.weight_prefetch_mib
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with suppress_features(("native_krea_gqa", "weight_prefetch_mib")):
+            assert not device_feature_enabled(a, "native_krea_gqa", "cuda:0")
+            assert feature_value(a, "weight_prefetch_mib", 0) == 0
+            assert executor.submit(feature_value, a, "native_krea_gqa").result()
+            with pytest.raises(ValueError):
+                with suppress_features(("fused_flux_residual",)):
+                    assert not feature_value(a, "fused_flux_residual")
+                    raise ValueError("test cleanup")
+            assert feature_value(a, "fused_flux_residual")
+            assert not feature_value(a, "native_krea_gqa")
+    assert device_feature_enabled(a, "native_krea_gqa", "cuda:0") and feature_value(a, "weight_prefetch_mib")
