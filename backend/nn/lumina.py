@@ -507,17 +507,19 @@ class NextDiT(nn.Module):
         freqs_cis = freqs_cis.to(x.device)
 
         shard = getattr(self, "_anima_shard_devices", None)
-        with weight_prefetch_scope(x.device, transformer_options, enabled=type(self) is NextDiT and not shard and not self.training) as prefetch:
+        with weight_prefetch_scope(x.device, transformer_options, enabled=type(self) is NextDiT and not shard and not self.training,
+                                   owner=self, signature=(tuple(x.shape), x.dtype)) as prefetch:
             for i, layer in enumerate(self.layers):
                 if prefetch is not None:
-                    prefetch.stage(self.layers[i + 1] if i + 1 < len(self.layers) else None, x.dtype)
+                    prefetch.stage_ahead(self.layers, i, x.dtype)
                 if shard and i == shard[2]:
                     x = x.to(shard[1])
                     mask = mask.to(shard[1]) if mask is not None else None
                     freqs_cis = freqs_cis.to(shard[1])
                     adaln_input = adaln_input.to(shard[1])
                 with torch.cuda.device(x.device) if shard else nullcontext():
-                    x = run_stage(layer, x, x, mask, freqs_cis, adaln_input, transformer_options=transformer_options)
+                    with prefetch.compute_scope() if prefetch is not None else nullcontext():
+                        x = run_stage(layer, x, x, mask, freqs_cis, adaln_input, transformer_options=transformer_options)
                 if prefetch is not None:
                     prefetch.discard(layer)
 

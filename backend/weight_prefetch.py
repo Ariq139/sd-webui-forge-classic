@@ -28,7 +28,7 @@ def _gguf_metadata(source):
 
 
 class WeightPrefetch:
-    def __init__(self, device, budget, *, reuse_buffers=False, pool=None, timing=None):
+    def __init__(self, device, budget, *, reuse_buffers=False, pool=None, timing=None, headroom=None):
         self.device = device
         self.budget = budget
         self.stream = None
@@ -40,6 +40,7 @@ class WeightPrefetch:
         self.bytes = 0
         self.pool = pool if pool is not None else StagingBufferPool(budget) if reuse_buffers else None
         self.timing = timing
+        self.headroom = headroom
         self._timing_copy = None
         self._reusable = set()
         self._completed_consumers = set()
@@ -175,7 +176,8 @@ class WeightPrefetch:
             # Fully resident blocks should not create a stream or query VRAM.
             if not checked_memory:
                 free, _ = torch.cuda.mem_get_info(self.device)
-                allowance = min(allowance, max(0, free - _MIN_HEADROOM))
+                margin = self.headroom.margin if self.headroom is not None else _MIN_HEADROOM
+                allowance = min(allowance, max(0, free - margin))
                 checked_memory = True
                 if allowance <= 0:
                     if self.pool is not None:
@@ -198,6 +200,10 @@ class WeightPrefetch:
                     value = values if packed == "quantized" else values[0]
                 except torch.cuda.OutOfMemoryError:
                     # Only a failed speculative allocation is recoverable here.
+                    if self.headroom is not None:
+                        self.headroom.failed()
+                    if self.pool is not None:
+                        self.pool.clear()
                     break
                 ready = torch.cuda.Event()
                 self.last_copy = None  # close must synchronize if recording fails
@@ -217,6 +223,8 @@ class WeightPrefetch:
             self.pending[module] = (source, version, value, ready, packed, size)
             self.copy_owners = None
             self.bytes += size
+            if self.headroom is not None:
+                self.headroom.succeeded()
             allowance -= size
             if allowance <= 0:
                 break
@@ -307,7 +315,8 @@ def weight_prefetch_scope(device, options, enabled=True, *, owner=None, signatur
     from backend.performance_profile import feature_value
     budget = feature_value(args, "weight_prefetch_mib", 0) * 1024 * 1024
     enabled = (enabled and budget > 0 and device.type == "cuda"
-               and not torch.is_grad_enabled()
+               and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
+               and not torch.is_autocast_enabled(device.type)
                and not torch.nn.modules.module._global_forward_hooks
                and not torch.nn.modules.module._global_forward_pre_hooks
                and isinstance(options, dict) and options.keys() <= _SAFE_OPTIONS
@@ -323,8 +332,9 @@ def weight_prefetch_scope(device, options, enabled=True, *, owner=None, signatur
         if not feature_value(args, "adaptive_prefetch"):
             timing = None
     elif not enabled and session is not None:
-        session.release_idle()
-    state = WeightPrefetch(device, budget, reuse_buffers=reuse, pool=pool, timing=timing) if enabled else None
+        session.release_weight_idle()
+    headroom = session.headroom if shared else None
+    state = WeightPrefetch(device, budget, reuse_buffers=reuse, pool=pool, timing=timing, headroom=headroom) if enabled else None
     token = _ACTIVE.set(state)
     completed = False
     try:

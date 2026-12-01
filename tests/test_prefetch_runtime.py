@@ -73,3 +73,37 @@ def test_nested_sessions_and_exception_cleanup():
             raise RuntimeError("interrupted")
         assert pool.bytes == 0 and current_prefetch_session() is outer
     assert current_prefetch_session() is None
+
+
+def test_speculative_headroom_backoff_and_floor():
+    from backend.prefetch_runtime import TransferHeadroom
+    mib = 1024**2
+    policy = TransferHeadroom(384 * mib, 640 * mib)
+    assert policy.allowance(512 * mib, 256 * mib, 0) == 128 * mib
+    for _ in range(4):
+        policy.failed()
+    assert policy.margin == 640 * mib
+    assert policy.allowance(512 * mib, 256 * mib, 0) == 0
+    for _ in range(256):
+        policy.succeeded()
+    assert policy.margin == 384 * mib
+    assert policy.allowance(1024 * mib, 256 * mib, 64 * mib) == 192 * mib
+
+
+def test_per_device_stage_pool_lifetime_and_pressure():
+    a, b = torch.device("cuda:0"), torch.device("cuda:1")
+    owner = object()
+    with sampling_prefetch_scope() as session:
+        pools, margins = session.acquire_stage_pools(owner, (1,), {a: 64, b: 128})
+        assert pools[a] is not pools[b] and margins[a] is not margins[b]
+        assert pools[a].offer((torch.zeros(8),), 64)
+        assert pools[b].offer((torch.zeros(8),), 128)
+        session.release_weight_idle()
+        assert pools[a].bytes == pools[b].bytes == 32
+        assert session.acquire_stage_pools(owner, (1,), {b: 128, a: 64}) == (pools, margins)
+        release_idle_prefetch()
+        assert pools[a].bytes == pools[b].bytes == 0
+        assert pools[a].offer((torch.zeros(8),), 64)
+        new, _ = session.acquire_stage_pools(owner, (2,), {a: 64, b: 128})
+        assert new[a] is not pools[a] and pools[a].bytes == 0
+    assert not session.stage_pools
