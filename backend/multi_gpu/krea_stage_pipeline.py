@@ -74,7 +74,7 @@ _TORCH_CHILDREN = (torch.nn.Sequential, torch.nn.ModuleList, torch.nn.ModuleDict
 
 
 def native_child_safe(module):
-    from backend.operations import ForgeOperations, ForgeOperationsFP8
+    from backend.operations import ForgeOperations, ForgeOperationsFP8, ForgeOperationsGGUF
     from backend.operations_mixed_precision import is_native_mixed_linear
 
     cls = type(module)
@@ -86,7 +86,8 @@ def native_child_safe(module):
         return getattr(module.forward, "__func__", None) is ForgeOperations.Linear._forge_native_forward
     if cls in (ForgeOperations.Conv1d, ForgeOperations.Conv2d, ForgeOperations.Conv3d,
                ForgeOperations.LayerNorm, ForgeOperations.RMSNorm, ForgeOperations.GroupNorm,
-               ForgeOperationsFP8.Linear):
+               ForgeOperationsFP8.Linear, ForgeOperationsGGUF.Linear,
+               ForgeOperationsGGUF.Conv2d, ForgeOperationsGGUF.Embedding):
         return True
     return is_native_mixed_linear(module)
 
@@ -137,8 +138,12 @@ def snapshot_sources(block):
                 stamp = TransferSource(value, value)
                 source = Source(name, stamp, (stamp.raw,))
             else:
-                from backend.quantized_storage import packed_storage
-                stamp = packed_storage(value)
+                if type(value).__name__ == "ParameterGGUF":
+                    from backend.gguf_stage_storage import gguf_stage_storage
+                    stamp = gguf_stage_storage(value)
+                else:
+                    from backend.quantized_storage import packed_storage
+                    stamp = packed_storage(value)
                 if stamp is None or None in stamp.versions:
                     return None
                 source = Source(name, stamp, stamp.transfer_parts, True)
