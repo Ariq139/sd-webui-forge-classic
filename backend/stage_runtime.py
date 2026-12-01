@@ -47,6 +47,8 @@ class StageDispatch:
 
 
 def run_stage(block, activation, *args, **kwargs):
+    if torch.compiler.is_compiling():
+        return block(*args, **kwargs)
     runtime = _ACTIVE.get()
     if runtime is None:
         return block(*args, **kwargs)
@@ -57,6 +59,7 @@ def run_stage(block, activation, *args, **kwargs):
 def native_stage_scope(model, x, options, *, enabled):
     from backend.args import args, dynamic_args
     runtime = None
+    stage_session = None
     scope = nullcontext(None)
     if (enabled and getattr(args, "experimental_performance", False)
             and not getattr(args, "disable_auto_performance", False) and not getattr(args, "deterministic", False)
@@ -73,7 +76,13 @@ def native_stage_scope(model, x, options, *, enabled):
             if shard:
                 specs = getattr(model, "_forge_krea_stage_specs", None)
                 if specs and all(0 <= index < len(blocks) for index in specs) and model_hooks_safe(model, specs, blocks):
-                    runtime = StageDispatch(stages, pipeline=StagePipeline(blocks, specs))
+                    from backend.prefetch_runtime import current_prefetch_session
+                    stage_session = current_prefetch_session()
+                    pools = headrooms = None
+                    if stage_session is not None:
+                        budgets = {spec.device: spec.budget for spec in specs.values()}
+                        pools, headrooms = stage_session.acquire_stage_pools(model, (tuple(x.shape), x.dtype), budgets)
+                    runtime = StageDispatch(stages, pipeline=StagePipeline(blocks, specs, pools=pools, headrooms=headrooms))
             elif not has_legacy_prefetch(model) and model_hooks_safe(model, {}, blocks):
                 from backend.weight_prefetch import weight_prefetch_scope
                 scope = weight_prefetch_scope(x.device, options, owner=model, signature=(tuple(x.shape), x.dtype))
@@ -81,11 +90,23 @@ def native_stage_scope(model, x, options, *, enabled):
         if prefetch is not None:
             runtime = StageDispatch(stages, prefetch=prefetch)
         token = _ACTIVE.set(runtime)
+        completed = False
         try:
             yield
+            completed = True
         finally:
             try:
                 if runtime is not None and runtime.pipeline is not None:
-                    runtime.pipeline.close()
+                    preserve = completed and not runtime.disabled and stage_session is not None
+                    runtime.pipeline.close(preserve_pool=preserve)
+                    if stage_session is not None:
+                        if preserve:
+                            stage_session.trim_stage_idle()
+                        else:
+                            stage_session.reset_stages()
+            except BaseException:
+                if stage_session is not None:
+                    stage_session.reset_stages()
+                raise
             finally:
                 _ACTIVE.reset(token)

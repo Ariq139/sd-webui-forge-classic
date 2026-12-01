@@ -134,3 +134,34 @@ def test_stage_and_run_charge_current_copy_before_lookahead(monkeypatch):
     assert pipe.charged(a) == 0 and pipe.charged(b) == 32
     assert pipe.stage(1)
     pipe.close()
+
+
+def test_output_alias_guard_rejects_views_and_unknown_results():
+    weight = torch.zeros(4)
+    assert p.output_storage_disjoint((torch.ones(4), {"out": torch.ones(2)}), (weight,))
+    assert not p.output_storage_disjoint(weight[:2], (weight,))
+    assert not p.output_storage_disjoint(object(), (weight,))
+
+
+def test_completed_stage_pool_excludes_consumed_packed_storage():
+    from backend.staging_buffer_pool import StagingBufferPool
+    device = torch.device("cpu")
+    pool = StagingBufferPool(128)
+    pipe = p.StagePipeline([], {}, pools={device: pool})
+    dense, packed = torch.zeros(4), torch.zeros(8, dtype=torch.int8)
+    sources = (SimpleNamespace(parts=(dense,), packed=False), SimpleNamespace(parts=(packed,), packed=True))
+    copy = p.StageCopy(device, 24, sources, {}, (dense, packed), Mock(), reusable=True)
+    done = Mock()
+    done.query.return_value = False
+    pipe.retired = [(copy, done)]
+    pipe.reap()
+    assert pool.bytes == 0 and pipe.charged(device) == 24
+    done.query.return_value = True
+    pipe.reap()
+    assert pool.bytes == 16 and pipe.charged(device) == 0
+    assert pool.take((packed,), device) is None
+    assert pool.take((dense,), device)[0] is dense
+    pipe.pending[0] = copy
+    pipe.close(preserve_pool=True)
+    assert pool.take((packed,), device)[0] is packed
+    assert pool.take((dense,), device)[0] is dense

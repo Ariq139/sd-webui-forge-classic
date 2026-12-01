@@ -165,6 +165,7 @@ class StageCopy:
     values: dict
     raw: tuple
     ready: object
+    reusable: bool = False
 
     def valid(self, block):
         current = named_tensors(block)
@@ -172,15 +173,55 @@ class StageCopy:
             source.name in current and source.matches(current[source.name]) for source in self.sources)
 
 
+def output_storage_disjoint(output, raw):
+    """Reject returned aliases and unknown result containers before recycling."""
+    try:
+        pointers = {(part.device, part.untyped_storage().data_ptr()) for part in raw}
+        def check(value):
+            if type(value) is torch.Tensor:
+                return (value.device, value.untyped_storage().data_ptr()) not in pointers
+            if type(value) in (tuple, list):
+                return all(check(item) for item in value)
+            if type(value) is dict:
+                return all(check(item) for item in value.values())
+            return value is None or type(value) in (bool, int, float)
+        return check(output)
+    except (AttributeError, TypeError, RuntimeError):
+        return False
+
+
 class StagePipeline:
-    def __init__(self, blocks, specs):
+    def __init__(self, blocks, specs, *, pools=None, headrooms=None):
         self.blocks, self.specs = blocks, specs
+        self.pools = pools if pools is not None else {}
+        self.headrooms = headrooms if headrooms is not None else {}
         self.streams = {}
         self.pending = {}
         self.retired = []
 
+    def _offer(self, copy, *, unused=False):
+        pool = self.pools.get(copy.device)
+        if pool is None or not (unused or getattr(copy, "reusable", False)):
+            return
+        offset = 0
+        for source in copy.sources:
+            count = len(source.parts)
+            # Unconsumed copies have no GPU consumers. Otherwise only ordinary
+            # tensors are admitted; packed kernel ownership remains conservative.
+            if unused or not source.packed:
+                pool.offer(copy.raw[offset:offset + count], pool.budget - self.charged(copy.device))
+            offset += count
+
     def reap(self):
-        self.retired = [(copy, done) for copy, done in self.retired if not done.query()]
+        remaining, completed = [], []
+        for copy, done in self.retired:
+            if done.query():
+                completed.append(copy)
+            else:
+                remaining.append((copy, done))
+        self.retired = remaining
+        for copy in completed:
+            self._offer(copy)
 
     def charged(self, device):
         return (sum(copy.size for copy in self.pending.values() if copy.device == device)
@@ -197,30 +238,53 @@ class StagePipeline:
         if sources is None:
             return False
         size = sum(part.numel() * part.element_size() for source in sources for part in source.parts)
-        if size + self.charged(spec.device) > spec.budget:
+        charged = self.charged(spec.device)
+        if size + charged > spec.budget:
             return False
         from backend import memory_management as mm
-        if mm.get_free_memory(spec.device) < size + _MIN_HEADROOM:
-            return False
+        pool = self.pools.get(spec.device)
+        headroom = self.headrooms.get(spec.device)
+        margin = headroom.margin if headroom is not None else _MIN_HEADROOM
+        if mm.get_free_memory(spec.device) < size + margin:
+            if pool is not None:
+                pool.clear()
+            if mm.get_free_memory(spec.device) < size + margin:
+                return False
         stream = self.streams.get(spec.device)
         if stream is None:
             stream = self.streams[spec.device] = torch.cuda.Stream(device=spec.device)
         values, raw = {}, []
+        allocated = 0
         with torch.cuda.device(spec.device), torch.cuda.stream(stream):
             try:
                 for source in sources:
-                    parts = tuple(part.to(device=spec.device, non_blocking=True) for part in source.parts)
+                    required = sum(part.numel() * part.element_size() for part in source.parts)
+                    parts = pool.take(source.parts, spec.device) if pool is not None else None
+                    if parts is None:
+                        if pool is not None:
+                            pool.trim(spec.budget - charged - allocated - required)
+                        parts = tuple(part.to(device=spec.device, non_blocking=True) for part in source.parts)
+                    else:
+                        for dst, src in zip(parts, source.parts):
+                            dst.copy_(src, non_blocking=True)
                     raw.extend(parts)
+                    allocated += required
                     values[source.name] = source.rebuild(parts)
                 ready = torch.cuda.Event()
                 ready.record(stream)
             except torch.cuda.OutOfMemoryError:
                 stream.synchronize()
+                if headroom is not None:
+                    headroom.failed()
+                if pool is not None:
+                    pool.clear()
                 return False
             except BaseException:
                 stream.synchronize()
                 raise
         self.pending[index] = StageCopy(spec.device, size, sources, values, tuple(raw), ready)
+        if headroom is not None:
+            headroom.succeeded()
         return True
 
     def drain(self, device):
@@ -237,6 +301,9 @@ class StagePipeline:
             else:
                 remaining.append((copy, done))
         self.retired = remaining
+        pool = self.pools.get(device)
+        if pool is not None:
+            pool.clear()
 
     def run(self, index, *args, **kwargs):
         return self.run_on(index, args[0].device, *args, **kwargs)
@@ -265,13 +332,16 @@ class StagePipeline:
             part.record_stream(current)
         del self.pending[index]
         try:
-            return invoke_temporary(block, copy.values, args, kwargs)
+            output = invoke_temporary(block, copy.values, args, kwargs)
+            if self.pools.get(spec.device) is not None:
+                copy.reusable = output_storage_disjoint(output, copy.raw)
+            return output
         finally:
             done = torch.cuda.Event()
             done.record(current)
             self.retired.append((copy, done))
 
-    def close(self):
+    def close(self, *, preserve_pool=False):
         # Copies may read pageable or pinned CPU storage. Keep all sources
         # alive until the copy streams finish. record_stream protects GPU
         # allocations used by in-flight native compute after this scope exits.
@@ -282,6 +352,15 @@ class StagePipeline:
             except BaseException as failure:
                 if error is None:
                     error = failure
+        if preserve_pool and error is None:
+            self.reap()
+            unused = tuple(self.pending.values())
+            self.pending.clear()
+            for copy in unused:
+                self._offer(copy, unused=True)
+        else:
+            for pool in self.pools.values():
+                pool.clear()
         self.pending.clear()
         self.retired.clear()
         self.streams.clear()
