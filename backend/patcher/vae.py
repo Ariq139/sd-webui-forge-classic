@@ -7,7 +7,7 @@ import torch
 
 from backend import memory_management
 from backend.args import args as forge_args
-from backend.vae_tile_policy import fit_tiles, tile_memory
+from backend.vae_tile_policy import fit_tiles, tile_memory, video_tile_memory
 from backend.patcher.base import ModelPatcher
 
 
@@ -254,17 +254,24 @@ class VAE:
         n.is_wan = self.is_wan
         return n
 
-    def _tile_estimate(self, samples, output_device, *, encode):
-        if (self.is_wan or samples.ndim != 4 or self.device.type not in ("cuda", "xpu")
+    def _tile_estimate(self, samples, output_device, *, encode, tile_t=None):
+        if (self.device.type not in ("cuda", "xpu")
                 or getattr(forge_args, "disable_auto_performance", False)):
             return None
         ratio = self.downscale_ratio if encode else self.upscale_ratio
-        if not isinstance(ratio, (int, float)) or ratio <= 0:
-            return None
         target = torch.device(output_device)
         same_device = (target.type == self.device.type
                        and (target.index is None or self.device.index is None or target.index == self.device.index))
         estimate = self.memory_used_encode if encode else self.memory_used_decode
+        if self.is_wan:
+            if samples.ndim != 5 or tile_t is None or not isinstance(ratio, (tuple, list)) or len(ratio) != 3:
+                return None
+            return lambda x, y: video_tile_memory(
+                samples.shape, tile_t, x, y, estimate, self.vae_dtype,
+                output_scale=ratio, output_channels=self.latent_channels if encode else self.output_channels,
+                output_on_device=same_device, downscale=encode)
+        if samples.ndim != 4 or not isinstance(ratio, (int, float)) or ratio <= 0:
+            return None
         return lambda x, y: tile_memory(
             samples.shape, x, y, estimate, self.vae_dtype,
             output_scale=1 / ratio if encode else ratio,
@@ -272,7 +279,7 @@ class VAE:
             output_on_device=same_device)
 
     def _adaptive_tile_retry(self):
-        return (not self.is_wan and self.device.type == "cuda"
+        return (self.device.type == "cuda"
                 and getattr(forge_args, "experimental_performance", False)
                 and not getattr(forge_args, "disable_auto_performance", False)
                 and not getattr(forge_args, "deterministic", False))
@@ -346,7 +353,7 @@ class VAE:
 
     def decode_tiled(self, samples: torch.Tensor, tile_x: int = 64, tile_y: int = 64, overlap: int = 16, output_device=None, *, _adaptive=False):
         output_device = self.output_device if output_device is None else output_device
-        estimate = self._tile_estimate(samples, output_device, encode=False)
+        estimate = self._tile_estimate(samples, output_device, encode=False, tile_t=999 if self.is_wan else None)
         memory_used = estimate(tile_x, tile_y) if estimate is not None else self.memory_used_decode(samples.shape, self.vae_dtype)
         memory_management.load_models_gpu([self.patcher], memory_required=memory_used)
         if _adaptive and estimate is not None:
@@ -413,16 +420,21 @@ class VAE:
     def encode_tiled(self, pixel_samples: torch.Tensor, tile_x: int = 512, tile_y: int = 512, overlap: int = 64, output_device=None, *, _adaptive=False):
         output_device = self.output_device if output_device is None else output_device
         pixel_samples = pixel_samples.movedim(-1, 1)
+        tile_t = None
         if self.is_wan:
-            pixel_samples = pixel_samples.movedim(1, 0).unsqueeze(0)
+            if pixel_samples.ndim < 5:
+                pixel_samples = pixel_samples.movedim(1, 0).unsqueeze(0)
+            tile_t = self.upscale_ratio[0](9999)
+            maximum = self.upscale_ratio[0](self.downscale_ratio[0](pixel_samples.shape[2]))
+            pixel_samples = pixel_samples[:, :, :maximum]
 
-        estimate = self._tile_estimate(pixel_samples, output_device, encode=True)
+        estimate = self._tile_estimate(pixel_samples, output_device, encode=True, tile_t=tile_t)
         memory_used = estimate(tile_x, tile_y) if estimate is not None else self.memory_used_encode(pixel_samples.shape, self.vae_dtype)
         memory_management.load_models_gpu([self.patcher], memory_required=memory_used)
         if _adaptive and estimate is not None:
             tile_x, tile_y, overlap = fit_tiles(tile_x, tile_y, overlap, estimate,
                                                int(memory_management.get_free_memory(self.device) * 0.85),
-                                               alignment=max(1, int(self.downscale_ratio)), minimum=64)
+                                               alignment=max(1, int(self.downscale_ratio[-1] if self.is_wan else self.downscale_ratio)), minimum=64)
 
         args = {
             "tile_x": tile_x,
@@ -433,11 +445,9 @@ class VAE:
         if not self.is_wan:
             return self.encode_tiled_(pixel_samples, output_device=output_device, **args)
 
-        args["tile_t"] = self.upscale_ratio[0](9999)
+        args["tile_t"] = tile_t
         args["overlap"] = (1, overlap, overlap)
-
-        maximum = self.upscale_ratio[0](self.downscale_ratio[0](pixel_samples.shape[2]))
-        return self.encode_tiled_3d(pixel_samples[:, :, :maximum], output_device=output_device, **args)
+        return self.encode_tiled_3d(pixel_samples, output_device=output_device, **args)
 
     @staticmethod
     def process_input(image: torch.Tensor):

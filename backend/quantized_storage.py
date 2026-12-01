@@ -99,6 +99,7 @@ def _extra_layout_types():
         from comfy_kitchen.tensor import (
             QuantizedTensor, TensorCoreFP8Layout, TensorCoreAWQW4A16Layout,
             TensorCoreConvRotW4A4Layout, AsymW4A8Int8Layout,
+            TensorCoreNVFP4Layout, TensorCoreMXFP8Layout,
         )
     except (ImportError, PackageNotFoundError):
         return None
@@ -109,6 +110,8 @@ def _extra_layout_types():
         "TensorCoreAWQW4A16Layout": TensorCoreAWQW4A16Layout.Params,
         "TensorCoreConvRotW4A4Layout": TensorCoreConvRotW4A4Layout.Params,
         "AsymW4A8Int8Layout": AsymW4A8Int8Layout.Params,
+        "TensorCoreNVFP4Layout": TensorCoreNVFP4Layout.Params,
+        "TensorCoreMXFP8Layout": TensorCoreMXFP8Layout.Params,
     }
 
 
@@ -117,6 +120,9 @@ def _layout_fields(layout, q, p):
     n, k = p.orig_shape
     if min(n, k) <= 0 or q.ndim != 2 or getattr(p, "transposed", False):
         return None
+    if layout in ("TensorCoreNVFP4Layout", "TensorCoreMXFP8Layout"):
+        from backend.block_scale_layout import block_scale_fields
+        return block_scale_fields(layout, q, p)
     if layout.startswith("TensorCoreFP8"):
         expected = torch.float8_e5m2 if layout.endswith("E5M2Layout") else torch.float8_e4m3fn
         if q.dtype == expected and tuple(q.shape) == (n, k) and p.scale.dtype == torch.float32 and p.scale.numel() == 1:

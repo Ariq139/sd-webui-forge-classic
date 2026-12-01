@@ -24,3 +24,18 @@ def fit_tiles(tile_x, tile_y, overlap, estimate, budget, *, alignment=1, minimum
             break
         tile_x, tile_y, overlap = nx, ny, no
     return tile_x, tile_y, overlap
+
+
+def video_tile_memory(shape, tile_t, tile_x, tile_y, estimate, dtype, *, output_scale, output_channels, output_on_device, downscale=False):
+    """Budget the actual T/H/W tile and full video blending/output buffers."""
+    from math import prod
+    batch, channels, frames, height, width = shape
+    # Match tiled_scale_multidim's existing (tile_t, tile_x, tile_y) order.
+    work = estimate((1, channels, min(frames, tile_t), min(height, tile_x), min(width, tile_y)), dtype)
+    if output_on_device:
+        dimensions = [round(scale(size) if callable(scale) else size / scale if downscale else size * scale)
+                      for size, scale in zip((frames, height, width), output_scale)]
+        output_bytes = prod(dimensions) * output_channels * 4
+        # Full batch result plus the live per-image blend/divisor and temporaries.
+        work += output_bytes * (batch + 4)
+    return work
