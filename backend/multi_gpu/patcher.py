@@ -90,15 +90,31 @@ class ShardedModelPatcher(UnetPatcher):
         for handle in getattr(self.model, "_multi_gpu_offload_hooks", ()):
             handle.remove()
         self.model._multi_gpu_offload_hooks = []
+        dit = self.model.diffusion_model
+        if hasattr(dit, "_forge_krea_stage_specs"):
+            del dit._forge_krea_stage_specs
 
     def _install_offload_hooks(self, stages, split, offloaded):
         self._remove_offload_hooks()
         handles = self.model._multi_gpu_offload_hooks
+        from backend.multi_gpu.krea_stage_pipeline import StageSpec, is_temporary_stage
+        specs = {}
+        readonly = False
+        if (offloaded and getattr(args, "experimental_performance", False)
+                and not getattr(args, "disable_auto_performance", False)
+                and not getattr(args, "deterministic", False)
+                and not self.patches and not self.backup and not self.object_patches
+                and not self.weight_wrapper_patches and not self.force_cast_weights
+                and not getattr(self, "extra_model_patchers_during_sampling", None)):
+            from backend.nn.krea import SingleStreamDiT
+            readonly = type(self.model.diffusion_model) is SingleStreamDiT
         for index in offloaded:
             block = stages[index][1]
             device = self.load_device if index < split else self.secondary_device
 
             def load_block(module, inputs, target=device):
+                if is_temporary_stage(module):
+                    return
                 try:
                     with torch.cuda.device(target):
                         module.to(target)
@@ -110,11 +126,20 @@ class ShardedModelPatcher(UnetPatcher):
                     raise
 
             def unload_block(module, inputs, output, target=device):
+                if is_temporary_stage(module):
+                    return
                 with torch.cuda.device(target):
                     module.to(torch.device("cpu"))
 
-            handles.append(block.register_forward_pre_hook(load_block))
-            handles.append(block.register_forward_hook(unload_block, always_call=True))
+            pre = block.register_forward_pre_hook(load_block)
+            handles.append(pre)
+            post = block.register_forward_hook(unload_block, always_call=True)
+            handles.append(post)
+            if readonly:
+                specs[index] = StageSpec(device, self._planned_staging[0 if index < split else 1], pre.id, post.id)
+        if specs:
+            self.model.diffusion_model._forge_krea_stage_specs = specs
+            mm.logger.info("Experimental read-only Krea staging available for %d CPU-offloaded stages", len(specs))
 
     def _stages(self):
         dit = self.model.diffusion_model
