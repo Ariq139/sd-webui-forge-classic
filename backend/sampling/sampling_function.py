@@ -809,7 +809,23 @@ def sampling_function(self, denoiser_params, cond_scale, cond_composition, extra
                     and not any(script_callbacks.callback_map.get(key) for key in
                                 ("callbacks_cfg_denoiser", "callbacks_cfg_denoised", "callbacks_cfg_after_cfg"))):
                 invariant_revision_key = (revision, ref_signature) if ref_signature is not None else revision
-        with krea_text_fusion_revision(revision), invariant_revision(invariant_revision_key):
+        residency_capture = contextlib.nullcontext()
+        if (invariant_revision_key is not None and getattr(args, "experimental_performance", False)
+                and single_gpu_flag("krea_hot_residency") and x.device.type == "cuda"
+                and not dynamic_args.ref_latents and not torch.is_grad_enabled()
+                and not torch.compiler.is_compiling()
+                and getattr(model, "model_lowvram", False)
+                and not unet_patcher.patches and not unet_patcher.force_cast_weights
+                and not unet_patcher.backup and parallel_cfg is None):
+            from backend.modules.k_model import KModel
+            from backend.nn.krea import SingleStreamDiT
+            from backend.performance import profiler_enabled
+            from backend.runtime_residency import capture_residency
+            if (type(model) is KModel and type(model.diffusion_model) is SingleStreamDiT
+                    and not profiler_enabled() and not torch.cuda.is_current_stream_capturing()
+                    and cache_dependencies_safe(model.diffusion_model)):
+                residency_capture = capture_residency(model.diffusion_model, x.device, unet_patcher.patches_uuid)
+        with krea_text_fusion_revision(revision), invariant_revision(invariant_revision_key), residency_capture:
             return sampling_function_inner(model, x, timestep, uncond, cond, cond_scale, model_options, seed, return_full=return_full, condition_cache=condition_cache, parallel_cfg=parallel_cfg)
     except BaseException as error:
         from backend.prefetch_runtime import reset_sampling_prefetch

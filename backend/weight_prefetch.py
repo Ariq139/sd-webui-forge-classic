@@ -14,6 +14,7 @@ from backend.packed_weight_identity import TransferSource
 from backend.performance import record_region, record_module_region
 from backend.staging_buffer_pool import StagingBufferPool
 from backend.prefetch_runtime import current_prefetch_session
+from backend.runtime_residency import begin_transfer
 
 _ACTIVE = ContextVar("forge_weight_prefetch", default=None)
 _SAFE_OPTIONS = frozenset({"cond_or_uncond", "sigmas", "cond_mark", "cond_indices",
@@ -42,6 +43,7 @@ class WeightPrefetch:
         self._timing_copy = None
         self._reusable = set()
         self._completed_consumers = set()
+        self._residency_samples = {}
 
     def _retire(self, entry, event, *, reusable=False):
         self.retired.append((entry, event))
@@ -204,8 +206,12 @@ class WeightPrefetch:
                     copy_start = torch.cuda.Event(enable_timing=True)
                     copy_start.record(self.stream)
                 with record_module_region("forge::weight_prefetch_copy", module, "packed" if packed else "weight"):
+                    ticket = begin_transfer(module, self.device, self.stream)
                     for dst, src in zip(values, parts):
                         dst.copy_(src, non_blocking=True)
+                    if ticket is not None:
+                        ticket.finish()
+                        self._residency_samples[module] = ticket
                     ready.record(self.stream)
                 self.last_copy = ready
             self.pending[module] = (source, version, value, ready, packed, size)
@@ -223,6 +229,7 @@ class WeightPrefetch:
         if device != self.device:
             return None
         entry = self.pending.pop(module, None)
+        ticket = self._residency_samples.pop(module, None)
         if entry is None:
             return None
         original, version, value, ready, packed, _ = entry
@@ -243,6 +250,8 @@ class WeightPrefetch:
         for part in value if packed == "quantized" else (value,):
             part.record_stream(current)
         self.in_use[module] = (entry, current)
+        if ticket is not None:
+            ticket.accept()
         if packed == "quantized":
             return version.rebuild(value)
         return source.copy_with_data(value) if packed else value
@@ -252,6 +261,7 @@ class WeightPrefetch:
         # have been submitted. Do not uncharge consumed or unused copies early.
         consumed = {}
         for module in block.modules():
+            self._residency_samples.pop(module, None)
             entry = self.pending.pop(module, None)
             if entry is not None:
                 self._retire(entry, entry[3], reusable=True)
@@ -286,6 +296,7 @@ class WeightPrefetch:
         self.retired.clear()
         self._reusable.clear()
         self._completed_consumers.clear()
+        self._residency_samples.clear()
         if self.pool is not None and not preserve_pool:
             self.pool.clear()
         self.bytes = 0

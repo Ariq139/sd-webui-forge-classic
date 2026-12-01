@@ -593,6 +593,7 @@ class ModelPatcher:
         offloaded = []
         offload_buffer = 0
         loading.sort(reverse=True)
+        runtime_resident = None
         # Only reorder size-identical groups in a fresh, unpatched single-GPU
         # load. The original scratch-reserve arithmetic and unload order stay.
         from backend.single_gpu_fastpaths import single_gpu_flag
@@ -617,6 +618,13 @@ class ModelPatcher:
                     from backend.nn.krea import SingleStreamDiT
                     if type(self.model.diffusion_model) is SingleStreamDiT:
                         ordered = hot_krea_load_order(loading)
+                        if getattr(args, "experimental_performance", False):
+                            from backend.runtime_residency import adaptive_resident_set, runtime_evidence
+                            measured = runtime_evidence(self.model.diffusion_model, device_to, self.patches_uuid)
+                            runtime_resident = adaptive_resident_set(ordered, measured, lowvram_model_memory,
+                                                                     memory_management.NUM_STREAMS)
+                            if runtime_resident is not None:
+                                logger.info("Applying runtime-measured Krea residency within the original memory budget")
                 if [item[2] for item in ordered] != [item[2] for item in loading]:
                     logger.info("Applying %s residency priority within equal-size groups", "measured" if evidence else "Krea frequency")
                     loading = ordered
@@ -627,6 +635,10 @@ class ModelPatcher:
 
             potential_offload = max(offload_buffer, module_offload_mem + sum([x1[1] for x1 in loading[i + 1 : i + 1 + memory_management.NUM_STREAMS]]))
             lowvram_fits = mem_counter + module_mem + potential_offload < lowvram_model_memory
+            if runtime_resident is not None:
+                # The planner replays these same checks and may decline weights
+                # that would otherwise fit. Keep the actual fit check as a guard.
+                lowvram_fits = lowvram_fits and n in runtime_resident
 
             weight_key = "{}.weight".format(n)
             bias_key = "{}.bias".format(n)
