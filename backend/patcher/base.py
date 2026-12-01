@@ -594,8 +594,8 @@ class ModelPatcher:
         offload_buffer = 0
         loading.sort(reverse=True)
         runtime_resident = None
-        # Only reorder size-identical groups in a fresh, unpatched single-GPU
-        # load. The original scratch-reserve arithmetic and unload order stay.
+        # Fresh, unpatched single-device loads only. The measured planner
+        # replays the original scratch-reserve arithmetic and admission order.
         from backend.single_gpu_fastpaths import single_gpu_flag
         if ((single_gpu_flag("residency_plan") or single_gpu_flag("krea_hot_residency"))
                 and not full_load and not force_patch_weights
@@ -618,13 +618,17 @@ class ModelPatcher:
                     from backend.nn.krea import SingleStreamDiT
                     if type(self.model.diffusion_model) is SingleStreamDiT:
                         ordered = hot_krea_load_order(loading)
-                        if getattr(args, "experimental_performance", False):
-                            from backend.runtime_residency import adaptive_resident_set, runtime_evidence
+                    if getattr(args, "experimental_performance", False):
+                        from backend.stage_architectures import residency_prefixes
+                        from backend.runtime_residency import adaptive_resident_set, runtime_evidence
+                        prefixes = residency_prefixes(self.model.diffusion_model)
+                        if prefixes:
                             measured = runtime_evidence(self.model.diffusion_model, device_to, self.patches_uuid)
                             runtime_resident = adaptive_resident_set(ordered, measured, lowvram_model_memory,
-                                                                     memory_management.NUM_STREAMS)
+                                                                     memory_management.NUM_STREAMS, prefixes)
                             if runtime_resident is not None:
-                                logger.info("Applying runtime-measured Krea residency within the original memory budget")
+                                logger.info("Applying runtime-measured %s residency within the original memory budget",
+                                            type(self.model.diffusion_model).__name__)
                 if [item[2] for item in ordered] != [item[2] for item in loading]:
                     logger.info("Applying %s residency priority within equal-size groups", "measured" if evidence else "Krea frequency")
                     loading = ordered

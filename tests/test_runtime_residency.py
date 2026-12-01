@@ -104,3 +104,11 @@ def test_capture_only_consumed_completed_copies_and_revision():
                 assert begin_transfer(module, device, stream) is None
             assert begin_transfer(module, device, stream) is not None
     assert not session.pending and begin_transfer(module, device, stream) is None
+
+
+def test_generic_stage_prefixes_only_change_admitted_modules():
+    rows = [row("double_blocks.a", 40), row("single_blocks.b", 30, 40), row("single_blocks.c", 20), row("fixed", 5, manual=False)]
+    evidence = {"double_blocks.a": 1., "single_blocks.b": 4.}
+    assert adaptive_resident_set(rows, evidence, 109, 0) is None
+    assert adaptive_resident_set(rows, evidence, 109, 0, ("double_blocks.", "single_blocks.")) == frozenset({
+        "diffusion_model.single_blocks.b", "diffusion_model.single_blocks.c", "diffusion_model.fixed"})

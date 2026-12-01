@@ -143,6 +143,10 @@ class ShardedModelPatcher(UnetPatcher):
 
     def _stages(self):
         dit = self.model.diffusion_model
+        from backend.stage_architectures import ordered_stages
+        stages = ordered_stages(dit)
+        if stages:
+            return list(stages)
         if hasattr(dit, "double_blocks") and hasattr(dit, "single_blocks"):
             return [(f"double_blocks.{i}", block) for i, block in enumerate(dit.double_blocks)] + [(f"single_blocks.{i}", block) for i, block in enumerate(dit.single_blocks)]
         if hasattr(dit, "input_blocks") and hasattr(dit, "output_blocks"):

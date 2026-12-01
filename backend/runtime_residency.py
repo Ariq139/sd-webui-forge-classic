@@ -1,4 +1,4 @@
-"""Bounded Krea transfer evidence and conservative fresh-load placement."""
+"""Bounded native denoiser transfer evidence and conservative fresh-load placement."""
 from collections import deque
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -32,12 +32,12 @@ class Capture:
         self.accepted = []
         self.seen = set()
 
-    def enter(self, model, device, revision):
+    def enter(self, model, device, revision, prefixes=("blocks.",)):
         key = (str(device), revision)
         if self.owner is None or self.owner() is not model or self.key != key:
             self.pending.clear()
             self.owner, self.key = ref(model), key
-            self.names = {id(module): name for name, module in model.named_modules() if name.startswith("blocks.")}
+            self.names = {id(module): name for name, module in model.named_modules() if name.startswith(prefixes) and getattr(module, "weight", None) is not None}
             if len(self.names) > _MAX_MODULES:
                 self.names.clear()
             with _LOCK:
@@ -103,7 +103,7 @@ def sampling_residency_scope():
 
 
 @contextmanager
-def capture_residency(model, device, revision):
+def capture_residency(model, device, revision, prefixes=("blocks.",)):
     session = _SESSION.get()
     if session is None or _ACTIVE.get() is not None:
         token = _ACTIVE.set(None)
@@ -112,7 +112,7 @@ def capture_residency(model, device, revision):
         finally:
             _ACTIVE.reset(token)
         return
-    session.enter(model, device, revision)
+    session.enter(model, device, revision, prefixes)
     token = _ACTIVE.set(session)
     success = False
     try:
@@ -156,7 +156,7 @@ def begin_transfer(module, device, stream=None):
     return TransferTicket(capture, name, start, stream)
 
 
-def adaptive_resident_set(loading, evidence, budget, streams):
+def adaptive_resident_set(loading, evidence, budget, streams, prefixes=("blocks.",)):
     """Try measured swaps without increasing the baseline bytes or scratch reserve.
 
     Replay ModelPatcher.load's admission arithmetic in its original order.
@@ -193,7 +193,8 @@ def adaptive_resident_set(loading, evidence, budget, streams):
     baseline, used, reserve = replay()
     scores = {}
     for i, row in enumerate(loading):
-        if row[2].startswith("diffusion_model.blocks.") and hasattr(row[3], "parameters_manual_cast"):
+        if (row[2].startswith("diffusion_model.") and row[2].removeprefix("diffusion_model.").startswith(prefixes)
+                and hasattr(row[3], "parameters_manual_cast")):
             score = evidence.get(row[2].removeprefix("diffusion_model."))
             if type(score) in (float, int) and isfinite(score) and score > 0:
                 scores[i] = score

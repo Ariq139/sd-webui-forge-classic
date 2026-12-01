@@ -810,21 +810,31 @@ def sampling_function(self, denoiser_params, cond_scale, cond_composition, extra
                                 ("callbacks_cfg_denoiser", "callbacks_cfg_denoised", "callbacks_cfg_after_cfg"))):
                 invariant_revision_key = (revision, ref_signature) if ref_signature is not None else revision
         residency_capture = contextlib.nullcontext()
-        if (invariant_revision_key is not None and getattr(args, "experimental_performance", False)
+        if (getattr(args, "experimental_performance", False)
                 and single_gpu_flag("krea_hot_residency") and x.device.type == "cuda"
                 and not dynamic_args.ref_latents and not torch.is_grad_enabled()
-                and not torch.compiler.is_compiling()
-                and getattr(model, "model_lowvram", False)
+                and not torch.is_autocast_enabled(x.device.type) and not torch.compiler.is_compiling()
+                and getattr(model, "model_lowvram", False) and control is None and extra_concat_condition is None
                 and not unet_patcher.patches and not unet_patcher.force_cast_weights
-                and not unet_patcher.backup and parallel_cfg is None):
+                and not unet_patcher.object_patches and not unet_patcher.weight_wrapper_patches
+                and not unet_patcher.extra_model_patchers_during_sampling and not unet_patcher.backup
+                and parallel_cfg is None and dynamic_args.context_handler is None
+                and model_options.keys() <= {"transformer_options"}
+                and model_options.get("transformer_options", {}).keys() <= {
+                    "cond_or_uncond", "sigmas", "cond_mark", "cond_indices", "uncond_indices", "sampling_sigmas"}):
             from backend.modules.k_model import KModel
-            from backend.nn.krea import SingleStreamDiT
             from backend.performance import profiler_enabled
             from backend.runtime_residency import capture_residency
-            if (type(model) is KModel and type(model.diffusion_model) is SingleStreamDiT
+            from backend.stage_architectures import residency_prefixes
+            from modules import script_callbacks
+            if (type(model) is KModel and not getattr(model.diffusion_model, "_anima_shard_devices", None)
                     and not profiler_enabled() and not torch.cuda.is_current_stream_capturing()
+                    and not any(script_callbacks.callback_map.get(key) for key in
+                                ("callbacks_cfg_denoiser", "callbacks_cfg_denoised", "callbacks_cfg_after_cfg"))
                     and cache_dependencies_safe(model.diffusion_model)):
-                residency_capture = capture_residency(model.diffusion_model, x.device, unet_patcher.patches_uuid)
+                prefixes = residency_prefixes(model.diffusion_model)
+                if prefixes:
+                    residency_capture = capture_residency(model.diffusion_model, x.device, unet_patcher.patches_uuid, prefixes)
         with krea_text_fusion_revision(revision), invariant_revision(invariant_revision_key), residency_capture:
             return sampling_function_inner(model, x, timestep, uncond, cond, cond_scale, model_options, seed, return_full=return_full, condition_cache=condition_cache, parallel_cfg=parallel_cfg)
     except BaseException as error:
