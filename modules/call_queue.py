@@ -25,16 +25,22 @@ def wrap_gradio_gpu_call(func, extra_outputs=None, *, result_tab=None):
     @wraps(func)
     def run_job(*args, **kwargs):
         id_task = args[0] if args and isinstance(args[0], str) and args[0].startswith("task(") and args[0].endswith(")") else None
+        result = None
         try:
             shared.state.begin(job=id_task)
             progress.start_task(id_task)
-            return func(*args, **kwargs)
+            result = func(*args, **kwargs)
         finally:
             try:
                 shared.state.end()
+            except Exception as error:
+                logging.getLogger(__name__).exception("Generation state cleanup failed")
+                if isinstance(result, (tuple, list)) and result and isinstance(result[-1], str):
+                    result = (*result[:-1], result[-1] + f"<div class='error'>Cleanup failed: {html.escape(str(error))}</div>")
             finally:
                 _reset_job_state()
                 progress.finish_task(id_task)
+        return result
 
     measured = wrap_gradio_call_no_job(run_job, extra_outputs=extra_outputs, add_stats=True)
 
@@ -73,7 +79,12 @@ def wrap_gradio_gpu_call(func, extra_outputs=None, *, result_tab=None):
             result = wrapped(*args, **kwargs)
             return receipt(result, token, "normal")
         finally:
-            results.finish(token, result_tab, result)
+            try:
+                results.finish(token, result_tab, result)
+            except Exception:
+                # Recovery bookkeeping must not invalidate an ordinary result.
+                logging.getLogger(__name__).exception("Failed to retain generation result")
+                results.finish(token, result_tab, None)
 
     return deliver
 

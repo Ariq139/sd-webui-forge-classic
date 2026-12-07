@@ -1,0 +1,101 @@
+// Run with node --test tests/test_generation_recovery.js
+const assert = require("node:assert/strict");
+const test = require("node:test");
+const {ForgeGenerationRecovery} = require("../javascript/generationRecovery.js");
+
+function harness(stored = null) {
+    let value = stored, number = 0, visible = true, busy = false, restored = 0;
+    let stats = [], watches = [], timers = new Map(), next = 0;
+    const env = {
+        read: () => value,
+        write: (_, record) => { value = {...record}; },
+        token: () => "task(" + String(++number).padStart(32, "0") + "." + "a".repeat(32) + ")",
+        visible: () => visible,
+        buttons: (_, v) => { busy = v; },
+        stats: (_, text, warning) => { stats = [text, warning]; },
+        later: fn => { timers.set(++next, fn); return next; },
+        cancelTimer: id => timers.delete(id),
+        watch: (_, token, done) => {
+            const entry = {token, done, cancelled: false}; watches.push(entry);
+            return () => { entry.cancelled = true; };
+        },
+        restore: () => { restored++; controller.requestRestore(); return true; },
+    };
+    const controller = new ForgeGenerationRecovery("txt2img", env);
+    return {
+        controller, watches,
+        get busy() { return busy; }, get record() { return value; }, get restored() { return restored; },
+        get stats() { return stats; },
+        show(v) { visible = v; },
+        fire() { const callbacks = [...timers.values()]; timers.clear(); callbacks.forEach(fn => fn()); },
+        result(kind, token) { controller.receive(kind + ":" + token + ":12345678"); },
+    };
+}
+
+test("progress completion does not acknowledge gallery; later generations work", () => {
+    const h = harness();
+    const a = h.controller.begin();
+    assert.equal(h.controller.begin(), a);
+    h.watches.at(-1).done({result_status:"ready", result_stats:"Time taken: 90 sec."});
+    assert.equal(h.record.delivered, false);
+    assert.equal(h.busy, true);
+    h.result("normal", a);
+    assert.equal(h.busy, false);
+    const b = h.controller.begin();
+    assert.notEqual(b, a);
+    assert.equal(h.record.delivered, false);
+});
+
+test("background resume restores the same completed task", () => {
+    const h = harness();
+    const a = h.controller.begin();
+    const old = h.watches.at(-1);
+    h.show(false);
+    h.controller.background();
+    assert.equal(old.cancelled, true);
+    old.done({result_status:"ready"});
+    assert.equal(h.restored, 0);
+    h.show(true);
+    h.controller.resume();
+    assert.equal(h.watches.at(-1).token, a);
+    h.watches.at(-1).done({result_status:"ready"});
+    h.fire();
+    assert.equal(h.restored, 1);
+    h.result("restore", a);
+    assert.equal(h.busy, false);
+    assert.equal(h.record.delivered, true);
+});
+
+test("oversized gallery still displays stats and releases controls", () => {
+    const h = harness();
+    const a = h.controller.begin();
+    h.watches.at(-1).done({result_status:"partial", result_stats:"Time taken: 10 min. A: 7 GB"});
+    assert.match(h.stats[0], /10 min/);
+    assert.match(h.stats[1], /gallery/);
+    assert.equal(h.busy, false);
+    assert.notEqual(h.controller.begin(), a);
+});
+
+test("late previous result cannot acknowledge current job", () => {
+    const h = harness();
+    const a = h.controller.begin();
+    h.result("normal", a);
+    const b = h.controller.begin();
+    h.result("normal", a);
+    assert.equal(h.record.token, b);
+    assert.equal(h.record.delivered, false);
+    h.result("normal", b);
+    h.controller.receive("restore:" + a + ":aabbccdd");
+    assert.equal(h.record.recover, true);
+    assert.equal(h.watches.at(-1).token, b);
+});
+
+test("network failure retains token and permits retry", () => {
+    const h = harness();
+    const a = h.controller.begin();
+    h.watches.at(-1).done(null);
+    assert.equal(h.record.token, a);
+    assert.equal(h.busy, false);
+    h.controller.resume();
+    assert.equal(h.watches.at(-1).token, a);
+});

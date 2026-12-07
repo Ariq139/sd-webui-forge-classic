@@ -102,7 +102,7 @@ class MemUsageMonitor(threading.Thread):
             self.data["active_peak"] = torch_stats.get("active_bytes.all.peak") or torch_stats.get("active.all.peak") or 0
             self.data["reserved"] = torch_stats.get("reserved_bytes.all.current", 0)
             self.data["reserved_peak"] = torch_stats.get("reserved_bytes.all.peak", 0)
-            self.data["system_peak"] = total - self.data["min_free"]
+            self.data["system_peak"] = total - min(free, self.data.get("min_free", free))
 
         return self.data
 

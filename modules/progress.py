@@ -97,7 +97,8 @@ def get_pending_tasks():
 
 def progressapi(req: ProgressRequest):
     active = req.id_task == current_task
-    queued = req.id_task in pending_tasks
+    pending = pending_tasks.copy()
+    queued = req.id_task in pending
     completed = req.id_task in finished_tasks
     result_status = (recoverable_results.status(req.recovery_token, req.recovery_tab)
                      if req.recovery_token and public_task(req.recovery_token) == req.id_task else None)
@@ -108,7 +109,7 @@ def progressapi(req: ProgressRequest):
     if not active:
         textinfo = "Waiting..."
         if queued:
-            sorted_queued = sorted(pending_tasks.keys(), key=lambda x: pending_tasks[x])
+            sorted_queued = sorted(pending, key=pending.get)
             queue_index = sorted_queued.index(req.id_task)
             textinfo = "In queue: {}/{}".format(queue_index + 1, len(sorted_queued))
         return ProgressResponse(active=active, queued=queued, completed=completed, id_live_preview=-1, textinfo=textinfo, result_status=result_status, result_stats=result_stats)
@@ -164,6 +165,11 @@ def progressapi(req: ProgressRequest):
                 live_preview = f"data:image/{_format};base64,{base64_image}"
                 id_live_preview = shared.state.id_live_preview
 
+    if current_task != req.id_task:
+        # A slow preview encode may outlive its generation. Never associate
+        # another job's image/progress with the previous request.
+        return ProgressResponse(active=False, queued=False, completed=req.id_task in finished_tasks,
+                                id_live_preview=-1, result_status=result_status, result_stats=result_stats)
     return ProgressResponse(active=active, queued=queued, completed=completed, progress=progress, eta=eta, live_preview=live_preview, id_live_preview=id_live_preview, textinfo=textinfo, result_status=result_status, result_stats=result_stats)
 
 

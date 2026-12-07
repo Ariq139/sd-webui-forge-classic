@@ -122,7 +122,7 @@ def result_size(value, limit):
             return False
         if isinstance(item, Image.Image):
             # Pillow RGB commonly occupies 4 bytes/pixel internally.
-            used += item.width * item.height * max(4, len(item.getbands()) * (2 if item.mode == "I;16" else 1))
+            used += item.width * item.height * max(4, len(item.getbands()) * (2 if item.mode == "I;16" else 1)) * max(1, getattr(item, "n_frames", 1))
             return used <= limit and visit(item.info, depth + 1)
         if type(item) in (str, bytes, int, float, bool, type(None)):
             return True
