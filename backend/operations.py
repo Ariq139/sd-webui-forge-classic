@@ -191,6 +191,7 @@ def weights_manual_cast(
         offload_stream = None
         context = None
 
+    residency_ticket = None
     if layer.weight is not None and weight is None:
         region = "forge::weight_transfer" if layer.weight.device != target_device else "forge::weight_prepare"
         with record_module_region(region, layer, "weight"):
@@ -208,7 +209,7 @@ def weights_manual_cast(
             )
             if ticket is not None:
                 ticket.finish()
-                ticket.accept()
+                residency_ticket = ticket
 
     if layer.bias is not None:
         region = "forge::weight_transfer" if layer.bias.device != target_device else "forge::weight_prepare"
@@ -221,7 +222,13 @@ def weights_manual_cast(
             )
 
     if offload_stream is not None:
+        consumer = torch.cuda.current_stream(target_device) if residency_ticket is not None else None
+        wait_start = residency_ticket.begin_wait(consumer) if residency_ticket is not None else None
         memory_management.sync_stream(target_device, offload_stream)
+        if residency_ticket is not None:
+            residency_ticket.accept(wait_start, consumer)
+    elif residency_ticket is not None:
+        residency_ticket.accept()
 
     weight_a = weight
     bias_a = bias

@@ -813,7 +813,7 @@ def sampling_function(self, denoiser_params, cond_scale, cond_composition, extra
                                 ("callbacks_cfg_denoiser", "callbacks_cfg_denoised", "callbacks_cfg_after_cfg"))):
                 invariant_revision_key = (revision, ref_signature) if ref_signature is not None else revision
         residency_capture = contextlib.nullcontext()
-        if (getattr(args, "experimental_performance", False)
+        if ((single_gpu_flag("memory_safeguards") or getattr(args, "experimental_performance", False))
                 and single_gpu_flag("krea_hot_residency") and x.device.type == "cuda"
                 and not dynamic_args.ref_latents and not torch.is_grad_enabled()
                 and not torch.is_autocast_enabled(x.device.type) and not torch.compiler.is_compiling()
@@ -830,10 +830,13 @@ def sampling_function(self, denoiser_params, cond_scale, cond_composition, extra
             from backend.runtime_residency import capture_residency
             from backend.stage_architectures import residency_prefixes
             from modules import script_callbacks
+            from modules.memory_admission import sampling_callbacks_safe
+            from modules.paths_internal import extensions_builtin_dir
             if (type(model) is KModel and not getattr(model.diffusion_model, "_anima_shard_devices", None)
                     and not profiler_enabled() and not torch.cuda.is_current_stream_capturing()
-                    and not any(script_callbacks.callback_map.get(key) for key in
-                                ("callbacks_cfg_denoiser", "callbacks_cfg_denoised", "callbacks_cfg_after_cfg"))
+                    and sampling_callbacks_safe(script_callbacks.callback_map,
+                                ("callbacks_cfg_denoiser", "callbacks_cfg_denoised", "callbacks_cfg_after_cfg"),
+                                extensions_builtin_dir)
                     and cache_dependencies_safe(model.diffusion_model)):
                 prefixes = residency_prefixes(model.diffusion_model)
                 if prefixes:

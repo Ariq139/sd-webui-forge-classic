@@ -263,13 +263,14 @@ class WeightPrefetch:
             self._retire(entry, ready, reusable=True)
             return None
         current = torch.cuda.current_stream(device)
+        wait_start = ticket.begin_wait(current) if ticket is not None else None
         with record_module_region("forge::weight_prefetch_wait", module, "packed" if packed else "weight"):
             current.wait_event(ready)
         for part in value if packed == "quantized" else (value,):
             part.record_stream(current)
         self.in_use[module] = (entry, current)
         if ticket is not None:
-            ticket.accept()
+            ticket.accept(wait_start, current)
         if packed == "quantized":
             return version.rebuild(value)
         return source.copy_with_data(value) if packed else value

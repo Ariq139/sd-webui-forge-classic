@@ -112,3 +112,26 @@ def test_generic_stage_prefixes_only_change_admitted_modules():
     assert adaptive_resident_set(rows, evidence, 109, 0) is None
     assert adaptive_resident_set(rows, evidence, 109, 0, ("double_blocks.", "single_blocks.")) == frozenset({
         "diffusion_model.single_blocks.b", "diffusion_model.single_blocks.c", "diffusion_model.fixed"})
+
+
+def test_residency_values_exposed_wait_over_copy_service():
+    from backend.runtime_residency import transfer_cost
+    assert transfer_cost(6.0, 0.0) < transfer_cost(2.0, 1.5)
+    assert transfer_cost(3.0) == 3.0
+    assert transfer_cost(3.0, float("nan")) is None
+    assert transfer_cost(3.0, -1.0) is None
+
+
+def test_capture_records_wait_events_on_consumer_not_copy_stream():
+    model = torch.nn.Module()
+    model.blocks = torch.nn.ModuleList([torch.nn.Linear(2, 2)])
+    device, copy, consumer = torch.device("cuda:0"), object(), object()
+    with patch.object(torch.cuda, "Event", Event), sampling_residency_scope():
+        for _ in range(2):
+            with capture_residency(model, device, "wait"):
+                ticket = begin_transfer(model.blocks[0], device, copy)
+                ticket.finish()
+                start = ticket.begin_wait(consumer)
+                assert start.stream is consumer
+                ticket.accept(start, consumer)
+        assert runtime_evidence(model, device, "wait") == {"blocks.0": 2.625}

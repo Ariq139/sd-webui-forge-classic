@@ -629,7 +629,7 @@ class ModelPatcher:
                     from backend.nn.krea import SingleStreamDiT
                     if type(self.model.diffusion_model) is SingleStreamDiT:
                         ordered = hot_krea_load_order(loading)
-                    if getattr(args, "experimental_performance", False):
+                    if single_gpu_flag("memory_safeguards") or getattr(args, "experimental_performance", False):
                         from backend.stage_architectures import residency_prefixes
                         from backend.runtime_residency import adaptive_resident_set, runtime_evidence
                         prefixes = residency_prefixes(self.model.diffusion_model)

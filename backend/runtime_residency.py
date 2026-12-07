@@ -16,6 +16,19 @@ _MAX_MODULES = 2048
 _SAMPLES = 3
 
 
+def transfer_cost(service_ms, exposed_ms=None):
+    """Use exposed compute-stream stall; service time is the legacy fallback."""
+    if not isfinite(service_ms) or service_ms <= 0:
+        return None
+    if exposed_ms is None:
+        return service_ms
+    if not isfinite(exposed_ms) or exposed_ms < 0:
+        return None
+    # Small service term breaks ties for entirely hidden copies. Do not
+    # assume a fast copy is necessarily the transfer that stalls compute.
+    return min(service_ms, exposed_ms) + 0.05 * service_ms
+
+
 def runtime_evidence(model, device, revision):
     with _LOCK:
         entry = _STORE.get(model)
@@ -65,12 +78,15 @@ class Capture:
 
     def poll(self):
         remaining = {}
-        for name, (start, end) in self.pending.items():
-            if not end.query():
-                remaining[name] = (start, end)
+        for name, events in self.pending.items():
+            start, end, wait_start, wait_end = events
+            if not end.query() or wait_end is not None and not wait_end.query():
+                remaining[name] = events
                 continue
-            elapsed = start.elapsed_time(end)
-            if isfinite(elapsed) and elapsed > 0:
+            service = start.elapsed_time(end)
+            exposed = wait_start.elapsed_time(wait_end) if wait_end is not None else None
+            elapsed = transfer_cost(service, exposed)
+            if elapsed is not None:
                 with _LOCK:
                     owner = self.owner()
                     if owner is not None and _STORE.get(owner) is self.entry:
@@ -79,12 +95,16 @@ class Capture:
 
     def finish(self, success):
         if success:
-            self.pending.update((name, (start, end)) for name, start, end in self.accepted)
+            self.pending.update((name, (start, end, wait_start, wait_end))
+                                for name, start, end, wait_start, wait_end in self.accepted)
             self.poll()
         self.accepted.clear()
         self.seen.clear()
 
     def close(self):
+        # Poll completed events once more without synchronizing. Keep the
+        # bounded weak model-keyed evidence for the next compatible load.
+        self.poll()
         self.pending.clear()
         self.accepted.clear()
         self.names.clear()
@@ -135,10 +155,23 @@ class TransferTicket:
         self.end = torch.cuda.Event(enable_timing=True)
         self.end.record(self.stream)
 
-    def accept(self):
+    def begin_wait(self, stream):
+        if self.end is None or _ACTIVE.get() is not self.capture or stream is self.stream:
+            return None
+        import torch
+        start = torch.cuda.Event(enable_timing=True)
+        start.record(stream)
+        return start
+
+    def accept(self, wait_start=None, consumer=None):
         # Staged but unconsumed copies never contribute residency evidence.
         if self.end is not None and _ACTIVE.get() is self.capture:
-            self.capture.accepted.append((self.name, self.start, self.end))
+            wait_end = None
+            if wait_start is not None:
+                import torch
+                wait_end = torch.cuda.Event(enable_timing=True)
+                wait_end.record(consumer)
+            self.capture.accepted.append((self.name, self.start, self.end, wait_start, wait_end))
             self.end = None
 
 
@@ -201,8 +234,12 @@ def adaptive_resident_set(loading, evidence, budget, streams, prefixes=("blocks.
     selected = baseline.copy()
     # A bounded search, not a new global placement algorithm.
     for _ in range(4):
-        outgoing = sorted(selected & scores.keys(), key=lambda i: (scores[i], i))[:16]
-        incoming = sorted(scores.keys() - selected, key=lambda i: (-scores[i], i))[:16]
+        # Candidate order considers stall saved per resident byte, while
+        # the actual acceptance still requires positive absolute gain and
+        # replay of the exact original weight and scratch ceilings.
+        density = lambda i: scores[i] / max(1, loading[i][1])
+        outgoing = sorted(selected & scores.keys(), key=lambda i: (density(i), scores[i], i))[:16]
+        incoming = sorted(scores.keys() - selected, key=lambda i: (-density(i), -scores[i], i))[:16]
         best = None
         for dst in incoming:
             for src in outgoing:

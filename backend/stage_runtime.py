@@ -58,10 +58,12 @@ def run_stage(block, activation, *args, **kwargs):
 @contextmanager
 def native_stage_scope(model, x, options, *, enabled):
     from backend.args import args, dynamic_args
+    from backend.single_gpu_fastpaths import single_gpu_flag
     runtime = None
     stage_session = None
     scope = nullcontext(None)
-    if (enabled and getattr(args, "experimental_performance", False)
+    if (enabled and (getattr(args, "experimental_performance", False)
+                     or single_gpu_flag("memory_safeguards"))
             and not getattr(args, "disable_auto_performance", False) and not getattr(args, "deterministic", False)
             and x.device.type == "cuda" and not model.training and not torch.is_grad_enabled()
             and not torch.is_autocast_enabled(x.device.type) and not torch.compiler.is_compiling()
@@ -73,7 +75,7 @@ def native_stage_scope(model, x, options, *, enabled):
         stages = ordered_stages(model, include_fixed=not shard)
         blocks = tuple(block for _, block in stages)
         if stages:
-            if shard:
+            if shard and getattr(args, "experimental_performance", False):
                 specs = getattr(model, "_forge_krea_stage_specs", None)
                 if specs and all(0 <= index < len(blocks) for index in specs) and model_hooks_safe(model, specs, blocks):
                     from backend.prefetch_runtime import current_prefetch_session
@@ -83,7 +85,7 @@ def native_stage_scope(model, x, options, *, enabled):
                         budgets = {spec.device: spec.budget for spec in specs.values()}
                         pools, headrooms = stage_session.acquire_stage_pools(model, (tuple(x.shape), x.dtype), budgets)
                     runtime = StageDispatch(stages, pipeline=StagePipeline(blocks, specs, pools=pools, headrooms=headrooms))
-            elif not has_legacy_prefetch(model) and model_hooks_safe(model, {}, blocks):
+            elif not shard and not has_legacy_prefetch(model) and model_hooks_safe(model, {}, blocks):
                 from backend.weight_prefetch import weight_prefetch_scope
                 scope = weight_prefetch_scope(x.device, options, owner=model, signature=(tuple(x.shape), x.dtype))
     with scope as prefetch:
