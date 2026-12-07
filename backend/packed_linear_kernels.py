@@ -128,8 +128,8 @@ if triton is not None:
         return w.to(DTYPE)
 
 
-    @triton.jit
-    def _gguf_gemm(X, W, B, Y, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
+    @triton.jit(do_not_specialize=["M"])
+    def _gguf_gemm(X, W, B, Y, M, N: tl.constexpr, K: tl.constexpr,
                    QTYPE: tl.constexpr, BAKED: tl.constexpr, SIZE: tl.constexpr,
                    HAS_BIAS: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
                    BK: tl.constexpr):
@@ -148,8 +148,8 @@ if triton is not None:
         tl.store(Y + rm[:, None] * N + rn[None, :], acc.to(Y.dtype.element_ty), rm[:, None] < M)
 
 
-    @triton.jit
-    def _int8_gemm(Q, W, RS, WS, B, Y, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
+    @triton.jit(do_not_specialize=["M"])
+    def _int8_gemm(Q, W, RS, WS, B, Y, M, N: tl.constexpr, K: tl.constexpr,
                    PER_CHANNEL: tl.constexpr, HAS_BIAS: tl.constexpr,
                    BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
         rm = tl.program_id(0) * BM + tl.arange(0, BM)
@@ -187,7 +187,7 @@ def try_gguf_gemm(x, raw, shape, qtype, baked, bias=None):
             (type(bias) not in (torch.Tensor, torch.nn.Parameter) or bias.device != x.device
              or bias.dtype != x.dtype or tuple(bias.shape) != (n,) or not bias.is_contiguous())):
         return None
-    route = ("gguf", x.device, x.dtype, m, n, k, qtype, baked, bias is not None)
+    route = ("gguf", x.device, x.dtype, n, k, qtype, baked, bias is not None)
 
     def run():
         out = torch.empty((*x.shape[:-1], n), device=x.device, dtype=x.dtype)
@@ -219,7 +219,7 @@ def try_int8_gemm(source, q, weight, row_scale, weight_scale, bias=None):
                 or bias.device != source.device or bias.dtype != source.dtype
                 or tuple(bias.shape) != (n,) or not bias.is_contiguous())):
         return None
-    route = ("int8", source.device, source.dtype, m, n, k, weight_scale.numel() != 1, bias is not None)
+    route = ("int8", source.device, source.dtype, n, k, weight_scale.numel() != 1, bias is not None)
 
     def run():
         out = torch.empty((*source.shape[:-1], n), device=source.device, dtype=source.dtype)

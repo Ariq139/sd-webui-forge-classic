@@ -325,7 +325,7 @@ def try_cpu_gguf_embedding(layer, indices):
     return result
 
 
-def chunked_gguf_linear_candidate(weight, x, bias=None):
+def chunked_gguf_linear_candidate(weight, x, bias=None, *, after_oom=False):
     from backend.single_gpu_fastpaths import single_gpu_flag
     if (not single_gpu_flag("remaining_experiments") or not x.is_cuda
             or type(x) is not torch.Tensor or x.ndim < 2
@@ -341,19 +341,20 @@ def chunked_gguf_linear_candidate(weight, x, bias=None):
         return False
     # A bounded fallback, not a substitute for a working native quantized GEMM.
     dense_bytes = weight.shape[0] * weight.shape[1] * x.element_size()
-    if dense_bytes < 64 * 1024**2:
+    if not after_oom and dense_bytes < 64 * 1024**2:
         return False
     output_bytes = x.numel() // weight.shape[1] * weight.shape[0] * x.element_size()
-    # Preserve the original one-GEMM fallback when memory is plentiful.
-    return torch.cuda.mem_get_info(x.device)[0] < 512 * 1024**2 + dense_bytes + output_bytes
+    # A real allocation failure overrides the speculative pressure estimate.
+    return after_oom or torch.cuda.mem_get_info(x.device)[0] < 512 * 1024**2 + dense_bytes + output_bytes
 
 
-def try_chunked_gguf_linear(weight, x, bias=None):
-    if not chunked_gguf_linear_candidate(weight, x, bias) or weight.device != x.device:
+def try_chunked_gguf_linear(weight, x, bias=None, *, after_oom=False):
+    if not chunked_gguf_linear_candidate(weight, x, bias, after_oom=after_oom) or weight.device != x.device:
         return None
     rows = _packed_k_rows(weight)
     n, k = weight.shape
-    tile_rows = max(128, (16 * 1024**2 // (k * x.element_size())) // 128 * 128)
+    tile_bytes = (4 if after_oom else 16) * 1024**2
+    tile_rows = max(32, (tile_bytes // (k * x.element_size())) // 32 * 32)
     if tile_rows >= n:
         return None
     # Reserve the final output and headroom before allocating the first dense tile.
@@ -406,3 +407,28 @@ def try_fused_gguf_linear(weight, x, bias=None):
     from backend.packed_linear_kernels import try_gguf_gemm
     with record_region("forge::gguf_fused_packed_gemm"):
         return try_gguf_gemm(x, weight.data, weight.shape, weight.gguf_cls.qtype.name, weight.baked, bias)
+
+
+def try_packed_linear_with_recovery(weight, x, bias):
+    """Retry only explicit allocation OOMs, never generic CUDA/device errors."""
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    recover = (single_gpu_flag("remaining_experiments") and _packed_k_rows(weight) is not None
+               and x.is_cuda and not torch.cuda.is_current_stream_capturing())
+    oom = False
+    for route in (try_llamacpp_cuda_linear, try_fused_gguf_linear):
+        try:
+            value = route(weight, x, bias)
+        except torch.OutOfMemoryError:
+            if not recover:
+                raise
+            oom = True
+            value = None
+        if value is not None:
+            return value
+        if oom:
+            # The exception frame has unwound; retained weight is immutable.
+            memory_management.soft_empty_cache(force=True)
+    value = try_chunked_gguf_linear(weight, x, bias, after_oom=oom)
+    if value is None and oom:
+        raise torch.OutOfMemoryError("Packed GGUF allocation failed and bounded retry could not be admitted")
+    return value

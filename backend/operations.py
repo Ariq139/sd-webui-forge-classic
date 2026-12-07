@@ -499,7 +499,7 @@ class ForgeOperations:
 from backend.operations_gguf import (can_use_llamacpp_cuda_linear, dequantize_tensor,
     try_llamacpp_cuda_embedding, try_llamacpp_cuda_linear, try_cpu_gguf_embedding,
     chunked_gguf_linear_candidate, try_chunked_gguf_linear,
-    fused_gguf_linear_candidate, try_fused_gguf_linear)
+    fused_gguf_linear_candidate, try_fused_gguf_linear, try_packed_linear_with_recovery)
 
 
 def _gguf_nvfp4_to_tensorcore(weight, device, dtype):
@@ -607,15 +607,9 @@ class ForgeOperationsGGUF(ForgeOperations):
                     skip_weight_functions=activation_loras is not None
                 )
                 with main_stream_worker(weight, bias, signal):
-                    fast_output = try_llamacpp_cuda_linear(weight, x, bias)
+                    fast_output = try_packed_linear_with_recovery(weight, x, bias)
                     if fast_output is not None:
                         return apply_activation_space_lora(fast_output, x, activation_loras)
-                    fused = try_fused_gguf_linear(weight, x, bias)
-                    if fused is not None:
-                        return apply_activation_space_lora(fused, x, activation_loras)
-                    bounded = try_chunked_gguf_linear(weight, x, bias)
-                    if bounded is not None:
-                        return apply_activation_space_lora(bounded, x, activation_loras)
                     with record_region("forge::gguf_dequantize_fallback"):
                         weight = dequantize_tensor(weight, input=x) if args.enable_triton_backend else dequantize_tensor(weight)
                     output = torch.nn.functional.linear(x, weight, bias)

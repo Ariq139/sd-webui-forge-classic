@@ -583,6 +583,11 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
 
             def _forward(self, input):
                 weight = self.weight
+                if isinstance(weight, QuantizedTensor) and weight.device.type == "cpu":
+                    from backend.embedding_rows import try_mixed_embedding_rows
+                    gathered = try_mixed_embedding_rows(self, input)
+                    if gathered is not None:
+                        return gathered
 
                 if isinstance(weight, QuantizedTensor) and len(self.weight_function) == 0:
                     qdata, _, signal = weights_manual_cast(self, device=input.device, dtype=weight.dtype)

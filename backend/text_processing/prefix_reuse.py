@@ -92,6 +92,24 @@ def clip_wrapper_safe(encoder):
             and cache_dependencies_safe(encoder.transformer))
 
 
+def prefix_arithmetic_safe(model):
+    """Splitting token rows must not alter tensor-wide quantization statistics.
+
+    Start with native dense weights only. Quantized formats, including dense
+    float8 storage, require a separate row-invariance proof before admission.
+    """
+    return (all(type(p) is torch.nn.Parameter and p.dtype in
+                (torch.float16, torch.bfloat16, torch.float32)
+                for p in model.parameters())
+            and not any(getattr(m, "layout_type", None) is not None
+                        or getattr(m, "weight_scale", None) is not None
+                        or getattr(m, "input_scale", None) is not None
+                        or getattr(m, "weight_function", None)
+                        or getattr(m, "bias_function", None)
+                        or getattr(m, "forge_force_cast_weights", False)
+                        for m in model.modules()))
+
+
 def try_shared_prefix_pair(encoder, left, right, prefix_length, device):
     from backend.single_gpu_fastpaths import single_gpu_flag
     if (not single_gpu_flag("remaining_experiments") or device.type != "cuda"
@@ -121,8 +139,7 @@ def try_shared_prefix_pair(encoder, left, right, prefix_length, device):
             or not all(type(layer) is TransformerBlock and type(layer.self_attn) is Attention
                        and type(layer.mlp) is MLP for layer in model.layers)
             or not all(p.device == device for p in wrapper.parameters())
-            or any(getattr(m, "weight_function", None) or getattr(m, "bias_function", None)
-                   or getattr(m, "forge_force_cast_weights", False) for m in wrapper.modules())):
+            or not prefix_arithmetic_safe(wrapper)):
         return None
     forbidden = tuple(v for k, v in encoder.special_tokens.items() if k in ("pad", "end"))
     if (not 64 <= prefix_length < min(len(left), len(right))

@@ -52,8 +52,8 @@ def encode_prompt_pairs(encoder, tokenizer, formatted_lines, format_condition, *
     prefix_sources = {}
     if single_gpu_flag("remaining_experiments"):
         from backend.remaining_performance import complete_prefix_sources
-        from backend.text_processing.prefix_reuse import clip_wrapper_safe
-        if (clip_wrapper_safe(encoder)
+        from backend.text_processing.prefix_reuse import clip_wrapper_safe, prefix_arithmetic_safe
+        if (clip_wrapper_safe(encoder) and prefix_arithmetic_safe(encoder.transformer)
                 and encoder.enable_attention_masks and not getattr(encoder, "zero_out_masked", False)
                 and not torch.compiler.is_compiling() and not torch.cuda.is_current_stream_capturing()
                 and not torch.is_autocast_enabled(device.type)
@@ -86,6 +86,9 @@ def encode_prompt_pairs(encoder, tokenizer, formatted_lines, format_condition, *
                 del result
     for length, group in groups.items():
         group = [line for line in group if line not in cache]
+        from backend.text_processing.prefix_reuse import prefix_arithmetic_safe
+        if not prefix_arithmetic_safe(encoder.transformer):
+            continue
         for i in range(0, len(group) - 1, 2):
             a, b = group[i:i + 2]
             # Conservative scratch allowance; never evict weights to batch.
