@@ -8,10 +8,13 @@ import torch
 
 from backend.args import args
 from backend.performance import record_region
+from backend.performance_profile import feature_value
 
 _ACTIVE = ContextVar("forge_shared_activation_quantization", default=None)
 _NATIVE_CACHE = object()
 _DESTINATIONS = object()
+_FP8_ALLOWED = object()
+_FP8_LAYOUTS = ("TensorCoreFP8Layout", "TensorCoreFP8E4M3Layout", "TensorCoreFP8E5M2Layout")
 MAX_SHARED_BYTES = 32 * 1024**2
 _MIN_HEADROOM = 384 * 1024**2
 
@@ -23,21 +26,40 @@ def _storage_bytes(value):
         sizes = [_storage_bytes(part) for part in value]
         return sum(sizes) if all(size is not None for size in sizes) else None
     if (type(value).__name__ == "QuantizedTensor"
-            and getattr(value, "_layout_cls", None) == "TensorWiseINT8Layout"):
+            and getattr(value, "_layout_cls", None) in ("TensorWiseINT8Layout", *_FP8_LAYOUTS)):
         return _storage_bytes((value._qdata, value._params.scale))
     return None
 
 
 def _retained_bytes(cache, *, include_native=True):
-    values = [value for key, value in cache.items() if key not in (_NATIVE_CACHE, _DESTINATIONS)]
+    values = [value for key, value in cache.items() if key not in (_NATIVE_CACHE, _DESTINATIONS, _FP8_ALLOWED)]
     if include_native:
         values.extend(cache.get(_NATIVE_CACHE, {}).values())
     sizes = [_storage_bytes(value) for value in values]
     return sum(sizes) if all(size is not None for size in sizes) else MAX_SHARED_BYTES
 
 
+def _destination_bytes(cache):
+    destinations = cache.get(_DESTINATIONS)
+    return 0 if destinations is None or destinations.buffer is None else destinations.buffer.untyped_storage().nbytes()
+
+
+def retained_activation_bytes():
+    active = _ACTIVE.get()
+    if active is None:
+        return 0
+    return _retained_bytes(active[1]) + _destination_bytes(active[1])
+
+
+def _activation_budget(source):
+    if source.is_cuda and feature_value(args, "remaining_experiments"):
+        from backend.prefetch_runtime import request_workspace_cap, retained_transfer_bytes, remaining_workspace_budget
+        return min(MAX_SHARED_BYTES, remaining_workspace_budget(request_workspace_cap(), retained_transfer_bytes()))
+    return MAX_SHARED_BYTES
+
+
 def _can_retain(cache, source, size):
-    return (size is not None and size > 0 and _retained_bytes(cache) + size <= MAX_SHARED_BYTES
+    return (size is not None and size > 0 and _retained_bytes(cache) + _destination_bytes(cache) + size <= _activation_budget(source)
             and (not source.is_cuda or torch.cuda.mem_get_info(source.device)[0] >= _MIN_HEADROOM + size))
 
 
@@ -49,11 +71,12 @@ def _retain(cache, source, key, value):
 
 @contextmanager
 def shared_activation_scope(source, modules=()):
-    enabled = (getattr(args, "shared_activation_quantization", False)
+    enabled = (feature_value(args, "shared_activation_quantization")
                and type(source) is torch.Tensor and source.is_cuda
                and not torch.is_grad_enabled()
                and not torch.is_autocast_enabled(source.device.type)
                and not torch.compiler.is_compiling()
+               and not torch.cuda.is_current_stream_capturing()
                and not torch.nn.modules.module._global_forward_hooks
                and not torch.nn.modules.module._global_forward_pre_hooks
                and not any(m.training or m._forward_hooks or m._forward_pre_hooks
@@ -74,7 +97,14 @@ def shared_activation_scope(source, modules=()):
         if (getattr(args, "shared_qkv_output", False) and len(modules) >= 3
                 and source.ndim >= 2 and source.shape[-1] and source.is_contiguous()):
             from backend.projection_packing import ProjectionDestinations
-            cache[_DESTINATIONS] = ProjectionDestinations(source, [(m, m.out_features) for m in modules])
+            cache[_DESTINATIONS] = ProjectionDestinations(source, [(m, m.out_features) for m in modules],
+                                                          budget=_activation_budget(source))
+    if enabled and modules and feature_value(args, "remaining_experiments"):
+        from backend.operations_mixed_precision import is_native_mixed_linear
+        if all(is_native_mixed_linear(m) and getattr(m, "layout_type", None) in _FP8_LAYOUTS
+               and getattr(m, "input_scale", None) is None
+               and not getattr(m, "forge_force_cast_weights", False) for m in modules):
+            cache[_FP8_ALLOWED] = True
     # Only retain a single activation within an explicitly read-only group.
     token = _ACTIVE.set((source, cache) if enabled else None)
     try:
@@ -92,9 +122,23 @@ def _source_version(source):
 
 def quantize_shared_activation(source, reshaped, layout, scale, quantize):
     active = _ACTIVE.get()
-    if (active is None or active[0] is not source
-            or layout != "TensorWiseINT8Layout" or scale is not None):
+    if active is None or active[0] is not source or scale is not None:
         return quantize(reshaped, layout, scale=scale)
+    if layout != "TensorWiseINT8Layout":
+        if layout not in _FP8_LAYOUTS or not active[1].get(_FP8_ALLOWED):
+            return quantize(reshaped, layout, scale=scale)
+        # Forge registers deterministic scale=1, non-stochastic FP8
+        # quantizers. Reject a replaced registry or dependency version.
+        from backend.quant_ops import (QuantizedTensor, get_layout_class,
+                                        TensorCoreFP8E4M3Layout, TensorCoreFP8E5M2Layout)
+        from importlib.metadata import PackageNotFoundError
+        try:
+            expected = TensorCoreFP8E5M2Layout if layout.endswith("E5M2Layout") else TensorCoreFP8E4M3Layout
+            if (version("comfy-kitchen") != "0.2.40" or get_layout_class(layout) is not expected
+                    or getattr(quantize, "__self__", None) is not QuantizedTensor):
+                return quantize(reshaped, layout, scale=scale)
+        except (PackageNotFoundError, KeyError):
+            return quantize(reshaped, layout, scale=scale)
     stream = torch.cuda.current_stream(source.device).cuda_stream if source.is_cuda else None
     key = (layout, stream, source.data_ptr(), source.dtype, source.device,
            tuple(reshaped.shape), tuple(reshaped.stride()), _source_version(source))
@@ -139,6 +183,45 @@ def _eager_linear_from_shared_rows(source, weight, weight_scale, bias, cache, qu
         with record_region("forge::shared_int8_rowwise_hit"):
             pass
     q, row_scale = rows
+    from backend.remaining_performance import bounded_int8_row_chunks, eager_int8_epilogue
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    if (single_gpu_flag("remaining_experiments") and source.is_cuda
+            and not torch.cuda.is_current_stream_capturing()):
+        from backend.fused_pointwise import _run
+        from backend.packed_linear_kernels import try_int8_gemm
+        # Operate on the existing native [N,K] storage and write the final
+        # floating output directly. Ordinary eager GEMM remains the fallback.
+        scales = weight_scale.to(device=source.device, dtype=torch.float32).reshape(-1)
+        cast_bias = None if bias is None else bias.to(device=source.device, dtype=source.dtype)
+        with record_region("forge::shared_int8_packed_gemm"):
+            fused = try_int8_gemm(source, q, weight, row_scale, scales, cast_bias)
+        if fused is not None:
+            return fused
+        m, n = q.shape[0], weight.shape[0]
+        chunks = bounded_int8_row_chunks(m, n)
+        if chunks is not None and torch.cuda.mem_get_info(source.device)[0] > 512 * 1024**2 + m * n * 4:
+            chunks = None
+        transposed = weight.T.contiguous()
+        scales = weight_scale.to(device=source.device, dtype=torch.float32).reshape(1, -1)
+        if chunks is not None:
+            output = torch.empty((m, n), device=source.device, dtype=source.dtype)
+            for start, end in chunks:
+                acc = matmul(q[start:end], transposed)
+                output[start:end].copy_(_run(eager_int8_epilogue, acc, row_scale[start:end], scales, bias, source.dtype))
+                del acc
+        else:
+            acc = matmul(q, transposed)
+            # Keep the baseline's bounded conversion for a shape whose GEMM
+            # cannot be partitioned with the required row alignment.
+            if m * n * 4 > 32 * 1024**2:
+                output = torch.empty((m, n), device=source.device, dtype=source.dtype)
+                conversion_rows = max(1, 32 * 1024**2 // (n * 4))
+                for start in range(0, m, conversion_rows):
+                    end = min(m, start + conversion_rows)
+                    output[start:end].copy_(_run(eager_int8_epilogue, acc[start:end], row_scale[start:end], scales, bias, source.dtype))
+            else:
+                output = _run(eager_int8_epilogue, acc, row_scale, scales, bias, source.dtype)
+        return output.reshape(*source.shape[:-1], n)
     acc = matmul(q, weight.T.contiguous())
     m, n = acc.shape
     chunk_size = max(1, min(m, 256 * 1024 * 1024 // (n * 4)))
@@ -195,9 +278,14 @@ def try_shared_int8_linear(source, weight, weight_scale, bias, *, convrot=False,
             return None
         with record_region("forge::shared_int8_cuda_linear"):
             destinations = active[1].get(_DESTINATIONS)
+            def destination():
+                if destinations.buffer is None and not _can_retain(active[1], source, destinations.total * source.element_size()):
+                    return None
+                return destinations.take(module)
             output = try_native_cutlass(source, weight, weight_scale, bias, convrot, native_cache, cuda,
-                                        destination_factory=None if destinations is None else lambda: destinations.take(module),
-                                        budget=max(0, MAX_SHARED_BYTES - _retained_bytes(active[1], include_native=False)))
+                                        destination_factory=None if destinations is None else destination,
+                                        budget=max(0, _activation_budget(source) - _retained_bytes(active[1], include_native=False)
+                                                   - _destination_bytes(active[1])))
             if output is not None and getattr(args, "reuse_prefetch_buffers", False):
                 from backend.weight_prefetch import mark_native_int8_prefetch_consumed
                 mark_native_int8_prefetch_consumed(module, weight, weight_scale, torch.cuda.current_stream(source.device))

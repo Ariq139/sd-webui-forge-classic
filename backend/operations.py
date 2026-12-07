@@ -13,6 +13,7 @@ from backend import memory_management, stream, utils
 from backend.args import args, dynamic_args
 from backend.operations_lora import activation_space_lora_patches, apply_activation_space_lora
 from backend.weight_prefetch import take_prefetched_weight
+from backend.runtime_residency import begin_transfer
 from backend.performance import record_region, record_module_region
 
 
@@ -62,6 +63,10 @@ def scaled_dot_product_attention(q, k, v, *args, **kwargs):
     q, k, v = match_attention_dtypes(q, k, v)
     attn_mask = args[0] if len(args) > 0 else kwargs.get("attn_mask")
     if kwargs.get("enable_gqa", False) and attn_mask is not None:
+        from backend.native_gqa import try_masked_gqa
+        grouped = try_masked_gqa(q, k, v, attn_mask, args, kwargs)
+        if grouped is not None:
+            return grouped
         k, v = repeat_kv_for_gqa(k, v, q.shape[-3], -3)
         kwargs["enable_gqa"] = False
     try:
@@ -104,6 +109,10 @@ try:
                         params = torch.backends.cuda.SDPAParams(q, k, v, attn_mask, dropout_p, is_causal, True)
                         supports_native_gqa = torch.backends.cuda.can_use_flash_attention(params) or torch.backends.cuda.can_use_cudnn_attention(params) or torch.backends.cuda.can_use_efficient_attention(params)
                         if not supports_native_gqa:
+                            from backend.native_gqa import try_masked_gqa
+                            grouped = try_masked_gqa(q, k, v, attn_mask, args, kwargs)
+                            if grouped is not None:
+                                return grouped
                             k, v = repeat_kv_for_gqa(k, v, q.shape[-3], -3)
                             kwargs["enable_gqa"] = False
                     try:
@@ -185,20 +194,30 @@ def weights_manual_cast(
     )
     if needs_offload_transfer and stream.should_use_stream():
         offload_stream = memory_management.get_offload_stream(target_device)
-        context = stream.stream_context()(offload_stream)
+        context = stream.stream_context()(offload_stream) if offload_stream is not None else None
     else:
         offload_stream = None
         context = None
 
+    residency_ticket = None
     if layer.weight is not None and weight is None:
         region = "forge::weight_transfer" if layer.weight.device != target_device else "forge::weight_prepare"
         with record_module_region(region, layer, "weight"):
+            ticket = None
+            if (layer.weight.device.type == "cpu" and target_device.type == "cuda"
+                    and not weight_has_function and not bias_has_function
+                    and not layer.weight_function and not layer.bias_function
+                    and weight_args.get("dtype") in (None, layer.weight.dtype)):
+                ticket = begin_transfer(layer, target_device, offload_stream if context is not None else None)
             weight = memory_management.cast_to(
                 layer.weight,
                 **weight_args,
                 copy=weight_has_function,
                 context=context if layer.weight.device != target_device else None,
             )
+            if ticket is not None:
+                ticket.finish()
+                residency_ticket = ticket
 
     if layer.bias is not None:
         region = "forge::weight_transfer" if layer.bias.device != target_device else "forge::weight_prepare"
@@ -211,7 +230,13 @@ def weights_manual_cast(
             )
 
     if offload_stream is not None:
+        consumer = torch.cuda.current_stream(target_device) if residency_ticket is not None else None
+        wait_start = residency_ticket.begin_wait(consumer) if residency_ticket is not None else None
         memory_management.sync_stream(target_device, offload_stream)
+        if residency_ticket is not None:
+            residency_ticket.accept(wait_start, consumer)
+    elif residency_ticket is not None:
+        residency_ticket.accept()
 
     weight_a = weight
     bias_a = bias
@@ -289,6 +314,11 @@ class ForgeOperations:
             return None
 
         def forward(self, x):
+            if self.parameters_manual_cast and getattr(args, "remaining_experiments", False):
+                from backend.ordinary_transfer import try_pooled_dense_linear
+                pooled = try_pooled_dense_linear(self, x)
+                if pooled is not None:
+                    return pooled
             activation_loras = activation_space_lora_patches(self.weight_function, self.bias_function, self.in_features, self.out_features) if args.activation_space_lora else None
             if self.parameters_manual_cast:
                 weight, bias, signal = weights_manual_cast(self, x, skip_weight_functions=activation_loras is not None)
@@ -476,6 +506,10 @@ class ForgeOperations:
 
         def forward(self, x):
             if self.parameters_manual_cast:
+                from backend.embedding_rows import try_dense_embedding_rows
+                selected = try_dense_embedding_rows(self, x)
+                if selected is not None:
+                    return selected
                 weight, bias, signal = weights_manual_cast(self, x, skip_weight_dtype=True, skip_bias_dtype=True)
                 with main_stream_worker(weight, bias, signal):
                     return torch.nn.functional.embedding(x, weight, self.padding_idx, self.max_norm, self.norm_type, self.scale_grad_by_freq, self.sparse)
@@ -486,7 +520,11 @@ class ForgeOperations:
 # region GGUF
 
 
-from backend.operations_gguf import can_use_llamacpp_cuda_linear, dequantize_tensor, try_llamacpp_cuda_embedding, try_llamacpp_cuda_linear
+from backend.operations_gguf import (can_use_llamacpp_cuda_linear, dequantize_tensor,
+    try_llamacpp_cuda_embedding, try_llamacpp_cuda_linear, try_cpu_gguf_embedding,
+    chunked_gguf_linear_candidate, chunked_gguf_linear_eligible, packed_transfer_pressure, try_chunked_gguf_linear,
+    gguf_allocation_oom,
+    fused_gguf_linear_candidate, try_fused_gguf_linear, try_packed_linear_with_recovery)
 
 
 def _gguf_nvfp4_to_tensorcore(weight, device, dtype):
@@ -579,26 +617,61 @@ class ForgeOperationsGGUF(ForgeOperations):
                     output = output.reshape((*input_shape[:-1], self.weight.shape[0]))
                 return apply_activation_space_lora(output, x, activation_loras)
 
-            if (
-                getattr(self.weight, "gguf_cls", None) is not None
-                and base_only
-                and not self.bias_function
-                and can_use_llamacpp_cuda_linear(self.weight, x, self.bias)
-            ):
-                # Keep the transferred copy packed and byte-exact. The copy is
-                # temporary, so a failed kernel can bake/dequantize it in place.
-                weight, bias, signal = weights_manual_cast(
-                    self, x, weight_fn=lambda value: value, skip_weight_dtype=True, skip_bias_dtype=True,
-                    skip_weight_functions=activation_loras is not None
-                )
-                with main_stream_worker(weight, bias, signal):
-                    fast_output = try_llamacpp_cuda_linear(weight, x, bias)
-                    if fast_output is not None:
-                        return apply_activation_space_lora(fast_output, x, activation_loras)
-                    with record_region("forge::gguf_dequantize_fallback"):
-                        weight = dequantize_tensor(weight, input=x) if args.enable_triton_backend else dequantize_tensor(weight)
-                    output = torch.nn.functional.linear(x, weight, bias)
+            # Unknown wrappers and patched weights keep the legacy cast.
+            bounded = False
+            native_packed = False
+            if getattr(self.weight, "gguf_cls", None) is not None and base_only and not self.bias_function:
+                from backend.sampling.invariant_cache import cache_dependencies_safe
+                bounded = (weights_manual_cast is _NATIVE_WEIGHTS_MANUAL_CAST
+                           and torch.nn.functional.linear is _NATIVE_TORCH_LINEAR
+                           and not getattr(self, "forge_force_cast_weights", False)
+                           and chunked_gguf_linear_eligible(self.weight, x, self.bias)
+                           and cache_dependencies_safe(self))
+                native_packed = (can_use_llamacpp_cuda_linear(self.weight, x, self.bias)
+                                 or fused_gguf_linear_candidate(self.weight, x, self.bias))
+            if bounded:
+                transfer_pressure = packed_transfer_pressure(self.weight, x)
+                if transfer_pressure or not native_packed and chunked_gguf_linear_candidate(self.weight, x, self.bias):
+                    output = try_chunked_gguf_linear(self.weight, x, self.bias, after_oom=transfer_pressure)
+                    if output is not None:
+                        return apply_activation_space_lora(output, x, activation_loras)
+
+            if native_packed or bounded:
+                def run_prepared():
+                    # Read-only packed kernels need no extra resident copy.
+                    weight, bias, signal = weights_manual_cast(
+                        self, x, weight_fn=None if bounded else lambda value: value,
+                        skip_weight_dtype=True, skip_bias_dtype=True,
+                        skip_weight_functions=activation_loras is not None
+                    )
+                    with main_stream_worker(weight, bias, signal):
+                        fast_output = try_packed_linear_with_recovery(weight, x, bias, allow_chunked=not bounded)
+                        if fast_output is not None:
+                            return fast_output
+                        # Baking may mutate packed bytes. Clone only an
+                        # unbaked resident source at the actual dense fallback.
+                        if bounded and weight is self.weight and not weight.baked:
+                            weight = weight.copy_with_data(weight.data.clone())
+                        with record_region("forge::gguf_dequantize_fallback"):
+                            dense = dequantize_tensor(weight, input=x) if args.enable_triton_backend else dequantize_tensor(weight)
+                        return torch.nn.functional.linear(x, dense, bias)
+
+                try:
+                    output = run_prepared()
+                except RuntimeError as error:
+                    if not bounded or not gguf_allocation_oom(error):
+                        raise
+                else:
                     return apply_activation_space_lora(output, x, activation_loras)
+
+                # Cover transfer, native GEMM, baking and dense GEMM with
+                # one recovery boundary. Failed temporaries are no longer
+                # live; the original CPU source can be staged rowwise.
+                memory_management.soft_empty_cache(force=True)
+                output = try_chunked_gguf_linear(self.weight, x, self.bias, after_oom=True)
+                if output is None:
+                    raise torch.OutOfMemoryError("GGUF allocation failed and bounded source-row retry could not fit")
+                return apply_activation_space_lora(output, x, activation_loras)
 
             weight_fn = (lambda weight: dequantize_tensor(weight, input=x)) if args.enable_triton_backend else dequantize_tensor
             weight, bias, signal = weights_manual_cast(self, x, weight_fn=weight_fn, skip_bias_dtype=True,
@@ -656,8 +729,13 @@ class ForgeOperationsGGUF(ForgeOperations):
 
         def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
             if prefix + "weight" in state_dict:
-                self.weight = utils.tensor2parameter(state_dict[prefix + "weight"].to(device=self._initial_device))
-                self.weight.computation_dtype = self._computation_dtype
+                source = state_dict[prefix + "weight"]
+                retained = getattr(source, "_forge_preserved_embedding_fp16", False)
+                if retained and (self.max_norm is not None or self.scale_grad_by_freq or self.sparse):
+                    source = source.dequantize_as_pytorch_parameter()
+                    retained = False
+                self.weight = utils.tensor2parameter(source.to(device=self._initial_device))
+                self.weight.computation_dtype = torch.float16 if retained else self._computation_dtype
             self._initial_device = None
 
         def _apply(self, fn, recurse=True):
@@ -671,14 +749,30 @@ class ForgeOperationsGGUF(ForgeOperations):
 
         def forward(self, x):
             if getattr(self.weight, "gguf_cls", None) is not None:
-                weight, bias, signal = weights_manual_cast(self, x, weight_fn=lambda value: value, skip_weight_dtype=True, skip_bias_dtype=True)
-                fast_output = try_llamacpp_cuda_embedding(weight, x, self._dtype)
-                if fast_output is not None:
+                selected = try_cpu_gguf_embedding(self, x)
+                if selected is not None:
+                    return selected
+                if getattr(self.weight, "_forge_preserved_embedding_fp16", False):
+                    # Patched/unsupported calls retain the eager dense
+                    # semantics, including FP16 rounding before the cast.
+                    weight, bias, signal = weights_manual_cast(self, x, weight_fn=dequantize_tensor,
+                                                               skip_weight_dtype=True, skip_bias_dtype=True)
                     with main_stream_worker(weight, bias, signal):
+                        return torch.nn.functional.embedding(x, weight, self.padding_idx, self.max_norm,
+                                                             self.norm_type, self.scale_grad_by_freq, self.sparse).to(self._dtype)
+                weight, bias, signal = weights_manual_cast(self, x, weight_fn=lambda value: value, skip_weight_dtype=True, skip_bias_dtype=True)
+                with main_stream_worker(weight, bias, signal):
+                    fast_output = try_llamacpp_cuda_embedding(weight, x, self._dtype)
+                    if fast_output is not None:
                         return fast_output
-                weight = dequantize_tensor(weight)
-            else:
-                weight, bias, signal = weights_manual_cast(self, x, weight_fn=dequantize_tensor, skip_weight_dtype=True, skip_bias_dtype=True)
+                    dense = dequantize_tensor(weight)
+                    o = torch.nn.functional.embedding(x, dense, self.padding_idx, self.max_norm, self.norm_type, self.scale_grad_by_freq, self.sparse)
+                    return o.to(dtype=self._dtype)
+            from backend.embedding_rows import try_dense_embedding_rows
+            selected = try_dense_embedding_rows(self, x)
+            if selected is not None:
+                return selected.to(dtype=self._dtype)
+            weight, bias, signal = weights_manual_cast(self, x, weight_fn=dequantize_tensor, skip_weight_dtype=True, skip_bias_dtype=True)
             with main_stream_worker(weight, bias, signal):
                 o = torch.nn.functional.embedding(x, weight, self.padding_idx, self.max_norm, self.norm_type, self.scale_grad_by_freq, self.sparse)
                 return o.to(dtype=self._dtype)
@@ -831,6 +925,7 @@ def using_forge_operations(
     extra_dtype: str | dict = None,
     quant_compute_dtype: torch.dtype = None,
     quant_devices: tuple = (),
+    sharded_quant_dispatch: bool = False,
 ):
 
     if extra_dtype is None and dtype == sd_dtype and memory_management.is_device_cpu(device):
@@ -846,11 +941,27 @@ def using_forge_operations(
         _device = memory_management.get_torch_device()
         _dtype = quant_compute_dtype or (torch.bfloat16 if memory_management.should_use_bf16(_device) else torch.float32)
         disabled = _get_disabled_quants(_device)
+        device_disabled = {_device: set(disabled)}
         for quant_device in quant_devices:
-            disabled.update(_get_disabled_quants(quant_device))
+            local_disabled = _get_disabled_quants(quant_device)
+            device_disabled[quant_device] = local_disabled
+            disabled.update(local_disabled)
+
+        local_formats = {}
+        if (sharded_quant_dispatch and quant_devices and args.experimental_performance
+                and not args.disable_auto_performance and not args.deterministic
+                and _dtype in (torch.float16, torch.bfloat16) and torch.version.cuda is not None):
+            from backend.multi_gpu.quant_policy import eligible_formats
+            from backend.quant_ops import ck
+            if ck.registry.is_available("cuda"):
+                for target, local_disabled in device_disabled.items():
+                    if target.type == "cuda":
+                        capability = torch.cuda.get_device_capability(target)
+                        local_formats[str(target)] = eligible_formats(capability, local_disabled, cuda_available=True)
 
         _full: bool = extra_dtype.pop("TE", False)  # https://github.com/Comfy-Org/ComfyUI/blob/v0.16.4/comfy/sd1_clip.py#L114
-        operations = mixed_precision_ops(quant_config=extra_dtype, compute_dtype=_dtype, full_precision_mm=_full, disabled=disabled)
+        operations = mixed_precision_ops(quant_config=extra_dtype, compute_dtype=_dtype, full_precision_mm=_full,
+                                         disabled=disabled, device_quant_formats=local_formats)
 
     if operations is None:
         if extra_dtype in ["gguf"]:

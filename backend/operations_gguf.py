@@ -184,7 +184,7 @@ def try_llamacpp_cuda_linear(weight, input_tensor, bias):
 
 
 def try_llamacpp_cuda_embedding(weight, input_tensor, dtype):
-    if input_tensor.device.type != "cuda" or getattr(weight, "gguf_cls", None) is None:
+    if input_tensor.device.type != "cuda" or not gguf_cuda_linear_layout_compatible(weight):
         return None
 
     module = _llamacpp_cuda_module()
@@ -228,8 +228,6 @@ class ParameterGGUF(torch.nn.Parameter):
         return super().__new__(cls, torch_tensor, requires_grad=False)
 
     def dequantize_as_pytorch_parameter(self):
-        if self.gguf_cls is not None:
-            self.gguf_cls.bake(self)
         data = dequantize_tensor(self)
         if isinstance(data, ParameterGGUF):
             data = torch.Tensor(data)
@@ -243,6 +241,8 @@ class ParameterGGUF(torch.nn.Parameter):
         new.computation_dtype = self.computation_dtype
         new.baked = self.baked
         new.is_largest_weight = getattr(self, "is_largest_weight", False)
+        if getattr(self, "_forge_preserved_embedding_fp16", False):
+            new._forge_preserved_embedding_fp16 = True
         return new
 
     def to(self, *args, **kwargs):
@@ -250,6 +250,32 @@ class ParameterGGUF(torch.nn.Parameter):
 
     def pin_memory(self, device=None):
         return self.copy_with_data(self.data.pin_memory(device=device))
+
+
+def bake_gguf_parameter(weight):
+    """Limit transient CPU bake allocations without changing packed bytes."""
+    quant = weight.gguf_cls
+    if quant is None or weight.baked:
+        return
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    raw = weight.data
+    if (single_gpu_flag("remaining_experiments") and type(weight) is ParameterGGUF
+            and quant in (quants.Q4_0, quants.Q4_1, quants.Q4_K, quants.Q8_0)
+            and raw.device.type == "cpu" and raw.dtype == torch.uint8
+            and raw.is_contiguous() and raw.numel() % quant.type_size == 0
+            and raw.numel() >= 32 * 1024**2
+            and weight.computation_dtype in (torch.float16, torch.bfloat16)):
+        from backend.gguf_remap_tiles import bake_block_tiles
+        def bake(blocks):
+            selected = weight.copy_with_data(blocks)
+            quant.bake(selected)
+            return selected.data
+        blocks_per_tile = max(1, 16 * 1024**2 // (quant.block_size * 16 + quant.type_size * 4))
+        baked = bake_block_tiles(raw, quant.type_size, bake, blocks_per_tile)
+        weight.data = baked
+        weight.baked = True
+        return
+    quant.bake(weight)
 
 
 def dequantize_tensor(tensor: "ParameterGGUF", *, input: torch.Tensor = None) -> torch.Tensor:
@@ -262,7 +288,7 @@ def dequantize_tensor(tensor: "ParameterGGUF", *, input: torch.Tensor = None) ->
     if (gguf_cls := tensor.gguf_cls) is not None:
         with record_region("forge::gguf_dequantize"):
             if not getattr(tensor, "baked", False):
-                gguf_cls.bake(tensor)
+                bake_gguf_parameter(tensor)
             if input is not None and input.is_cuda and gguf_cls in (quants.Q2_K, quants.Q3_K, quants.Q4_K, quants.Q5_K, quants.Q6_K):
                 from modules_forge.packages.gguf.kquant_triton import try_dequantize
 
@@ -271,3 +297,335 @@ def dequantize_tensor(tensor: "ParameterGGUF", *, input: torch.Tensor = None) ->
             return gguf_cls.dequantize_pytorch(tensor)
 
     return tensor
+
+
+# Only formats whose row boundaries and baking operations are audited here.
+_ROW_QUANTS = (quants.Q2_K, quants.Q3_K, quants.Q4_K, quants.Q5_K, quants.Q6_K)
+
+
+def _packed_k_rows(weight):
+    from backend.remaining_performance import packed_row_view
+    # Q8_0 and Q4_0 preserve independent block rows and the packed row
+    # width through baking. Keep the fused kernel allowlist separate.
+    if type(weight) is not ParameterGGUF or weight.gguf_cls not in (*_ROW_QUANTS, quants.Q8_0, quants.Q4_0) or len(weight.shape) != 2:
+        return None
+    quant = weight.gguf_cls
+    block_bytes = 160 if weight.baked and quant is quants.Q4_K else quant.type_size
+    data = weight.data
+    if data.dtype == torch.int8 and weight.baked and quant is quants.Q8_0:
+        data = data.view(torch.uint8)
+    return packed_row_view(data, weight.shape[0], weight.shape[1], quant.block_size, block_bytes)
+
+
+# Additional independent CPU block decoders. Do not broaden native GEMM
+# admission: the runtime K-quant allowlist above remains separate.
+_CHECKPOINT_EXTRA_QUANTS = (quants.Q4_1, quants.Q5_0, quants.Q5_1, quants.IQ4_NL, quants.IQ4_XS,
+                            quants.BF16, quants.NVFP4)
+
+
+def _checkpoint_packed_rows(weight):
+    rows = _packed_k_rows(weight)
+    if rows is not None:
+        return rows
+    if (type(weight) is not ParameterGGUF or weight.gguf_cls not in _CHECKPOINT_EXTRA_QUANTS
+            or len(weight.shape) != 2 or weight.computation_dtype not in (torch.float16, torch.bfloat16)):
+        return None
+    from backend.remaining_performance import packed_row_view
+    quant = weight.gguf_cls
+    return packed_row_view(weight.data, weight.shape[0], weight.shape[1], quant.block_size, quant.type_size)
+
+
+def try_bounded_checkpoint_decode(weight):
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    if (not single_gpu_flag("remaining_experiments") or weight.device.type != "cpu"
+            or len(weight.shape) != 2 or weight.shape[0] * weight.shape[1] * 2 < 32 * 1024**2):
+        return None
+    rows = _checkpoint_packed_rows(weight)
+    if rows is None:
+        return None
+    from backend.gguf_remap_tiles import decode_checkpoint_rows
+    def decode(start, stop):
+        selected = _row_subset(weight, rows[start:stop].clone())
+        return dequantize_tensor(selected)
+    return decode_checkpoint_rows(*weight.shape, decode)
+
+
+def _row_subset(weight, rows):
+    quant = weight.gguf_cls
+    block_bytes = 160 if weight.baked and quant is quants.Q4_K else quant.type_size
+    selected = weight.copy_with_data(rows.reshape(-1, block_bytes).contiguous().view(weight.data.dtype))
+    selected.real_shape = torch.Size((rows.shape[0], weight.shape[1]))
+    return selected
+
+
+def try_preserved_gguf_embedding(layer, indices):
+    """Decode selected rows on their source device in the legacy FP16 dtype."""
+    from backend.sampling.invariant_cache import cache_dependencies_safe
+    weight = layer.weight
+    if (not getattr(weight, "_forge_preserved_embedding_fp16", False)
+            or type(indices) is not torch.Tensor or indices.dtype not in (torch.int32, torch.int64)
+            or not indices.numel() or weight.computation_dtype != torch.float16
+            or weight.device.type not in ("cpu", "cuda")
+            or indices.device.type not in ("cpu", "cuda")
+            or weight.device.type == "cuda" and indices.device != weight.device
+            or torch.is_grad_enabled() or torch.compiler.is_compiling()
+            or indices.is_cuda and torch.cuda.is_current_stream_capturing()
+            or layer.max_norm is not None or layer.scale_grad_by_freq or layer.sparse
+            or layer.weight_function or layer.bias_function or not cache_dependencies_safe(layer)
+            or getattr(layer, "forge_force_cast_weights", False)):
+        return None
+    rows = _checkpoint_packed_rows(weight)
+    if rows is None:
+        return None
+    ids = indices.detach().to(device=rows.device, dtype=torch.long).flatten()
+    if ids.min().item() < 0 or ids.max().item() >= rows.shape[0]:
+        return None
+    width = weight.shape[1]
+    # Bound decoded rows, gather indices and conversion work to a small group.
+    per_row = max(1, width * 12 + rows.shape[1])
+    step = max(1, min(2048, 16 * 1024**2 // per_row))
+    out = torch.empty((ids.numel(), width), device=indices.device, dtype=layer._dtype)
+    for start in range(0, ids.numel(), step):
+        stop = min(start + step, ids.numel())
+        unique, inverse = torch.unique(ids[start:stop], sorted=True, return_inverse=True)
+        selected = _row_subset(weight, rows.index_select(0, unique))
+        decoded = dequantize_tensor(selected)
+        out[start:stop].copy_(decoded.index_select(0, inverse).to(device=indices.device, dtype=layer._dtype))
+        del selected, decoded, unique, inverse
+    return out.reshape(*indices.shape, width)
+
+
+def try_cpu_gguf_embedding(layer, indices):
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    from backend.sampling.invariant_cache import cache_dependencies_safe
+    from backend.remaining_performance import gather_packed_rows
+    weight = layer.weight
+    if getattr(weight, "_forge_preserved_embedding_fp16", False):
+        # Do not silently switch a retained table to the native CUDA decoder:
+        # the old remapper dequantized it on the CPU in FP16.
+        return try_preserved_gguf_embedding(layer, indices)
+    if (not (single_gpu_flag("memory_safeguards") or single_gpu_flag("remaining_experiments")) or torch.is_grad_enabled()
+            or torch.compiler.is_compiling() or indices.device.type not in ("cpu", "cuda")
+            or indices.is_cuda and torch.cuda.is_current_stream_capturing()
+            or type(weight) is not ParameterGGUF or weight.device.type != "cpu" or layer.padding_idx is not None
+            or layer.max_norm is not None or layer.scale_grad_by_freq or layer.sparse
+            or layer.weight_function or layer.bias_function or not cache_dependencies_safe(layer)
+            or getattr(layer, "forge_force_cast_weights", False)
+            or type(indices) is not torch.Tensor or not 0 < indices.numel() <= 2048
+            or weight.computation_dtype not in (torch.float16, torch.bfloat16)):
+        return None
+    rows = _packed_k_rows(weight)
+    if rows is None or indices.numel() * 4 >= rows.shape[0]:
+        return None
+    gathered = gather_packed_rows(rows, indices)
+    if gathered is None:
+        return None
+    packed, inverse = gathered
+    selected = _row_subset(weight, packed.to(indices.device))
+    inverse = inverse.to(indices.device)
+    with record_region("forge::gguf_embedding_row_gather"):
+        result = try_llamacpp_cuda_embedding(selected, inverse, layer._dtype)
+        if result is None:
+            result = torch.nn.functional.embedding(inverse, dequantize_tensor(selected)).to(layer._dtype)
+    return result
+
+
+def gguf_allocation_oom(error):
+    """Typed OOM and explicit allocation errors from native CUDA bindings."""
+    if isinstance(error, torch.OutOfMemoryError):
+        return True
+    if type(error) is not RuntimeError:
+        return False
+    message = str(error).strip().lower()
+    return (message == "out of memory" or message.startswith("cuda out of memory")
+            or message.startswith("cuda error: out of memory"))
+
+
+def _linear_packed_rows(weight):
+    rows = _packed_k_rows(weight)
+    if rows is not None:
+        return rows
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    # These independent codecs decode to the layer's computation dtype.
+    # BF16/NVFP4 decoders may return FP32; keep their original dispatch.
+    if (single_gpu_flag("remaining_experiments") and type(weight) is ParameterGGUF
+            and weight.gguf_cls in (quants.Q4_1, quants.Q5_0, quants.Q5_1, quants.IQ4_NL, quants.IQ4_XS)):
+        return _checkpoint_packed_rows(weight)
+    return None
+
+
+def chunked_gguf_linear_eligible(weight, x, bias=None):
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    if (not (single_gpu_flag("memory_safeguards") or single_gpu_flag("remaining_experiments")) or not x.is_cuda
+            or type(x) is not torch.Tensor or x.ndim < 2
+            or not x.is_contiguous() or torch.is_grad_enabled() or torch.compiler.is_compiling()
+            or torch.is_autocast_enabled(x.device.type) or torch.cuda.is_current_stream_capturing()
+            or x.dtype not in (torch.float16, torch.bfloat16)
+            or getattr(weight, "computation_dtype", None) != x.dtype
+            or len(weight.shape) != 2 or weight.shape[1] != x.shape[-1]
+            or weight.device.type not in ("cpu", "cuda")
+            or weight.device.type == "cuda" and weight.device != x.device
+            or bias is not None and (
+                not (type(bias) in (torch.Tensor, torch.nn.Parameter)
+                     or type(bias) is ParameterGGUF and bias.gguf_cls is None
+                     and tuple(bias.data.shape) == (weight.shape[0],))
+                or bias.dtype != x.dtype or tuple(bias.shape) != (weight.shape[0],)
+                                      or bias.device.type != "cpu" and bias.device != x.device)):
+        return False
+    return _linear_packed_rows(weight) is not None
+
+
+def chunked_gguf_linear_candidate(weight, x, bias=None, *, after_oom=False):
+    if not chunked_gguf_linear_eligible(weight, x, bias):
+        return False
+    # A bounded fallback, not a substitute for a working native quantized GEMM.
+    dense_bytes = weight.shape[0] * weight.shape[1] * x.element_size()
+    if not after_oom and dense_bytes < 64 * 1024**2:
+        return False
+    output_bytes = x.numel() // weight.shape[1] * weight.shape[0] * x.element_size()
+    # A real allocation failure overrides the speculative pressure estimate.
+    packed_bytes = weight.data.numel() * weight.data.element_size() if weight.device != x.device else 0
+    return after_oom or memory_management.get_free_memory(x.device) < 512 * 1024**2 + packed_bytes + dense_bytes + output_bytes
+
+
+def packed_transfer_pressure(weight, x):
+    """Test whether copying all packed bytes would crowd out the output."""
+    if weight.device == x.device:
+        return False
+    packed_bytes = weight.data.numel() * weight.data.element_size()
+    output_bytes = x.numel() // weight.shape[1] * weight.shape[0] * x.element_size()
+    return memory_management.get_free_memory(x.device) < packed_bytes + output_bytes + 128 * 1024**2
+
+
+def _chunked_linear_once(weight, x, bias, rows, tile_rows, *, overlap=False):
+    n, k = weight.shape
+    if type(bias) is ParameterGGUF:
+        bias = bias.data
+    out = torch.empty((*x.shape[:-1], n), device=x.device, dtype=x.dtype)
+    from backend.gguf_tile_transfer import packed_tiles
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    with record_region("forge::gguf_chunked_linear"), packed_tiles(rows, x.device, tile_rows, overlap=overlap) as tiles:
+        for start, end, packed in tiles:
+            selected = _row_subset(weight, packed)
+            tile_bias = None if bias is None else bias[start:end].to(device=x.device)
+            part = None
+            # Small native packed tiles remain experimental until CUDA
+            # kernel equivalence and throughput are established.
+            if single_gpu_flag("remaining_experiments"):
+                part = try_fused_gguf_linear(selected, x, tile_bias, tile=True)
+            if part is None:
+                dense = dequantize_tensor(selected)
+                part = torch.nn.functional.linear(x, dense, tile_bias)
+                del dense
+            out[..., start:end].copy_(part)
+            del part, selected, packed, tile_bias
+    return out
+
+
+def try_chunked_gguf_linear(weight, x, bias=None, *, after_oom=False):
+    if not chunked_gguf_linear_candidate(weight, x, bias, after_oom=after_oom):
+        return None
+    rows = _linear_packed_rows(weight)
+    if rows is None:
+        return None
+    n, k = weight.shape
+    # Account for packed/baked data, decoder intermediates and tile output.
+    # The IQ decoders additionally use int32 indices and FP32 grids.
+    out_bytes = x.numel() // k * n * x.element_size()
+    decoded_work = 24 * k if weight.gguf_cls in (quants.IQ4_NL, quants.IQ4_XS) else 3 * k * x.element_size()
+    per_row = max(1, 3 * rows.shape[1] + decoded_work + out_bytes // n)
+    budget = (4 if after_oom else 16) * 1024**2
+    from backend.gguf_tile_transfer import bounded_tile_rows, retry_packed_tiles
+    tile_rows = bounded_tile_rows(n, per_row, out_bytes, memory_management.get_free_memory(x.device),
+                                  max(per_row, budget))
+    if not tile_rows:
+        return None
+    if after_oom and tile_rows == n and n > 1:
+        tile_rows = max(1, n // 2)
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    overlap = (not after_oom and single_gpu_flag("remaining_experiments")
+               and memory_management.host_pressure_level() == 0
+               and rows.device.type == "cpu" and rows.is_pinned()
+               and tile_rows < n)
+    if overlap:
+        from backend.prefetch_runtime import (remaining_workspace_budget,
+                                               retained_transfer_bytes, transfer_budget_with_activations)
+        spare = remaining_workspace_budget(transfer_budget_with_activations(16 * 1024**2),
+                                           retained_transfer_bytes())
+        overlap = 2 * tile_rows * rows.shape[1] <= spare
+    return retry_packed_tiles(lambda count, *, overlap: _chunked_linear_once(
+        weight, x, bias, rows, count, overlap=overlap), tile_rows, gguf_allocation_oom,
+        lambda: memory_management.soft_empty_cache(force=True), overlap=overlap)
+
+
+def fused_gguf_linear_candidate(weight, x, bias=None, *, tile=False):
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    # CUDA numerical and throughput validation is still pending. Do not
+    # promote an unverified Triton route into the normal allocation policy.
+    if (not single_gpu_flag("remaining_experiments") or type(weight) is not ParameterGGUF
+            or type(x) is not torch.Tensor or not x.is_cuda
+            or weight.gguf_cls not in (*_ROW_QUANTS, quants.Q4_0, quants.Q8_0)
+            or len(weight.shape) != 2
+            or x.dtype != weight.computation_dtype or x.ndim < 2):
+        return False
+    from backend.packed_linear_kernels import launch_allowed, packed_geometry
+    if not launch_allowed(x) or x.dtype not in (torch.float16, torch.bfloat16):
+        return False
+    n, k = weight.shape
+    raw = weight.data
+    if raw.dtype == torch.int8 and weight.baked and weight.gguf_cls is quants.Q8_0:
+        raw = raw.view(torch.uint8)
+    if (x.shape[-1] != k or raw.dtype != torch.uint8 or not raw.is_contiguous()
+            or raw.data_ptr() % 2 or not packed_geometry(weight.gguf_cls.qtype.name, weight.baked, n, k, raw.numel())
+            or bias is not None and (bias.dtype != x.dtype or tuple(bias.shape) != (n,))):
+        return False
+    m = x.numel() // k
+    dense_bytes = n * k * x.element_size()
+    if not 0 < m <= 8192 or m * n >= 2**31 or dense_bytes < (1 if tile else 16) * 1024**2:
+        return False
+    if tile:
+        return m <= 128
+    # Prefer existing native packed kernels or dense cuBLAS when memory
+    # permits. The experimental fused route remains pressure-aware.
+    packed_bytes = raw.numel() if weight.device != x.device else 0
+    pressure = memory_management.get_free_memory(x.device) < (
+        512 * 1024**2 + packed_bytes + dense_bytes + m * n * x.element_size())
+    return pressure or m <= 128
+
+
+def try_fused_gguf_linear(weight, x, bias=None, *, tile=False):
+    if not fused_gguf_linear_candidate(weight, x, bias, tile=tile) or weight.device != x.device:
+        return None
+    from backend.packed_linear_kernels import try_gguf_gemm
+    raw = weight.data
+    if raw.dtype == torch.int8 and weight.baked and weight.gguf_cls is quants.Q8_0:
+        raw = raw.view(torch.uint8)
+    with record_region("forge::gguf_fused_packed_gemm"):
+        return try_gguf_gemm(x, raw, weight.shape, weight.gguf_cls.qtype.name, weight.baked, bias)
+
+
+def try_packed_linear_with_recovery(weight, x, bias, *, allow_chunked=True):
+    """Retry only explicit allocation OOMs, never generic CUDA/device errors."""
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    recover = ((single_gpu_flag("memory_safeguards") or single_gpu_flag("remaining_experiments")) and _linear_packed_rows(weight) is not None
+               and x.is_cuda and not torch.cuda.is_current_stream_capturing())
+    oom = False
+    for route in (try_llamacpp_cuda_linear, try_fused_gguf_linear):
+        try:
+            value = route(weight, x, bias)
+        except RuntimeError as error:
+            if not recover or not gguf_allocation_oom(error):
+                raise
+            oom = True
+            value = None
+        if value is not None:
+            return value
+        if oom:
+            # The exception frame has unwound; retained weight is immutable.
+            memory_management.soft_empty_cache(force=True)
+    # The caller can retry directly from the original source after the
+    # complete transferred matrix and its failed temporaries are released.
+    value = try_chunked_gguf_linear(weight, x, bias, after_oom=oom) if allow_chunked else None
+    if value is None and oom:
+        raise torch.OutOfMemoryError("Packed GGUF allocation failed and bounded retry could not be admitted")
+    return value

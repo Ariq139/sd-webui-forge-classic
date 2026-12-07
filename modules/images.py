@@ -34,7 +34,7 @@ def get_font(fontsize: int):
     return ImageFont.truetype(roboto_ttf_file, fontsize)
 
 
-def image_grid(imgs, batch_size=1, rows=None):
+def image_grid(imgs, batch_size=1, rows=None, *, max_bytes=None):
     if rows is None:
         if opts.n_rows > 0:
             rows = opts.n_rows
@@ -57,7 +57,10 @@ def image_grid(imgs, batch_size=1, rows=None):
 
     w, h = map(max, zip(*(img.size for img in imgs)))
     grid_background_color = ImageColor.getcolor(opts.grid_background_color, "RGBA")
-    grid = Image.new("RGBA", size=(params.cols * w, params.rows * h), color=grid_background_color)
+    width, height = params.cols * w, params.rows * h
+    if max_bytes is not None and (width * height * 4 > max_bytes or max(width, height) > 16383):
+        return None
+    grid = Image.new("RGBA", size=(width, height), color=grid_background_color)
 
     for i, img in enumerate(params.imgs):
         img_w, img_h = img.size
@@ -670,7 +673,7 @@ def save_image_with_geninfo(image, geninfo, filename, extension=None, existing_p
         image.save(filename, format=image_format, quality=opts.jpeg_quality)
 
 
-def save_image(image, path, basename, seed=None, prompt=None, extension="png", info=None, short_filename=False, no_prompt=False, grid=False, pnginfo_section_name="parameters", p=None, existing_info=None, forced_filename=None, suffix="", save_to_dirs=None):
+def save_image(image, path, basename, seed=None, prompt=None, extension="png", info=None, short_filename=False, no_prompt=False, grid=False, pnginfo_section_name="parameters", p=None, existing_info=None, forced_filename=None, suffix="", save_to_dirs=None, *, allow_async=False, retained_gallery=None):
     """Save an image.
 
     Args:
@@ -718,7 +721,19 @@ def save_image(image, path, basename, seed=None, prompt=None, extension="png", i
         path = os.path.join(path, dirname)
 
     os.makedirs(path, exist_ok=True)
+    from modules.batch_resources import current_bulk, image_bytes
+    bulk = current_bulk()
+    deferred = (allow_async and bulk is not None and image.mode == "RGB"
+                and extension.lower() == "png" and not grid and forced_filename is None
+                and opts.save_images_add_number and opts.save_images_replace_action == "Override"
+                and not opts.export_for_4chan and not opts.save_txt and image_bytes(image) <= 32 * 1024**2
+                and not script_callbacks.callback_map.get("callbacks_before_image_saved")
+                and not script_callbacks.callback_map.get("callbacks_image_saved"))
+    if bulk is not None and not deferred:
+        bulk.saver.flush()
+        bulk.saver.sequence.clear()
 
+    add_number = False
     if forced_filename is None:
         if short_filename or seed is None:
             file_decoration = ""
@@ -738,13 +753,16 @@ def save_image(image, path, basename, seed=None, prompt=None, extension="png", i
             file_decoration = f"-{file_decoration}"
 
         if add_number:
-            basecount = get_next_sequence_number(path, basename)
+            basecount = (bulk.saver.next_sequence(path, basename, lambda: get_next_sequence_number(path, basename))
+                         if deferred else get_next_sequence_number(path, basename))
             fullfn = None
             for i in range(500):
                 fn = f"{basecount + i:05}" if basename == "" else f"{basename}-{basecount + i:04}"
                 fullfn = os.path.join(path, f"{fn}{file_decoration}.{extension}")
                 if not os.path.exists(fullfn):
                     break
+            if deferred:
+                bulk.saver.note_sequence(path, basename, basecount + i)
         else:
             fullfn = os.path.join(path, f"{file_decoration}.{extension}")
     else:
@@ -754,6 +772,24 @@ def save_image(image, path, basename, seed=None, prompt=None, extension="png", i
     if info is not None:
         pnginfo[pnginfo_section_name] = info
 
+    if deferred:
+        if hasattr(os, "statvfs"):
+            stem, ext = os.path.splitext(fullfn)
+            stem = stem[:os.statvfs(path).f_namemax - max(4, len(ext))]
+            fullfn = stem + ext
+        if bulk.saver.pending is not None and bulk.saver.pending[2] == fullfn:
+            bulk.saver.flush()
+        elif not os.path.exists(fullfn):
+            if opts.enable_pnginfo:
+                pnginfo[pnginfo_section_name] = info
+                data = tuple((str(k), str(v)) for k, v in pnginfo.items())
+            else:
+                data = None
+            bulk.saver.submit_png(image, fullfn, data, opts.jpeg_quality)
+            return fullfn, None
+    if bulk is not None:
+        bulk.saver.flush()
+
     params = script_callbacks.ImageSaveParams(image, p, fullfn, pnginfo)
     script_callbacks.before_image_saved_callback(params)
 
@@ -761,7 +797,7 @@ def save_image(image, path, basename, seed=None, prompt=None, extension="png", i
     fullfn = params.filename
     info = params.pnginfo.get(pnginfo_section_name, None)
 
-    def _atomically_save_image(image_to_save, filename_without_extension, extension):
+    def _atomically_save_image(image_to_save, filename_without_extension, extension, *, retain=False):
         """
         save image with .tmp extension to avoid race condition when another process detects new image in the directory
         """
@@ -777,8 +813,16 @@ def save_image(image, path, basename, seed=None, prompt=None, extension="png", i
                 n += 1
                 without_extension = f"{filename_without_extension}-{n}"
                 filename = without_extension + extension
+        if retain:
+            from modules.gallery_storage import publish_unique_png, preserve_before_overwrite
+            reference = publish_unique_png(temp_file_path, filename, image_to_save)
+            if reference is not None:
+                return without_extension, reference
+            # Preserve earlier in-memory pixels before honoring an existing
+            # filename's normal overwrite behavior.
+            preserve_before_overwrite(retained_gallery, filename)
         os.replace(temp_file_path, filename)
-        return without_extension
+        return without_extension, None
 
     fullfn_without_extension, extension = os.path.splitext(params.filename)
     if hasattr(os, "statvfs"):
@@ -787,9 +831,16 @@ def save_image(image, path, basename, seed=None, prompt=None, extension="png", i
         params.filename = fullfn_without_extension + extension
         fullfn = params.filename
 
-    fullfn_without_extension = _atomically_save_image(image, fullfn_without_extension, extension)
+    retain = (retained_gallery is not None and image.mode == "RGB" and extension.lower() == ".png"
+              and not grid and forced_filename is None
+              and (add_number or opts.save_images_replace_action != "Override")
+              and not script_callbacks.callback_map.get("callbacks_before_image_saved")
+              and not script_callbacks.callback_map.get("callbacks_image_saved"))
+    fullfn_without_extension, reference = _atomically_save_image(image, fullfn_without_extension, extension, retain=retain)
     fullfn = fullfn_without_extension + extension
     image.already_saved_as = fullfn
+    if reference is not None:
+        image._forge_saved_reference = reference
 
     oversize = image.width > opts.target_side_length or image.height > opts.target_side_length
     if opts.export_for_4chan and (oversize or os.stat(fullfn).st_size > opts.img_downscale_threshold * 1024 * 1024):
@@ -821,6 +872,9 @@ def save_image(image, path, basename, seed=None, prompt=None, extension="png", i
     script_callbacks.image_saved_callback(params)
 
     return fullfn, txt_fullfn
+
+
+_NATIVE_SAVE_IMAGE = save_image
 
 
 IGNORED_INFO_KEYS = {

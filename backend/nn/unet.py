@@ -2,6 +2,7 @@ import math
 from contextlib import nullcontext
 
 import torch
+from backend.stage_runtime import run_stage
 from einops import rearrange, repeat
 from torch import nn
 
@@ -679,7 +680,7 @@ class IntegratedUNet2DConditionModel(nn.Module):
             for block_modifier in block_modifiers:
                 h = block_modifier(h, "before", transformer_options)
             with torch.cuda.device(h.device) if shard else nullcontext():
-                h = module(h, emb, context, transformer_options)
+                h = run_stage(module, h, h, emb, context, transformer_options)
             h = apply_control(h, control, "input", move_to_device=bool(shard))
             for block_modifier in block_modifiers:
                 h = block_modifier(h, "after", transformer_options)
@@ -699,7 +700,7 @@ class IntegratedUNet2DConditionModel(nn.Module):
         for block_modifier in block_modifiers:
             h = block_modifier(h, "before", transformer_options)
         with torch.cuda.device(h.device) if shard else nullcontext():
-            h = self.middle_block(h, emb, context, transformer_options)
+            h = run_stage(self.middle_block, h, h, emb, context, transformer_options)
         h = apply_control(h, control, "middle", move_to_device=bool(shard))
         for block_modifier in block_modifiers:
             h = block_modifier(h, "after", transformer_options)
@@ -725,7 +726,7 @@ class IntegratedUNet2DConditionModel(nn.Module):
             for block_modifier in block_modifiers:
                 h = block_modifier(h, "before", transformer_options)
             with torch.cuda.device(h.device) if shard else nullcontext():
-                h = module(h, emb, context, transformer_options, output_shape)
+                h = run_stage(module, h, h, emb, context, transformer_options, output_shape)
             for block_modifier in block_modifiers:
                 h = block_modifier(h, "after", transformer_options)
         transformer_options["block"] = ("last", 0)

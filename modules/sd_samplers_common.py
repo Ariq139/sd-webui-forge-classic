@@ -171,11 +171,16 @@ def single_sample_to_image(sample, approximation=None):
     if x_sample.ndim == 4:
         x_sample = x_sample.squeeze(0)
 
-    x_sample = x_sample.cpu()
-    x_sample.mul_(255.0)
-    x_sample.round_()
-    x_sample.clamp_(0.0, 255.0)
-    x_sample = x_sample.to(torch.uint8)
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    from backend.remaining_performance import preview_uint8
+    if single_gpu_flag("remaining_experiments") and type(x_sample) is torch.Tensor and x_sample.is_cuda:
+        x_sample = preview_uint8(x_sample).cpu()
+    else:
+        x_sample = x_sample.cpu()
+        x_sample.mul_(255.0)
+        x_sample.round_()
+        x_sample.clamp_(0.0, 255.0)
+        x_sample = x_sample.to(torch.uint8)
     x_sample = np.moveaxis(x_sample.numpy(), 0, 2)
 
     return Image.fromarray(x_sample)
@@ -191,6 +196,18 @@ def sample_to_image(samples, index=0, approximation=None):
 
 
 def samples_to_image_grid(samples, approximation=None):
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    resolved = approximation
+    if resolved is None or (shared.state.interrupted and opts.live_preview_fast_interrupt):
+        resolved = approximation_indexes.get(opts.show_progress_type, 0)
+        if resolved == 0:
+            resolved = 2
+    if single_gpu_flag("remaining_experiments") and resolved == 2:
+        batch = sd_vae_approx.try_cheap_approximation_batch(samples)
+        if batch is not None:
+            from backend.remaining_performance import preview_uint8
+            pixels = preview_uint8(batch * 0.5 + 0.5).cpu().numpy()
+            return images.image_grid([Image.fromarray(row) for row in pixels])
     return images.image_grid([single_sample_to_image(sample, approximation) for sample in samples])
 
 
@@ -219,11 +236,16 @@ def frames_to_gif(frames: list[Image.Image], fps=16):
 def sample_to_video(samples, approximation=None):
     x_sample = samples_to_images_tensor(samples, approximation)[0] * 0.5 + 0.5
 
-    x_sample = x_sample.cpu()
-    x_sample.mul_(255.0)
-    x_sample.round_()
-    x_sample.clamp_(0.0, 255.0)
-    x_sample = x_sample.to(torch.uint8)
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    from backend.remaining_performance import preview_uint8
+    if single_gpu_flag("remaining_experiments") and type(x_sample) is torch.Tensor and x_sample.is_cuda:
+        x_sample = preview_uint8(x_sample).cpu()
+    else:
+        x_sample = x_sample.cpu()
+        x_sample.mul_(255.0)
+        x_sample.round_()
+        x_sample.clamp_(0.0, 255.0)
+        x_sample = x_sample.to(torch.uint8)
 
     frames = [Image.fromarray(np.moveaxis(_sample.numpy(), 0, 2)) for _sample in x_sample]
     return frames_to_gif(frames)
@@ -528,8 +550,11 @@ class Sampler:
         state.preview_step = 0
 
         from backend.resident_denoiser_graph import sampling_graph_scope
+        from backend.prefetch_runtime import sampling_prefetch_scope
+        from backend.runtime_residency import sampling_residency_scope
+        state.sampling_active = True
         try:
-            with sampling_graph_scope():
+            with sampling_graph_scope(), sampling_prefetch_scope(), sampling_residency_scope():
                 return func()
         except RecursionError:
             print("Encountered RecursionError during sampling; try to use a smaller rho value instead")
@@ -537,6 +562,7 @@ class Sampler:
         except InterruptedException:
             return state.current_latent
         finally:
+            state.sampling_active = False
             self.model_wrap_cfg.clear_conditioning_cache()
             # A sampler can be interrupted between model calls, before the
             # ordinary sampling_cleanup path is reached.

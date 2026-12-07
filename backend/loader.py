@@ -221,7 +221,7 @@ def _load_detected_vae(state_dict: dict[str, torch.Tensor], vae_format: str):
             with using_forge_operations(device=memory_management.cpu, dtype=memory_management.vae_dtype(), extra_dtype="vae"):
                 model = WanVAE(**config)
 
-        load_state_dict(model, state_dict, log_name="Wan/Qwen VAE")
+        load_state_dict(model, state_dict, log_name="Wan/Qwen VAE", consume=True)
         model._forge_vae_is_wan = True
         model._forge_vae_is_flux2 = False
         return model
@@ -253,7 +253,7 @@ def _load_detected_vae(state_dict: dict[str, torch.Tensor], vae_format: str):
             with using_forge_operations(device=memory_management.cpu, dtype=memory_management.vae_dtype(), extra_dtype="vae"):
                 model = Qwen2DVAE(**config)
 
-        load_state_dict(model, state_dict, log_name="Qwen 2D VAE")
+        load_state_dict(model, state_dict, log_name="Qwen 2D VAE", consume=True)
         model._forge_vae_is_wan = False
         model._forge_vae_is_flux2 = False
         return model
@@ -348,7 +348,7 @@ def load_huggingface_component(guess, component_name, lib_name, cls_name, repo_p
                 with using_forge_operations(device=memory_management.cpu, dtype=memory_management.vae_dtype(), extra_dtype="vae"):
                     model = IntegratedAutoencoderKL.from_config(config)
 
-            load_state_dict(model, state_dict, ignore_start="loss.")
+            load_state_dict(model, state_dict, ignore_start="loss.", consume=True)
             model._forge_vae_is_wan = False
             model._forge_vae_is_flux2 = False
             return model
@@ -365,7 +365,7 @@ def load_huggingface_component(guess, component_name, lib_name, cls_name, repo_p
                 with using_forge_operations(device=memory_management.cpu, dtype=memory_management.vae_dtype(), extra_dtype="vae"):
                     model = AutoencoderKLFlux2.from_config(config)
 
-            load_state_dict(model, state_dict, ignore_start="loss.")
+            load_state_dict(model, state_dict, ignore_start="loss.", consume=True)
             model._forge_vae_is_wan = False
             model._forge_vae_is_flux2 = True
             return model
@@ -383,7 +383,7 @@ def load_huggingface_component(guess, component_name, lib_name, cls_name, repo_p
                 with using_forge_operations(device=memory_management.cpu, dtype=dtype, extra_dtype="vae"):
                     model = Wan22VAE.from_config(config)
 
-            load_state_dict(model, state_dict, ignore_start="loss.")
+            load_state_dict(model, state_dict, ignore_start="loss.", consume=True)
             return model
         if cls_name in ["AutoencoderKLWan", "AutoencoderKLQwenImage"]:
             assert isinstance(state_dict, dict) and len(state_dict) > 16, "You do not have VAE state dict!"
@@ -408,7 +408,7 @@ def load_huggingface_component(guess, component_name, lib_name, cls_name, repo_p
                 with using_forge_operations(device=memory_management.cpu, dtype=dtype, extra_dtype="vae"):
                     model = WanVAE.from_config(config)
 
-            load_state_dict(model, state_dict)
+            load_state_dict(model, state_dict, consume=True)
             # AutoencoderKLQwenImage is a 2D VAE.  It shares some naming with
             # the Wan family, but its post-quant path must not be interpreted
             # as a temporal VAE by the Krea/Qwen image engine.
@@ -431,7 +431,7 @@ def load_huggingface_component(guess, component_name, lib_name, cls_name, repo_p
                 with using_forge_operations(device=memory_management.cpu, dtype=memory_management.text_encoder_dtype(), manual_cast_enabled=True, sd_dtype=state_dict_dtype):
                     model = IntegratedCLIP(CLIPTextModel, config, add_text_projection=True)
 
-            load_state_dict(model, state_dict, ignore_errors=["transformer.text_projection.weight", "transformer.text_model.embeddings.position_ids", "logit_scale"], log_name=cls_name)
+            load_state_dict(model, state_dict, ignore_errors=["transformer.text_projection.weight", "transformer.text_model.embeddings.position_ids", "logit_scale"], log_name=cls_name, consume=True)
             return model
         if cls_name == "Qwen2_5_VLForConditionalGeneration":
             assert isinstance(state_dict, dict) and len(state_dict) > 16, "You do not have Qwen 2.5 state dict!"
@@ -452,7 +452,7 @@ def load_huggingface_component(guess, component_name, lib_name, cls_name, repo_p
                     with using_forge_operations(device=memory_management.cpu, dtype=storage_dtype, manual_cast_enabled=True, sd_dtype=state_dict_dtype, extra_dtype=quant_config):
                         model = Qwen25_7BVLI(config)
 
-            load_state_dict(model, state_dict, log_name=cls_name, ignore_start="lm_head.")
+            load_state_dict(model, state_dict, log_name=cls_name, ignore_start="lm_head.", consume=True)
             return model
         if cls_name == "Gemma2Model":
             assert isinstance(state_dict, dict) and len(state_dict) > 16, "You do not have Gemma2 state dict!"
@@ -473,7 +473,7 @@ def load_huggingface_component(guess, component_name, lib_name, cls_name, repo_p
                     with using_forge_operations(device=memory_management.cpu, dtype=storage_dtype, manual_cast_enabled=True, sd_dtype=state_dict_dtype, extra_dtype=quant_config):
                         model = Gemma2_2B(config)
 
-            load_state_dict(model, state_dict, log_name=cls_name, ignore_start="lm_head.")
+            load_state_dict(model, state_dict, log_name=cls_name, ignore_start="lm_head.", consume=True)
             return model
         if cls_name in ["Qwen3Model", "Qwen3ForCausalLM", "Qwen3VLModel", "Qwen3VLForConditionalGeneration"]:
             assert isinstance(state_dict, dict) and len(state_dict) > 16, "You do not have Qwen3 state dict!"
@@ -517,7 +517,7 @@ def load_huggingface_component(guess, component_name, lib_name, cls_name, repo_p
                     },
                 )
 
-            load_state_dict(model, state_dict, log_name=cls_name, ignore_start="lm_head.")
+            load_state_dict(model, state_dict, log_name=cls_name, ignore_start="lm_head.", consume=True)
             return model
         if cls_name == "Qwen3_5Model":
             assert isinstance(state_dict, dict) and len(state_dict) > 16, "You do not have Qwen3.5 state dict!"
@@ -547,7 +547,7 @@ def load_huggingface_component(guess, component_name, lib_name, cls_name, repo_p
                 },
             )
 
-            load_state_dict(model, state_dict, log_name=cls_name, ignore_start=["mtp", "model.lm_head"])
+            load_state_dict(model, state_dict, log_name=cls_name, ignore_start=["mtp", "model.lm_head"], consume=True)
             return model
         if cls_name in ["T5EncoderModel", "UMT5EncoderModel"]:
             assert isinstance(state_dict, dict) and len(state_dict) > 16, "You do not have T5 state dict!"
@@ -578,7 +578,7 @@ def load_huggingface_component(guess, component_name, lib_name, cls_name, repo_p
                     with using_forge_operations(device=memory_management.cpu, dtype=storage_dtype, manual_cast_enabled=True, sd_dtype=state_dict_dtype, extra_dtype=quant_config):
                         model = IntegratedT5(config)
 
-            load_state_dict(model, state_dict, log_name=cls_name, ignore_errors=["transformer.encoder.embed_tokens.weight", "logit_scale"])
+            load_state_dict(model, state_dict, log_name=cls_name, ignore_errors=["transformer.encoder.embed_tokens.weight", "logit_scale"], consume=True)
             return model
 
         # region UNet / DiT
@@ -774,7 +774,7 @@ def load_huggingface_component(guess, component_name, lib_name, cls_name, repo_p
                     with using_forge_operations(
                         **to_args, manual_cast_enabled=need_manual_cast, sd_dtype=state_dict_dtype,
                         extra_dtype=quant_config, quant_compute_dtype=computation_dtype if multi_device_model else None,
-                        quant_devices=quant_devices,
+                        quant_devices=quant_devices, sharded_quant_dispatch=sharded_model,
                     ):
                         model = model_loader(unet_config)
 
@@ -782,7 +782,7 @@ def load_huggingface_component(guess, component_name, lib_name, cls_name, repo_p
             if auto_mode is not None:
                 model._forge_auto_multi_gpu_mode = auto_mode
             model.storage_dtype = storage_dtype
-            load_state_dict(model, state_dict)
+            load_state_dict(model, state_dict, consume=True)
             # model = post_func(model)
 
             model.config = unet_config
@@ -991,7 +991,7 @@ def replace_state_dict(sd: dict[str, torch.Tensor], asd: dict[str, torch.Tensor]
                         sd[new_k] = v
 
     if "encoder.block.0.layer.0.SelfAttention.k.weight" in asd:
-        _key = "umt5xxl" if asd["shared.weight"].size(0) == 256384 else "t5xxl"
+        _key = "umt5xxl" if asd["shared.weight"].shape[0] == 256384 else "t5xxl"
         keys_to_delete = [k for k in sd if k.startswith(f"{text_encoder_key_prefix}{_key}.")]
         for k in keys_to_delete:
             del sd[k]
@@ -1091,10 +1091,10 @@ def process_pid(state_dict: dict[str, torch.Tensor]):
     state_dict.update(out)
 
 
-def _load_unet(path: os.PathLike):
+def _load_unet(path: os.PathLike, load_file=load_torch_file):
     import huggingface_guess
 
-    sd, metadata = load_torch_file(path, return_metadata=True)
+    sd, metadata = load_file(path, return_metadata=True)
     sd, metadata = convert_quantization(sd, metadata)
     sd = preprocess_state_dict(sd)
     guess = huggingface_guess.guess(sd)
@@ -1102,10 +1102,10 @@ def _load_unet(path: os.PathLike):
     return sd, metadata, guess
 
 
-def _load_diffuser(path: os.PathLike):
+def _load_diffuser(path: os.PathLike, load_file=load_torch_file):
     import huggingface_guess
 
-    sd, metadata = load_torch_file(path, return_metadata=True)
+    sd, metadata = load_file(path, return_metadata=True)
     sd, metadata = convert_quantization(sd, metadata)
     if (sd := convert_diffusers_mmdit(sd, "")) is None:
         raise ModuleNotFoundError("Failed to recognize model...")
@@ -1115,11 +1115,12 @@ def _load_diffuser(path: os.PathLike):
     return sd, metadata, guess
 
 
-def split_state_dict(path: os.PathLike, additional_state_dicts: list[os.PathLike] = None):
+def split_state_dict(path: os.PathLike, additional_state_dicts: list[os.PathLike] = None, *, load_file=None):
+    load_file = load_torch_file if load_file is None else load_file
     try:
-        sd, metadata, guess = _load_unet(path)
+        sd, metadata, guess = _load_unet(path, load_file)
     except ModuleNotFoundError:
-        sd, metadata, guess = _load_diffuser(path)
+        sd, metadata, guess = _load_diffuser(path, load_file)
     finally:
         memory_management.soft_empty_cache(force=True)
 
@@ -1139,7 +1140,7 @@ def split_state_dict(path: os.PathLike, additional_state_dicts: list[os.PathLike
     has_external_vae = False
     if isinstance(additional_state_dicts, list):
         for asd in additional_state_dicts:
-            _asd, _meta = load_torch_file(asd, return_metadata=True)
+            _asd, _meta = load_file(asd, return_metadata=True)
             _asd, _meta = convert_quantization(_asd, _meta)
             has_external_vae |= _is_detectable_standalone_vae(_asd)
             sd = replace_state_dict(sd, _asd, guess, asd, metadata=_meta)
@@ -1177,7 +1178,7 @@ def split_state_dict(path: os.PathLike, additional_state_dicts: list[os.PathLike
 
 
 @torch.inference_mode()
-def _forge_loader_from_components(state_dicts, estimated_config, sd: os.PathLike) -> "ForgeDiffusionEngine":
+def _forge_loader_from_components(state_dicts, estimated_config, sd: os.PathLike, *, metadata_plan=False) -> "ForgeDiffusionEngine":
     repo_name: str = estimated_config.huggingface_repo
 
     backend.args.dynamic_args.reset()
@@ -1208,6 +1209,24 @@ def _forge_loader_from_components(state_dicts, estimated_config, sd: os.PathLike
         if isinstance(v, list) and len(v) == 2:
             lib_name, cls_name = v
             component_sd = state_dicts.pop(component_name, None)
+            if metadata_plan:
+                from backend.metadata_checkpoint import (dense_component_streaming_supported,
+                                                         marked_component_streaming_supported, materialize_component)
+                from backend.single_gpu_fastpaths import single_gpu_flag
+                # These native paths inspect key names, counts and dtypes
+                # before their consuming loader. VAE and unrecognized
+                # exporter-specific transformations remain eager.
+                dense_classes = ("Qwen3Model", "Qwen3ForCausalLM", "Qwen3VLModel",
+                                 "Qwen3VLForConditionalGeneration", "Qwen3_5Model",
+                                 "FluxTransformer2DModel", "Flux2Transformer2DModel",
+                                 "ZImageTransformer2DModel", "Lumina2Transformer2DModel",
+                                 "CosmosTransformer3DModel", "Krea2Transformer2DModel")
+                streaming = cls_name in dense_classes and (
+                    dense_component_streaming_supported(component_sd)
+                    or single_gpu_flag("remaining_experiments")
+                    and marked_component_streaming_supported(component_sd))
+                if not streaming:
+                    materialize_component(component_sd)
             component = load_huggingface_component(estimated_config, component_name, lib_name, cls_name, local_path, component_sd)
             if component_sd is not None:
                 del component_sd
@@ -1254,5 +1273,37 @@ def _forge_loader_from_components(state_dicts, estimated_config, sd: os.PathLike
 @torch.inference_mode()
 def forge_loader(sd: os.PathLike, additional_state_dicts: list[os.PathLike] = None) -> "ForgeDiffusionEngine":
     """Load a checkpoint through Forge's normal component loader."""
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    from backend.metadata_checkpoint import MetadataCheckpoint, MetadataPlanUnsupported, component_metadata_supported
+    files = [sd, *(additional_state_dicts if isinstance(additional_state_dicts, list) else [])]
+    suffixes = [os.path.splitext(str(path).lower())[1] for path in files]
+    safe_suffixes = (".safetensors", ".sft")
+    if (single_gpu_flag("memory_safeguards") and any(s in safe_suffixes for s in suffixes)
+            and all(s in (*safe_suffixes, ".gguf") for s in suffixes)):
+        # Admit only the audited native shape/key detection paths. Data
+        # transformations and unrecognized models retain the eager loader.
+        from huggingface_guess import model_list
+        supported = (model_list.Flux, model_list.FluxSchnell, model_list.Flux2K4B,
+                     model_list.Flux2K9B, model_list.ZImage, model_list.Anima, model_list.Krea2)
+        with MetadataCheckpoint(disable_mmap=utils.DISABLE_MMAP) as plan:
+            try:
+                def mixed_source(path, **kwargs):
+                    # GGUF remapping may require actual values. Keep the
+                    # existing GGUF reader; defer only safetensors sources.
+                    if str(path).lower().endswith(".gguf"):
+                        return load_torch_file(path, **kwargs)
+                    return plan.load_file(path, **kwargs)
+                state_dicts, estimated_config = split_state_dict(sd, additional_state_dicts=additional_state_dicts,
+                                                                 load_file=mixed_source)
+                if (type(estimated_config) not in supported or getattr(estimated_config, "nunchaku", False)
+                        or not component_metadata_supported(state_dicts)):
+                    raise MetadataPlanUnsupported("Unaudited component routing")
+            except (MetadataPlanUnsupported, AttributeError, TypeError, NotImplementedError, ModuleNotFoundError, KeyError, AssertionError):
+                # No model has been constructed yet. Drop descriptors/small
+                # tensors before the standard load; never retry a partial model.
+                state_dicts = estimated_config = None
+                logger.debug("Metadata-first checkpoint planning declined; using native eager loading")
+            else:
+                return _forge_loader_from_components(state_dicts, estimated_config, sd, metadata_plan=True)
     state_dicts, estimated_config = split_state_dict(sd, additional_state_dicts=additional_state_dicts)
     return _forge_loader_from_components(state_dicts, estimated_config, sd)

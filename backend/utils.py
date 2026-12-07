@@ -172,17 +172,18 @@ def weight_dtype(sd: dict[str, torch.Tensor], prefix: str = "") -> torch.dtype |
     if any(hasattr(v, "gguf_cls") for v in sd.values()):
         return "gguf"
 
+    from backend.metadata_checkpoint import DeferredTensor
     dtypes: dict[torch.dtype, int] = {}
     for k in sd.keys():
         if k.startswith(prefix):
-            if isinstance((w := sd[k]), (torch.Tensor, torch.nn.Parameter)):
+            if isinstance((w := sd[k]), (torch.Tensor, torch.nn.Parameter, DeferredTensor)):
                 dtypes[w.dtype] = dtypes.get(w.dtype, 0) + w.numel()
 
     if len(dtypes) == 0:
         return None
 
     dtypes = {_d: dtypes[_d] for _d in dtypes if _d.is_floating_point}
-    return max(dtypes, key=dtypes.get)
+    return max(dtypes, key=dtypes.get) if dtypes else None
 
 
 def tensor2parameter(x):

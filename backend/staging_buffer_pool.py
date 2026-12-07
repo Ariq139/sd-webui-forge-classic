@@ -12,7 +12,9 @@ class StagingBufferPool:
 
     @staticmethod
     def key(parts):
-        return tuple((tuple(t.shape), t.dtype) for t in parts)
+        # Equal capacity and dtype can reuse the complete allocation.
+        # Larger/sliced buffers remain deliberately excluded.
+        return tuple((t.numel(), t.dtype) for t in parts)
 
     def take(self, parts, device):
         key = (device, self.key(parts))
@@ -21,7 +23,9 @@ class StagingBufferPool:
             return None
         values, size = entry
         self.bytes -= size
-        return values
+        if all(value.shape == part.shape for value, part in zip(values, parts)):
+            return values
+        return tuple(value.view(part.shape) for value, part in zip(values, parts))
 
     def trim(self, available):
         limit = min(self.budget, max(0, available))

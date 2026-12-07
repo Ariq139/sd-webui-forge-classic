@@ -9,6 +9,7 @@ from einops import rearrange
 from backend import memory_management
 from backend.attention import attention_function_vae
 from backend.nn._vae import ProcessLatent
+from backend.single_gpu_fastpaths import single_gpu_flag
 
 
 def nonlinearity(x):
@@ -46,6 +47,29 @@ class Upsample(nn.Module):
 
     @torch.inference_mode()
     def forward(self, x):
+        if self.with_conv and type(self) is Upsample and single_gpu_flag("remaining_experiments"):
+            from backend.operations import ForgeOperations
+            from backend.remaining_performance import upsample_conv_weight
+            from backend.sampling.invariant_cache import cache_dependencies_safe
+            conv = self.conv
+            weight = conv.weight
+            # Restrict the algebraic composition to FP32 to avoid an additional
+            # half-precision rounding of the transformed kernel.
+            if (type(conv) in (nn.Conv2d, ForgeOperations.Conv2d)
+                    and type(weight) is nn.Parameter and type(x) is torch.Tensor
+                    and x.is_cuda and x.ndim == 4 and x.dtype == weight.dtype == torch.float32
+                    and weight.device == x.device and tuple(weight.shape[-2:]) == (3, 3)
+                    and conv.groups == 1 and conv.stride == (1, 1) and conv.padding == (1, 1)
+                    and conv.dilation == (1, 1) and conv.padding_mode == "zeros"
+                    and (conv.bias is None or (conv.bias.device == x.device and conv.bias.dtype == x.dtype))
+                    and not getattr(conv, "weight_function", None) and not getattr(conv, "bias_function", None)
+                    and getattr(conv, "weight_scale", None) is None
+                    and not getattr(conv, "forge_force_cast_weights", False)
+                    and cache_dependencies_safe(conv)
+                    and not torch.is_autocast_enabled(x.device.type) and not torch.cuda.is_current_stream_capturing()
+                    and x.shape[-2] * x.shape[-1] >= 16 * conv.out_channels
+                    and torch.cuda.mem_get_info(x.device)[0] >= 256 * 1024**2 + 8 * weight.numel() * 4):
+                return F.conv_transpose2d(x, upsample_conv_weight(weight), conv.bias, stride=2, padding=1)
         try:
             x = F.interpolate(x, scale_factor=2.0, mode="nearest")
         except Exception as e:
@@ -257,6 +281,17 @@ class Decoder(nn.Module):
     @torch.inference_mode()
     def forward(self, z, **kwargs):
         temb = None
+        if type(self) is Decoder and single_gpu_flag("remaining_experiments"):
+            from backend.sampling.invariant_cache import cache_dependencies_safe
+            if (type(z) is torch.Tensor and z.ndim == 4 and z.is_cuda
+                    and z.dtype in (torch.float16, torch.bfloat16)
+                    and not kwargs and not torch.cuda.is_current_stream_capturing()
+                    and cache_dependencies_safe(self)
+                    and all(type(p) is nn.Parameter and p.device == z.device and p.dtype == z.dtype
+                            for p in self.parameters())
+                    and not any(getattr(m, "weight_function", None) or getattr(m, "bias_function", None)
+                                or getattr(m, "weight_scale", None) is not None for m in self.modules())):
+                z = z.contiguous(memory_format=torch.channels_last)
         h = self.conv_in(z)
         h = self.mid.block_1(h, temb, **kwargs)
         h = self.mid.attn_1(h, **kwargs)

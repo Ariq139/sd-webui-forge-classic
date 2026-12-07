@@ -21,13 +21,14 @@ from backend.operations import repeat_kv_for_gqa
 from backend.performance import record_region
 from backend.quant_ops import ck
 from backend.weight_prefetch import weight_prefetch_scope
+from backend.stage_runtime import run_stage
 from backend.activation_quantization import shared_activation_scope
 from backend.fused_pointwise import silu_gate, fusion_enabled
 from backend.sampling.krea_cache import cached_krea_text_features
 from backend.sampling.invariant_cache import cached_invariant, cache_dependencies_safe, invariants_enabled, retain_reference_sources
-from backend.single_gpu_fastpaths import single_gpu_flag, reference_signature
+from backend.single_gpu_fastpaths import device_flag, single_gpu_flag, reference_signature
 from backend.operations_mixed_precision import try_native_int8_input_act
-from backend.native_gqa import try_flash_gqa
+from backend.native_gqa import try_compact_gqa
 from backend.gate_up_packing import try_packed_gate_up, try_packed_projection_group
 from backend.utils import pad_to_patch_size
 
@@ -195,9 +196,10 @@ class Attention(nn.Module):
                 q, k = ck.apply_rope(q, k, freqs)
         v = v.transpose(1, 2)
         out = None
-        if (type(self) is Attention and single_gpu_flag("native_krea_gqa")
+        flash_gqa = device_flag("native_krea_gqa", q.device)
+        if (type(self) is Attention and (flash_gqa or single_gpu_flag("memory_safeguards"))
                 and attention_function is attention_pytorch):
-            out = try_flash_gqa(q, k, v, mask, transformer_options)
+            out = try_compact_gqa(q, k, v, mask, transformer_options, flash=flash_gqa)
         if out is None:
             k, v = repeat_kv_for_gqa(k, v, self.heads, 1)
             out = attention_function(q, k, v, self.heads, mask=mask, skip_reshape=True, transformer_options=transformer_options)
@@ -431,16 +433,22 @@ class SingleStreamDiT(nn.Module):
         freqs = krea_position_frequencies(self.pe_embedder, txtlen, h_, w_, ref_grids if _edit else (), device)
 
         shard = getattr(self, "_anima_shard_devices", None)
-        with weight_prefetch_scope(combined.device, transformer_options, enabled=not shard and not _edit and not self.training) as prefetch:
+        # Reference edits are admitted only on the audited immutable native path.
+        edit_prefetch = (_edit and ref_key is not None and type(self) is SingleStreamDiT
+                         and single_gpu_flag("krea_edit_prefetch") and cache_dependencies_safe(self))
+        with weight_prefetch_scope(combined.device, transformer_options,
+                                   enabled=not shard and (not _edit or edit_prefetch) and not self.training,
+                                   owner=self, signature=(tuple(combined.shape), combined.dtype)) as prefetch:
             for index, block in enumerate(self.blocks):
                 if prefetch is not None:
-                    prefetch.stage(self.blocks[index + 1] if index + 1 < len(self.blocks) else None, combined.dtype)
+                    prefetch.stage_ahead(self.blocks, index, combined.dtype)
                 if shard and index == shard[2]:
                     combined = combined.to(shard[1])
                     tvec = tvec.to(shard[1])
                     freqs = freqs.to(shard[1])
                 with torch.cuda.device(combined.device) if shard else nullcontext():
-                    combined = block(combined, tvec, freqs, None, transformer_options=transformer_options)
+                    with prefetch.compute_scope() if prefetch is not None else nullcontext():
+                        combined = run_stage(block, combined, combined, tvec, freqs, None, transformer_options=transformer_options)
                 if prefetch is not None:
                     prefetch.discard(block)
 

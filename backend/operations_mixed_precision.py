@@ -44,6 +44,10 @@ def _convrot_linear(x: torch.Tensor, weight: QuantizedTensor, bias: torch.Tensor
     group_size = weight._params.convrot_groupsize
     x = ck.tensor.int8_utils._rotate_activation(x, ck.tensor.int8_utils._build_hadamard(group_size, device=x.device, dtype=x.dtype), group_size)
     scale = scale.to(dtype=x.dtype).reshape(-1)
+    from backend.bounded_mixed_linear import try_convrot_row_tiles
+    bounded = try_convrot_row_tiles(x, qdata, scale, bias)
+    if bounded is not None:
+        return bounded
     if x.dtype == torch.float16:
         return torch.nn.functional.linear(x, qdata.to(dtype=x.dtype) * scale.reshape(-1, 1), bias)
     out = torch.nn.functional.linear(x, qdata.to(dtype=x.dtype)) * scale
@@ -322,7 +326,7 @@ def _quantized_weight_state_dict(module: torch.nn.Module, sd: dict[str, torch.Te
     return sd
 
 
-def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_precision_mm=False, disabled=[]):
+def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_precision_mm=False, disabled=[], device_quant_formats=None):
     class MixedPrecisionOps(ForgeOperations):
         _quant_config = quant_config
         _compute_dtype = compute_dtype
@@ -368,7 +372,22 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                 reshaped_nd = False
 
                 activation_loras = activation_space_lora_patches(self.weight_function, self.bias_function, self.in_features, self.out_features) if cli_args.activation_space_lora else None
-                _use_quantized = getattr(self, "layout_type", None) is not None and not isinstance(input, QuantizedTensor) and not self._full_precision_mm and not getattr(self, "forge_force_cast_weights", False) and (len(self.weight_function) == 0 or activation_loras is not None) and len(self.bias_function) == 0
+                full_precision = self._full_precision_mm
+                if (full_precision and device_quant_formats and cli_args.experimental_performance
+                        and not cli_args.disable_auto_performance and not cli_args.deterministic
+                        and input.device.type == "cuda" and input.dtype in (torch.float16, torch.bfloat16)
+                        and not torch.compiler.is_compiling() and not torch.is_grad_enabled()
+                        and not self.training and not self.weight_function and not self.bias_function
+                        and not getattr(self, "forge_force_cast_weights", False)
+                        and ck.registry.is_available("cuda")):
+                    from backend.multi_gpu.quant_policy import effective_full_precision
+                    quant_format = getattr(self, "quant_format", None)
+                    full_precision = effective_full_precision(
+                        full_precision,
+                        bool(MixedPrecisionOps._full_precision_mm or self._full_precision_mm_config
+                             or quant_format not in self._disabled_formats),
+                        quant_format, input.device, device_quant_formats, enabled=True)
+                _use_quantized = getattr(self, "layout_type", None) is not None and not isinstance(input, QuantizedTensor) and not full_precision and not getattr(self, "forge_force_cast_weights", False) and (len(self.weight_function) == 0 or activation_loras is not None) and len(self.bias_function) == 0
                 lora_input = input
                 quantize_input = QUANT_ALGOS.get(getattr(self, "quant_format", None), {}).get("quantize_input", True)
 
@@ -393,6 +412,12 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                             return _convrot_linear(input, weight, bias)
                         return torch.nn.functional.linear(input, weight.to(dtype=input.dtype), bias)
 
+                if full_precision and isinstance(self.weight, QuantizedTensor):
+                    from backend.bounded_mixed_linear import try_bounded_mixed_linear
+                    bounded = try_bounded_mixed_linear(self, input)
+                    if bounded is not None:
+                        return bounded
+
                 if weight_only_quant:
                     weight, bias, signal = weights_manual_cast(self, x=None, dtype=self.weight.dtype, device=input.device, bias_dtype=input.dtype, skip_weight_functions=activation_loras is not None)
                     weight = weight.to(dtype=input.dtype)
@@ -400,9 +425,9 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                     weight, bias, signal = weights_manual_cast(self, x=input, skip_weight_functions=activation_loras is not None)
 
                 with main_stream_worker(weight, bias, signal):
-                    region = "forge::quantized_linear" if isinstance(weight, QuantizedTensor) and not self._full_precision_mm else "forge::linear"
+                    region = "forge::quantized_linear" if isinstance(weight, QuantizedTensor) and not full_precision else "forge::linear"
                     with record_module_region(region, self, "compute"):
-                        if self._full_precision_mm and isinstance(weight, QuantizedTensor):
+                        if full_precision and isinstance(weight, QuantizedTensor):
                             weight = weight.dequantize()
                         output = None
                         if (weight_only_quant and getattr(cli_args, "shared_activation_quantization", False)
@@ -568,6 +593,11 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
 
             def _forward(self, input):
                 weight = self.weight
+                if isinstance(weight, QuantizedTensor) and weight.device.type == "cpu":
+                    from backend.embedding_rows import try_mixed_embedding_rows
+                    gathered = try_mixed_embedding_rows(self, input)
+                    if gathered is not None:
+                        return gathered
 
                 if isinstance(weight, QuantizedTensor) and len(self.weight_function) == 0:
                     qdata, _, signal = weights_manual_cast(self, device=input.device, dtype=weight.dtype)

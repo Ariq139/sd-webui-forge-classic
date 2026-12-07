@@ -99,6 +99,7 @@ def _extra_layout_types():
         from comfy_kitchen.tensor import (
             QuantizedTensor, TensorCoreFP8Layout, TensorCoreAWQW4A16Layout,
             TensorCoreConvRotW4A4Layout, AsymW4A8Int8Layout,
+            TensorCoreNVFP4Layout, TensorCoreMXFP8Layout,
         )
     except (ImportError, PackageNotFoundError):
         return None
@@ -109,6 +110,8 @@ def _extra_layout_types():
         "TensorCoreAWQW4A16Layout": TensorCoreAWQW4A16Layout.Params,
         "TensorCoreConvRotW4A4Layout": TensorCoreConvRotW4A4Layout.Params,
         "AsymW4A8Int8Layout": AsymW4A8Int8Layout.Params,
+        "TensorCoreNVFP4Layout": TensorCoreNVFP4Layout.Params,
+        "TensorCoreMXFP8Layout": TensorCoreMXFP8Layout.Params,
     }
 
 
@@ -117,6 +120,9 @@ def _layout_fields(layout, q, p):
     n, k = p.orig_shape
     if min(n, k) <= 0 or q.ndim != 2 or getattr(p, "transposed", False):
         return None
+    if layout in ("TensorCoreNVFP4Layout", "TensorCoreMXFP8Layout"):
+        from backend.block_scale_layout import block_scale_fields
+        return block_scale_fields(layout, q, p)
     if layout.startswith("TensorCoreFP8"):
         expected = torch.float8_e5m2 if layout.endswith("E5M2Layout") else torch.float8_e4m3fn
         if q.dtype == expected and tuple(q.shape) == (n, k) and p.scale.dtype == torch.float32 and p.scale.numel() == 1:
@@ -229,3 +235,41 @@ def packed_storage(source):
                              tuple(TransferSource(t, t) for t in parts))
     except (AttributeError, TypeError, ValueError, RuntimeError):
         return None
+
+
+def rowwise_storage_supported(source):
+    """One-shot row selection: validate pinned types without cache identity."""
+    from dataclasses import fields
+    base, extra = _layout_types(), _extra_layout_types()
+    if base is None or extra is None or type(source) is not base[0]:
+        return False
+    try:
+        p, q, layout = source._params, source._qdata, source._layout_cls
+        if (len(p.orig_shape) != 2 or p.orig_dtype not in (torch.float16, torch.bfloat16, torch.float32)
+                or getattr(p, "transposed", False)):
+            return False
+        n, k = p.orig_shape
+        if min(n, k) <= 0:
+            return False
+        if layout == "TensorWiseINT8Layout":
+            if (type(p) is not base[1] or not p.is_weight or p.convrot
+                    or q.dtype != torch.int8 or tuple(q.shape) != (n, k)
+                    or p.scale.dtype != torch.float32
+                    or not (p.scale.numel() == 1 or p.scale.numel() == n and p.scale.shape[0] == n)):
+                return False
+            names = ("scale",)
+        elif layout in ("TensorCoreAWQW4A16Layout", "TensorCoreNVFP4Layout", "AsymW4A8Int8Layout"):
+            if type(p) is not extra[1].get(layout):
+                return False
+            spec = _layout_fields(layout, q, p)
+            if spec is None or layout == "AsymW4A8Int8Layout" and q.shape[1] * 2 != k:
+                return False
+            names, metadata = spec
+            if {f.name for f in fields(p)} != set(names) | {"orig_shape", "orig_dtype"} | {key for key, _ in metadata}:
+                return False
+        else:
+            return False
+        return all(type(t) is torch.Tensor and t.device == source.device and t.is_contiguous()
+                   for t in (q, *(getattr(p, name) for name in names)))
+    except (AttributeError, TypeError, ValueError, RuntimeError):
+        return False

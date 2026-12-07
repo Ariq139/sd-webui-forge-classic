@@ -899,9 +899,33 @@ function requestGet(url, data, handler, errorHandler) {
     xhr.send(js);
 }
 
-function extraNetworksCopyCardPath(event) {
-    navigator.clipboard.writeText(event.target.getAttribute("data-clipboard-text"));
+async function extraNetworksCopyCardPath(event) {
     event.stopPropagation();
+    const text = event.currentTarget?.getAttribute("data-clipboard-text") || event.target.getAttribute("data-clipboard-text");
+    if (text == null) return;
+    try {
+        if (navigator.clipboard?.writeText) {
+            await navigator.clipboard.writeText(text);
+            return;
+        }
+    } catch (_) { /* Try a user-gesture-compatible fallback. */ }
+    const field = document.createElement("textarea");
+    field.value = text;
+    field.readOnly = true;
+    field.style.cssText = "position:fixed;left:0;top:0;opacity:0;font-size:16px";
+    document.body.appendChild(field);
+    let copied = false;
+    try {
+        field.focus();
+        field.select();
+        field.setSelectionRange(0, text.length);
+        copied = document.execCommand("copy");
+    } catch (_) {
+        // Some mobile browsers deny both clipboard APIs over LAN HTTP.
+    } finally {
+        field.remove();
+    }
+    if (!copied) window.prompt("Copy this path manually:", text);
 }
 
 function extraNetworksRequestMetadata(event, extraPage) {

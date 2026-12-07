@@ -107,3 +107,16 @@ def cheap_approximation(sample: torch.Tensor):
         z = latent_image.permute(2, 0, 1).unsqueeze(0)
 
     return z
+
+
+def try_cheap_approximation_batch(samples):
+    """Only the native linear RGB transform, without model-specific reshapes."""
+    if (type(samples) is not torch.Tensor or samples.ndim != 4 or not samples.is_cuda
+            or not 1 < samples.shape[0] <= 8 or torch.is_grad_enabled()
+            or torch.cuda.is_current_stream_capturing()):
+        return None
+    factors, bias, reshape = latent_format(shared.sd_model.model_config.latent_format)
+    if reshape is not None or factors.shape != (3, samples.shape[1]):
+        return None
+    return torch.nn.functional.linear(samples.movedim(1, -1), factors.to(samples),
+                                      bias=None if bias is None else bias.to(samples))

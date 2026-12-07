@@ -23,6 +23,7 @@ class MemUsageMonitor(threading.Thread):
         self.daemon = True
         self.run_flag = threading.Event()
         self.data = defaultdict(int)
+        self.data_lock = threading.RLock()
 
         if memory_management.is_intel_xpu():
             self._backend = torch.xpu
@@ -47,20 +48,25 @@ class MemUsageMonitor(threading.Thread):
         while True:
             self.run_flag.wait()
 
-            self._backend.reset_peak_memory_stats()
-            self.data.clear()
-
-            if self.opts.memmon_poll_rate <= 0:
-                self.run_flag.clear()
-                continue
-
-            self.data["min_free"] = self.cuda_mem_get_info()[0]
-
             while self.run_flag.is_set():
-                free, total = self.cuda_mem_get_info()
-                self.data["min_free"] = min(self.data["min_free"], free)
-
-                time.sleep(1 / self.opts.memmon_poll_rate)
+                try:
+                    with self.data_lock:
+                        if not self.run_flag.is_set():
+                            break
+                        rate = self.opts.memmon_poll_rate
+                        if rate <= 0:
+                            self.run_flag.clear()
+                            break
+                        free, _ = self.cuda_mem_get_info()
+                        self.data["min_free"] = min(self.data["min_free"], free)
+                    time.sleep(1 / rate)
+                except Exception:
+                    memory_management.logger.warning("Memory monitor sampling failed", exc_info=True)
+                    with self.data_lock:
+                        self.run_flag.clear()
+                        self.disabled = True
+                        self.data.clear()
+                    return
 
     def dump_debug(self):
         print(self, "recorded data:")
@@ -77,23 +83,33 @@ class MemUsageMonitor(threading.Thread):
         print(self._backend.memory_summary())
 
     def monitor(self):
-        self.run_flag.set()
+        with self.data_lock:
+            if self.disabled:
+                return
+            # Initialize synchronously so a short request cannot finish before
+            # its peak counters are reset, or race the previous monitor.
+            self._backend.reset_peak_memory_stats(self.device)
+            self.data.clear()
+            self.data["min_free"] = self.cuda_mem_get_info()[0]
+            self.run_flag.set()
 
     def read(self):
-        if not self.disabled:
-            free, total = self.cuda_mem_get_info()
-            self.data["free"] = free
-            self.data["total"] = total
-
-            torch_stats = self._backend.memory_stats(self.device)
-            self.data["active"] = torch_stats.get("active_bytes.all.current") or torch_stats.get("active.all.current") or 0
-            self.data["active_peak"] = torch_stats.get("active_bytes.all.peak") or torch_stats.get("active.all.peak") or 0
-            self.data["reserved"] = torch_stats["reserved_bytes.all.current"]
-            self.data["reserved_peak"] = torch_stats["reserved_bytes.all.peak"]
-            self.data["system_peak"] = total - self.data["min_free"]
-
-        return self.data
+        with self.data_lock:
+            if self.disabled:
+                return {}
+            if not self.disabled:
+                free, total = self.cuda_mem_get_info()
+                self.data["free"] = free
+                self.data["total"] = total
+                torch_stats = self._backend.memory_stats(self.device)
+                self.data["active"] = torch_stats.get("active_bytes.all.current") or torch_stats.get("active.all.current") or 0
+                self.data["active_peak"] = torch_stats.get("active_bytes.all.peak") or torch_stats.get("active.all.peak") or 0
+                self.data["reserved"] = torch_stats.get("reserved_bytes.all.current", 0)
+                self.data["reserved_peak"] = torch_stats.get("reserved_bytes.all.peak", 0)
+                self.data["system_peak"] = total - min(free, self.data.get("min_free", free))
+            return dict(self.data)
 
     def stop(self):
-        self.run_flag.clear()
-        return self.read()
+        with self.data_lock:
+            self.run_flag.clear()
+            return dict(self.read())

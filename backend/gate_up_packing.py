@@ -62,7 +62,7 @@ def pack_offloaded_gate_up(patcher, offloaded):
     from backend.args import args
     pack_mlp = single_gpu_flag("pack_int8_gate_up")
     pack_attention = single_gpu_flag("pack_int8_qkv")
-    if (not (pack_mlp or pack_attention) or getattr(args, "pin_quantized_weights", False)
+    if (not (pack_mlp or pack_attention)
             or patcher.force_cast_weights or patcher.object_patches or patcher.weight_wrapper_patches):
         return
     from backend.nn.lumina import FeedForward, NextDiT
@@ -73,21 +73,47 @@ def pack_offloaded_gate_up(patcher, offloaded):
     from backend.modules.k_model import KModel
     from backend.sampling.invariant_cache import cache_dependencies_safe
     layout_types = _layout_types()
-    if (type(patcher.model) is not KModel
-            or type(patcher.model.diffusion_model) not in (Anima, IntegratedFluxTransformer2DModel, NextDiT, SingleStreamDiT)
-            or not cache_dependencies_safe(patcher.model.diffusion_model) or layout_types is None):
+    if layout_types is None:
         return
+    from backend.patcher.clip import JointTextEncoder
+    from backend.nn.llm.llama import Qwen3_06B, Qwen3_4B, Qwen3_8B, Attention as TextAttention, MLP as TextMLP
+    from backend.nn.t5 import IntegratedT5, T5Attention, T5DenseGatedActDense
+    text = type(patcher.model) is JointTextEncoder
+    allowed_parents = None
+    if text:
+        if not single_gpu_flag("remaining_experiments") or not offloaded:
+            return
+        root = patcher.model
+        if (root._forward_hooks or root._forward_pre_hooks
+                or any(name in vars(root) for name in ("forward", "_forward", "_call_impl"))):
+            return
+        allowed_parents = {id(child) for encoder in root.children()
+                           if type(encoder) in (Qwen3_06B, Qwen3_4B, Qwen3_8B, IntegratedT5)
+                           and cache_dependencies_safe(encoder)
+                           for child in encoder.modules()}
+        pairs = {TextMLP: ("gate_proj", "up_proj"),
+                 T5DenseGatedActDense: ("wi_0", "wi_1")} if pack_mlp else {}
+        if pack_attention:
+            pairs.update({TextAttention: ("q_proj", "k_proj", "v_proj"),
+                          T5Attention: ("q", "k", "v")})
+    else:
+        if (type(patcher.model) is not KModel
+                or type(patcher.model.diffusion_model) not in (Anima, IntegratedFluxTransformer2DModel, NextDiT, SingleStreamDiT)
+                or not cache_dependencies_safe(patcher.model.diffusion_model)):
+            return
+        pairs = {FeedForward: ("w1", "w3"), YakMLP: ("gate_proj", "up_proj"), SwiGLU: ("gate", "up")} if pack_mlp else {}
+        if pack_attention:
+            pairs[KreaAttention] = ("wq", "wk", "wv", "gate")
     offloaded_names = {entry[1] for entry in offloaded}
-    pairs = {FeedForward: ("w1", "w3"), YakMLP: ("gate_proj", "up_proj"), SwiGLU: ("gate", "up")} if pack_mlp else {}
-    if pack_attention:
-        pairs[KreaAttention] = ("wq", "wk", "wv", "gate")
     named = list(patcher.model.named_parameters(remove_duplicate=False))
     identities = Counter(id(p) for _, p in named)
     storage_counts = Counter(p._qdata.untyped_storage().data_ptr() for _, p in named
                              if type(p) is layout_types[0] and p.device.type == "cpu")
     del named
     for name, parent in patcher.model.named_modules():
-        is_anima_attention = pack_attention and type(parent) is SelfCrossAttention
+        if text and id(parent) not in allowed_parents:
+            continue
+        is_anima_attention = not text and pack_attention and type(parent) is SelfCrossAttention
         names = (("q_proj", "k_proj", "v_proj") if parent.is_SelfAttn else ("k_proj", "v_proj")) if is_anima_attention else pairs.get(type(parent))
         if names is None:
             continue
@@ -97,11 +123,16 @@ def pack_offloaded_gate_up(patcher, offloaded):
                 or any(key in patcher.pinned or key in patcher.patches or key in patcher.backup for key in keys)):
             continue
         layers = tuple(getattr(parent, n) for n in names)
-        group = _group(layers, equal_width=not is_anima_attention and type(parent) is not KreaAttention)
+        group = _group(layers, equal_width=not is_anima_attention
+                       and type(parent) not in (KreaAttention, TextAttention, T5Attention))
         if group is None:
             continue
         raw_parts = tuple(item[1] for item in group)
-        if joined_rows_many(*raw_parts) is not None:
+        weight_keys = tuple(f"{n}.weight" for n in full_names)
+        joined = joined_rows_many(*raw_parts)
+        if joined is not None:
+            if getattr(args, "pin_quantized_weights", False):
+                patcher.pin_projection_group(weight_keys, joined)
             continue
         if any(identities[id(w)] != 1 or storage_counts[q.untyped_storage().data_ptr()] != 1
                for w, q, _, _ in group):
@@ -120,6 +151,8 @@ def pack_offloaded_gate_up(patcher, offloaded):
         # No packed GPU weight is retained, and the named parameter keys remain.
         for layer, weight in zip(layers, new):
             layer.weight = weight
+        if getattr(args, "pin_quantized_weights", False):
+            patcher.pin_projection_group(weight_keys, joined_rows_many(*(w._qdata for w in new)))
 
 
 def try_packed_gate_up(source, first, second):
@@ -133,11 +166,11 @@ def try_packed_projection_group(source, *layers):
 def _try_packed(source, layers, flag, *, equal_width=False, contiguous_outputs=False):
     from backend.single_gpu_fastpaths import single_gpu_flag
     from backend.args import args
-    if (not single_gpu_flag(flag) or getattr(args, "pin_quantized_weights", False)
+    if (not single_gpu_flag(flag)
             or type(source) is not torch.Tensor or not source.is_cuda or not source.is_contiguous()
             or source.ndim < 2 or not source.shape[-1] or source.requires_grad or torch.is_grad_enabled()
             or torch.is_autocast_enabled(source.device.type) or torch.compiler.is_compiling()
-            or torch.cuda.get_device_capability(source.device) != (8, 6)):
+            or torch.cuda.get_device_capability(source.device) < (8, 0)):
         return None
     group = _group(layers, equal_width=equal_width)
     if group is None:

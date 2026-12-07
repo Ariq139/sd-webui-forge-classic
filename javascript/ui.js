@@ -137,9 +137,10 @@ function create_submit_args(args) {
 }
 
 function setSubmitButtonsVisibility(tabname, showInterrupt, showSkip, showInterrupting) {
-    gradioApp().getElementById(tabname + "_interrupt").style.display = showInterrupt ? "block" : "none";
-    gradioApp().getElementById(tabname + "_skip").style.display = showSkip ? "block" : "none";
-    gradioApp().getElementById(tabname + "_interrupting").style.display = showInterrupting ? "block" : "none";
+    for (const [suffix, show] of [["interrupt", showInterrupt], ["skip", showSkip], ["interrupting", showInterrupting]]) {
+        const element = gradioApp().getElementById(tabname + "_" + suffix);
+        if (element) element.style.display = show ? "block" : "none";
+    }
 }
 
 function showSubmitButtons(tabname, show) {
@@ -156,66 +157,215 @@ function showRestoreProgressButton(tabname, show) {
     button.style.setProperty("display", show ? "flex" : "none", "important");
 }
 
-let restoreProgressInFlight = { txt2img: false, img2img: false };
+const generationRecovery = {};
+const completedGalleries = {};
+const forgeGalleryModes = {auto: "Auto", paged: "Paged", full: "Full"};
+const forgeGalleryModePreferences = Object.create(null);
 
-function submit() {
-    showSubmitButtons("txt2img", false);
+function forgeGalleryMode(tab) {
+    if (!(tab in forgeGalleryModePreferences)) {
+        const saved = forgeWorkspaceStore().read("gallery-mode:" + tab);
+        forgeGalleryModePreferences[tab] = typeof saved === "string" &&
+            Object.prototype.hasOwnProperty.call(forgeGalleryModes, saved) ? saved : "auto";
+    }
+    return forgeGalleryModePreferences[tab];
+}
 
-    const id = randomId();
-    localSet("txt2img_task_id", id);
+function renderGalleryMode(tab) {
+    const root = gradioApp();
+    const toolbar = root.getElementById("image_buttons_" + tab);
+    if (!toolbar?.isConnected) return;
+    let select = root.getElementById(tab + "_gallery_mode");
+    if (!select) {
+        select = document.createElement("select");
+        select.id = tab + "_gallery_mode";
+        select.className = "forge-gallery-mode";
+        select.setAttribute("aria-label", "Gallery layout for next generation");
+        select.title = "Gallery layout (next generation): Auto = paged on mobile; Paged = pages on any device; Full = all images at once (higher browser memory use).";
+        for (const [value, label] of Object.entries(forgeGalleryModes)) {
+            const option = document.createElement("option");
+            option.value = value;
+            option.textContent = label;
+            select.appendChild(option);
+        }
+        select.value = forgeGalleryMode(tab);
+        select.addEventListener("change", () => {
+            if (!Object.prototype.hasOwnProperty.call(forgeGalleryModes, select.value)) return;
+            // The in-memory preference also works if storage is unavailable.
+            forgeGalleryModePreferences[tab] = select.value;
+            forgeWorkspaceStore().write("gallery-mode:" + tab, select.value);
+        });
+    }
+    if (select.parentNode !== toolbar) toolbar.appendChild(select);
+}
 
-    requestProgress(
-        id,
-        gradioApp().getElementById("txt2img_gallery_container"),
-        gradioApp().getElementById("txt2img_gallery"),
-        function () {
-            if (document.visibilityState === "hidden") {
-                // Keep the task id so a suspended mobile tab can restore it.
-                showRestoreProgressButton("txt2img", true);
-                return;
-            }
-            showSubmitButtons("txt2img", true);
-            localRemove("txt2img_task_id");
-            showRestoreProgressButton("txt2img", false);
+function completedGallery(tab) {
+    if (!completedGalleries[tab]) completedGalleries[tab] = new ForgeCompletedGallery(tab, {
+        visible: () => document.visibilityState !== "hidden" && navigator.onLine !== false,
+        enabled: () => getUIOption("forge_show_completed_images", true) && !getUIOption("do_not_show_images", false),
+        anchor: name => gradioApp().getElementById(name + "_gallery_container"),
+        readPage: (name, token) => {
+            const saved = forgeWorkspaceStore().read("completed-page:" + name);
+            return saved?.token === token && Number.isInteger(saved.page) ? saved.page : -1;
         },
-    );
-
-    const res = create_submit_args(arguments);
-    res[0] = id;
-    return res;
+        writePage: (name, token, page) => forgeWorkspaceStore().write("completed-page:" + name, {token, page}),
+    });
+    return completedGalleries[tab];
 }
 
-function submit_txt2img_upscale() {
-    const res = submit(...arguments);
-    res[2] = selected_gallery_index();
-    return res;
+function recoveryController(tab) {
+    if (!generationRecovery[tab]) {
+        generationRecovery[tab] = new ForgeGenerationRecovery(tab, {
+            read(name) { return forgeWorkspaceStore().read("result:" + name); },
+            write(name, record, baseline, selectPage, newTask) { return forgeWorkspaceStore().writeResult(name, record, baseline, selectPage, newTask); },
+            token() {
+                const bytes = new Uint8Array(32);
+                window.crypto.getRandomValues(bytes);
+                const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+                const mobile = window.matchMedia("(max-width: 700px), (pointer: coarse)").matches;
+                return "task(" + hex.slice(0, 32) + "." + hex.slice(32) + forgeGalleryTokenSuffix(forgeGalleryMode(tab), mobile) + ")";
+            },
+            visible: () => document.visibilityState !== "hidden" && navigator.onLine !== false,
+            buttons(name, busy, restore) {
+                showSubmitButtons(name, !busy);
+                showRestoreProgressButton(name, restore);
+            },
+            notify(name, record) {
+                completedGallery(name).refresh();
+                document.dispatchEvent(new CustomEvent("forge-generation-complete", {
+                    detail: {tab: name, total: record.total || 0}
+                }));
+            },
+            pager(name, record, restoring) {
+                const gallery = completedGallery(name);
+                gallery.setTask(record?.token || null);
+                gallery.reconcile();
+                renderMobilePager(name, record, restoring);
+            },
+            hasReceipt(name, token) {
+                const log = gradioApp().getElementById("html_log_" + name);
+                const marker = log?.querySelector("[data-forge-result]");
+                return !!marker?.getAttribute("data-forge-result")?.includes(":" + token + ":");
+            },
+            readStats(name, token) {
+                const log = gradioApp().getElementById("html_log_" + name);
+                const marker = log?.querySelector("[data-forge-result]");
+                if (!marker || !marker.getAttribute("data-forge-result")?.includes(":" + token + ":")) return "";
+                return log.querySelector(".performance")?.textContent?.trim() || "";
+            },
+            stats(name, stats, warning, token) {
+                const log = gradioApp().getElementById("html_log_" + name);
+                if (!log) return;
+                let fallback = log.parentElement?.querySelector(".forge-recovery-stats[data-tab='" + name + "']");
+                const marker = log.querySelector("[data-forge-result]");
+                const current = marker?.getAttribute("data-forge-result")?.includes(":" + token + ":");
+                const hasStats = current && log.querySelector(".performance .time");
+                const message = [hasStats ? "" : stats, warning,
+                    forgeWorkspaceStorageWarning ? "Browser storage is full or unavailable; recovery may not survive a full reload." : ""].filter(Boolean).join(" ");
+                if (!message) {
+                    if (fallback) fallback.remove();
+                    return;
+                }
+                if (!fallback) {
+                    fallback = document.createElement("div");
+                    fallback.className = "forge-recovery-stats";
+                    fallback.dataset.tab = name;
+                    log.after(fallback);
+                }
+                // Never inject HTML supplied by a status response.
+                if (fallback.textContent !== message) fallback.textContent = message;
+            },
+            later: (fn, ms) => setTimeout(fn, ms),
+            cancelTimer: id => clearTimeout(id),
+            watch(name, token, done) {
+                const container = gradioApp().getElementById(name + "_gallery_container");
+                const gallery = gradioApp().getElementById(name + "_gallery");
+                if (!container) {
+                    const timer = setTimeout(() => done(null), 0);
+                    return () => clearTimeout(timer);
+                }
+                const completed = completedGallery(name);
+                const observe = response => completed.observe(token, response?.completed_gallery);
+                completed.setTask(token);
+                completed.resume();
+                return requestProgress(forgePublicTask(token), container, gallery, response => {
+                    observe(response);
+                    done(response);
+                }, observe, 90, {token, tab: name});
+            },
+            restore(name) {
+                const element = gradioApp().getElementById(name + "_restore_progress");
+                const button = element?.matches("button") ? element : element?.querySelector("button");
+                if (!button) return false;
+                button.click();
+                return true;
+            },
+        });
+    }
+    return generationRecovery[tab];
 }
 
-function submit_img2img() {
-    showSubmitButtons("img2img", false);
-
-    const id = randomId();
-    localSet("img2img_task_id", id);
-
-    requestProgress(
-        id,
-        gradioApp().getElementById("img2img_gallery_container"),
-        gradioApp().getElementById("img2img_gallery"),
-        function () {
-            if (document.visibilityState === "hidden") {
-                showRestoreProgressButton("img2img", true);
-                return;
+async function submitGeneration(tab, args, upscale = false, workspaceFields = []) {
+    const res = Array.from(args);
+    if (typeof forgePresetReady === "function" && !forgePresetReady()) {
+        res[0] = "forge-workspace-no-submit";
+        forgeWorkspaceDraftMessage(tab, "Waiting for preset initialization before generating.");
+        return res;
+    }
+    if (typeof forgeWorkspaceStore !== "function" || typeof ForgeGenerationRecovery !== "function" || typeof ForgeCompletedGallery !== "function") {
+        // An unrelated failed script load must not make native Generate
+        // unusable; explicit submits can still use the legacy task path.
+        const id = randomId();
+        const container = gradioApp().getElementById(tab + "_gallery_container");
+        if (container) {
+            showSubmitButtons(tab, false);
+            requestProgress(id, container, gradioApp().getElementById(tab + "_gallery"), () => showSubmitButtons(tab, true));
+        }
+        res[0] = id;
+        if (upscale) res[2] = selected_gallery_index();
+        return res;
+    }
+    const controller = recoveryController(tab);
+    forgeRestoreDraft(tab);
+    if (!forgeWorkspaceDraftReady(tab)) {
+        res[0] = "forge-workspace-no-submit";
+        forgeWorkspaceDraftMessage(tab, "Restoring saved generation settings. Generate is temporarily blocked.");
+        return res;
+    }
+    res[0] = await forgeWorkspaceSubmitClaim(tab, () => {
+        if (!forgeWorkspaceDraftReady(tab)) return "forge-workspace-no-submit";
+        const token = controller.tryBegin();
+        if (token !== "forge-workspace-no-submit") {
+            // A private submission must publish its head before releasing
+            // the mutex. A session-only write cannot coordinate other tabs.
+            if (forgeWorkspaceEnabled() && !forgeWorkspaceStore().hasDurableResult(tab, token)) {
+                controller.abortUnsubmitted(token);
+                forgeWorkspaceDraftMessage(tab, "Browser storage could not save this workspace. Free storage or disable persistent workspace recovery before generating.");
+                return "forge-workspace-no-submit";
             }
-            showSubmitButtons("img2img", true);
-            localRemove("img2img_task_id");
-            showRestoreProgressButton("img2img", false);
-        },
-    );
-
-    const res = create_submit_args(arguments);
-    res[0] = id;
+            forgeWorkspaceSubmitted(tab, workspaceFields, res);
+        }
+        return token;
+    });
+    if (upscale) res[2] = selected_gallery_index();
     return res;
 }
+
+// Retain the legacy JS entry points for extensions. Native events pass an
+// explicit input count instead of guessing how many output values follow.
+function legacyGenerationSubmit(tab, args, upscale = false) {
+    showSubmitButtons(tab, false);
+    const id = randomId();
+    const container = gradioApp().getElementById(tab + "_gallery_container");
+    if (container) requestProgress(id, container, gradioApp().getElementById(tab + "_gallery"), () => showSubmitButtons(tab, true));
+    const res = create_submit_args(args);
+    res[0] = id;
+    if (upscale) res[2] = selected_gallery_index();
+    return res;
+}
+function submit() { return legacyGenerationSubmit("txt2img", arguments); }
+function submit_txt2img_upscale() { return legacyGenerationSubmit("txt2img", arguments, true); }
+function submit_img2img() { return legacyGenerationSubmit("img2img", arguments); }
 
 function submit_extras() {
     showSubmitButtons("extras", false);
@@ -236,81 +386,142 @@ function submit_extras() {
     return res;
 }
 
-function restoreProgressTxt2img() {
-    showRestoreProgressButton("txt2img", false);
-    const id = localGet("txt2img_task_id");
+function restoreProgressTxt2img() { return [recoveryController("txt2img").requestRestore()]; }
+function restoreProgressImg2img() { return [recoveryController("img2img").requestRestore()]; }
 
-    if (id) {
-        restoreProgressInFlight.txt2img = true;
-        showSubmitInterruptingPlaceholder("txt2img");
-        requestProgress(
-            id,
-            gradioApp().getElementById("txt2img_gallery_container"),
-            gradioApp().getElementById("txt2img_gallery"),
-            function () {
-                restoreProgressInFlight.txt2img = false;
-                showSubmitButtons("txt2img", true);
-                localRemove("txt2img_task_id");
-                showRestoreProgressButton("txt2img", false);
-            },
-            null,
-            0,
-        );
-    } else {
-        restoreProgressInFlight.txt2img = false;
+function renderMobilePager(tab, record, restoring) {
+    const root = gradioApp();
+    const gallery = root.getElementById(tab + "_gallery");
+    if (!gallery) return;
+    let bar = root.getElementById(tab + "_mobile_pager");
+    const show = record?.pages > 1;
+    if (!show) {
+        bar?.remove();
+        return;
     }
-
-    return id;
-}
-
-function restoreProgressImg2img() {
-    showRestoreProgressButton("img2img", false);
-    const id = localGet("img2img_task_id");
-
-    if (id) {
-        restoreProgressInFlight.img2img = true;
-        showSubmitInterruptingPlaceholder("img2img");
-        requestProgress(
-            id,
-            gradioApp().getElementById("img2img_gallery_container"),
-            gradioApp().getElementById("img2img_gallery"),
-            function () {
-                restoreProgressInFlight.img2img = false;
-                showSubmitButtons("img2img", true);
-                localRemove("img2img_task_id");
-                showRestoreProgressButton("img2img", false);
-            },
-            null,
-            0,
-        );
-    } else {
-        restoreProgressInFlight.img2img = false;
+    if (!bar) {
+        bar = document.createElement("div");
+        bar.id = tab + "_mobile_pager";
+        bar.className = "forge-mobile-pager";
+        const prev = document.createElement("button"), next = document.createElement("button"), label = document.createElement("span");
+        prev.type = next.type = "button";
+        prev.textContent = "Previous";
+        next.textContent = "Next";
+        prev.addEventListener("click", () => {
+            const c = recoveryController(tab);
+            c.changePage(c.record.page - 1);
+        });
+        next.addEventListener("click", () => {
+            const c = recoveryController(tab);
+            c.changePage(c.record.page + 1);
+        });
+        bar.append(prev, label, next);
     }
-
-    return id;
+    if (bar.previousElementSibling !== gallery) gallery.after(bar);
+    const label = (restoring ? "Loading page " : "Page ") + (record.page + 1) + " / " + record.pages + " (" + record.total + " images)";
+    if (bar.children[1].textContent !== label) bar.children[1].textContent = label;
+    const prevDisabled = !!restoring || !!record.terminal || record.page === 0;
+    const nextDisabled = !!restoring || !!record.terminal || record.page + 1 >= record.pages;
+    if (bar.children[0].disabled !== prevDisabled) bar.children[0].disabled = prevDisabled;
+    if (bar.children[2].disabled !== nextDisabled) bar.children[2].disabled = nextDisabled;
 }
 
-function restoreProgressAfterVisibility(tabname) {
-    if (document.visibilityState !== "visible") return;
-
-    const id = localGet(tabname + "_task_id");
-    const restoreButton = gradioApp().getElementById(tabname + "_restore_progress");
-    const nativeButton = restoreButton?.matches("button") ? restoreButton : restoreButton?.querySelector("button");
-
-    if (!id || !nativeButton || restoreProgressInFlight[tabname]) return;
-
-    // Re-submit the task if the browser suspended Gradio's result stream.
-    restoreProgressInFlight[tabname] = true;
-    nativeButton.click();
+function observeGenerationReceipts() {
+    if (!recoveryScriptsReady || typeof forgeWorkspaceStore !== "function") return;
+    for (const tab of ["txt2img", "img2img"]) {
+        const log = gradioApp().getElementById("html_log_" + tab);
+        const marker = log?.querySelector("[data-forge-result]");
+        if (marker) {
+            const page = marker.hasAttribute("data-forge-page") ? {
+                page: Number(marker.dataset.forgePage), pages: Number(marker.dataset.forgePages),
+                total: Number(marker.dataset.forgeTotal)
+            } : null;
+            recoveryController(tab).receive(marker.getAttribute("data-forge-result"), page);
+        }
+        const controller = generationRecovery[tab];
+        controller?.refreshStats();
+        if (controller) renderMobilePager(tab, controller.record, controller.restoring);
+        completedGalleries[tab]?.reconcile();
+        const gallery = gradioApp().getElementById(tab + "_gallery");
+        if (recoveryOptionsReady && typeof forgeGalleryTokenSuffix === "function") renderGalleryMode(tab);
+        if (typeof forgeMobileToken === "function" && forgeMobileToken(controller?.record?.token)) {
+            for (const img of gallery?.querySelectorAll(".thumbnail-item img") || []) {
+                if (img.loading !== "lazy") img.loading = "lazy";
+                if (img.decoding !== "async") img.decoding = "async";
+            }
+        }
+    }
 }
 
-function restoreProgressAfterPageResume() {
-    restoreProgressAfterVisibility("txt2img");
-    restoreProgressAfterVisibility("img2img");
+// Gradio may mount a generation tab after onUiLoaded has fired, or
+// replace the gallery during hydration. Reconnect once per mounted node.
+const recoveryMounts = {};
+let recoveryMountTimer = null;
+let recoveryOptionsReady = false;
+let recoveryScriptsReady = false;
+
+function restoreProgressAfterPageResume(reload = false) {
+    if (document.visibilityState === "hidden" || navigator.onLine === false) {
+        for (const controller of Object.values(generationRecovery)) controller.background();
+        for (const gallery of Object.values(completedGalleries)) gallery.pause();
+        return;
+    }
+    if (!recoveryScriptsReady || !recoveryOptionsReady || typeof forgeWorkspaceStore !== "function") return;
+    observeGenerationReceipts();
+    for (const tab of ["txt2img", "img2img"]) {
+        const root = gradioApp();
+        const container = root.getElementById(tab + "_gallery_container");
+        const button = root.getElementById(tab + "_generate");
+        const restore = root.getElementById(tab + "_restore_progress");
+        if (!container?.isConnected || !button?.isConnected || !restore?.isConnected) continue;
+        const first = !recoveryMounts[tab], replaced = recoveryMounts[tab] !== container;
+        recoveryMounts[tab] = container;
+        forgeRestoreDraft(tab);
+        const controller = recoveryController(tab);
+        const gallery = completedGallery(tab);
+        gallery.setTask(controller.record?.token || null);
+        if (replaced && !first) controller.background();
+        controller.resume(first || reload || replaced);
+        gallery.resume();
+        showRestoreProgressButton(tab, !!controller.record);
+    }
+    forgeRestoreView();
+    forgeRenderWorkspaceChooser();
 }
 
-document.addEventListener("visibilitychange", restoreProgressAfterPageResume);
-window.addEventListener("pageshow", restoreProgressAfterPageResume);
+function reconcileRecoveryMounts() {
+    if (!recoveryScriptsReady || !recoveryOptionsReady || typeof forgeWorkspaceStore !== "function" || recoveryMountTimer !== null) return;
+    const root = gradioApp();
+    if (["txt2img", "img2img"].every(tab => recoveryMounts[tab] && recoveryMounts[tab] === root.getElementById(tab + "_gallery_container") && forgeWorkspaceDraftReady(tab))) return;
+    recoveryMountTimer = setTimeout(() => {
+        recoveryMountTimer = null;
+        restoreProgressAfterPageResume();
+    }, 80);
+}
+
+onUiUpdate(reconcileRecoveryMounts);
+onAfterUiUpdate(observeGenerationReceipts);
+onOptionsAvailable(() => {
+    recoveryOptionsReady = true;
+    restoreProgressAfterPageResume();
+});
+window.addEventListener("forge-scripts-ready", () => {
+    recoveryScriptsReady = true;
+    // The legacy one-shot onUiLoaded hook may have fired before ui.js was
+    // fetched. Load settings here as well, without duplicate subscriptions.
+    if (!Object.keys(opts).length) load_webui_settings();
+    if (getUIOption("forge_persist_workspace", null) !== null) recoveryOptionsReady = true;
+    restoreProgressAfterPageResume();
+});
+document.addEventListener("visibilitychange", () => restoreProgressAfterPageResume());
+window.addEventListener("pageshow", event => restoreProgressAfterPageResume(event.persisted));
+window.addEventListener("online", () => restoreProgressAfterPageResume());
+window.addEventListener("focus", () => restoreProgressAfterPageResume());
+window.addEventListener("offline", () => restoreProgressAfterPageResume());
+window.addEventListener("pagehide", () => {
+    for (const controller of Object.values(generationRecovery)) controller.background();
+    for (const gallery of Object.values(completedGalleries)) gallery.pause();
+});
 
 function syncPresetTabOverflow() {
     // Use the browser document here because this helper also runs while the
@@ -421,9 +632,7 @@ function restoreStyleDeselection(tabname) {
 }
 
 onUiLoaded(function () {
-    showRestoreProgressButton("txt2img", localGet("txt2img_task_id"));
-    showRestoreProgressButton("img2img", localGet("img2img_task_id"));
-    setTimeout(restoreProgressAfterPageResume, 0);
+    setTimeout(() => restoreProgressAfterPageResume(), 0);
     setupResolutionPasting("txt2img");
     setupResolutionPasting("img2img");
     restoreStyleDeselection("txt2img");
@@ -454,16 +663,23 @@ function confirm_clear_prompt(prompt, negative_prompt) {
     return [prompt, negative_prompt];
 }
 
+let forgeSettingsTextarea = null;
+let forgeSettingsRetry = null;
 function load_webui_settings() {
     const json_elem = gradioApp().getElementById("settings_json");
-    if (json_elem == null) {
-        setTimeout(load_webui_settings, 50);
+    const textarea = json_elem?.querySelector("textarea");
+    let values = null;
+    try { values = JSON.parse(textarea?.value || "null"); } catch (_) {}
+    if (!textarea || !values || typeof values !== "object" || Array.isArray(values) || !Object.keys(values).length) {
+        if (forgeSettingsRetry === null) forgeSettingsRetry = setTimeout(() => {
+            forgeSettingsRetry = null;
+            load_webui_settings();
+        }, 100);
         return;
     }
-
-    const textarea = json_elem.querySelector("textarea");
-    const jsdata = textarea.value;
-    opts = JSON.parse(jsdata);
+    if (forgeSettingsTextarea === textarea) return;
+    forgeSettingsTextarea = textarea;
+    opts = values;
 
     executeCallbacks(optionsAvailableCallbacks); // global optionsAvailableCallbacks
     executeCallbacks(optionsChangedCallbacks); // global optionsChangedCallbacks

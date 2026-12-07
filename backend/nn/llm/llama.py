@@ -1,6 +1,7 @@
 # https://github.com/Comfy-Org/ComfyUI/blob/master/comfy/text_encoders/llama.py
 
 import math
+from functools import partial
 from dataclasses import asdict, dataclass, field
 from typing import Optional
 
@@ -262,9 +263,15 @@ class Attention(nn.Module):
         past_key_value: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
     ):
         batch_size, seq_length, _ = hidden_states.shape
-        xq = self.q_proj(hidden_states)
-        xk = self.k_proj(hidden_states)
-        xv = self.v_proj(hidden_states)
+        if type(self) is Attention and single_gpu_flag("remaining_experiments"):
+            with shared_activation_scope(hidden_states, (self.q_proj, self.k_proj, self.v_proj)):
+                packed = try_packed_projection_group(hidden_states, self.q_proj, self.k_proj, self.v_proj)
+                xq, xk, xv = (self.q_proj(hidden_states), self.k_proj(hidden_states),
+                              self.v_proj(hidden_states)) if packed is None else packed
+        else:
+            xq = self.q_proj(hidden_states)
+            xk = self.k_proj(hidden_states)
+            xv = self.v_proj(hidden_states)
 
         xq = xq.view(batch_size, seq_length, self.num_heads, self.head_dim).transpose(1, 2)
         xk = xk.view(batch_size, seq_length, self.num_kv_heads, self.head_dim).transpose(1, 2)
@@ -314,6 +321,19 @@ class MLP(nn.Module):
             self.activation = lambda a: nn.functional.gelu(a, approximate="tanh")
 
     def forward(self, x):
+        if type(self) is MLP and single_gpu_flag("remaining_experiments"):
+            from backend.bounded_execution import try_resident_mlp
+            bounded = try_resident_mlp(self, x)
+            if bounded is not None:
+                return bounded
+            with shared_activation_scope(x, (self.gate_proj, self.up_proj)):
+                pair = try_packed_gate_up(x, self.gate_proj, self.up_proj)
+                if pair is None:
+                    gate = self.activation(self.gate_proj(x))
+                    up = self.up_proj(x)
+                else:
+                    gate, up = self.activation(pair[0]), pair[1]
+            return self.down_proj(gate * up)
         return self.down_proj(self.activation(self.gate_proj(x)) * self.up_proj(x))
 
 
@@ -416,7 +436,10 @@ class TransformerBlockGemma2(nn.Module):
         return x, present_key_value
 
 
-from backend.single_gpu_fastpaths import requested_layer_stop
+from backend.single_gpu_fastpaths import requested_layer_stop, single_gpu_flag
+from backend.hidden_state_assembly import HiddenStateAssembly, hidden_state_count
+from backend.activation_quantization import shared_activation_scope
+from backend.gate_up_packing import try_packed_projection_group, try_packed_gate_up
 from backend.sampling.invariant_cache import cache_dependencies_safe
 
 
@@ -461,12 +484,29 @@ class Llama2_(nn.Module):
 
         freqs_cis = precompute_freqs_cis(self.config.head_dim, position_ids, self.config.rope_theta, self.config.rope_scale, self.config.rope_dims, interleaved_mrope=getattr(self.config, "interleaved_mrope", False), device=x.device)
 
+        from backend.attention import attention_pytorch
+        # Only the audited text-only native encoder may elide padding masks,
+        # based on CPU token counts produced by SDClipModel, not a GPU reduction.
+        causal = (type(self) is Llama2_ and (single_gpu_flag("memory_safeguards") or single_gpu_flag("remaining_experiments"))
+                  and type(self.config) in (Qwen3_06BConfig, Qwen3_4BConfig, Qwen3_8BConfig)
+                  and attention_function is attention_pytorch and x.is_cuda
+                  and not torch.version.hip and torch.cuda.get_device_capability(x.device) >= (8, 0)
+                  and not torch.is_grad_enabled() and not torch.cuda.is_current_stream_capturing()
+                  and not torch.compiler.is_compiling() and not torch.is_autocast_enabled(x.device.type)
+                  and not embeds_info and deepstack_embeds is None and visual_pos_masks is None
+                  and cache_dependencies_safe(self)
+                  and (attention_mask is None or kwargs.get("_forge_unpadded_causal", False)
+                       and tuple(attention_mask.shape) == (x.shape[0], seq_len)
+                       and isinstance(num_tokens, (list, tuple))
+                       and len(num_tokens) == x.shape[0]
+                       and all(n == seq_len for n in num_tokens)))
+        attention_impl = partial(attention_pytorch, _forge_causal=True) if causal else attention_function
         mask = None
-        if attention_mask is not None:
+        if attention_mask is not None and not causal:
             mask = 1.0 - attention_mask.to(x.dtype).reshape((attention_mask.shape[0], 1, -1, attention_mask.shape[-1])).expand(attention_mask.shape[0], 1, seq_len, attention_mask.shape[-1])
             mask = mask.masked_fill(mask.to(torch.bool), torch.finfo(x.dtype).min / 4)
 
-        if seq_len > 1:
+        if seq_len > 1 and not causal:
             causal_mask = torch.empty(past_len + seq_len, past_len + seq_len, dtype=x.dtype, device=x.device).fill_(torch.finfo(x.dtype).min / 4).triu_(1)
             if mask is not None:
                 mask += causal_mask
@@ -475,7 +515,7 @@ class Llama2_(nn.Module):
 
         stop = None
         if (intermediate_only and not final_layer_norm_intermediate and not torch.is_grad_enabled()
-                and type(self.config) in (Qwen3_4BConfig, Qwen3_8BConfig)
+                and type(self.config) in (Qwen3_4BConfig, Qwen3_8BConfig, Qwen3VL_4BConfig)
                 and deepstack_embeds is None and visual_pos_masks is None
                 and cache_dependencies_safe(self)):
             stop = requested_layer_stop(intermediate_output, len(self.layers))
@@ -483,12 +523,31 @@ class Llama2_(nn.Module):
         intermediate = None
         all_intermediate = None
         only_layers = None
+        count = hidden_state_count(intermediate_output, len(self.layers))
+        direct_assembly = (count > 1 and type(self) is Llama2_
+                           and single_gpu_flag("memory_safeguards")
+                           and type(self.config) in (Qwen3_4BConfig, Qwen3_8BConfig, Qwen3VL_4BConfig)
+                           and type(x) is torch.Tensor and x.is_cuda and not self.training
+                           and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
+                           and not torch.cuda.is_current_stream_capturing()
+                           and not torch.is_autocast_enabled(x.device.type)
+                           and deepstack_embeds is None and visual_pos_masks is None
+                           and cache_dependencies_safe(self))
+
+        def collect(value):
+            if direct_assembly:
+                all_intermediate.append(value)
+            else:
+                all_intermediate.append(value.unsqueeze(1).clone())
+
+        def assembled():
+            return all_intermediate.finish() if direct_assembly else torch.cat(all_intermediate, dim=1)
         if intermediate_output is not None:
             if isinstance(intermediate_output, list):
-                all_intermediate = []
+                all_intermediate = HiddenStateAssembly(count) if direct_assembly else []
                 only_layers = set(intermediate_output)
             elif intermediate_output == "all":
-                all_intermediate = []
+                all_intermediate = HiddenStateAssembly(count) if direct_assembly else []
                 intermediate_output = None
             elif intermediate_output < 0:
                 intermediate_output = len(self.layers) + intermediate_output
@@ -496,15 +555,15 @@ class Llama2_(nn.Module):
         for i, layer in enumerate(self.layers):
             if all_intermediate is not None:
                 if only_layers is None or (i in only_layers):
-                    all_intermediate.append(x.unsqueeze(1).clone())
+                    collect(x)
             if stop == (i, True):
-                return None, torch.cat(all_intermediate, dim=1)
+                return None, assembled()
 
             x, _ = layer(
                 x=x,
                 attention_mask=mask,
                 freqs_cis=freqs_cis,
-                optimized_attention=attention_function,
+                optimized_attention=attention_impl,
                 past_key_value=None,
             )
 
@@ -521,13 +580,15 @@ class Llama2_(nn.Module):
 
         if all_intermediate is not None:
             if only_layers is None or ((i + 1) in only_layers):
-                all_intermediate.append(x.unsqueeze(1).clone())
+                collect(x)
 
         if all_intermediate is not None:
-            intermediate = torch.cat(all_intermediate, dim=1)
+            intermediate = assembled()
 
         if intermediate is not None and final_layer_norm_intermediate and self.norm is not None:
-            intermediate = self.norm(intermediate)
+            from backend.bounded_execution import try_owned_intermediate_norm
+            normalized = try_owned_intermediate_norm(intermediate, self.norm)
+            intermediate = self.norm(intermediate) if normalized is None else normalized
 
         return x, intermediate
 
@@ -769,59 +830,7 @@ class Qwen35_9BConfig:
     rope_scale = None
 
 
-def torch_chunk_gated_delta_rule(query, key, value, g, beta, chunk_size=64, initial_state=None, output_final_state=False):
-    initial_dtype = query.dtype
-    query = F.normalize(query, dim=-1)
-    key = F.normalize(key, dim=-1)
-    query, key, value, beta, g = [x.transpose(1, 2).contiguous().to(torch.float32) for x in (query, key, value, beta, g)]
-
-    batch_size, num_heads, sequence_length, k_head_dim = key.shape
-    v_head_dim = value.shape[-1]
-    pad_size = (chunk_size - sequence_length % chunk_size) % chunk_size
-    query = F.pad(query, (0, 0, 0, pad_size))
-    key = F.pad(key, (0, 0, 0, pad_size))
-    value = F.pad(value, (0, 0, 0, pad_size))
-    beta = F.pad(beta, (0, pad_size))
-    g = F.pad(g, (0, pad_size))
-    total_sequence_length = sequence_length + pad_size
-    scale = 1 / (query.shape[-1] ** 0.5)
-    query = query * scale
-
-    v_beta = value * beta.unsqueeze(-1)
-    k_beta = key * beta.unsqueeze(-1)
-    query, key, value, k_beta, v_beta = [x.reshape(x.shape[0], x.shape[1], -1, chunk_size, x.shape[-1]) for x in (query, key, value, k_beta, v_beta)]
-    g = g.reshape(g.shape[0], g.shape[1], -1, chunk_size)
-    mask = torch.triu(torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=query.device), diagonal=0)
-
-    g = g.cumsum(dim=-1)
-    decay_mask = ((g.unsqueeze(-1) - g.unsqueeze(-2)).tril().exp().float()).tril()
-    attn = -((k_beta @ key.transpose(-1, -2)) * decay_mask).masked_fill(mask, 0)
-    for i in range(1, chunk_size):
-        row = attn[..., i, :i].clone()
-        sub = attn[..., :i, :i].clone()
-        attn[..., i, :i] = row + (row.unsqueeze(-1) * sub).sum(-2)
-    attn = attn + torch.eye(chunk_size, dtype=attn.dtype, device=attn.device)
-    value = attn @ v_beta
-    k_cumdecay = attn @ (k_beta * g.exp().unsqueeze(-1))
-    last_recurrent_state = torch.zeros(batch_size, num_heads, k_head_dim, v_head_dim).to(value) if initial_state is None else initial_state.to(value)
-    core_attn_out = torch.zeros_like(value)
-    mask = torch.triu(torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=query.device), diagonal=1)
-
-    for i in range(0, total_sequence_length // chunk_size):
-        q_i, k_i, v_i = query[:, :, i], key[:, :, i], value[:, :, i]
-        attn = (q_i @ k_i.transpose(-1, -2) * decay_mask[:, :, i]).masked_fill_(mask, 0)
-        v_prime = (k_cumdecay[:, :, i]) @ last_recurrent_state
-        v_new = v_i - v_prime
-        attn_inter = (q_i * g[:, :, i, :, None].exp()) @ last_recurrent_state
-        core_attn_out[:, :, i] = attn_inter + attn @ v_new
-        last_recurrent_state = last_recurrent_state * g[:, :, i, -1, None, None].exp() + (k_i * (g[:, :, i, -1, None] - g[:, :, i]).exp()[..., None]).transpose(-1, -2) @ v_new
-
-    if not output_final_state:
-        last_recurrent_state = None
-    core_attn_out = core_attn_out.reshape(core_attn_out.shape[0], core_attn_out.shape[1], -1, core_attn_out.shape[-1])
-    core_attn_out = core_attn_out[:, :, :sequence_length]
-    core_attn_out = core_attn_out.transpose(1, 2).contiguous().to(initial_dtype)
-    return core_attn_out, last_recurrent_state
+from backend.bounded_execution import torch_chunk_gated_delta_rule
 
 
 class GatedDeltaNet(nn.Module):
@@ -857,11 +866,13 @@ class GatedDeltaNet(nn.Module):
     def forward(self, x, **kwargs):
         batch_size, seq_len, _ = x.shape
 
-        proj = self.in_proj_qkv(x)
-        z = self.in_proj_z(x)
+        projections = (self.in_proj_qkv, self.in_proj_z, self.in_proj_b, self.in_proj_a)
+        if type(self) is GatedDeltaNet and single_gpu_flag("remaining_experiments") and cache_dependencies_safe(self):
+            with shared_activation_scope(x, projections):
+                proj, z, b, a = (layer(x) for layer in projections)
+        else:
+            proj, z, b, a = (layer(x) for layer in projections)
         mixed_qkv = proj.transpose(1, 2)
-        b = self.in_proj_b(x)
-        a = self.in_proj_a(x)
         mixed_qkv = F.silu(self.conv1d(mixed_qkv)[:, :, :seq_len])
 
         mixed_qkv = mixed_qkv.transpose(1, 2)
@@ -874,12 +885,16 @@ class GatedDeltaNet(nn.Module):
         query = query.reshape(batch_size, seq_len, self.num_key_heads, self.key_head_dim)
         key = key.reshape(batch_size, seq_len, self.num_key_heads, self.key_head_dim)
         value = value.reshape(batch_size, seq_len, self.num_value_heads, self.value_head_dim)
-        if self.num_value_heads != self.num_key_heads:
-            rep = self.num_value_heads // self.num_key_heads
-            query = query.repeat_interleave(rep, dim=2)
-            key = key.repeat_interleave(rep, dim=2)
-
-        core_attn_out, _ = torch_chunk_gated_delta_rule(query, key, value, g=g, beta=beta, initial_state=None, output_final_state=False)
+        from backend.bounded_execution import bounded_delta_rule, delta_admitted
+        if delta_admitted(self, query):
+            # Repeat heads only inside the bounded recurrent groups.
+            core_attn_out, _ = bounded_delta_rule(torch_chunk_gated_delta_rule, query, key, value, g, beta)
+        else:
+            if self.num_value_heads != self.num_key_heads:
+                rep = self.num_value_heads // self.num_key_heads
+                query = query.repeat_interleave(rep, dim=2)
+                key = key.repeat_interleave(rep, dim=2)
+            core_attn_out, _ = torch_chunk_gated_delta_rule(query, key, value, g=g, beta=beta, initial_state=None, output_final_state=False)
 
         core_attn_out = self.norm(core_attn_out.reshape(-1, self.value_head_dim)) * F.silu(z.reshape(-1, self.value_head_dim))
         output = self.out_proj(core_attn_out.reshape(batch_size, seq_len, -1))
@@ -921,13 +936,14 @@ class GatedAttention(nn.Module):
     def forward(self, x, attention_mask=None, freqs_cis=None, optimized_attention=None, **kwargs):
         batch_size, seq_length, _ = x.shape
 
-        qg = self.q_proj(x)
+        if type(self) is GatedAttention and single_gpu_flag("remaining_experiments") and cache_dependencies_safe(self):
+            with shared_activation_scope(x, (self.q_proj, self.k_proj, self.v_proj)):
+                qg, xk, xv = self.q_proj(x), self.k_proj(x), self.v_proj(x)
+        else:
+            qg, xk, xv = self.q_proj(x), self.k_proj(x), self.v_proj(x)
         qg = qg.view(batch_size, seq_length, self.num_heads, self.head_dim * 2)
         xq, gate = qg[..., : self.head_dim], qg[..., self.head_dim :]
         gate = gate.reshape(batch_size, seq_length, -1)
-
-        xk = self.k_proj(x)
-        xv = self.v_proj(x)
 
         xq = self.q_norm(xq).transpose(1, 2)
         xk = self.k_norm(xk.view(batch_size, seq_length, self.num_kv_heads, self.head_dim)).transpose(1, 2)
@@ -996,12 +1012,26 @@ class Qwen35Transformer(nn.Module):
         rotary_dim = int(self.config.head_dim * self.config.partial_rotary_factor)
         freqs_cis = precompute_freqs_cis(rotary_dim, position_ids, self.config.rope_theta, self.config.rope_scale, self.config.mrope_section, interleaved_mrope=True, device=x.device)
 
+        # Only elide the native finite causal mask for unpadded text.
+        # Preserve all image/padding paths and unknown attention backends.
+        num_tokens = kwargs.get("num_tokens")
+        causal = (type(self) is Qwen35Transformer and single_gpu_flag("remaining_experiments")
+                  and attention_function is attention_pytorch and x.is_cuda
+                  and not torch.version.hip and torch.cuda.get_device_capability(x.device) >= (8, 0)
+                  and not torch.is_grad_enabled() and not torch.cuda.is_current_stream_capturing()
+                  and not torch.compiler.is_compiling() and not torch.is_autocast_enabled(x.device.type)
+                  and not embeds_info and cache_dependencies_safe(self)
+                  and (attention_mask is None or kwargs.get("_forge_unpadded_causal", False)
+                       and tuple(attention_mask.shape) == (x.shape[0], seq_len)
+                       and isinstance(num_tokens, (list, tuple))
+                       and len(num_tokens) == x.shape[0] and all(n == seq_len for n in num_tokens)))
+        attention_impl = partial(attention_pytorch, _forge_causal=True) if causal else attention_function
         mask = None
-        if attention_mask is not None:
+        if attention_mask is not None and not causal:
             mask = 1.0 - attention_mask.to(x.dtype).reshape((attention_mask.shape[0], 1, -1, attention_mask.shape[-1])).expand(attention_mask.shape[0], 1, seq_len, attention_mask.shape[-1])
             mask = mask.masked_fill(mask.to(torch.bool), torch.finfo(x.dtype).min / 4)
 
-        if seq_len > 1:
+        if seq_len > 1 and not causal:
             causal_mask = torch.empty(seq_len, seq_len, dtype=x.dtype, device=x.device).fill_(torch.finfo(x.dtype).min / 4).triu_(1)
             if mask is not None:
                 mask += causal_mask
@@ -1011,12 +1041,29 @@ class Qwen35Transformer(nn.Module):
         intermediate = None
         all_intermediate = None
         only_layers = None
+        # Qwen3.5's native contract always appends the final normalized
+        # state, even for a list that does not request the final layer.
+        count = (len(self.layers) + 1 if intermediate_output == "all" else
+                 1 + len(set(intermediate_output).intersection(range(len(self.layers))))
+                 if type(intermediate_output) is list and all(type(i) is int for i in intermediate_output) else 0)
+        direct = (count > 1 and type(self) is Qwen35Transformer
+                  and single_gpu_flag("memory_safeguards")
+                  and type(x) is torch.Tensor and x.is_cuda and not self.training
+                  and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
+                  and not torch.cuda.is_current_stream_capturing()
+                  and not torch.is_autocast_enabled(x.device.type)
+                  and cache_dependencies_safe(self))
+        def collect(value):
+            if direct:
+                all_intermediate.append(value)
+            else:
+                all_intermediate.append(value.unsqueeze(1).clone())
         if intermediate_output is not None:
             if isinstance(intermediate_output, list):
-                all_intermediate = []
+                all_intermediate = HiddenStateAssembly(count) if direct else []
                 only_layers = set(intermediate_output)
             elif intermediate_output == "all":
-                all_intermediate = []
+                all_intermediate = HiddenStateAssembly(count) if direct else []
                 intermediate_output = None
             elif intermediate_output < 0:
                 intermediate_output = len(self.layers) + intermediate_output
@@ -1024,9 +1071,9 @@ class Qwen35Transformer(nn.Module):
         for i, layer in enumerate(self.layers):
             if all_intermediate is not None:
                 if only_layers is None or (i in only_layers):
-                    all_intermediate.append(x.unsqueeze(1).clone())
+                    collect(x)
 
-            x, _ = layer(x=x, attention_mask=mask, freqs_cis=freqs_cis, optimized_attention=attention_function)
+            x, _ = layer(x=x, attention_mask=mask, freqs_cis=freqs_cis, optimized_attention=attention_impl)
 
             if i == intermediate_output:
                 intermediate = x.clone()
@@ -1035,11 +1082,13 @@ class Qwen35Transformer(nn.Module):
             x = self.norm(x)
 
         if all_intermediate is not None:
-            all_intermediate.append(x.unsqueeze(1).clone())
-            intermediate = torch.cat(all_intermediate, dim=1)
+            collect(x)
+            intermediate = all_intermediate.finish() if direct else torch.cat(all_intermediate, dim=1)
 
         if intermediate is not None and final_layer_norm_intermediate and self.norm is not None:
-            intermediate = self.norm(intermediate)
+            from backend.bounded_execution import try_owned_intermediate_norm
+            normalized = try_owned_intermediate_norm(intermediate, self.norm)
+            intermediate = self.norm(intermediate) if normalized is None else normalized
 
         return x, intermediate
 

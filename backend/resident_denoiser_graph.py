@@ -138,6 +138,13 @@ def sampling_graph_scope():
     from backend.single_gpu_fastpaths import single_gpu_flag
     budget = max(0, getattr(args, "resident_denoiser_graph_mib", 0)) * 1024**2
     slot = ReplaySlot(budget) if budget and single_gpu_flag("resident_denoiser_graph_mib") else None
+    from modules.batch_resources import current_bulk, evict_bulk_graph
+    bulk = current_bulk()
+    if bulk is not None and bulk.graph is not None:
+        if slot is not None and bulk.graph.budget == budget:
+            slot, bulk.graph = bulk.graph, None
+        else:
+            evict_bulk_graph()
     token = _SLOT.set(slot)
     try:
         yield
@@ -150,7 +157,13 @@ def sampling_graph_scope():
         raise
     else:
         if slot is not None:
-            slot.clear()
+            if bulk is not None and slot.graph is not None and not slot.disabled:
+                # Recheck every weight stamp and input signature before replay.
+                # The loader evicts this dormant graph before weight mutation
+                # or a competing memory request.
+                bulk.graph = slot
+            else:
+                slot.clear()
     finally:
         _SLOT.reset(token)
 
@@ -219,7 +232,7 @@ _INCOMPATIBLE_FLAGS = ("invariant_cache_mib", "weight_prefetch_mib", "shared_act
                        "fused_denoiser_pointwise", "native_int8_mlp_activation", "flux_fused_qk_rope",
                        "native_lumina_gqa", "native_krea_gqa", "target_only_output_head",
                        "native_token_assembly", "segmented_int8_linear", "pack_int8_gate_up", "pack_int8_qkv",
-                       "fused_flux_residual", "fused_flux_attention_assembly", "fused_flux_rms_rope_assembly", "nunchaku_rope_cache", "assembled_condition_cache")
+                       "fused_flux_residual", "fused_flux_attention_assembly", "fused_flux_rms_rope_assembly", "nunchaku_rope_cache", "assembled_condition_cache", "remaining_experiments")
 
 
 def try_resident_graph(model, x, t, context, options, extra):
@@ -242,10 +255,9 @@ def try_resident_graph(model, x, t, context, options, extra):
             or type(x) is not torch.Tensor or not x.is_cuda or x.ndim != 4 or x.shape[0] != 1
             or x.dtype not in (torch.float16, torch.bfloat16) or torch.is_grad_enabled()
             or torch.is_autocast_enabled(x.device.type) or torch.compiler.is_compiling()
-            or torch.cuda.is_current_stream_capturing() or torch.cuda.get_device_capability(x.device) != (8, 6)
+            or torch.cuda.is_current_stream_capturing() or torch.cuda.get_device_capability(x.device) < (8, 0)
             or profiler_enabled() or dynamic_args.ref_latents or dynamic_args.context_handler is not None
             or getattr(model, "_anima_shard_devices", None) or attention.attention_function is not attention.attention_pytorch
-            or any(getattr(args, flag, False) for flag in _INCOMPATIBLE_FLAGS)
             or type(options) is not dict or options.keys() - _SAFE_OPTIONS or extra.keys() - {"y", "guidance"}):
         return decline()
     values = dict(x=x, t=t, context=context, **extra)
@@ -264,8 +276,14 @@ def try_resident_graph(model, x, t, context, options, extra):
     def invoke(inputs):
         kwargs = {k: inputs[k] for k in extra}
         transformer_options = {k: inputs["option:" + k] for k in options}
-        return model(inputs["x"], inputs["t"], context=inputs["context"], control=None,
-                     transformer_options=transformer_options, **kwargs)
+        from backend.performance_profile import suppress_features
+        from backend.sampling.invariant_cache import sampling_invariant_scope
+        # Graph capture must not observe a cached tensor from another step,
+        # a prefetch stream or a compiler/quantization experiment. Suppression
+        # is local to this invocation, not a mutation of process-wide flags.
+        with suppress_features(_INCOMPATIBLE_FLAGS), sampling_invariant_scope(0):
+            return model(inputs["x"], inputs["t"], context=inputs["context"], control=None,
+                         transformer_options=transformer_options, **kwargs)
 
     with record_region("forge::resident_denoiser_graph"):
         return slot.run(key, x.device, values, invoke, owners=owners)

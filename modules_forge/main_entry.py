@@ -99,10 +99,10 @@ def valid_module_values(values, choices: list[tuple[str, str]]) -> list[str]:
     return [os.path.basename(value) for value in values or [] if os.path.basename(value) in valid]
 
 
-def vram_mode_update():
+def vram_mode_update(*, apply_global=True):
     locked_mode = memory_management.commandline_vram_mode()
     mode = locked_mode or memory_management.normalize_vram_mode(getattr(shared.opts, "forge_vram_mode", "Automatic"))
-    if locked_mode is None:
+    if locked_mode is None and apply_global:
         memory_management.set_vram_mode(mode)
     return gr.update(value=mode, choices=memory_management.vram_mode_choices(), interactive=locked_mode is None)
 
@@ -213,7 +213,6 @@ def make_checkpoint_manager_ui():
 
     refresh_button = ui_common.ToolButton(value=ui_common.refresh_symbol, elem_id="forge_refresh_checkpoint", tooltip="Refresh")
     _event_refresh = refresh_button.click(fn=refresh_model_list, outputs=[ui_checkpoint, ui_vae], queue=False)
-    Context.root_block.load(fn=refresh_model_list, outputs=[ui_checkpoint, ui_vae], queue=False)
 
     ui_forge_unet_dtype = gr.Dropdown(
         label="Diffusion in Low Bits",
@@ -626,9 +625,22 @@ def forge_main_entry():
             return [gr.skip() for _ in output_targets]
         return on_preset_change(preset, checkpoint)
 
-    ui_forge_preset.change(wrap_queued_call(apply_preset), inputs=[ui_forge_preset], outputs=output_targets, queue=False, show_progress=False).then(js="clickLoraRefresh", fn=None, queue=False, show_progress=False)
-    ui_checkpoint.change(wrap_queued_call(checkpoint_update), inputs=[ui_forge_preset, ui_checkpoint], outputs=output_targets, queue=False, show_progress=False)
-    Context.root_block.load(wrap_queued_call(apply_preset), inputs=[ui_forge_preset], outputs=output_targets, queue=False, show_progress=False)
+    # Only user input may commit a preset or reset generation fields.
+    # A freshly connected browser must not enqueue a model change or wait
+    # for an hours-long generation before its workspace can hydrate.
+    ui_forge_preset.input(wrap_queued_call(apply_preset), inputs=[ui_forge_preset], outputs=output_targets, queue=False, show_progress=False).then(js="clickLoraRefresh", fn=None, queue=False, show_progress=False)
+    ui_checkpoint.input(wrap_queued_call(checkpoint_update), inputs=[ui_forge_preset, ui_checkpoint], outputs=output_targets, queue=False, show_progress=False)
+    preset_hydrated = gr.HTML("", elem_id="forge_preset_hydrated", elem_classes=["forge-workspace-hidden"])
+
+    def hydrate_preset():
+        # Fold the independent startup model refresh into the hydration
+        # response so a late refresh cannot overwrite model selections.
+        refresh_models()
+        preset = shared.opts.forge_preset
+        return [preset, *on_preset_change(preset, apply_global=False), "<span data-forge-preset-ready='1'></span>"]
+
+    Context.root_block.load(hydrate_preset, outputs=[ui_forge_preset, *output_targets, preset_hydrated],
+                            queue=False, show_progress=False, api_name=False)
 
     for tab_id in PRESET_TAB_IDS:
         tab = native_tabs.get(tab_id)
@@ -673,11 +685,12 @@ def _load_presets(ui_checkpoint: str, ui_vae: list[str], ui_forge_unet_dtype: st
     restore_standard_preset(ui_forge_preset)
 
 
-def on_preset_change(preset: str, checkpoint_override: str | None = None):
+def on_preset_change(preset: str, checkpoint_override: str | None = None, *, apply_global=True):
     assert preset is not None
-    preset_changed = shared.opts.set("forge_preset", preset)
-    if preset_changed:
-        shared.opts.save(shared.config_filename)
+    if apply_global:
+        preset_changed = shared.opts.set("forge_preset", preset)
+        if preset_changed:
+            shared.opts.save(shared.config_filename)
 
     checkpoint_list = checkpoint_choices(preset, shared_items.list_checkpoint_tiles(shared.opts.sd_checkpoint_dropdown_use_short))
     checkpoint = checkpoint_override or checkpoint_value_for_preset(preset, checkpoint_list)
@@ -751,7 +764,7 @@ def on_preset_change(preset: str, checkpoint_override: str | None = None):
         ),
         module_dropdown_update(preset),
         gr.update(value=getattr(shared.opts, f"forge_unet_storage_dtype_{preset}", "Automatic"), visible=not native_pipeline, interactive=not native_pipeline),
-        vram_mode_update(),
+        vram_mode_update(apply_global=apply_global),
         # ui_txt2img_steps, ui_txt2img_hr_steps, ui_img2img_steps
         gr.update(value=v) if (v := getattr(shared.opts, f"{preset}_t2i_step", 20)) > 0 else gr.skip(),
         gr.update(value=v, visible=not native_pipeline, interactive=not native_pipeline) if (v := getattr(shared.opts, f"{preset}_t2i_hr_step", 20)) > 0 else gr.skip(),

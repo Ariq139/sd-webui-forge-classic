@@ -4,12 +4,21 @@ function rememberGallerySelection() { }
 
 function getGallerySelectedIndex() { }
 
-function request(url, data, handler, errorHandler) {
+function request(url, data, handler, errorHandler, timeout = 0) {
     let xhr = new XMLHttpRequest();
     xhr.open("POST", url, true);
     xhr.setRequestHeader("Content-Type", "application/json");
+    xhr.timeout = timeout;
+    let settled = false;
+    xhr.onerror = xhr.ontimeout = xhr.onabort = () => {
+        if (!settled) {
+            settled = true;
+            errorHandler();
+        }
+    };
     xhr.onreadystatechange = function () {
-        if (xhr.readyState === 4) {
+        if (xhr.readyState === 4 && !settled) {
+            settled = true;
             if (xhr.status === 200) {
                 try {
                     let js = JSON.parse(xhr.responseText);
@@ -25,6 +34,7 @@ function request(url, data, handler, errorHandler) {
     };
     let js = JSON.stringify(data);
     xhr.send(js);
+    return xhr;
 }
 
 function pad2(x) {
@@ -80,28 +90,57 @@ function randomId() {
 // starts sending progress requests to "/internal/progress" uri, creating progressbar above progressbarContainer element and
 // preview inside gallery element. Cleans up all created stuff when the task is over and calls atEnd.
 // calls onProgress every time there is a progress update
-function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgress, inactivityTimeout = 40) {
+function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgress, inactivityTimeout = 40, recovery = null) {
     let dateStart = new Date();
     let wasEverActive = false;
     let parentProgressbar = progressbarContainer.parentNode;
     let wakeLock = null;
+    let wakeLockPending = false;
+    let failures = 0;
+    let progressTimer = null, previewTimer = null;
+    let progressRequest = null, previewRequest = null;
+    const mobile = !!recovery && forgeMobileToken(recovery.token);
+    let mobileFrame = -1, previewURL = null, decodingImage = null, previewFailures = 0;
+    let mobileActive = false;
+
+    function mobilePolicy() {
+        const connection = navigator.connection;
+        const slow = connection?.saveData || ["slow-2g", "2g", "3g"].includes(connection?.effectiveType);
+        return {side: slow ? 384 : Math.min(window.innerWidth || 512, 512) <= 384 ? 384 : 512,
+            delay: slow ? 3000 : 1200};
+    }
+
+    function progressDelay(active) {
+        const configured = Number(getUIOption("live_preview_refresh_period", 500)) || 500;
+        return mobile ? Math.max(configured, active ? 1000 : 2000) : configured;
+    }
 
     if (gallery && gallery.classList.contains("hidden")) gallery = gallery.parentElement.querySelector(".gradio-video");
 
     let requestWakeLock = async function () {
-        if (!getUIOption("prevent_screen_sleep_during_generation", true) || wakeLock) return;
+        if (!divProgress || document.visibilityState === "hidden" || !navigator.wakeLock
+                || !getUIOption("prevent_screen_sleep_during_generation", true) || wakeLock || wakeLockPending) return;
+        wakeLockPending = true;
         try {
-            wakeLock = await navigator.wakeLock.request("screen");
-        } catch (err) {
-            console.error("Wake Lock is not supported.");
+            const lock = await navigator.wakeLock.request("screen");
+            if (!divProgress || document.visibilityState === "hidden") await lock.release();
+            else {
+                wakeLock = lock;
+                lock.addEventListener("release", () => { if (wakeLock === lock) wakeLock = null; });
+            }
+        } catch (_) {
+            // Unsupported or backgrounded mobile clients need no wake lock.
+        } finally {
+            wakeLockPending = false;
         }
     };
 
     let releaseWakeLock = async function () {
-        if (!getUIOption("prevent_screen_sleep_during_generation", true) || !wakeLock) return;
+        if (!wakeLock) return;
+        const lock = wakeLock;
+        wakeLock = null;
         try {
-            await wakeLock.release();
-            wakeLock = null;
+            await lock.release();
         } catch (err) {
             console.error("Wake Lock release failed", err);
         }
@@ -115,29 +154,71 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
 
     divProgress.appendChild(divInner);
     parentProgressbar.insertBefore(divProgress, progressbarContainer);
+    let samplingPanel = null, samplingLabel = null, samplingBar = null;
+    if (recovery && getUIOption("show_progressbar", true) && getUIOption("forge_show_sampling_progress", true)) {
+        samplingPanel = document.createElement("div");
+        samplingPanel.className = "forge-sampling-progress";
+        samplingPanel.hidden = true;
+        samplingLabel = document.createElement("div");
+        samplingBar = document.createElement("progress");
+        samplingBar.max = 1;
+        samplingBar.setAttribute("aria-label", "Current sampling pass");
+        samplingPanel.append(samplingLabel, samplingBar);
+        parentProgressbar.insertBefore(samplingPanel, progressbarContainer);
+    }
+
+    function updateSampling(res) {
+        if (!samplingPanel) return;
+        samplingPanel.hidden = !res.active;
+        if (!res.active) return;
+        const elapsed = Number.isFinite(res.elapsed) ? " · Elapsed " + formatTime(res.elapsed) : "";
+        const completed = res.completed_gallery;
+        const count = completed ? " · " + completed.completed + (completed.expected === null ? "" : "/" + completed.expected) + " images completed" : "";
+        if (res.sampling_active && res.sampling_steps > 0) {
+            const step = Math.max(0, Math.min(res.sampling_steps, res.sampling_step || 0));
+            samplingBar.value = step / res.sampling_steps;
+            samplingLabel.textContent = "Current sampling pass: step " + step + "/" + res.sampling_steps + count + elapsed;
+        } else {
+            samplingBar.removeAttribute("value");
+            samplingLabel.textContent = "Preparing, decoding or postprocessing" + count + elapsed;
+        }
+    }
 
     let livePreview = null;
 
-    let removeProgressBar = function () {
-        releaseWakeLock();
+    let removeProgressBar = function (notify = true, response = null) {
         if (!divProgress) return;
-
+        releaseWakeLock();
         setTitle("");
-        parentProgressbar.removeChild(divProgress);
-        if (gallery && livePreview) gallery.removeChild(livePreview);
-        atEnd();
-
+        divProgress.remove();
+        samplingPanel?.remove();
+        if (livePreview) livePreview.remove();
+        if (decodingImage) {
+            decodingImage.onload = decodingImage.onerror = null;
+            decodingImage.removeAttribute("src");
+            decodingImage = null;
+        }
+        if (previewURL) URL.revokeObjectURL(previewURL);
+        previewURL = null;
         divProgress = null;
+        clearTimeout(progressTimer);
+        clearTimeout(previewTimer);
+        if (progressRequest && progressRequest.readyState !== 4) progressRequest.abort();
+        if (previewRequest && previewRequest.readyState !== 4) previewRequest.abort();
+        if (notify) atEnd(response);
     };
 
     let funProgress = function (id_task) {
+        if (!divProgress) return;
         requestWakeLock();
-        request(
+        progressRequest = request(
             "./internal/progress",
-            { id_task: id_task, live_preview: false },
+            { id_task: id_task, live_preview: false, ...(recovery ? {recovery_token: recovery.token, recovery_tab: recovery.tab} : {}) },
             function (res) {
-                if (res.completed) {
-                    removeProgressBar();
+                if (!divProgress) return;
+                failures = 0;
+                if (recovery ? ["ready", "partial", "unavailable"].includes(res.result_status) : res.completed) {
+                    removeProgressBar(true, res);
                     return;
                 }
 
@@ -161,18 +242,20 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
                 }
 
                 divInner.textContent = progressText;
+                updateSampling(res);
 
                 let elapsedFromStart = (new Date() - dateStart) / 1000;
 
                 if (res.active) wasEverActive = true;
+                mobileActive = res.active;
 
-                if (!res.active && wasEverActive) {
+                if (!recovery && !res.active && wasEverActive) {
                     removeProgressBar();
                     return;
                 }
 
-                if (elapsedFromStart > inactivityTimeout && !res.queued && !res.active) {
-                    removeProgressBar();
+                if (elapsedFromStart > inactivityTimeout && !res.queued && !res.active && res.result_status !== "pending") {
+                    removeProgressBar(true, res);
                     return;
                 }
 
@@ -180,28 +263,98 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
                     onProgress(res);
                 }
 
-                setTimeout(() => {
+                progressTimer = setTimeout(() => {
                     funProgress(id_task, res.id_live_preview);
-                }, getUIOption("live_preview_refresh_period", 500) || 500);
+                }, progressDelay(res.active));
             },
             function () {
-                removeProgressBar();
+                if (!divProgress) return;
+                if (recovery && ++failures <= 5) {
+                    progressTimer = setTimeout(() => funProgress(id_task), Math.min(8000, 500 * 2 ** failures));
+                } else removeProgressBar();
             },
+            recovery ? 15000 : 0,
         );
     };
 
+    async function pollMobilePreview() {
+        if (!divProgress || document.hidden) return;
+        const policy = mobilePolicy();
+        const schedule = delay => {
+            if (divProgress && !document.hidden) previewTimer = setTimeout(pollMobilePreview, delay);
+        };
+        if (!mobileActive || !getUIOption("live_previews_enable", true)) {
+            schedule(2000);
+            return;
+        }
+        const controller = new AbortController();
+        previewRequest = controller;
+        const timeout = setTimeout(() => controller.abort(), 15000);
+        let url = null;
+        try {
+            const res = await fetch("./internal/mobile-preview", {
+                method: "POST", credentials: "same-origin", cache: "no-store",
+                headers: {"Content-Type": "application/json"}, signal: controller.signal,
+                body: JSON.stringify({recovery_token: recovery.token, recovery_tab: recovery.tab,
+                    id_live_preview: mobileFrame, side: policy.side})
+            });
+            if (!divProgress) return;
+            if (res.status === 204) {
+                previewFailures = 0;
+                return;
+            }
+            if (!res.ok) throw new Error("Preview request failed: " + res.status);
+            const frame = Number(res.headers.get("X-Forge-Preview-Id"));
+            if (!Number.isSafeInteger(frame) || frame <= mobileFrame) return;
+            const blob = await res.blob();
+            if (!divProgress || controller.signal.aborted) return;
+            url = URL.createObjectURL(blob);
+            const img = new Image();
+            decodingImage = img;
+            img.src = url;
+            await Promise.race([img.decode(), new Promise((_, reject) => {
+                controller.signal.addEventListener("abort", () => reject(new Error("Preview cancelled")), {once: true});
+            })]);
+            if (!divProgress || controller.signal.aborted || !gallery?.isConnected) return;
+            if (!livePreview) {
+                livePreview = document.createElement("div");
+                livePreview.className = "livePreview";
+                gallery.insertBefore(livePreview, gallery.firstElementChild);
+            }
+            livePreview.replaceChildren(img);
+            if (previewURL) URL.revokeObjectURL(previewURL);
+            previewURL = url;
+            url = null;
+            mobileFrame = frame;
+            previewFailures = 0;
+        } catch (_) {
+            previewFailures = Math.min(previewFailures + 1, 4);
+        } finally {
+            clearTimeout(timeout);
+            if (url) URL.revokeObjectURL(url);
+            decodingImage = null;
+            if (previewRequest === controller) previewRequest = null;
+            schedule(Math.min(12000, Math.max(policy.delay, progressDelay(true)) * 2 ** previewFailures));
+        }
+    }
+
+    let newestPreview = -1;
     let funLivePreview = function (id_task, id_live_preview) {
-        request(
+        if (!divProgress) return;
+        previewRequest = request(
             "./internal/progress",
-            { id_task: id_task, id_live_preview: id_live_preview },
+            { id_task: id_task, id_live_preview: id_live_preview, ...(recovery ? {recovery_token: recovery.token, recovery_tab: recovery.tab} : {}) },
             function (res) {
                 if (!divProgress) {
                     return;
                 }
 
-                if (res.live_preview && gallery) {
+                if (res.live_preview && gallery && res.id_live_preview > newestPreview) {
+                    const frame = res.id_live_preview;
+                    newestPreview = frame;
                     let img = new Image();
                     img.onload = function () {
+                        if (!divProgress || !gallery.isConnected || frame !== newestPreview) return;
                         if (!livePreview) {
                             livePreview = document.createElement("div");
                             livePreview.className = "livePreview";
@@ -216,13 +369,18 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
                     img.src = res.live_preview;
                 }
 
-                setTimeout(() => {
+                previewTimer = setTimeout(() => {
                     funLivePreview(id_task, res.id_live_preview);
                 }, getUIOption("live_preview_refresh_period", 500) || 500);
             },
             function () {
-                removeProgressBar();
+                if (!divProgress) return;
+                // Preview transport is optional; it must not terminate the
+                // authoritative generation-status poll.
+                if (recovery) previewTimer = setTimeout(() => funLivePreview(id_task, id_live_preview), 2000);
+                else removeProgressBar();
             },
+            recovery ? 15000 : 0,
         );
     };
 
@@ -230,6 +388,8 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
     funProgress(id_task, 0);
 
     if (gallery) {
-        funLivePreview(id_task, 0);
+        if (mobile) pollMobilePreview();
+        else funLivePreview(id_task, 0);
     }
+    return () => removeProgressBar(false);
 }

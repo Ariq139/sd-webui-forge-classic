@@ -231,6 +231,44 @@ total_vram = get_total_memory(get_torch_device()) / (1024 * 1024)
 total_ram = psutil.virtual_memory().total / (1024 * 1024)
 logger.info("Total VRAM {:0.0f} MB, total RAM {:0.0f} MB".format(total_vram, total_ram))
 
+# Device visibility is settled and CUDA allocator selection has already happened.
+# Resolve internal defaults before stream count and pinning globals are initialized.
+from backend.performance_profile import configure_performance, detect_hardware, device_stream_count
+
+primary_device = get_torch_device()
+hardware = detect_hardware(torch, ck, primary_device,
+                           vram_bytes=int(total_vram * 1024**2), ram_bytes=int(total_ram * 1024**2))
+additional_devices = {}
+if not args.disable_auto_performance and not args.deterministic and primary_device.type in ("cuda", "xpu"):
+    # Probe only the devices selected for this job, never enlist an idle GPU.
+    requested = [("cuda", index) for index in (args.multi_gpu_anima, args.parallel_cfg, args.parallel_batch)
+                 if index is not None]
+    requested.extend(value for value in (args.text_enc_device, args.vae_device) if value is not None)
+    for value in requested:
+        try:
+            device = torch.device(*value) if isinstance(value, tuple) else torch.device(value)
+            if device.type not in ("cuda", "xpu"):
+                continue
+            api = torch.cuda if device.type == "cuda" else torch.xpu
+            if device.index is None:
+                device = torch.device(device.type, api.current_device())
+            if device == primary_device or str(device) in additional_devices or not 0 <= device.index < api.device_count():
+                continue
+            additional_devices[str(device)] = detect_hardware(
+                torch, ck, device, vram_bytes=get_total_memory(device), ram_bytes=int(total_ram * 1024**2))
+        except (RuntimeError, AttributeError, TypeError, ValueError, AssertionError):
+            logger.warning("Performance capability probe unavailable for %s; retaining baseline on that device", value)
+profile = configure_performance(args, **hardware, device_key=str(primary_device), additional_devices=additional_devices)
+if profile is not None:
+    logger.info("Automatic performance: %s (pin limit=%d MiB, prefetch=%d MiB)",
+                profile, args.pin_memory_limit_bytes // 1024**2, args.weight_prefetch_mib)
+    for key, device_policy in args.performance_devices.items():
+        logger.info("Performance device %s: backend=%s, capability=%s, streams=%d, Flash GQA=%s",
+                    key, device_policy["backend"], device_policy["capability"],
+                    device_policy["streams"], device_policy["native_krea_gqa"])
+elif args.experimental_performance:
+    logger.warning("Experimental performance not admitted by hardware or execution mode")
+
 try:
     logger.info("PyTorch Version: {}".format(torch_version))
     if (mac_ver := mac_version()) is not None:
@@ -459,17 +497,35 @@ except Exception:
     logger.warning("Could not determine default device...")
 
 if "rtx" in torch_device_name.lower() and not args.cuda_malloc:
-    logger.warning("Hint: your device supports --cuda-malloc for potential speed improvements")
+    logger.warning("Hint: your device supports --cuda-allocator async for potential speed improvements")
 
 
-def bake_gguf_model(model):
-    if getattr(model, "gguf_baked", False):
+def bake_gguf_model(model, *, defer_cpu=False):
+    if getattr(model, "gguf_baked", False) and not getattr(model, "_forge_deferred_gguf_bake", False):
         return
 
+    deferred = False
+    if defer_cpu:
+        from backend.operations import ForgeOperationsGGUF
+        # These forward paths dequantize/bake a temporary transferred copy
+        # or use native kernels on original packed bytes. Other parameters
+        # retain their existing eager-bake behavior.
+        lazy = {id(module.weight) for module in model.modules()
+                if type(module) in (ForgeOperationsGGUF.Linear, ForgeOperationsGGUF.Embedding)
+                and getattr(module, "weight", None) is not None
+                and not getattr(module, "weight_function", None)
+                and not getattr(module, "bias_function", None)}
+    else:
+        lazy = set()
     for p in model.parameters():
         gguf_cls = getattr(p, "gguf_cls", None)
         if gguf_cls is not None:
-            gguf_cls.bake(p)
+            if id(p) in lazy and p.device.type == "cpu" and not p.baked:
+                deferred = True
+                continue
+            from backend.operations_gguf import bake_gguf_parameter
+            bake_gguf_parameter(p)
+    model._forge_deferred_gguf_bake = deferred
 
     global signal_empty_cache
     signal_empty_cache = True
@@ -564,7 +620,15 @@ class LoadedModel:
 
             real_model = self.model.model
 
-            bake_gguf_model(real_model)
+            from backend.single_gpu_fastpaths import single_gpu_flag
+            defer_bake = (single_gpu_flag("memory_safeguards") and not model.patches
+                          and not model.weight_wrapper_patches and not model.backup
+                          and not model.object_patches
+                          and (total_ram < 24 * 1024 or host_pressure_level() > 0))
+            if defer_bake or getattr(real_model, "_forge_deferred_gguf_bake", False):
+                bake_gguf_model(real_model, defer_cpu=defer_bake)
+            else:
+                bake_gguf_model(real_model)
 
         self.real_model = weakref.ref(real_model)
         if self.model_finalizer is not None:
@@ -581,6 +645,11 @@ class LoadedModel:
 
     def model_unload(self, memory_to_free=None, unpatch_weights=True):
         self._resident_state = None
+        # At severe host pressure, an inactive immutable text encoder can
+        # become pageable file-backed storage rather than anonymous RAM.
+        spill_encoder = unpatch_weights and host_pressure_level() >= 2 and encoder_spill_eligible(self.model)
+        if spill_encoder:
+            memory_to_free = None
         if hasattr(self.model, "resident_devices"):
             memory_to_free = None
         if memory_to_free is not None:
@@ -589,6 +658,8 @@ class LoadedModel:
                 if freed >= memory_to_free:
                     return False
         self.model.detach(unpatch_weights)
+        if spill_encoder:
+            spill_text_encoder(self.model)
         if self.model_finalizer is not None:
             self.model_finalizer.detach()
         self.model_finalizer = None
@@ -658,6 +729,14 @@ def minimum_inference_memory() -> float:
 
 
 def free_memory(memory_required: float, device: torch.device, keep_loaded: list["LoadedModel"] = []):
+    from backend.prefetch_runtime import release_idle_prefetch
+    from modules.batch_resources import current_bulk, evict_bulk_graph
+    release_idle_prefetch()
+    reclaim_host_pins()
+    bulk = current_bulk()
+    if bulk is not None and bulk.graph is not None and device.type == "cuda":
+        if DISABLE_SMART_MEMORY or get_free_memory(device) < memory_required + 512 * 1024**2:
+            evict_bulk_graph()
     cleanup_models_gc()
     unloaded_model = []
     can_unload = []
@@ -698,12 +777,16 @@ def free_memory(memory_required: float, device: torch.device, keep_loaded: list[
         if vram_state is not VRAMState.HIGH_VRAM:
             mem_free_total, mem_free_torch = get_free_memory(device, torch_free_too=True)
             if mem_free_torch > mem_free_total * 0.25:
-                soft_empty_cache(force=True)
+                from modules.batch_resources import keep_idle_allocator
+                if not (bulk is not None and device.type == "cuda"
+                        and keep_idle_allocator(torch.cuda.mem_get_info(device)[0], memory_required, mem_free_torch)):
+                    soft_empty_cache(force=True)
     return unloaded_models
 
 
 def load_models_gpu(models: list["ModelPatcher"], memory_required: float = 0, force_patch_weights: bool = False, minimum_memory_required: float = None, force_full_load: bool = False):
     execution_start_time = time.perf_counter()
+    reclaim_host_pins()
     cleanup_models_gc(target=models)
 
     inference_memory = minimum_inference_memory()
@@ -720,6 +803,16 @@ def load_models_gpu(models: list["ModelPatcher"], memory_required: float = 0, fo
             models_temp.add(mm)
 
     models = models_temp
+
+    if host_pressure_level() >= 2:
+        target_models = {id(patcher.model) for patcher in models}
+        for loaded in list(current_loaded_models):
+            patcher = loaded.model
+            if (patcher is not None and id(patcher.model) not in target_models
+                    and encoder_spill_eligible(patcher)
+                    and all(p.device.type == "cpu" for p in patcher.model.parameters())):
+                if loaded.model_unload():
+                    current_loaded_models.remove(loaded)
 
     models_to_load: list["LoadedModel"] = []
 
@@ -1563,6 +1656,10 @@ def soft_empty_cache(force=True):
     if not requested:
         return
 
+    from backend.prefetch_runtime import release_idle_prefetch
+    from modules.batch_resources import evict_bulk_graph
+    release_idle_prefetch()
+    evict_bulk_graph()
     if cpu_state is CPUState.MPS:
         torch.mps.empty_cache()
     elif is_intel_xpu():
@@ -1570,6 +1667,8 @@ def soft_empty_cache(force=True):
         torch.xpu.empty_cache()
     elif torch.cuda.is_available():
         torch.cuda.synchronize()
+        # Transfers still pending at the first trim are complete now.
+        release_idle_prefetch()
         torch.cuda.empty_cache()
         torch.cuda.ipc_collect()
 
@@ -1629,6 +1728,101 @@ def current_stream(device: torch.device):
 
 
 stream_counters: dict[torch.device, int] = {}
+
+from backend.memory_pressure import PressureMonitor, transfer_limits
+_HOST_PRESSURE = PressureMonitor(psutil.virtual_memory)
+
+
+def host_pressure_level(force=False):
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    if not single_gpu_flag("memory_safeguards"):
+        return 0
+    try:
+        return _HOST_PRESSURE.sample(force)
+    except (OSError, RuntimeError, ValueError):
+        # A failed optional probe must not make generation unusable.
+        return 0
+
+
+def runtime_prefetch_budget(budget):
+    return transfer_limits(host_pressure_level(), NUM_STREAMS, budget)[1]
+
+
+def encoder_spill_eligible(patcher):
+    from backend.patcher.clip import JointTextEncoder
+    if (patcher is None or type(patcher.model) is not JointTextEncoder
+            or patcher.offload_device.type != "cpu" or patcher.patches
+            or patcher.weight_wrapper_patches or patcher.backup
+            or patcher.object_patches or patcher.object_patches_backup
+            or patcher.model_options != {"transformer_options": {}}
+            or getattr(patcher, "extra_model_patchers_during_sampling", None)):
+        return False
+    if torch.nn.modules.module._global_forward_hooks or torch.nn.modules.module._global_forward_pre_hooks:
+        return False
+    return not any(m._forward_hooks or m._forward_pre_hooks
+                   or any(name in vars(m) for name in ("forward", "_forward", "_call_impl"))
+                   for m in patcher.model.modules())
+
+
+def spill_text_encoder(patcher):
+    from backend.file_backed_weights import eligible_raw, plain_description, spill_weights
+    from backend.operations_gguf import ParameterGGUF
+    from backend.quantized_storage import packed_storage
+    if not encoder_spill_eligible(patcher) or patcher.pinned:
+        return
+    device = get_torch_device()
+    if is_device_cuda(device):
+        if torch.cuda.is_current_stream_capturing():
+            return
+        torch.cuda.synchronize(device)
+
+    def describe(parameter):
+        if type(parameter) is ParameterGGUF:
+            # Keep original GGUF mmap-backed weights rather than copying them.
+            if parameter.baked and eligible_raw(parameter.data):
+                return parameter.data, parameter.copy_with_data
+            return None
+        storage = packed_storage(parameter)
+        if storage is not None:
+            return storage.parts[0], lambda raw: torch.nn.Parameter(
+                storage.rebuild((raw, *storage.parts[1:])), requires_grad=False)
+        return plain_description(parameter)
+
+    size = spill_weights(patcher.model, describe=describe)
+    if size:
+        logger.info("Host memory pressure: file-backed %.0f MiB of inactive text encoder weights", size / 1024**2)
+
+
+def reclaim_host_pins():
+    """Release owned registrations only at model-placement boundaries."""
+    global PINNING_SUSPENDED
+    if not TOTAL_PINNED_MEMORY or host_pressure_level(force=True) < 2:
+        return 0
+    device = get_torch_device()
+    if not is_device_cuda(device) or torch.cuda.is_current_stream_capturing():
+        return 0
+    from backend.weight_prefetch import prefetch_active
+    if prefetch_active():
+        return 0
+    # A registration can be used by multiple streams. Keep owners and all
+    # allocation references intact until every outstanding copy completes.
+    torch.cuda.synchronize(device)
+    before = TOTAL_PINNED_MEMORY
+    failures = []
+    seen = set()
+    for loaded in list(current_loaded_models):
+        patcher = loaded.model
+        if patcher is not None and getattr(patcher, "pinned", None) and id(patcher.pinned) not in seen:
+            seen.add(id(patcher.pinned))
+            failures.extend(patcher.unpin_all_weights(best_effort=True))
+    if failures:
+        PINNING_SUSPENDED = True
+        logger.warning("Host pin reclamation could not release %d registrations; new registrations suspended. Owners retained: %s",
+                       len(failures), ", ".join(key for key, _ in failures[:8]))
+    freed = before - TOTAL_PINNED_MEMORY
+    if freed > 0:
+        logger.info("Host memory pressure: made %.0f MiB of pinned weights pageable", freed / 1024**2)
+    return freed
 
 
 def async_transfers_enabled() -> bool:
@@ -1704,7 +1898,9 @@ def w4a16_embedding_rowwise_enabled() -> bool:
 def get_offload_stream(device: torch.device):
     if device is None or not (is_device_cuda(device) or is_device_xpu(device)):
         return None
-    if NUM_STREAMS == 0:
+    configured = min(NUM_STREAMS, device_stream_count(args, device, NUM_STREAMS))
+    count = transfer_limits(host_pressure_level(), configured, 0)[0]
+    if count == 0:
         return None
     if torch.compiler.is_compiling():
         return None
@@ -1712,8 +1908,11 @@ def get_offload_stream(device: torch.device):
     stream_counter = stream_counters.get(device, 0)
 
     streams = STREAMS.get(device)
-    if streams is not None and len(streams) != NUM_STREAMS:
-        # Keep old streams alive until this call finishes.
+    if streams is not None and len(streams) != configured:
+        # Static device configuration changed. Drain old streams before
+        # replacing them. Live pressure only changes the active subset.
+        for old in streams:
+            old.synchronize()
         del STREAMS[device]
         stream_counters.pop(device, None)
         streams = None
@@ -1721,29 +1920,29 @@ def get_offload_stream(device: torch.device):
 
     if streams is not None:
         active_stream = current_stream(device)
-        selected = streams[stream_counter]
+        selected = streams[stream_counter % count]
         selected.wait_stream(active_stream)
-        stream_counters[device] = (stream_counter + 1) % len(streams)
+        stream_counters[device] = (stream_counter + 1) % count
         return selected
     if is_device_cuda(device):
         ss = []
-        for _ in range(NUM_STREAMS):
+        for _ in range(configured):
             s1 = torch.cuda.Stream(device=device, priority=0)
             ss.append(s1)
         STREAMS[device] = ss
         s = ss[stream_counter]
         s.wait_stream(current_stream(device))
-        stream_counters[device] = (stream_counter + 1) % len(ss)
+        stream_counters[device] = (stream_counter + 1) % count
         return s
     elif is_device_xpu(device):
         ss = []
-        for _ in range(NUM_STREAMS):
+        for _ in range(configured):
             s1 = torch.xpu.Stream(device=device, priority=0)
             ss.append(s1)
         STREAMS[device] = ss
         s = ss[stream_counter]
         s.wait_stream(current_stream(device))
-        stream_counters[device] = (stream_counter + 1) % len(ss)
+        stream_counters[device] = (stream_counter + 1) % count
         return s
 
     return None
@@ -1765,18 +1964,23 @@ from backend.pin_ranges import PinnedRanges, pin_ranges_overlap
 
 _PIN_LOCK = _PinLock()
 PINNED_MEMORY = PinnedRanges()
+# Keep the allocation itself alive even if a failed mandatory unregister
+# outlives its patcher. References are removed only on successful release.
+_PIN_OWNERS = {}
 PINNING_ALLOWED_TYPES = "Parameter"
 
 TOTAL_PINNED_MEMORY = 0
 MAX_PINNED_MEMORY = -1
 PINNING_ENABLED = bool(args.pin_shared_memory)
+# Failed unregisters retain storage ownership. Do not grow the registered
+# set again until all outstanding owned registrations have been released.
+PINNING_SUSPENDED = False
 
 if args.pin_shared_memory:
     if is_nvidia() or is_amd():
-        if WINDOWS:
-            MAX_PINNED_MEMORY = get_total_memory(torch.device("cpu")) * 0.45  # Windows limit is apparently 50%
-        else:
-            MAX_PINNED_MEMORY = get_total_memory(torch.device("cpu")) * 0.95
+        # Conservative profile cap, with the existing platform limits as an upper bound.
+        platform_limit = get_total_memory(torch.device("cpu")) * (0.45 if WINDOWS else 0.95)
+        MAX_PINNED_MEMORY = min(platform_limit, args.pin_memory_limit_bytes)
         logger.info("Pinned Memory: {} MB".format(round(MAX_PINNED_MEMORY / (1024 * 1024))))
 
 
@@ -1836,7 +2040,7 @@ def pin_raw_memory(tensor):
 
 def _pin_raw_memory_locked(tensor):
     global TOTAL_PINNED_MEMORY
-    if (not PINNING_ENABLED or MAX_PINNED_MEMORY <= 0
+    if (not PINNING_ENABLED or PINNING_SUSPENDED or MAX_PINNED_MEMORY <= 0
             or type(tensor) not in (torch.Tensor, torch.nn.Parameter)):
         return False
     if not is_device_cpu(tensor.device):
@@ -1849,7 +2053,9 @@ def _pin_raw_memory_locked(tensor):
         return False
 
     size = tensor.numel() * tensor.element_size()
-    if (TOTAL_PINNED_MEMORY + size) > MAX_PINNED_MEMORY:
+    level = host_pressure_level()
+    limit = 0 if level >= 2 else MAX_PINNED_MEMORY // 2 if level == 1 else MAX_PINNED_MEMORY
+    if (TOTAL_PINNED_MEMORY + size) > limit:
         return False
 
     # Skip pinning when host memory is low.
@@ -1866,7 +2072,9 @@ def _pin_raw_memory_locked(tensor):
     if pin_ranges_overlap(PINNED_MEMORY, ptr, size):
         return False
 
+    owner = tensor.detach()
     if torch.cuda.cudart().cudaHostRegister(ptr, size, 1) == 0:
+        _PIN_OWNERS[ptr] = owner
         PINNED_MEMORY[ptr] = size
         TOTAL_PINNED_MEMORY += size
         return True
@@ -1882,7 +2090,7 @@ def unpin_memory(tensor):
 
 
 def _unpin_memory_locked(tensor):
-    global TOTAL_PINNED_MEMORY
+    global TOTAL_PINNED_MEMORY, PINNING_SUSPENDED
     if not is_device_cpu(tensor.device):
         return False
 
@@ -1896,14 +2104,19 @@ def _unpin_memory_locked(tensor):
     if size != size_stored:
         return False
 
-    if torch.cuda.cudart().cudaHostUnregister(ptr) == 0:
+    status = torch.cuda.cudart().cudaHostUnregister(ptr)
+    if status == 0:
         TOTAL_PINNED_MEMORY -= PINNED_MEMORY.pop(ptr)
+        _PIN_OWNERS.pop(ptr, None)
         if len(PINNED_MEMORY) == 0:
             TOTAL_PINNED_MEMORY = 0
+            PINNING_SUSPENDED = False
         return True
-    else:
-        discard_cuda_async_error()
-
+    PINNING_SUSPENDED = True
+    # Invalid argument, not registered, or unsupported operation can
+    # decline optional reclamation. Never suppress a device/launch fault.
+    if int(status) not in (1, 713, 801):
+        raise RuntimeError(f"cudaHostUnregister failed with CUDA status {status}")
     return False
 
 

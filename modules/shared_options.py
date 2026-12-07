@@ -5,6 +5,7 @@ import gradio as gr
 from backend.text_processing import emphasis as sd_emphasis
 from modules import localization, shared, shared_gradio_themes, shared_items, ui_components, util
 from modules.options import OptionDiv, OptionHTML, OptionInfo, OptionRow, categories, options_section
+from modules.grid_policy import DEFAULT_THRESHOLD
 from modules.paths_internal import data_path, default_output_dir
 from modules.shared_cmd_options import cmd_opts
 from modules_forge import presets as forge_presets
@@ -48,6 +49,7 @@ options_templates.update(
             "grid_format": OptionInfo("jpg", "Image Format for Grids", gr.Dropdown, {"choices": ("jpg", "jpeg", "png", "webp", "jxl", "avif", "heif")}),
             "grid_extended_filename": OptionInfo(False, "Append extended info (seed, prompt, etc.) to the filename when saving grids"),
             "grid_only_if_multiple": OptionInfo(True, "Do not save grids that contain only one image"),
+            "forge_skip_grid_at_image_count": OptionInfo(DEFAULT_THRESHOLD, "Skip automatic collage when image count reaches", gr.Number, {"precision": 0, "minimum": 0}).info("Default 32. Ordinary WebUI jobs with at least this many requested or completed images skip saving and displaying the final grid. Counts batch size × batch count and directory/upload inputs. 0 disables the rule. Infinite generation skips automatic grids when this rule is enabled. Selected scripts, scripts requiring grids, API requests and live previews are unchanged."),
             "grid_prevent_empty_spots": OptionInfo(True, "Prevent empty gaps within a grid"),
             "grid_zip_filename_pattern": OptionInfo("", "Filename pattern for saving .zip archives", component_args=hide_dirs).link("wiki", "https://github.com/AUTOMATIC1111/stable-diffusion-webui/wiki/Custom-Images-Filename-Name-and-Subdirectory"),
             "n_rows": OptionInfo(-1, "Grid Row Count", gr.Slider, {"minimum": -1, "maximum": 16, "step": 1}).info("-1 for autodetect; 0 for the same as batch size"),
@@ -177,7 +179,7 @@ options_templates.update(
             "dump_stacks_on_signal": OptionInfo(False, "Print the stack trace before terminating the webui via Ctrl + C"),
             "confirm_leave": OptionInfo(False, "Show a browser confirmation before leaving the page"),
             "no_spellcheck": OptionInfo(False, "Disable auto-correct / spellcheck for prompt fields").needs_reload_ui(),
-            "keep_alive": OptionInfo(False, "Keep generating even when the WebUI browser tab is not in focus").info('for "Generate forever"').needs_reload_ui(),
+            "keep_alive": OptionInfo(False, "Keep generating even when the WebUI browser tab is not in focus").info('Desktop background animation workaround for "Generate forever"; mobile uses result recovery instead.').needs_reload_ui(),
             "undo_redo": OptionInfo(False, "Enable undo / redo history for prompt fields").needs_reload_ui(),
         },
     )
@@ -210,7 +212,13 @@ options_templates.update(
         {
             "forge_oom_retry_enabled": OptionInfo(True, "Retry once after out-of-memory").info("clears model allocations before retrying"),
             "forge_retain_all_latents": OptionInfo(False, "Keep all batch latents for extensions").info("compatibility option for extensions that need earlier batches; increases memory use"),
+            "forge_bulk_gallery_mib": OptionInfo(0, "Bulk saved-image gallery memory limit (MiB)", gr.Number).info("0 retains all results. Positive limit keeps a prefix of saved images in ordinary finite txt2img jobs; all samples are still saved. Grids cover retained results. Experimental performance only."),
+            "forge_bulk_grid_mib": OptionInfo(128, "Bulk grid memory limit (MiB)", gr.Number).info("0 disables pagination. Experimental ordinary finite jobs save bounded grid pages and return only pages fitting the same total grid budget."),
+            "forge_bulk_microbatch": OptionInfo(False, "Memory-aware bulk txt2img microbatching").info("Experimental option for broader bulk jobs. Automatic mode also splits eligible native UI batches on small GPUs when estimated memory is insufficient and no batch-observing extension hooks are active. Batch shape can change floating-point rounding. Never increases batch size."),
+            "forge_bulk_co_residency": OptionInfo(False, "Keep native bulk denoiser and VAE resident when both fit").info("Experimental; uses the existing model memory estimates. Does not change sampling or callback order."),
+            "forge_bulk_async_save": OptionInfo(False, "Overlap eligible PNG saving with generation").info("Experimental; RGB PNG with numbered filenames, no save callbacks, export copies or text sidecars. One pending save; errors propagate before the request returns."),
             "forge_attention_dtype_alignment_enabled": OptionInfo(False, "Enable mixed-dtype attention alignment").info("converts mismatched Q/K/V dtypes to prevent attention dtype mismatch errors"),
+            "forge_auto_quantized_embedding_rows": OptionInfo(True, "Automatically gather packed embedding rows from CPU").info("Automatic memory safeguard for validated INT8, NVFP4, AWQ W4A16 and W4A8 layouts. Disable to retain the previous transfer behavior. Legacy per-format switches still control their explicit experimental/resident GPU paths."),
             "forge_nvfp4_embedding_rowwise_enabled": OptionInfo(False, "Use row-wise NVFP4 embedding lookup").info("experimental; dequantizes only the token rows used by each prompt instead of the entire embedding table"),
             "forge_w4a8_embedding_rowwise_enabled": OptionInfo(False, "Use row-wise W4A8 embedding lookup").info("experimental; dequantizes only the token rows used by each prompt instead of the entire embedding table"),
             "forge_w4a16_embedding_rowwise_enabled": OptionInfo(False, "Use row-wise W4A16 embedding lookup").info("experimental; dequantizes only the token rows used by each prompt instead of the entire embedding table"),
@@ -432,6 +440,9 @@ options_templates.update(
             "do_not_show_images": OptionInfo(False, "Do not show any image in gallery"),
             "gallery_height": OptionInfo("", "Gallery Height", gr.Textbox).info("in CSS value; <b>e.g.</b> 768px or 20em").needs_reload_ui(),
             "return_grid": OptionInfo(True, "Show Grids in gallery").info("<b>e.g.</b> for <b>X/Y/Z Plot</b>"),
+            "forge_recovery_minutes": OptionInfo(180, "Generation result recovery lifetime (minutes)", gr.Number, {"precision": 0, "minimum": 5, "maximum": 1440}).info("Completed results and statistics expire after this interval, subject to existing memory and entry-count limits. Running jobs do not expire. Server restart clears recovery data."),
+            "forge_persist_workspace": OptionInfo(True, "Remember generation workspace on this browser").info("Store private task recovery tokens, native generation fields and view position locally, not in shared UI defaults. Reloading does not submit generation. Clear browser site data to remove saved workspaces."),
+            "forge_show_completed_images": OptionInfo(True, "Show completed images while batches are running").info("Ordinary WebUI image jobs only. Separate paged gallery of completed batches; saved files are referenced directly. Unsaved images use a bounded temporary PNG buffer. Request-wide script changes may differ from the final gallery."),
             "js_modal_lightbox": OptionInfo(True, 'Enable "Lightbox"').info("Full Page Image Viewer"),
             "js_modal_lightbox_initially_zoomed": OptionInfo(True, "[Lightbox]: show images zoomed in by default"),
             "js_modal_lightbox_gamepad": OptionInfo(False, "[Lightbox]: navigate with gamepad"),
@@ -532,6 +543,7 @@ options_templates.update(
         ("preview", "Live Previews", "ui"),
         {
             "show_progressbar": OptionInfo(True, "Show Progress Bar"),
+            "forge_show_sampling_progress": OptionInfo(True, "Show current sampling-step progress bar").info("Separate current sampler pass from overall progress; hires fix passes are shown separately."),
             "live_previews_enable": OptionInfo(True, "Show live previews of images during sampling"),
             "live_previews_image_format": OptionInfo("jpeg", "Live Preview Format", gr.Radio, {"choices": ("jpeg", "png", "webp")}),
             "show_progress_grid": OptionInfo(True, "Show previews of all images in a batch as a grid"),

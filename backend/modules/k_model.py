@@ -110,7 +110,11 @@ class KModel(torch.nn.Module):
                 else:
                     discard_resident_graph()
             if graph_output is None:
-                graph_output = self.diffusion_model(xc, t, context=context, control=control, transformer_options=transformer_options, **extra_conds)
+                from backend.stage_runtime import native_stage_scope
+                with native_stage_scope(self.diffusion_model, xc, transformer_options,
+                                        enabled=type(self) is KModel and control is None and
+                                        bool(shard or getattr(self, "model_lowvram", False))):
+                    graph_output = self.diffusion_model(xc, t, context=context, control=control, transformer_options=transformer_options, **extra_conds)
             model_output = graph_output.float()
             return self.predictor.calculate_denoised(sigma, model_output, x)
         finally:

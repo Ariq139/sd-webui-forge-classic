@@ -6,6 +6,7 @@ import math
 from contextlib import nullcontext
 
 import torch
+from backend.stage_runtime import run_stage
 import torch.nn as nn
 from einops import repeat
 
@@ -383,7 +384,7 @@ class WanModel(nn.Module):
                 x = out["img"]
             else:
                 with torch.cuda.device(x.device) if shard else nullcontext():
-                    x = block(x, e=e0, freqs=freqs, context=context, context_img_len=context_img_len, transformer_options=transformer_options)
+                    x = run_stage(block, x, x, e=e0, freqs=freqs, context=context, context_img_len=context_img_len, transformer_options=transformer_options)
 
         # head
         if shard:

@@ -6,6 +6,7 @@ import torch
 import torch.nn.functional as F
 
 from backend.args import args
+from backend.performance_profile import feature_value
 
 logger = logging.getLogger(__name__)
 _FAILED = set()
@@ -17,7 +18,7 @@ def _compile(fn):
 
 
 def fusion_enabled(x):
-    return (getattr(args, "fused_denoiser_pointwise", False)
+    return (feature_value(args, "fused_denoiser_pointwise")
             and x.device.type == "cuda" and not torch.is_grad_enabled()
             and not torch.compiler.is_compiling()
             and not torch.is_autocast_enabled(x.device.type)
@@ -26,7 +27,11 @@ def fusion_enabled(x):
 
 
 def can_fuse_silu(module, x):
-    return (fusion_enabled(x) and type(module) is torch.nn.SiLU and not module.inplace
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    admitted = fusion_enabled(x) or (single_gpu_flag("memory_safeguards")
+                                     and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
+                                     and not torch.is_autocast_enabled(x.device.type))
+    return (admitted and type(module) is torch.nn.SiLU and not module.inplace
             and not module._forward_hooks and not module._forward_pre_hooks
             and not any(name in vars(module) for name in ("forward", "_forward", "_call_impl"))
             and not torch.nn.modules.module._global_forward_hooks
@@ -98,7 +103,24 @@ def _scale_modulation(x, scale):
     return x * (1 + scale.unsqueeze(1))
 
 
+def disposable_silu_gate(x, y, *, fix_fp16=False):
+    # SiLU produces a fresh tensor. Multiplication can consume that storage
+    # without changing either input or the dtype/rounding of the result.
+    result = F.silu(x)
+    result.mul_(y)
+    if fix_fp16 and result.dtype == torch.float16:
+        result.nan_to_num_(nan=0.0, posinf=65504, neginf=-65504)
+    return result
+
+
 def silu_gate(x, y, *, fix_fp16=False):
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    if (single_gpu_flag("memory_safeguards") and not fusion_enabled(x)
+            and type(x) is type(y) is torch.Tensor and x.device == y.device
+            and x.dtype == y.dtype and x.shape == y.shape
+            and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
+            and not torch.is_autocast_enabled(x.device.type)):
+        return disposable_silu_gate(x, y, fix_fp16=fix_fp16)
     return _run(_silu_gate_fp16_fix if fix_fp16 else _silu_gate, x, y)
 
 
@@ -147,3 +169,41 @@ def norm_scale(norm, x, scale):
     if _resident_native_norm(norm, x, rms=True):
         return _run(_rms_norm_scale, x, scale, norm.normalized_shape, norm.weight, norm.eps)
     return scale_modulation(norm(x), scale)
+
+
+def _post_norm_gated_residual(residual, gate, update, shape, weight, eps):
+    if update.dtype == torch.float16:
+        update = torch.nan_to_num(update, nan=0.0, posinf=65504, neginf=-65504)
+    normalized = F.rms_norm(update, shape, weight, eps)
+    return residual + gate * normalized
+
+
+def post_norm_gated_residual(residual, gate, norm, update):
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    from backend.utils import fp16_fix
+    if (single_gpu_flag("remaining_experiments") and not norm.training
+            and _resident_native_norm(norm, update, rms=True)):
+        return _run(_post_norm_gated_residual, residual, gate, update,
+                    norm.normalized_shape, norm.weight, norm.eps)
+    normalized = norm(fp16_fix(update))
+    if single_gpu_flag("memory_safeguards"):
+        from backend.operations import ForgeOperations
+        # Consume only a native fresh norm result. Preserve the original
+        # separate multiply/add rounding and observable hook semantics.
+        if (type(norm) in (torch.nn.RMSNorm, ForgeOperations.RMSNorm)
+                and type(normalized) is type(gate) is type(residual) is type(update) is torch.Tensor
+                and normalized.dtype == gate.dtype == residual.dtype
+                and normalized.device == gate.device == residual.device
+                and normalized.shape == residual.shape
+                and torch.broadcast_shapes(normalized.shape, gate.shape) == normalized.shape
+                and not norm.training and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
+                and not torch.is_autocast_enabled(normalized.device.type)
+                and not norm._forward_hooks and not norm._forward_pre_hooks
+                and not getattr(norm, "weight_function", None) and not getattr(norm, "bias_function", None)
+                and not any(name in vars(norm) for name in ("forward", "_forward", "_call_impl"))
+                and not torch.nn.modules.module._global_forward_hooks
+                and not torch.nn.modules.module._global_forward_pre_hooks
+                and all(normalized.untyped_storage().data_ptr() != value.untyped_storage().data_ptr()
+                        for value in (residual, gate, update))):
+            return residual + normalized.mul_(gate)
+    return residual + gate * normalized

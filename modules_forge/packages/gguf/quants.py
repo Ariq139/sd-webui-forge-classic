@@ -252,7 +252,9 @@ class Q8_0(TorchQuant, qtype=GGMLQuantizationType.Q8_0):
     def dequantize_blocks_pytorch(cls, blocks, block_size, type_size, parameter) -> torch.Tensor:
         d, x = quick_split(blocks, [2])
         d = d.view(parameter.computation_dtype)
-        return x * d
+        # Baked Q8 codes are signed two's-complement, even when the
+        # generic decoder supplies uint8 storage.
+        return x.view(torch.int8) * d
 
     @classmethod
     def quantize_blocks_pytorch(cls, blocks, block_size, type_size, parent) -> torch.Tensor:

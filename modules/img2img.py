@@ -11,6 +11,7 @@ import modules.scripts
 import modules.shared as shared
 from modules import images
 from modules.batch_gallery import BatchGallery
+from modules.grid_policy import grid_request_scope
 from modules.infotext_utils import (
     create_override_settings_dict,
     parse_generation_parameters,
@@ -165,9 +166,12 @@ def process_batch(p: StableDiffusionProcessingImg2Img, input, output_dir, inpain
             p.override_settings["samples_filename_pattern"] = filename_pattern
 
         try:
-            proc = modules.scripts.scripts_img2img.run(p, *args)
-            if proc is None:
-                proc = process_images(p)
+            # The threshold applies to the whole directory/upload request,
+            # not the small per-input calls to process_images.
+            with grid_request_scope(len(batch_images) * requested_batch_size * requested_n_iter):
+                proc = modules.scripts.scripts_img2img.run(p, *args)
+                if proc is None:
+                    proc = process_images(p)
         finally:
             # A grouped single-image fallback must not shrink later inputs.
             p.batch_size, p.n_iter = requested_batch_size, requested_n_iter
@@ -179,6 +183,8 @@ def process_batch(p: StableDiffusionProcessingImg2Img, input, output_dir, inpain
 
 def img2img_function(id_task: str, request: gr.Request, mode: int, prompt: str, negative_prompt: str, prompt_styles, init_img, sketch, sketch_fg, init_img_with_mask, init_img_with_mask_fg, inpaint_color_sketch, inpaint_color_sketch_fg, init_img_inpaint, init_mask_inpaint, mask_blur: int, mask_alpha: float, inpainting_fill: int, n_iter: int, batch_size: int, cfg_scale: float, distilled_cfg_scale: float, image_cfg_scale: float, denoising_strength: float, selected_scale_tab: int, height: int, width: int, scale_by: float, resize_mode: int, inpaint_full_res: bool, inpaint_full_res_padding: int, inpainting_mask_invert: int, img2img_batch_input_dir: str, img2img_batch_output_dir: str, img2img_batch_inpaint_mask_dir: str, override_settings_texts, img2img_batch_use_png_info: bool, img2img_batch_png_info_props: list, img2img_batch_png_info_dir: str, img2img_batch_source_type: str, img2img_batch_upload: list, *args, _native_seed=None):
 
+    from modules.completed_gallery import gallery
+    gallery.begin_attempt(id_task)
     override_settings = create_override_settings_dict(override_settings_texts)
     try:
         n_iter = int(n_iter)

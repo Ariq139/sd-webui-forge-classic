@@ -32,7 +32,14 @@ class Qwen3_4B_8B_Engine:
             dynamic_args.last_extra_generation_params["Emphasis"] = "None"
 
         def format_condition(cond):
-            cond = torch.stack((cond[:, 0], cond[:, 1], cond[:, 2]), dim=1)
+            # The requested layers are already ordered on axis 1.
+            # Keep the old indexing error for incomplete encoder output.
+            from backend.single_gpu_fastpaths import single_gpu_flag
+            if (single_gpu_flag("memory_safeguards") and type(cond) is torch.Tensor
+                    and cond.ndim == 4 and cond.shape[1] >= 3):
+                cond = cond[:, :3]
+            else:
+                cond = torch.stack((cond[:, 0], cond[:, 1], cond[:, 2]), dim=1)
             cond = cond.movedim(1, 2)
             return cond.reshape(cond.shape[0], cond.shape[1], -1)
 

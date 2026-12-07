@@ -29,6 +29,7 @@ from modules.api import models, native_models
 from modules.processing import StableDiffusionProcessingImg2Img, StableDiffusionProcessingTxt2Img, process_extra_images, process_images
 from modules import progress as generation_progress
 from modules.progress import add_task_to_queue, create_task_id, finish_task, start_task
+from modules.ui_result_recovery import reserved_task_id
 from modules.shared import cmd_opts, opts
 
 
@@ -37,9 +38,9 @@ def api_generation_task(task_id, job, *, allow_native=False):
     """Finalize pending/active tasks even if construction or inference fails."""
     started = False
     try:
-        start_task(task_id)
         shared.state.begin(job=job)
         started = True
+        start_task(task_id)
         if not allow_native and opts.forge_preset in ("ltx2", "ideogram"):
             raise HTTPException(status_code=422, detail="This native preset is not supported by the standard image generation API. Use its native API endpoint or WebUI page.")
         yield
@@ -459,6 +460,8 @@ class Api:
 
     def text2imgapi(self, txt2imgreq: models.StableDiffusionTxt2ImgProcessingAPI):
         task_id = txt2imgreq.force_task_id or create_task_id("txt2img")
+        if reserved_task_id(task_id):
+            raise HTTPException(status_code=400, detail="Task ID is reserved for private UI recovery")
 
         script_runner = scripts.scripts_txt2img
 
@@ -515,6 +518,8 @@ class Api:
 
     def img2imgapi(self, img2imgreq: models.StableDiffusionImg2ImgProcessingAPI):
         task_id = img2imgreq.force_task_id or create_task_id("img2img")
+        if reserved_task_id(task_id):
+            raise HTTPException(status_code=400, detail="Task ID is reserved for private UI recovery")
 
         init_images = img2imgreq.init_images
         if init_images is None:
@@ -690,10 +695,16 @@ class Api:
         return models.PNGInfoResponse(info=geninfo, items=items, parameters=params)
 
     def progressapi(self, req: models.ProgressRequest = Depends()):
-        # copy from check_progress_call of ui.py
+        # This legacy global endpoint has no recovery capability parameter.
+        # Private UI progress is available through /internal/progress instead.
+        epoch = generation_progress.task_epoch
+        redacted = models.ProgressResponse(progress=0, eta_relative=0, state={})
+        if generation_progress.private_state:
+            return redacted
 
         if shared.state.job_count == 0:
-            return models.ProgressResponse(progress=0, eta_relative=0, state=shared.state.dict(), textinfo=shared.state.textinfo)
+            response = models.ProgressResponse(progress=0, eta_relative=0, state=shared.state.dict(), textinfo=shared.state.textinfo)
+            return redacted if generation_progress.private_state or generation_progress.task_epoch != epoch else response
 
         textinfo = shared.state.textinfo
         if shared.state.infinite_generation:
@@ -718,7 +729,8 @@ class Api:
         if shared.state.current_image and not req.skip_current_image:
             current_image = encode_pil_to_base64(shared.state.current_image)
 
-        return models.ProgressResponse(progress=progress, eta_relative=eta_relative, state=shared.state.dict(), current_image=current_image, textinfo=textinfo, current_task=generation_progress.current_task
+        response = models.ProgressResponse(progress=progress, eta_relative=eta_relative, state=shared.state.dict(), current_image=current_image, textinfo=textinfo)
+        return redacted if generation_progress.private_state or generation_progress.task_epoch != epoch else response
 
     def interruptapi(self):
         shared.state.interrupt()

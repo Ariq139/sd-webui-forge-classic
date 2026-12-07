@@ -5,6 +5,8 @@ import torch
 from backend import memory_management
 from backend.args import dynamic_args
 from backend.text_processing import emphasis
+from backend.single_gpu_fastpaths import single_gpu_flag
+from backend.text_processing.qwen_batch import encode_prompt_pairs
 from modules.shared import opts
 
 from ._comfy import EMBEDDINGS, INF, SDClipModel, SDTokenizer
@@ -35,6 +37,18 @@ class Qwen06Engine:
 
         zs: list[torch.Tensor] = []
         cache: dict[str, torch.Tensor] = {}
+        encoded = {}
+        unique = list(dict.fromkeys(texts))
+        # Use Anima's original tokenization, stripping only Qwen token weights.
+        # Keep the T5 adapter per prompt and bound the number of retained rows.
+        if single_gpu_flag("remaining_experiments") and 2 <= len(unique) <= 4:
+            chunks = {line: [[(x[0], 1.0) for x in inner] for inner in
+                             self.qwen_tokenizer.tokenize_with_weights(line, disable_weights=n)]
+                      for line in unique}
+            rows = encode_prompt_pairs(self.text_encoder, self.qwen_tokenizer, unique,
+                                       lambda row: row, chunks=chunks)
+            if rows is not None:
+                encoded = dict(zip(unique, rows))
 
         for line in texts:
             if line in cache:
@@ -45,7 +59,7 @@ class Qwen06Engine:
 
                 qwen_chunk = [[(x[0], 1.0) for x in inner] for inner in qwen_chunk]
 
-                cond = self.text_encoder.encode_token_weights(qwen_chunk)[0]
+                cond = encoded.pop(line) if line in encoded else self.text_encoder.encode_token_weights(qwen_chunk)[0]
                 ids = torch.tensor(list(map(lambda x: x[0], t5_chunk[0])), dtype=torch.int).unsqueeze(0)
                 weights = torch.tensor(list(map(lambda x: (1.0 if i else x[1]), t5_chunk[0]))).unsqueeze(0).unsqueeze(-1)
 

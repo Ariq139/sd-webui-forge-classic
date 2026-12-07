@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass
 
+from backend.multi_gpu.placement_policy import compute_aware_split
+
 
 class InsufficientDeviceMemory(ValueError):
     """No contiguous partition fits the current device budgets."""
@@ -21,7 +23,7 @@ class Budget:
         return max(0, self.free_bytes - self.reserve_bytes)
 
 
-def contiguous_split(block_sizes, first_budget, second_budget, *, first_fixed=0, second_fixed=0, policy="balanced_memory"):
+def contiguous_split(block_sizes, first_budget, second_budget, *, first_fixed=0, second_fixed=0, policy="balanced_memory", compute_rates=None):
     """Return the split index with the smallest maximum budget utilization.
 
     Fixed allocations and reserves must include all non-block weights and
@@ -47,10 +49,10 @@ def contiguous_split(block_sizes, first_budget, second_budget, *, first_fixed=0,
         raise InsufficientDeviceMemory("No contiguous split fits both device budgets")
     if policy == "prefer_primary":
         return max(index for _, index in candidates)
-    return min(candidates)[1]
+    return compute_aware_split(candidates, sizes, compute_rates)
 
 
-def contiguous_split_with_offload(block_sizes, first_budget, second_budget, *, first_fixed=0, second_fixed=0, policy="balanced_memory"):
+def contiguous_split_with_offload(block_sizes, first_budget, second_budget, *, first_fixed=0, second_fixed=0, policy="balanced_memory", compute_rates=None):
     """Choose a split and whole blocks to offload, reserving room for one block per device."""
     sizes = tuple(block_sizes)
     if policy not in ("balanced_memory", "prefer_primary"):
@@ -83,6 +85,13 @@ def contiguous_split_with_offload(block_sizes, first_budget, second_budget, *, f
         candidates.append((offload_bytes, utilization, split, offloaded, (first[2], second[2])))
     if not candidates:
         raise InsufficientDeviceMemory("No split has enough room for a CPU-offloaded block")
-    key = (lambda item: (item[0], -item[2], item[1])) if policy == "prefer_primary" else (lambda item: item[:3])
-    _, _, split, offloaded, staging = min(candidates, key=key)
+    if policy == "prefer_primary":
+        chosen = min(candidates, key=lambda item: (item[0], -item[2], item[1]))
+    else:
+        # Never increase CPU transfers merely to favor a faster GPU.
+        least_offload = min(item[0] for item in candidates)
+        eligible = [item for item in candidates if item[0] == least_offload]
+        split = compute_aware_split(((item[1], item[2]) for item in eligible), sizes, compute_rates)
+        chosen = next(item for item in eligible if item[2] == split)
+    _, _, split, offloaded, staging = chosen
     return split, offloaded, staging

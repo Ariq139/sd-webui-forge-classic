@@ -3,28 +3,48 @@ import json
 import torch
 
 
-def load_state_dict(model: torch.nn.Module, sd: dict[str, torch.Tensor], ignore_errors: list[str] = [], log_name: str = None, ignore_start: str | list[str] = None):
-    gguf_targets = dict(model.named_parameters())
-    gguf_targets.update(model.named_buffers())
-    gguf_entries = [(name, tensor) for name, tensor in sd.items() if name in gguf_targets and getattr(tensor, "gguf_cls", None) is not None]
-
-    if gguf_entries:
-        from backend.loader_gguf import dequantize
-        from backend.operations import ForgeOperationsGGUF
-
-        gguf_layers = (ForgeOperationsGGUF.Linear, ForgeOperationsGGUF.Conv2d, ForgeOperationsGGUF.Embedding)
-        for name, tensor in gguf_entries:
-            if not isinstance(model.get_submodule(name.rpartition(".")[0]), gguf_layers):
-                sd[name] = dequantize(tensor, dtype=gguf_targets[name].dtype)
+def load_state_dict(model: torch.nn.Module, sd: dict[str, torch.Tensor], ignore_errors: list[str] = [], log_name: str = None, ignore_start: str | list[str] = None, *, consume=False):
+    from backend.consuming_loader import can_consume, consume_state_dict
+    from backend.single_gpu_fastpaths import single_gpu_flag
 
     is_meta = any(p.is_meta for p in model.parameters())
+    consume = (consume and single_gpu_flag("memory_safeguards") and can_consume(model, sd)
+               # Custom non-leaf loaders can depend on normalization of
+               # descendants before they run; keep those on the native path.
+               and all(not m._modules or type(m)._load_from_state_dict is torch.nn.Module._load_from_state_dict
+                       for m in model.modules()))
+    from backend.metadata_checkpoint import DeferredTensor, materialize_component, materialize_entry
+    deferred = any(type(value) is DeferredTensor for value in sd.values())
+    if deferred and not consume:
+        # Hooks and custom non-leaf loaders keep their original eager contract.
+        materialize_component(sd)
+    target_dtypes = {name: value.dtype for name, value in model.named_parameters()}
+    target_dtypes.update((name, value.dtype) for name, value in model.named_buffers())
+    gguf_keys = {name for name, tensor in sd.items()
+                 if name in target_dtypes and getattr(tensor, "gguf_cls", None) is not None}
+    if gguf_keys:
+        from backend.loader_gguf import dequantize
+        from backend.operations import ForgeOperationsGGUF
+        gguf_layers = (ForgeOperationsGGUF.Linear, ForgeOperationsGGUF.Conv2d, ForgeOperationsGGUF.Embedding)
+        gguf_keys = {name for name in gguf_keys
+                     if not isinstance(model.get_submodule(name.rpartition(".")[0]), gguf_layers)}
 
-    if is_meta:
-        for name, param in [*model.named_parameters(), *model.named_buffers()]:
-            if (entry := sd.get(name, None)) is not None and entry.dtype != param.dtype and getattr(entry, "gguf_cls", None) is None:
-                sd[name] = entry.to(param.dtype)
+    def normalize(name, entry):
+        dtype = target_dtypes.get(name)
+        if name in gguf_keys:
+            entry = dequantize(entry, dtype=dtype)
+        if is_meta and dtype is not None and entry.dtype != dtype and getattr(entry, "gguf_cls", None) is None:
+            entry = entry.to(dtype)
+        return entry
 
-    missing, unexpected = model.load_state_dict(sd, strict=False, assign=is_meta)
+    if consume:
+        missing, unexpected = consume_state_dict(model, sd, assign=is_meta, normalize=normalize,
+                                                 materialize=materialize_entry if deferred else None)
+    else:
+        for name in target_dtypes:
+            if name in sd:
+                sd[name] = normalize(name, sd[name])
+        missing, unexpected = model.load_state_dict(sd, strict=False, assign=is_meta)
 
     if is_meta:
         for module in model.modules():
@@ -39,8 +59,9 @@ def load_state_dict(model: torch.nn.Module, sd: dict[str, torch.Tensor], ignore_
     unexpected = [x for x in unexpected if x not in ignore_errors]
 
     if ignore_start is not None:
-        missing = [x for x in missing if not x.startswith(tuple(ignore_start))]
-        unexpected = [x for x in unexpected if not x.startswith(tuple(ignore_start))]
+        prefixes = (ignore_start,) if isinstance(ignore_start, str) else tuple(ignore_start)
+        missing = [x for x in missing if not x.startswith(prefixes)]
+        unexpected = [x for x in unexpected if not x.startswith(prefixes)]
 
     unexpected = [x for x in unexpected if "comfy_attention" not in x]
 

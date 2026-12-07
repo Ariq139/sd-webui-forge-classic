@@ -1,46 +1,43 @@
 (function () {
-    let isSetupForMobile = false;
-
-    function isMobile() {
-        // Check the CSS breakpoint before the layout fallback.
+    function isMobile(root) {
         if (window.matchMedia("(max-width: 700px)").matches) return true;
-
         for (const tab of ["txt2img", "img2img"]) {
-            const imageTab = gradioApp().getElementById(tab + "_results");
-            const settings = gradioApp().getElementById(tab + "_settings");
-            if (imageTab && settings && imageTab.offsetParent && imageTab.offsetLeft <= settings.offsetLeft) {
-                return true;
-            }
+            const results = root.getElementById(tab + "_results");
+            const settings = root.getElementById(tab + "_settings");
+            if (results && settings && results.offsetParent && settings.offsetParent
+                    && results.offsetLeft <= settings.offsetLeft) return true;
         }
-
         return false;
     }
 
-    function reportWindowSize() {
-        // not applicable for compact prompt layout
-        if (gradioApp().querySelector(".toprow-compact-tools")) return;
-
-        const currentlyMobile = isMobile();
-        if (currentlyMobile === isSetupForMobile) return;
-        isSetupForMobile = currentlyMobile;
-
+    function reconcile() {
+        const root = gradioApp();
+        if (root.querySelector(".toprow-compact-tools")) return;
+        const mobile = isMobile(root);
         for (const tab of ["txt2img", "img2img"]) {
-            const button = gradioApp().getElementById(tab + "_generate_box");
-            const target = gradioApp().getElementById(currentlyMobile ? tab + "_results" : tab + "_actions_column");
-            if (!button || !target) continue;
-
-            // Place Generate with the gallery on mobile and actions on desktop.
+            const button = root.getElementById(tab + "_generate_box");
+            const results = root.getElementById(tab + "_results");
+            const target = mobile ? results : root.getElementById(tab + "_actions_column");
+            if (!button || !results || !target) continue;
             if (button.parentElement !== target || button !== target.firstElementChild) {
                 target.insertBefore(button, target.firstElementChild);
             }
-
-            gradioApp()
-                .getElementById(tab + "_results")
-                .classList.toggle("mobile", currentlyMobile);
+            // Avoid needless DOM writes and mutation-observer feedback.
+            if (results.classList.contains("mobile") !== mobile) results.classList.toggle("mobile", mobile);
         }
     }
 
-    window.addEventListener("resize", reportWindowSize);
+    let timer = null;
+    function schedule() {
+        if (timer !== null) return;
+        timer = setTimeout(() => { timer = null; reconcile(); }, 60);
+    }
 
-    onUiLoaded(reportWindowSize);
+    window.addEventListener("resize", schedule);
+    window.addEventListener("orientationchange", schedule);
+    window.visualViewport?.addEventListener("resize", schedule);
+    window.addEventListener("pageshow", schedule);
+    document.addEventListener("visibilitychange", schedule);
+    onAfterUiUpdate(schedule);
+    onUiLoaded(schedule);
 })();

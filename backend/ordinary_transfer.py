@@ -1,0 +1,136 @@
+"""Request-owned ordinary transfer storage with completion-event retirement."""
+from contextlib import contextmanager
+
+import torch
+
+from backend.staging_buffer_pool import StagingBufferPool
+
+
+class OrdinaryTransferPool:
+    def __init__(self, budget=32 * 1024**2):
+        self.pool = StagingBufferPool(budget)
+        self.pending = []
+
+    @property
+    def charged(self):
+        return sum(size for _, _, _, size in self.pending)
+
+    def retire(self, values, sources, event):
+        size = sum(v.untyped_storage().nbytes() for v in values)
+        self.pending.append((values, sources, event, size))
+
+    def reap(self, budget, *, reuse=True):
+        remaining, completed = [], []
+        for item in self.pending:
+            (completed if item[2].query() else remaining).append(item)
+        self.pending = remaining
+        available = max(0, budget - self.charged)
+        self.pool.trim(available)
+        if reuse:
+            for values, _, _, _ in completed:
+                self.pool.offer(values, available)
+
+    def release_idle(self):
+        self.reap(0, reuse=False)
+        self.pool.clear()
+
+    def close(self):
+        # Do not drop CPU copy owners before their transfer has finished.
+        for _, _, event, _ in self.pending:
+            event.synchronize()
+        self.pending.clear()
+        self.pool.clear()
+
+    @contextmanager
+    def borrow(self, parts, device, budget, free):
+        budget = min(self.pool.budget, budget)
+        self.reap(budget)
+        if (not parts or len(self.pending) >= 16
+                or any(type(t) is not torch.Tensor or t.device.type != "cpu"
+                       or not t.is_contiguous() or not t.numel() for t in parts)):
+            yield None
+            return
+        size = sum(t.numel() * t.element_size() for t in parts)
+        if size + self.charged > budget:
+            yield None
+            return
+        values = self.pool.take(parts, device)
+        if values is None:
+            self.pool.trim(budget - self.charged - size)
+            if free < size + 384 * 1024**2:
+                yield None
+                return
+            try:
+                values = tuple(torch.empty_like(part, device=device) for part in parts)
+            except torch.OutOfMemoryError:
+                self.pool.clear()
+                values = None
+            if values is None:
+                yield None
+                return
+        stream = torch.cuda.current_stream(device)
+        owners = tuple(t.detach() for t in parts)
+        try:
+            for dst, source in zip(values, owners):
+                dst.record_stream(stream)
+                dst.copy_(source, non_blocking=True)
+            yield values
+        finally:
+            # Never recycle before both copy and consuming compute complete.
+            try:
+                event = torch.cuda.Event()
+                event.record(stream)
+            except BaseException:
+                stream.synchronize()
+                raise
+            self.retire(values, owners, event)
+
+
+def ordinary_pool(device):
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    from backend.prefetch_runtime import current_prefetch_session
+    from backend.weight_prefetch import prefetch_active
+    if (device.type != "cuda" or not single_gpu_flag("remaining_experiments")
+            or not single_gpu_flag("reuse_prefetch_buffers") or prefetch_active()
+            or torch.cuda.is_current_stream_capturing() or torch.compiler.is_compiling()):
+        return None
+    session = current_prefetch_session()
+    if session is None or session.stage_pools:
+        return None
+    # Avoid charging an idle prefetch pool and a second transfer pool.
+    session.release_weight_idle()
+    if session.ordinary is None:
+        session.ordinary = OrdinaryTransferPool()
+    return session.ordinary
+
+
+def try_pooled_dense_linear(layer, x):
+    from backend import memory_management
+    from backend.operations import ForgeOperations, _NATIVE_TORCH_LINEAR, _NATIVE_WEIGHTS_MANUAL_CAST, weights_manual_cast
+    from backend.sampling.invariant_cache import cache_dependencies_safe
+    w, b = layer.weight, layer.bias
+    if (type(layer) is not ForgeOperations.Linear
+            or getattr(layer.forward, "__func__", None) is not ForgeOperations.Linear._forge_native_forward
+            or not layer.parameters_manual_cast or type(x) is not torch.Tensor or not x.is_cuda
+            or x.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+            or type(w) is not torch.nn.Parameter or w.device.type != "cpu"
+            or w.dtype != x.dtype or w.ndim != 2 or not w.is_contiguous()
+            or b is not None and (type(b) is not torch.nn.Parameter or b.dtype != x.dtype
+                                 or b.device.type != "cpu" and b.device != x.device or not b.is_contiguous())
+            or layer.weight_function or layer.bias_function or getattr(layer, "weight_scale", None) is not None
+            or getattr(layer, "forge_force_cast_weights", False)
+            or torch.is_grad_enabled() or torch.is_autocast_enabled(x.device.type)
+            or torch.nn.functional.linear is not _NATIVE_TORCH_LINEAR
+            or weights_manual_cast is not _NATIVE_WEIGHTS_MANUAL_CAST or not cache_dependencies_safe(layer)):
+        return None
+    pool = ordinary_pool(x.device)
+    if pool is None:
+        return None
+    offloaded_bias = b is not None and b.device.type == "cpu"
+    parts = (w.detach(), b.detach()) if offloaded_bias else (w.detach(),)
+    from backend.prefetch_runtime import transfer_budget_with_activations
+    budget = transfer_budget_with_activations(pool.pool.budget)
+    with pool.borrow(parts, x.device, budget, memory_management.get_free_memory(x.device)) as values:
+        if values is None:
+            return None
+        return _NATIVE_TORCH_LINEAR(x, values[0], values[1] if offloaded_bias else b)

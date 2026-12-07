@@ -475,11 +475,14 @@ def attention_pytorch(q, k, v, heads, mask=None, attn_precision=None, skip_resha
         if mask.ndim == 3:
             mask = mask.unsqueeze(1)
 
+    causal = bool(kwargs.get("_forge_causal", False))
+    if causal and (mask is not None or q.shape[-2] != k.shape[-2]):
+        raise ValueError("Forge causal attention requires square, unmasked attention")
     sdpa_keys = ("scale", "enable_gqa")
     sdpa_extra = {k: v for k, v in kwargs.items() if k in sdpa_keys}
 
     if SDP_BATCH_LIMIT >= b:
-        out = operations.scaled_dot_product_attention(q, k, v, attn_mask=mask, dropout_p=0.0, is_causal=False, **sdpa_extra)
+        out = operations.scaled_dot_product_attention(q, k, v, attn_mask=mask, dropout_p=0.0, is_causal=causal, **sdpa_extra)
         if not skip_output_reshape:
             out = out.transpose(1, 2).reshape(b, -1, heads * dim_head)
     else:
@@ -490,7 +493,7 @@ def attention_pytorch(q, k, v, heads, mask=None, attn_precision=None, skip_resha
                 if mask.shape[0] > 1:
                     m = mask[i : i + SDP_BATCH_LIMIT]
 
-            out[i : i + SDP_BATCH_LIMIT] = operations.scaled_dot_product_attention(q[i : i + SDP_BATCH_LIMIT], k[i : i + SDP_BATCH_LIMIT], v[i : i + SDP_BATCH_LIMIT], attn_mask=m, dropout_p=0.0, is_causal=False, **sdpa_extra).transpose(1, 2).reshape(-1, q.shape[2], heads * dim_head)
+            out[i : i + SDP_BATCH_LIMIT] = operations.scaled_dot_product_attention(q[i : i + SDP_BATCH_LIMIT], k[i : i + SDP_BATCH_LIMIT], v[i : i + SDP_BATCH_LIMIT], attn_mask=m, dropout_p=0.0, is_causal=causal, **sdpa_extra).transpose(1, 2).reshape(-1, q.shape[2], heads * dim_head)
 
     return out.to(output_dtype) if out.dtype != output_dtype else out
 
@@ -809,7 +812,16 @@ def attention_radial(q, k, v, heads, mask=None, attn_precision=None, skip_reshap
     return out.to(output_dtype)
 
 
-if memory_management.ck_enabled():
+# Automatic third-party attention selection is process-global; heterogeneous
+# selected cards may not share the same kernels. Prefer per-call SDPA dispatch
+# on such jobs, without overriding an explicit Comfy-Kitchen request.
+_selected_cuda_caps = {policy["capability"] for policy in getattr(args, "performance_devices", {}).values()
+                       if policy["backend"] == "cuda"}
+if (len(_selected_cuda_caps) > 1 and memory_management.pytorch_attention_enabled()
+        and not args.use_ck_attention and args.sage_function.value == "auto"):
+    logger.info("Using PyTorch Cross Attention for heterogeneous CUDA devices")
+    _automatic_attention_function = attention_pytorch
+elif memory_management.ck_enabled():
     logger.info("Using Comfy-Kitchen Attention")
     _automatic_attention_function = attention_comfy_kitchen_int8
 elif memory_management.sage_enabled():

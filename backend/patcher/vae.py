@@ -6,6 +6,8 @@ import math
 import torch
 
 from backend import memory_management
+from backend.args import args as forge_args
+from backend.vae_tile_policy import fit_tiles, tile_memory, video_tile_memory, retry_tiles
 from backend.patcher.base import ModelPatcher
 
 
@@ -43,9 +45,15 @@ def _quantize_fp8_vae_weights(model: torch.nn.Module, storage_dtype: torch.dtype
 
 
 @torch.inference_mode()
-def tiled_scale_multidim(samples, function, tile=(64, 64), overlap=8, upscale_amount=4, out_channels=3, output_device="cpu", downscale=False, index_formulas=None):
+def tiled_scale_multidim(samples, function, tile=(64, 64), overlap=8, upscale_amount=4, out_channels=3, output_device="cpu", downscale=False, index_formulas=None, *, allow_pair=None, accumulate_into=None):
     """https://github.com/comfyanonymous/ComfyUI/blob/v0.3.64/comfy/utils.py#L901"""
     dims = len(tile)
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    from backend.remaining_performance import consecutive_tile_groups, feather_mask
+    compact_blending = dims == 2 and single_gpu_flag("memory_safeguards")
+    reuse_masks = dims == 2 and (compact_blending or single_gpu_flag("remaining_experiments"))
+    masks = {}
+    mask_bytes = 0
 
     if not (isinstance(upscale_amount, (tuple, list))):
         upscale_amount = [upscale_amount] * dims
@@ -100,57 +108,111 @@ def tiled_scale_multidim(samples, function, tile=(64, 64), overlap=8, upscale_am
             out.append(round(get_scale(i, a[i])))
         return out
 
-    output = torch.empty([samples.shape[0], out_channels] + mult_list_upscale(samples.shape[2:]), device=output_device)
+    shape = [samples.shape[0], out_channels] + mult_list_upscale(samples.shape[2:])
+    from backend.vae_stripes import StripeAccumulator, stripe_execution_supported, same_output_device
+    stripes = compact_blending and stripe_execution_supported(samples, upscale_amount, index_formulas)
+    if accumulate_into is not None:
+        if not stripes or list(accumulate_into.shape) != shape or not same_output_device(accumulate_into.device, output_device):
+            raise ValueError("VAE accumulation requires matching 2D stripe geometry")
+        output = accumulate_into
+    else:
+        output = torch.empty(shape, device=output_device)
 
     for b in range(samples.shape[0]):
         s = samples[b : b + 1]
 
         if all(s.shape[d + 2] <= tile[d] for d in range(dims)):
-            output[b : b + 1] = function(s).to(output_device)
+            decoded = function(s).to(output_device)
+            if accumulate_into is not None:
+                output[b : b + 1].add_(decoded.to(output.dtype))
+            else:
+                output[b : b + 1] = decoded
             continue
 
-        out = torch.zeros([s.shape[0], out_channels] + mult_list_upscale(s.shape[2:]), device=output_device)
-        out_div = torch.zeros([s.shape[0], out_channels] + mult_list_upscale(s.shape[2:]), device=output_device)
+        stripe = StripeAccumulator(output[b:b+1], add=accumulate_into is not None) if stripes else None
+        if stripe is None:
+            # Original full accumulation for 3D and unsupported geometry.
+            out = output[b : b + 1].zero_() if compact_blending else torch.zeros(
+                [s.shape[0], out_channels] + mult_list_upscale(s.shape[2:]), device=output_device)
+            out_div = torch.zeros([s.shape[0], 1 if compact_blending else out_channels] + mult_list_upscale(s.shape[2:]), device=output_device)
 
         positions = [range(0, s.shape[d + 2] - overlap[d], tile[d] - overlap[d]) if s.shape[d + 2] > tile[d] else [0] for d in range(dims)]
 
-        for it in itertools.product(*positions):
-            s_in = s
-            upscaled = []
+        def tiles():
+            for it in itertools.product(*positions):
+                s_in = s
+                upscaled = []
+                for d in range(dims):
+                    pos = max(0, min(s.shape[d + 2] - overlap[d], it[d]))
+                    length = min(tile[d], s.shape[d + 2] - pos)
+                    s_in = s_in.narrow(d + 2, pos, length)
+                    upscaled.append(round(get_pos(d, pos)))
+                yield s_in, upscaled
 
-            for d in range(dims):
-                pos = max(0, min(s.shape[d + 2] - overlap[d], it[d]))
-                l = min(tile[d], s.shape[d + 2] - pos)
-                s_in = s_in.narrow(d + 2, pos, l)
-                upscaled.append(round(get_pos(d, pos)))
+        groups = consecutive_tile_groups(tiles(), allow_pair) if allow_pair is not None else (
+            (item,) for item in tiles())
+        for group in groups:
+            decoded = None
+            if len(group) == 2:
+                try:
+                    decoded = function(torch.cat([item[0] for item in group], dim=0)).to(output_device)
+                except Exception as error:
+                    if not memory_management.is_oom(error):
+                        raise
+                if decoded is None:
+                    # Release the failed optional pair before retrying each tile.
+                    memory_management.soft_empty_cache(force=True)
+                elif decoded.shape[0] != 2:
+                    raise RuntimeError("Native tiled VAE decode changed batch size")
+            outputs = decoded.split(1) if decoded is not None else (
+                function(item[0]).to(output_device) for item in group)
+            for (_, upscaled), ps in zip(group, outputs):
+                feathers = tuple(round(get_scale(d, overlap[d])) for d in range(dims))
+                if reuse_masks and type(ps) is torch.Tensor:
+                    key = (tuple(ps.shape[2:]), feathers, ps.dtype, ps.device)
+                    mask = masks.get(key)
+                    if mask is None:
+                        mask = feather_mask(key[0], feathers, dtype=ps.dtype, device=ps.device)
+                        size = mask.numel() * mask.element_size()
+                        if mask_bytes + size <= 8 * 1024**2:
+                            masks[key] = mask
+                            mask_bytes += size
+                else:
+                    mask = torch.ones_like(ps[:, :1] if compact_blending else ps)
+                    for d in range(2, dims + 2):
+                        feather = feathers[d - 2]
+                        if feather >= mask.shape[d]:
+                            continue
+                        for t in range(feather):
+                            a = (t + 1) / feather
+                            mask.narrow(d, t, 1).mul_(a)
+                            mask.narrow(d, mask.shape[d] - 1 - t, 1).mul_(a)
 
-            ps = function(s_in).to(output_device)
-            mask = torch.ones_like(ps)
-
-            for d in range(2, dims + 2):
-                feather = round(get_scale(d - 2, overlap[d - 2]))
-                if feather >= mask.shape[d]:
+                if stripe is not None:
+                    stripe.blend(ps, mask, upscaled[0], upscaled[1],
+                                 fused=single_gpu_flag("remaining_experiments"))
                     continue
-                for t in range(feather):
-                    a = (t + 1) / feather
-                    mask.narrow(d, t, 1).mul_(a)
-                    mask.narrow(d, mask.shape[d] - 1 - t, 1).mul_(a)
+                o = out
+                o_d = out_div
+                for d in range(dims):
+                    o = o.narrow(d + 2, upscaled[d], mask.shape[d + 2])
+                    o_d = o_d.narrow(d + 2, upscaled[d], mask.shape[d + 2])
 
-            o = out
-            o_d = out_div
-            for d in range(dims):
-                o = o.narrow(d + 2, upscaled[d], mask.shape[d + 2])
-                o_d = o_d.narrow(d + 2, upscaled[d], mask.shape[d + 2])
+                o.add_(ps * mask)
+                o_d.add_(mask)
+            del ps, outputs, decoded
 
-            o.add_(ps * mask)
-            o_d.add_(mask)
-
-        output[b : b + 1] = out / out_div
+        if stripe is not None:
+            stripe.finish()
+        elif compact_blending:
+            out.div_(out_div)
+        else:
+            output[b : b + 1] = out / out_div
     return output
 
 
-def tiled_scale(samples, function, tile_x=64, tile_y=64, overlap=8, upscale_amount=4, out_channels=3, output_device="cpu"):
-    return tiled_scale_multidim(samples, function, (tile_y, tile_x), overlap=overlap, upscale_amount=upscale_amount, out_channels=out_channels, output_device=output_device)
+def tiled_scale(samples, function, tile_x=64, tile_y=64, overlap=8, upscale_amount=4, out_channels=3, output_device="cpu", *, allow_pair=None, accumulate_into=None):
+    return tiled_scale_multidim(samples, function, (tile_y, tile_x), overlap=overlap, upscale_amount=upscale_amount, out_channels=out_channels, output_device=output_device, allow_pair=allow_pair, accumulate_into=accumulate_into)
 
 
 class VAE:
@@ -252,11 +314,71 @@ class VAE:
         n.is_wan = self.is_wan
         return n
 
+    def _tile_estimate(self, samples, output_device, *, encode, tile_t=None):
+        if (self.device.type not in ("cuda", "xpu")
+                or getattr(forge_args, "disable_auto_performance", False)):
+            return None
+        ratio = self.downscale_ratio if encode else self.upscale_ratio
+        target = torch.device(output_device)
+        same_device = (target.type == self.device.type
+                       and (target.index is None or self.device.index is None or target.index == self.device.index))
+        estimate = self.memory_used_encode if encode else self.memory_used_decode
+        if self.is_wan:
+            if samples.ndim != 5 or tile_t is None or not isinstance(ratio, (tuple, list)) or len(ratio) != 3:
+                return None
+            return lambda x, y: video_tile_memory(
+                samples.shape, tile_t, x, y, estimate, self.vae_dtype,
+                output_scale=ratio, output_channels=self.latent_channels if encode else self.output_channels,
+                output_on_device=same_device, downscale=encode)
+        if samples.ndim != 4 or not isinstance(ratio, (int, float)) or ratio <= 0:
+            return None
+        from backend.vae_stripes import stripe_execution_supported
+        scale = 1 / ratio if encode else ratio
+        stripes = stripe_execution_supported(samples, (scale,), (scale,))
+        return lambda x, y: tile_memory(
+            samples.shape, x, y, estimate, self.vae_dtype,
+            output_scale=scale,
+            output_channels=self.latent_channels if encode else self.output_channels,
+            output_on_device=same_device, stripes=stripes)
+
+    def _adaptive_tile_retry(self):
+        from backend.single_gpu_fastpaths import single_gpu_flag
+        return self.device.type == "cuda" and (single_gpu_flag("memory_safeguards") or single_gpu_flag("remaining_experiments"))
+
     def decode_tiled_(self, samples, tile_x=64, tile_y=64, overlap=16, output_device=None):
         output_device = self.output_device if output_device is None else output_device
         decode_fn = lambda a: self.first_stage_model.decode(a.to(self.vae_dtype).to(self.device)).float()
-        output = self.process_output((tiled_scale(samples, decode_fn, tile_x // 2, tile_y * 2, overlap, upscale_amount=self.upscale_ratio, out_channels=self.output_channels, output_device=self.output_device) + tiled_scale(samples, decode_fn, tile_x * 2, tile_y // 2, overlap, upscale_amount=self.upscale_ratio, out_channels=self.output_channels, output_device=self.output_device) + tiled_scale(samples, decode_fn, tile_x, tile_y, overlap, upscale_amount=self.upscale_ratio, out_channels=self.output_channels, output_device=self.output_device)) / 3.0)
-        return output
+        allow_pair = None
+        from backend.single_gpu_fastpaths import single_gpu_flag
+        if single_gpu_flag("remaining_experiments") and samples.ndim == 4 and self.device.type == "cuda":
+            from backend.nn.vae import IntegratedAutoencoderKL, AutoencoderKLFlux2
+            from backend.sampling.invariant_cache import cache_dependencies_safe
+            model = self.first_stage_model
+            if (type(model) in (IntegratedAutoencoderKL, AutoencoderKLFlux2)
+                    and not torch.cuda.is_current_stream_capturing()
+                    and cache_dependencies_safe(model)
+                    and all(p.device == self.device for p in model.parameters())
+                    and not any(getattr(m, "weight_function", None) or getattr(m, "bias_function", None)
+                                for m in model.modules())):
+                def allow_pair(tile):
+                    estimated = 2 * self.memory_used_decode(tile.shape, self.vae_dtype)
+                    return torch.cuda.mem_get_info(self.device)[0] >= 512 * 1024**2 + estimated
+        common = dict(upscale_amount=self.upscale_ratio, out_channels=self.output_channels,
+                      output_device=output_device, allow_pair=allow_pair)
+        first = tiled_scale(samples, decode_fn, tile_x // 2, tile_y * 2, overlap, **common)
+        if single_gpu_flag("memory_safeguards"):
+            from backend.vae_stripes import stripe_execution_supported, same_output_device
+            if (stripe_execution_supported(samples, (self.upscale_ratio,), (self.upscale_ratio,))
+                    and same_output_device(first.device, output_device)):
+                tiled_scale(samples, decode_fn, tile_x * 2, tile_y // 2, overlap, **common, accumulate_into=first)
+                tiled_scale(samples, decode_fn, tile_x, tile_y, overlap, **common, accumulate_into=first)
+                return self.process_output(first.div_(3.0))
+            first.add_(tiled_scale(samples, decode_fn, tile_x * 2, tile_y // 2, overlap, **common))
+            first.add_(tiled_scale(samples, decode_fn, tile_x, tile_y, overlap, **common))
+            return self.process_output(first.div_(3.0))
+        return self.process_output((first
+                                    + tiled_scale(samples, decode_fn, tile_x * 2, tile_y // 2, overlap, **common)
+                                    + tiled_scale(samples, decode_fn, tile_x, tile_y, overlap, **common)) / 3.0)
 
     def decode_tiled_3d(self, samples, tile_t=999, tile_x=32, tile_y=32, overlap=(1, 8, 8), output_device=None):
         output_device = self.output_device if output_device is None else output_device
@@ -266,21 +388,33 @@ class VAE:
     def encode_tiled_(self, pixel_samples, tile_x=512, tile_y=512, overlap=64, output_device=None):
         output_device = self.output_device if output_device is None else output_device
         encode_fn = lambda a: self.first_stage_model.encode((self.process_input(a)).to(self.vae_dtype).to(self.device)).float()
-        samples = tiled_scale(pixel_samples, encode_fn, tile_x, tile_y, overlap, upscale_amount=(1 / self.downscale_ratio), out_channels=self.latent_channels, output_device=output_device)
-        samples += tiled_scale(pixel_samples, encode_fn, tile_x * 2, tile_y // 2, overlap, upscale_amount=(1 / self.downscale_ratio), out_channels=self.latent_channels, output_device=output_device)
-        samples += tiled_scale(pixel_samples, encode_fn, tile_x // 2, tile_y * 2, overlap, upscale_amount=(1 / self.downscale_ratio), out_channels=self.latent_channels, output_device=output_device)
-        samples /= 3.0
-        return samples
+        scale = 1 / self.downscale_ratio
+        common = dict(upscale_amount=scale, out_channels=self.latent_channels, output_device=output_device)
+        samples = tiled_scale(pixel_samples, encode_fn, tile_x, tile_y, overlap, **common)
+        from backend.vae_stripes import stripe_execution_supported, same_output_device
+        if (stripe_execution_supported(pixel_samples, (scale,), (scale,))
+                and same_output_device(samples.device, output_device)):
+            tiled_scale(pixel_samples, encode_fn, tile_x * 2, tile_y // 2, overlap, **common, accumulate_into=samples)
+            tiled_scale(pixel_samples, encode_fn, tile_x // 2, tile_y * 2, overlap, **common, accumulate_into=samples)
+        else:
+            samples += tiled_scale(pixel_samples, encode_fn, tile_x * 2, tile_y // 2, overlap, **common)
+            samples += tiled_scale(pixel_samples, encode_fn, tile_x // 2, tile_y * 2, overlap, **common)
+        return samples.div_(3.0)
 
     def encode_tiled_3d(self, samples, tile_t=9999, tile_x=512, tile_y=512, overlap=(1, 64, 64), output_device=None):
         output_device = self.output_device if output_device is None else output_device
         encode_fn = lambda a: self.first_stage_model.encode((self.process_input(a)).to(self.vae_dtype).to(self.device)).float()
         return tiled_scale_multidim(samples, encode_fn, tile=(tile_t, tile_x, tile_y), overlap=overlap, upscale_amount=self.downscale_ratio, out_channels=self.latent_channels, downscale=True, index_formulas=self.downscale_index_formula, output_device=output_device)
 
-    def decode(self, samples_in: torch.Tensor, output_device=None):
+    def decode(self, samples_in: torch.Tensor, output_device=None, *, legacy_dtype=None):
         output_device = self.output_device if output_device is None else output_device
+        from backend.image_postprocessing import legacy_pixel_storage
+
+        def finish(value):
+            return legacy_pixel_storage(value, legacy_dtype) if legacy_dtype is not None else value
+
         if memory_management.VAE_ALWAYS_TILED:
-            return self.decode_tiled(samples_in, output_device=output_device)
+            return finish(self.decode_tiled(samples_in, output_device=output_device, _adaptive=self._adaptive_tile_retry()))
 
         pixel_samples = None
         _tile = False
@@ -295,6 +429,7 @@ class VAE:
             for x in range(0, samples_in.shape[0], batch_number):
                 samples = samples_in[x : x + batch_number].to(device=self.device, dtype=self.vae_dtype)
                 out = self.process_output(self.first_stage_model.decode(samples).to(device=output_device, dtype=torch.float32))
+                out = finish(out)
                 if pixel_samples is None:
                     if out.shape[0] == samples_in.shape[0]:
                         pixel_samples = out
@@ -312,34 +447,36 @@ class VAE:
             samples = None
             out = None
             memory_management.soft_empty_cache(force=True)
-            return self.decode_tiled(samples_in, output_device=output_device)
+            if self._adaptive_tile_retry():
+                return finish(self.decode_tiled(samples_in, output_device=output_device, _adaptive=True))
+            return finish(self.decode_tiled(samples_in, output_device=output_device))
 
         pixel_samples = pixel_samples.movedim(1, -1)
         return pixel_samples
 
-    def decode_tiled(self, samples: torch.Tensor, tile_x: int = 64, tile_y: int = 64, overlap: int = 16, output_device=None):
+    def decode_tiled(self, samples: torch.Tensor, tile_x: int = 64, tile_y: int = 64, overlap: int = 16, output_device=None, *, _adaptive=False):
         output_device = self.output_device if output_device is None else output_device
-        memory_used = self.memory_used_decode(samples.shape, self.vae_dtype)
-        memory_management.load_models_gpu([self.patcher], memory_required=memory_used)
+        estimate = self._tile_estimate(samples, output_device, encode=False, tile_t=999 if self.is_wan else None)
+        available = lambda: int(memory_management.get_free_memory(self.device) * 0.85)
+        def prepare(x, y, o):
+            memory_used = estimate(x, y) if estimate is not None else self.memory_used_decode(samples.shape, self.vae_dtype)
+            memory_management.load_models_gpu([self.patcher], memory_required=memory_used)
+            return fit_tiles(x, y, o, estimate, available()) if _adaptive and estimate is not None else (x, y, o)
 
-        args = {
-            "tile_x": tile_x,
-            "tile_y": tile_y,
-            "overlap": overlap,
-        }
+        def run(x, y, o):
+            if not self.is_wan:
+                return self.decode_tiled_(samples, tile_x=x, tile_y=y, overlap=o, output_device=output_device)
+            return self.decode_tiled_3d(samples, tile_x=x, tile_y=y, overlap=(1, o, o), output_device=output_device)
 
-        if not self.is_wan:
-            output = self.decode_tiled_(samples, output_device=output_device, **args)
-        else:
-            args["overlap"] = (1, overlap, overlap)
-            output = self.decode_tiled_3d(samples, output_device=output_device, **args)
-
+        output = retry_tiles(run, tile_x, tile_y, overlap, estimate if _adaptive else None,
+                             available, memory_management.is_oom,
+                             lambda: memory_management.soft_empty_cache(force=True), prepare=prepare)
         return output.movedim(1, -1)
 
     def encode(self, pixel_samples: torch.Tensor, output_device=None):
         output_device = self.output_device if output_device is None else output_device
         if memory_management.VAE_ALWAYS_TILED:
-            return self.encode_tiled(pixel_samples, output_device=output_device)
+            return self.encode_tiled(pixel_samples, output_device=output_device, _adaptive=self._adaptive_tile_retry())
 
         _samples = pixel_samples.movedim(-1, 1)
         if self.is_wan and _samples.ndim < 5:
@@ -373,33 +510,42 @@ class VAE:
             pixels_in = None
             out = None
             memory_management.soft_empty_cache(force=True)
+            if self._adaptive_tile_retry():
+                return self.encode_tiled(pixel_samples, output_device=output_device, _adaptive=True)
             return self.encode_tiled(pixel_samples, output_device=output_device)
 
         return samples
 
-    def encode_tiled(self, pixel_samples: torch.Tensor, tile_x: int = 512, tile_y: int = 512, overlap: int = 64, output_device=None):
+    def encode_tiled(self, pixel_samples: torch.Tensor, tile_x: int = 512, tile_y: int = 512, overlap: int = 64, output_device=None, *, _adaptive=False):
         output_device = self.output_device if output_device is None else output_device
         pixel_samples = pixel_samples.movedim(-1, 1)
+        tile_t = None
         if self.is_wan:
-            pixel_samples = pixel_samples.movedim(1, 0).unsqueeze(0)
+            if pixel_samples.ndim < 5:
+                pixel_samples = pixel_samples.movedim(1, 0).unsqueeze(0)
+            tile_t = self.upscale_ratio[0](9999)
+            maximum = self.upscale_ratio[0](self.downscale_ratio[0](pixel_samples.shape[2]))
+            pixel_samples = pixel_samples[:, :, :maximum]
 
-        memory_used = self.memory_used_encode(pixel_samples.shape, self.vae_dtype)
-        memory_management.load_models_gpu([self.patcher], memory_required=memory_used)
+        estimate = self._tile_estimate(pixel_samples, output_device, encode=True, tile_t=tile_t)
+        available = lambda: int(memory_management.get_free_memory(self.device) * 0.85)
+        alignment = (max(1, int(self.downscale_ratio[-1] if self.is_wan else self.downscale_ratio))
+                     if _adaptive and estimate is not None else 1)
+        def prepare(x, y, o):
+            memory_used = estimate(x, y) if estimate is not None else self.memory_used_encode(pixel_samples.shape, self.vae_dtype)
+            memory_management.load_models_gpu([self.patcher], memory_required=memory_used)
+            return (fit_tiles(x, y, o, estimate, available(), alignment=alignment, minimum=64)
+                    if _adaptive and estimate is not None else (x, y, o))
 
-        args = {
-            "tile_x": tile_x,
-            "tile_y": tile_y,
-            "overlap": overlap,
-        }
+        def run(x, y, o):
+            if not self.is_wan:
+                return self.encode_tiled_(pixel_samples, tile_x=x, tile_y=y, overlap=o, output_device=output_device)
+            return self.encode_tiled_3d(pixel_samples, tile_t=tile_t, tile_x=x, tile_y=y, overlap=(1, o, o), output_device=output_device)
 
-        if not self.is_wan:
-            return self.encode_tiled_(pixel_samples, output_device=output_device, **args)
-
-        args["tile_t"] = self.upscale_ratio[0](9999)
-        args["overlap"] = (1, overlap, overlap)
-
-        maximum = self.upscale_ratio[0](self.downscale_ratio[0](pixel_samples.shape[2]))
-        return self.encode_tiled_3d(pixel_samples[:, :, :maximum], output_device=output_device, **args)
+        return retry_tiles(run, tile_x, tile_y, overlap, estimate if _adaptive else None,
+                           available, memory_management.is_oom,
+                           lambda: memory_management.soft_empty_cache(force=True),
+                           alignment=alignment, minimum=64, prepare=prepare)
 
     @staticmethod
     def process_input(image: torch.Tensor):

@@ -5,6 +5,7 @@ import math
 from contextlib import nullcontext
 
 import torch
+from backend.stage_runtime import run_stage
 import torch.nn as nn
 import torch.nn.functional as F
 from einops import repeat
@@ -17,11 +18,11 @@ from backend.quant_ops import ck
 from backend.sampling.invariant_cache import cached_invariant, invariants_enabled, native_bound_method
 from backend.activation_quantization import shared_activation_scope
 from backend.weight_prefetch import weight_prefetch_scope
-from backend.fused_pointwise import silu_gate, scale_modulation, norm_scale
-from backend.single_gpu_fastpaths import dense_tokenwise_head, single_gpu_flag, uniform_unpatchify
+from backend.fused_pointwise import silu_gate, scale_modulation, norm_scale, post_norm_gated_residual
+from backend.single_gpu_fastpaths import dense_tokenwise_head, device_flag, single_gpu_flag, uniform_unpatchify
 from backend.sampling.invariant_cache import cache_dependencies_safe
 from backend.operations_mixed_precision import try_native_int8_input_act
-from backend.native_gqa import try_flash_gqa
+from backend.native_gqa import try_compact_gqa
 from backend.gate_up_packing import try_packed_gate_up
 from backend.utils import fp16_fix as clamp_fp16
 from backend.utils import pad_to_patch_size
@@ -117,10 +118,11 @@ class JointAttention(nn.Module):
 
         n_rep = self.n_local_heads // self.n_local_kv_heads
         output = None
-        if (n_rep > 1 and single_gpu_flag("native_lumina_gqa")
+        flash_gqa = device_flag("native_lumina_gqa", xq.device)
+        if (n_rep > 1 and (flash_gqa or single_gpu_flag("memory_safeguards"))
                 and type(self) is JointAttention and attention_function is attention_pytorch):
-            output = try_flash_gqa(xq.movedim(1, 2), xk.movedim(1, 2), xv.movedim(1, 2),
-                                   x_mask, transformer_options)
+            output = try_compact_gqa(xq.movedim(1, 2), xk.movedim(1, 2), xv.movedim(1, 2),
+                                     x_mask, transformer_options, flash=flash_gqa)
         if output is None:
             if n_rep > 1:
                 xk = xk.unsqueeze(3).repeat(1, 1, 1, n_rep, 1).flatten(2, 3)
@@ -198,23 +200,13 @@ class JointTransformerBlock(nn.Module):
             assert adaln_input is not None
             scale_msa, gate_msa, scale_mlp, gate_mlp = self.adaLN_modulation(adaln_input).chunk(4, dim=1)
 
-            x = x + gate_msa.unsqueeze(1).tanh() * self.attention_norm2(
-                clamp_fp16(
-                    self.attention(
-                        norm_scale(self.attention_norm1, x, scale_msa),
-                        x_mask,
-                        freqs_cis,
-                        transformer_options=transformer_options,
-                    )
-                )
-            )
-            x = x + gate_mlp.unsqueeze(1).tanh() * self.ffn_norm2(
-                clamp_fp16(
-                    self.feed_forward(
-                        norm_scale(self.ffn_norm1, x, scale_mlp),
-                    )
-                )
-            )
+            x = post_norm_gated_residual(
+                x, gate_msa.unsqueeze(1).tanh(), self.attention_norm2,
+                self.attention(norm_scale(self.attention_norm1, x, scale_msa),
+                               x_mask, freqs_cis, transformer_options=transformer_options))
+            x = post_norm_gated_residual(
+                x, gate_mlp.unsqueeze(1).tanh(), self.ffn_norm2,
+                self.feed_forward(norm_scale(self.ffn_norm1, x, scale_mlp)))
         else:
             assert adaln_input is None
             x = x + self.attention_norm2(
@@ -506,17 +498,19 @@ class NextDiT(nn.Module):
         freqs_cis = freqs_cis.to(x.device)
 
         shard = getattr(self, "_anima_shard_devices", None)
-        with weight_prefetch_scope(x.device, transformer_options, enabled=type(self) is NextDiT and not shard and not self.training) as prefetch:
+        with weight_prefetch_scope(x.device, transformer_options, enabled=type(self) is NextDiT and not shard and not self.training,
+                                   owner=self, signature=(tuple(x.shape), x.dtype)) as prefetch:
             for i, layer in enumerate(self.layers):
                 if prefetch is not None:
-                    prefetch.stage(self.layers[i + 1] if i + 1 < len(self.layers) else None, x.dtype)
+                    prefetch.stage_ahead(self.layers, i, x.dtype)
                 if shard and i == shard[2]:
                     x = x.to(shard[1])
                     mask = mask.to(shard[1]) if mask is not None else None
                     freqs_cis = freqs_cis.to(shard[1])
                     adaln_input = adaln_input.to(shard[1])
                 with torch.cuda.device(x.device) if shard else nullcontext():
-                    x = layer(x, mask, freqs_cis, adaln_input, transformer_options=transformer_options)
+                    with prefetch.compute_scope() if prefetch is not None else nullcontext():
+                        x = run_stage(layer, x, x, mask, freqs_cis, adaln_input, transformer_options=transformer_options)
                 if prefetch is not None:
                     prefetch.discard(layer)
 

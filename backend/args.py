@@ -2,46 +2,17 @@
 
 import argparse
 import enum
+import warnings
 
 parser = argparse.ArgumentParser(add_help=False)
 
 parser.add_argument("--loglevel", type=str, default=None, choices=["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"], help="Set the logging level")
 parser.add_argument("--gpu-device-id", type=int, default=None, metavar="DEVICE_ID", help="Set the id of device to use (all other devices will not be visible)")
 parser.add_argument("--disable-gpu-warning", action="store_true", help="Disable the low VRAM warnings")
-parser.add_argument("--activation-space-lora", action="store_true", help="Run compatible standard online linear LoRAs in activation space; results may differ slightly from dense merging")
-parser.add_argument("--invariant-cache-mib", type=int, default=0, metavar="MIB", help="Experimental single-GPU sampling cache budget in MiB; 0 disables")
-parser.add_argument("--shared-activation-quantization", action="store_true", help="Experimentally reuse INT8 row quantization between compatible projections on the pinned eager backend")
-parser.add_argument("--native-shared-int8-rows", action="store_true", help="Extend shared activation quantization to eligible SM86 CUDA CUTLASS projections (requires --shared-activation-quantization)")
-parser.add_argument("--shared-qkv-output", action="store_true", help="Experimental disjoint shared native INT8 GEMM output allocation (requires shared CUDA INT8 rows)")
-parser.add_argument("--pack-int8-gate-up", action="store_true", help="Experimental load-time CPU INT8 gate/up coalescing for offloaded native projections; incompatible with quantized pinning")
-parser.add_argument("--pack-int8-qkv", action="store_true", help="Experimental SM86 combined INT8 QKV(/gate) GEMM for coalesced offloaded native Anima/Krea weights; incompatible with quantized pinning")
-parser.add_argument("--segmented-int8-linear", action="store_true", help="Experimental SM86 Triton quantization of FLUX attention and MLP segments without a float concatenation (unrotated resident INT8 only)")
-parser.add_argument("--resident-denoiser-graph-mib", type=int, default=0, metavar="MIB", help="Experimental resident CFG1 FLUX/Z-Image CUDA graph admission/retention budget; 0 disables; requires --direct-full-area-cfg")
-parser.add_argument("--weight-prefetch-mib", type=int, default=0, metavar="MIB", help="Experimental bounded pinned CPU weight look-ahead for Anima, FLUX, Z-Image and Krea; 0 disables")
-parser.add_argument("--reuse-prefetch-buffers", action="store_true", help="Reuse completed eligible staging allocations within the existing prefetch budget; bridge native FLUX block groups")
-parser.add_argument("--residency-plan", type=str, default=None, metavar="JSON", help="Experimental GPU-trace-guided equal-size residency tie breaking for fresh native model loads")
-parser.add_argument("--fused-denoiser-pointwise", action="store_true", help="Experimentally compile pure denoiser modulation and gated-MLP expressions; may slightly change rounding")
-parser.add_argument("--native-lumina-gqa", action="store_true", help="Use native PyTorch flash grouped-query attention in compatible unmasked Lumina/Z-Image layers")
-parser.add_argument("--native-krea-gqa", action="store_true", help="Avoid expanding Krea KV heads when native PyTorch flash GQA is available")
-parser.add_argument("--krea-reference-cache", action="store_true", help="Reuse fixed native Krea reference projections within the invariant cache budget")
-parser.add_argument("--direct-full-area-cfg", action="store_true", help="Skip redundant condition copies and unit-weight CFG accumulation for native full-area denoising")
-parser.add_argument("--vae-direct-pixels", action="store_true", help="Use native full VAE float32 pixels directly; avoids latent-dtype rounding and may slightly change output")
-parser.add_argument("--fast-image-postprocess", action="store_true", help="Convert CHW float images directly into contiguous HWC uint8 output")
-parser.add_argument("--native-token-assembly", action="store_true", help="Experimental native Z-Image token assembly and uniform unpatchification")
-parser.add_argument("--static-sigma-control", action="store_true", help="Experimental versioned CPU sigma control flow; GPU arithmetic is unchanged")
-parser.add_argument("--qwen-intermediate-only", action="store_true", help="Skip unused final Qwen text encoder layers for native Z-Image and Klein conditioning")
-parser.add_argument("--qwen-batched-prompts", action="store_true", help="Experimentally batch pairs of equal-length native Qwen prompts when the encoder is resident")
-parser.add_argument("--flux-fused-qk-rope", action="store_true", help="Experimental native FLUX/Klein fused Q/K normalization and rotary")
-parser.add_argument("--native-int8-mlp-activation", action="store_true", help="Experimental ConvRot INT8 activation-quantizer fusion; can change rounding")
-parser.add_argument("--flux-reference-cache", action="store_true", help="Cache immutable native FLUX/Klein reference tokens and compatible dense projections with the invariant cache budget")
-parser.add_argument("--target-only-output-head", action="store_true", help="Experimentally skip output projection for discarded reference and caption tokens; can change rounding")
-parser.add_argument("--assembled-condition-cache", action="store_true", help="Cache native assembled conditioning tensors within the invariant cache budget")
-parser.add_argument("--conditioning-reconstruction-cache", action="store_true", help="Experimental one-entry native conditioning reconstruction cache (up to 32 MiB)")
-parser.add_argument("--pin-quantized-weights", action="store_true", help="Permit eligible packed GGUF and supported Comfy-Kitchen weight storage to use existing shared-memory pinning limits")
-parser.add_argument("--nunchaku-rope-cache", action="store_true", help="Experimental sampling-scoped Nunchaku Z-Image packed rotary reuse; requires invariant cache budget")
-parser.add_argument("--fused-flux-residual", action="store_true", help="Experimental in-place fused FLUX gated residual updates; can change rounding")
-parser.add_argument("--fused-flux-attention-assembly", action="store_true", help="Experimental single Triton text/image QKV assembly launch in native FLUX double blocks on SM86")
-parser.add_argument("--fused-flux-rms-rope-assembly", action="store_true", help="Experimental SM86 tiled RMSNorm/RoPE/QKV assembly; may change rounding; declines when --flux-fused-qk-rope is enabled")
+performance_group = parser.add_mutually_exclusive_group()
+performance_group.add_argument("--disable-auto-performance", action="store_true", help="Disable automatic performance optimizations for troubleshooting")
+performance_group.add_argument("--experimental-performance", action="store_true", help="Enable compatible experimental performance optimizations; hardware and workload select the paths")
+parser.add_argument("--residency-plan", type=str, default=None, metavar="JSON", help="Optional trace-guided residency plan for the same checkpoint")
 
 parser.add_argument("--text-enc-device", type=str, default=None, metavar="DEVICE", help='Set the device to load text encoder (e.g. "cuda:1")')
 parser.add_argument("--vae-device", type=str, default=None, metavar="DEVICE", help='Set the device to load VAE (e.g. "cuda:1")')
@@ -113,10 +84,88 @@ parser.add_argument("--reserve-vram", type=float, default=None, metavar="GB", he
 parser.add_argument("--disable-smart-memory", action="store_true", help="Aggressively offload to RAM instead of keeping models in VRAM when possible")
 parser.add_argument("--force-non-blocking", action="store_true", help="Use non-blocking operations for all applicable tensors")
 
-parser.add_argument("--cuda-malloc", action="store_true", help="improve memory allocation")
-parser.add_argument("--cuda-stream", type=int, nargs="?", metavar="NUM_STREAMS", const=2, help="improve offloading")
-parser.add_argument("--pin-shared-memory", action="store_true", help="improve RAM utilization")
-parser.add_argument("--expandable-segments", action="store_true", help="improve memory allocation ; experimental")
+class _ExplicitAllocator(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        namespace.cuda_allocator = values
+        namespace._explicit_cuda_allocator = True
+
+
+parser.add_argument("--cuda-allocator", choices=("native", "async", "expandable"), default="native", action=_ExplicitAllocator, help="Select a CUDA allocator override (default: no override)")
+
+# Accept old launch scripts during migration without reviving the many
+# unsafe per-feature overrides or enabling unrelated experiments implicitly.
+_LEGACY_SWITCHES = (
+    "activation-space-lora",
+    "shared-activation-quantization",
+    "native-shared-int8-rows",
+    "shared-qkv-output",
+    "pack-int8-gate-up",
+    "pack-int8-qkv",
+    "segmented-int8-linear",
+    "reuse-prefetch-buffers",
+    "fused-denoiser-pointwise",
+    "native-lumina-gqa",
+    "native-krea-gqa",
+    "krea-reference-cache",
+    "direct-full-area-cfg",
+    "vae-direct-pixels",
+    "fast-image-postprocess",
+    "native-token-assembly",
+    "static-sigma-control",
+    "qwen-intermediate-only",
+    "qwen-batched-prompts",
+    "flux-fused-qk-rope",
+    "native-int8-mlp-activation",
+    "flux-reference-cache",
+    "target-only-output-head",
+    "assembled-condition-cache",
+    "conditioning-reconstruction-cache",
+    "pin-quantized-weights",
+    "nunchaku-rope-cache",
+    "fused-flux-residual",
+    "fused-flux-attention-assembly",
+    "fused-flux-rms-rope-assembly",
+    "pin-shared-memory",
+)
+_LEGACY_BUDGETS = (
+    "invariant-cache-mib",
+    "resident-denoiser-graph-mib",
+    "weight-prefetch-mib",
+)
+for _name in _LEGACY_SWITCHES + ("cuda-malloc", "expandable-segments"):
+    parser.add_argument("--" + _name, dest="_legacy_" + _name.replace("-", "_"),
+                        action="store_true", help=argparse.SUPPRESS)
+for _name in _LEGACY_BUDGETS:
+    parser.add_argument("--" + _name, dest="_legacy_" + _name.replace("-", "_"),
+                        type=int, default=None, help=argparse.SUPPRESS)
+parser.add_argument("--cuda-stream", dest="_legacy_cuda_stream", type=int, nargs="?", const=2,
+                    default=None, help=argparse.SUPPRESS)
+
+
+def configure_legacy_performance(parsed):
+    """Translate allocator aliases; hardware policy owns retired feature controls."""
+    malloc = getattr(parsed, "_legacy_cuda_malloc", False)
+    expandable = getattr(parsed, "_legacy_expandable_segments", False)
+    if not getattr(parsed, "_explicit_cuda_allocator", False):
+        if malloc:
+            parsed.cuda_allocator = "async"
+        elif expandable:
+            parsed.cuda_allocator = "expandable"
+    legacy = [name for name in _LEGACY_SWITCHES
+              if getattr(parsed, "_legacy_" + name.replace("-", "_"), False)]
+    legacy += [name for name in _LEGACY_BUDGETS + ("cuda-stream",)
+               if getattr(parsed, "_legacy_" + name.replace("-", "_"), None) is not None]
+    if malloc or expandable:
+        warnings.warn("Deprecated allocator flags: use --cuda-allocator " + parsed.cuda_allocator +
+                      " (explicit --cuda-allocator wins; async wins over expandable if both old flags are present).",
+                      FutureWarning, stacklevel=1)
+    if legacy:
+        warnings.warn("Retired performance flags accepted but ignored: " +
+                      ", ".join("--" + name for name in legacy) +
+                      ". Hardware policy selects compatible paths; use --experimental-performance only if desired.",
+                      FutureWarning, stacklevel=1)
+    return parsed
+
 
 parser.add_argument("--fast-fp8", action="store_true", help="torch._scaled_mm")
 parser.add_argument("--fast-fp16", action="store_true", help="torch.backends.cuda.matmul.allow_fp16_accumulation")
@@ -158,7 +207,12 @@ def configure_multi_gpu(parsed):
 
 
 args, _ = parser.parse_known_args()
+configure_legacy_performance(args)
 configure_multi_gpu(args)
+
+from backend.performance_profile import initialize_performance_fields
+
+initialize_performance_fields(args)
 
 from typing import TYPE_CHECKING
 

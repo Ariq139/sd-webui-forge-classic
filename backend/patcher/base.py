@@ -178,6 +178,8 @@ class ModelPatcher:
         self.parent = None
         self.pinned = set()
         self.pinned_quantized_sources = {}
+        from backend.projection_pinning import ProjectionPins
+        self.projection_pins = ProjectionPins()
 
         if not hasattr(self.model, "model_loaded_weight_memory"):
             self.model.model_loaded_weight_memory = 0
@@ -223,6 +225,7 @@ class ModelPatcher:
         n.object_patches_backup = self.object_patches_backup
         n.pinned = self.pinned
         n.pinned_quantized_sources = self.pinned_quantized_sources
+        n.projection_pins = self.projection_pins
 
         return n
 
@@ -473,6 +476,9 @@ class ModelPatcher:
         if key not in self.patches and not force_cast:
             return weight
 
+        from modules.batch_resources import evict_bulk_graph
+        if not return_weight:
+            evict_bulk_graph(self.model)
         inplace_update = self.weight_inplace_update or inplace_update
 
         if key not in self.backup and not return_weight:
@@ -520,26 +526,38 @@ class ModelPatcher:
         raw = memory_management.packed_gguf_pin_storage(weight)
         if memory_management.pin_memory(weight):
             self.pinned.add(key)
-            if raw is not None:
-                self.pinned_quantized_sources[key] = [raw]
+            # Retain the actual allocation for ordinary weights as well.
+            # A parameter rebind must not lose the registration owner.
+            self.pinned_quantized_sources[key] = [raw if raw is not None else weight.detach()]
+
+    def pin_projection_group(self, keys, raw):
+        # A whole-allocation registration is shared by every projection member.
+        return self.projection_pins.register(keys, raw.detach(), self.pinned, memory_management.pin_raw_memory)
 
     def unpin_weight(self, key):
+        from backend.pin_ranges import HostUnregisterError
         if key in self.pinned:
+            if self.projection_pins.release(key, self.pinned, memory_management.unpin_memory):
+                return
             raw = self.pinned_quantized_sources.get(key)
             if raw is not None:
                 # Retain the original registration owner even if the module's
                 # weight was replaced or repacked. Do not free it on failure.
                 while raw:
                     if not memory_management.unpin_memory(raw[-1]):
-                        raise RuntimeError(f"Unable to unregister packed weight storage: {key}")
+                        raise HostUnregisterError(f"Unable to unregister packed weight storage: {key}")
                     raw.pop()
                 del self.pinned_quantized_sources[key]
             else:
                 weight, _, _ = get_key_weight(self.model, key)
-                memory_management.unpin_memory(weight)
+                if not memory_management.unpin_memory(weight):
+                    raise HostUnregisterError(f"Unable to unregister weight storage: {key}")
             self.pinned.remove(key)
 
-    def unpin_all_weights(self):
+    def unpin_all_weights(self, *, best_effort=False):
+        if best_effort:
+            from backend.pin_ranges import reclaim_registered_keys
+            return reclaim_registered_keys(self.pinned, self.unpin_weight, self.projection_pins.groups)
         for key in list(self.pinned):
             self.unpin_weight(key)
 
@@ -574,6 +592,8 @@ class ModelPatcher:
         return loading
 
     def load(self, device_to=None, lowvram_model_memory=0, force_patch_weights=False, full_load=False):
+        from modules.batch_resources import evict_bulk_graph
+        evict_bulk_graph(self.model)
         mem_counter = 0
         patch_counter = 0
         lowvram_counter = 0
@@ -584,25 +604,52 @@ class ModelPatcher:
         offloaded = []
         offload_buffer = 0
         loading.sort(reverse=True)
-        # Only reorder size-identical groups in a fresh, unpatched single-GPU
-        # load. The original scratch-reserve arithmetic and unload order stay.
+        runtime_resident = None
+        placement_owner = None
+        placement_prefixes = ()
+        placement_samples = []
+        # Fresh, unpatched single-device loads only. The measured planner
+        # replays the original scratch-reserve arithmetic and admission order.
         from backend.single_gpu_fastpaths import single_gpu_flag
-        if (single_gpu_flag("residency_plan") and not full_load and not force_patch_weights
+        if ((single_gpu_flag("residency_plan") or single_gpu_flag("krea_hot_residency"))
+                and not full_load and not force_patch_weights
                 and getattr(device_to, "type", None) == "cuda"
                 and not self.force_cast_weights and not self.patches and not self.object_patches
                 and not self.weight_wrapper_patches and not self.backup
                 and not getattr(self, "extra_model_patchers_during_sampling", None)):
             from backend.args import args
             from backend.modules.k_model import KModel
-            from backend.residency_policy import load_plan, fresh_load_order
+            from backend.residency_policy import load_plan, fresh_load_order, hot_krea_load_order
             from backend.sampling.invariant_cache import cache_dependencies_safe
             if (type(self.model) is KModel
                     and not getattr(self.model.diffusion_model, "_anima_shard_devices", None)
                     and cache_dependencies_safe(self.model.diffusion_model)):
-                evidence = load_plan(args.residency_plan, self.model.diffusion_model)
-                ordered = fresh_load_order(loading, evidence)
+                evidence = load_plan(args.residency_plan, self.model.diffusion_model) if args.residency_plan else None
+                ordered = loading
+                if evidence:
+                    ordered = fresh_load_order(loading, evidence)
+                elif single_gpu_flag("krea_hot_residency"):
+                    from backend.nn.krea import SingleStreamDiT
+                    if type(self.model.diffusion_model) is SingleStreamDiT:
+                        ordered = hot_krea_load_order(loading)
+                    if single_gpu_flag("memory_safeguards") or getattr(args, "experimental_performance", False):
+                        from backend.stage_architectures import residency_prefixes
+                        from backend.runtime_residency import adaptive_resident_set, runtime_evidence, placement_evidence
+                        prefixes = residency_prefixes(self.model.diffusion_model)
+                        if prefixes:
+                            measured = runtime_evidence(self.model.diffusion_model, device_to, self.patches_uuid)
+                            placement = None
+                            if single_gpu_flag("remaining_experiments"):
+                                placement_owner = self.model.diffusion_model
+                                placement_prefixes = prefixes
+                                placement = placement_evidence(placement_owner, device_to, self.patches_uuid)
+                            runtime_resident = adaptive_resident_set(ordered, measured, lowvram_model_memory,
+                                                                     memory_management.NUM_STREAMS, prefixes, placement=placement)
+                            if runtime_resident is not None:
+                                logger.info("Applying runtime-measured %s residency within the original memory budget",
+                                            type(self.model.diffusion_model).__name__)
                 if [item[2] for item in ordered] != [item[2] for item in loading]:
-                    logger.info("Applying measured residency priority within equal-size groups")
+                    logger.info("Applying %s residency priority within equal-size groups", "measured" if evidence else "Krea frequency")
                     loading = ordered
         for i, x in enumerate(loading):
             module_offload_mem, module_mem, n, m, params = x
@@ -611,6 +658,10 @@ class ModelPatcher:
 
             potential_offload = max(offload_buffer, module_offload_mem + sum([x1[1] for x1 in loading[i + 1 : i + 1 + memory_management.NUM_STREAMS]]))
             lowvram_fits = mem_counter + module_mem + potential_offload < lowvram_model_memory
+            if runtime_resident is not None:
+                # The planner replays these same checks and may decline weights
+                # that would otherwise fit. Keep the actual fit check as a guard.
+                lowvram_fits = lowvram_fits and n in runtime_resident
 
             weight_key = "{}.weight".format(n)
             bias_key = "{}.bias".format(n)
@@ -697,7 +748,23 @@ class ModelPatcher:
             m.forge_patched_weights = True
 
         for x in load_completely:
-            x[2].to(device_to)
+            _, name, module, params = x
+            relative = name.removeprefix("diffusion_model.")
+            measure = (placement_owner is not None and len(placement_samples) < 128
+                       and name.startswith("diffusion_model.") and relative.startswith(placement_prefixes)
+                       and hasattr(module, "parameters_manual_cast") and bool(params)
+                       and all(type(p) is torch.nn.Parameter and p.device.type == "cpu"
+                               and p.dtype in (torch.float16, torch.bfloat16, torch.float32)
+                               and p.is_contiguous() for p in params.values()))
+            if measure:
+                stream = torch.cuda.current_stream(device_to)
+                start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+                start.record(stream)
+                module.to(device_to)
+                end.record(stream)
+                placement_samples.append((relative, start, end))
+            else:
+                module.to(device_to)
 
         from backend.gate_up_packing import pack_offloaded_gate_up
         pack_offloaded_gate_up(self, offloaded)
@@ -727,6 +794,9 @@ class ModelPatcher:
         elif memory_management.is_device_xpu(device_to):
             torch.xpu.current_stream(device_to).synchronize()
 
+        if placement_owner is not None and placement_samples:
+            from backend.runtime_residency import record_placement_samples
+            record_placement_samples(placement_owner, device_to, self.patches_uuid, placement_samples)
         self.current_device = device_to
         self.model.lowvram_patch_counter += patch_counter
         self.model.model_loaded_weight_memory = mem_counter
@@ -749,6 +819,8 @@ class ModelPatcher:
         return self.model
 
     def unpatch_model(self, device_to=None, unpatch_weights=True):
+        from modules.batch_resources import evict_bulk_graph
+        evict_bulk_graph(self.model)
         if unpatch_weights:
             self.unpin_all_weights()
             if self.model.model_lowvram:
@@ -787,6 +859,8 @@ class ModelPatcher:
         self.object_patches_backup.clear()
 
     def partially_unload(self, device_to, memory_to_free=0, force_patch_weights=False):
+        from modules.batch_resources import evict_bulk_graph
+        evict_bulk_graph(self.model)
         memory_freed = 0
         patch_counter = 0
         unload_list = self._load_list()
@@ -889,6 +963,8 @@ class ModelPatcher:
         return self.model.model_loaded_weight_memory - current_used
 
     def detach(self, unpatch_all=True):
+        from modules.batch_resources import evict_bulk_graph
+        evict_bulk_graph(self.model)
         self.model_patches_to(self.offload_device)
         if unpatch_all:
             self.unpatch_model(self.offload_device, unpatch_weights=unpatch_all)

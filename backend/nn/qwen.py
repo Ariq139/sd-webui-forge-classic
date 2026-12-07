@@ -6,6 +6,7 @@ from contextlib import nullcontext
 from typing import Optional, Tuple
 
 import torch
+from backend.stage_runtime import run_stage
 import torch.nn as nn
 import torch.nn.functional as F
 from einops import repeat
@@ -461,7 +462,7 @@ class QwenImageTransformer2DModel(nn.Module):
                 encoder_hidden_states = out["txt"]
             else:
                 with torch.cuda.device(hidden_states.device) if shard else nullcontext():
-                    encoder_hidden_states, hidden_states = block(
+                    encoder_hidden_states, hidden_states = run_stage(block, hidden_states,
                         hidden_states=hidden_states,
                         encoder_hidden_states=encoder_hidden_states,
                         encoder_hidden_states_mask=encoder_hidden_states_mask,

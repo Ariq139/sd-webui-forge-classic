@@ -28,6 +28,7 @@ class State:
     preview_step: int = 0
     sampling_step: int = 0
     sampling_steps: int = 0
+    sampling_active: bool = False
     current_latent = None
     current_image = None
     current_image_sampling_step = 0
@@ -39,6 +40,7 @@ class State:
     _server_command: Optional[str] = None
 
     def __init__(self):
+        self._preview_lock = threading.RLock()
         self.server_start = time.time()
         if stream.should_use_stream():
             self.vae_stream = stream.get_vae_stream()
@@ -124,6 +126,8 @@ class State:
 
     def begin(self, job: str = "(unknown)"):
         self.sampling_step = 0
+        self.sampling_steps = 0
+        self.sampling_active = False
         self.preview_step = 0
         self.time_start = time.time()
         self.job_count = -1
@@ -131,9 +135,10 @@ class State:
         self.job_no = 0
         self.job_timestamp = datetime.datetime.now().strftime("%Y%m%d%H%M%S")
         self.current_latent: torch.Tensor = None
-        self.current_image: Image.Image = None
+        with self._preview_lock:
+            self.current_image: Image.Image = None
+            self.id_live_preview = 0
         self.current_image_sampling_step = 0
-        self.id_live_preview = 0
         self.skipped = False
         self.interrupted = False
         self.stopping_generation = False
@@ -145,6 +150,7 @@ class State:
         log.info("Starting job %s", job)
 
     def end(self):
+        self.sampling_active = False
         duration = time.time() - self.time_start
         log.info("Ending job %s (%.2f seconds)", self.job, duration)
         self.job = ""
@@ -195,5 +201,10 @@ class State:
     def assign_current_image(self, image: Image.Image):
         if shared.opts.live_previews_image_format == "jpeg" and not getattr(image, "is_animated", False) and image.mode != "RGB":
             image = image.convert("RGB")
-        self.current_image = image
-        self.id_live_preview += 1
+        with self._preview_lock:
+            self.current_image = image
+            self.id_live_preview += 1
+
+    def preview_snapshot(self):
+        with self._preview_lock:
+            return self.id_live_preview, self.current_image

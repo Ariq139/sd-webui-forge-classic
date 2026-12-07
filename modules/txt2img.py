@@ -106,6 +106,8 @@ def txt2img_upscale_function(id_task: str, request: gr.Request, gallery, gallery
         return gallery, generation_info, f"Bad image index: {gallery_index}", ""
 
     geninfo = ui_result_utils.decode_metadata(generation_info)
+    if geninfo.get("_forge_mobile_page"):
+        return gr.skip(), gr.skip(), gr.skip(), "Upscale is unavailable on paginated results; use Send to img2img or generate with the desktop gallery."
 
     # catch situation where user tries to hires-fix the grid: probably a mistake, results can be bad aspect ratio - just don't do it
     first_image_index = ui_result_utils.first_image_index(geninfo)
@@ -170,6 +172,8 @@ def txt2img_upscale_function(id_task: str, request: gr.Request, gallery, gallery
 
 
 def txt2img_function(id_task: str, request: gr.Request, *args, _native_seed=None):
+    from modules.completed_gallery import gallery
+    gallery.begin_attempt(id_task)
     capabilities = get_capabilities(
         opts.forge_preset,
         getattr(opts, f"forge_checkpoint_{opts.forge_preset}", getattr(opts, "sd_model_checkpoint", "")),
@@ -226,6 +230,10 @@ def txt2img_function(id_task: str, request: gr.Request, *args, _native_seed=None
         processed = modules.scripts.scripts_txt2img.run(p, *p.script_args)
 
         if processed is None:
+            # Only this native UI fallback may return private saved-image references.
+            # API, extension and hires callers retain PIL results.
+            from modules import progress
+            p._forge_native_ui_request = progress.current_recovery_owner is not None
             processed = processing.process_images(p)
 
     shared.total_tqdm.clear()

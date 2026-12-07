@@ -1,0 +1,350 @@
+// A separate gallery: never overwrite Gradio's final gallery or its metadata.
+class ForgeCompletedPageState {
+    constructor() {
+        this.reset(null);
+    }
+
+    reset(token) {
+        this.token = token;
+        this.summary = null;
+        this.wanted = -1; // Follow the latest page until the user navigates.
+        this.page = null;
+        this.revision = -1;
+    }
+
+    observe(summary) {
+        if (!summary || !Number.isInteger(summary.revision)) return false;
+        if (this.summary && summary.revision < this.summary.revision) return false;
+        if (this.summary && this.summary.attempt !== summary.attempt) {
+            this.wanted = -1;
+            this.page = null;
+            this.revision = -1;
+        }
+        this.summary = summary;
+        return this.revision !== summary.revision;
+    }
+
+    accept(token, wanted, page) {
+        if (token !== this.token || wanted !== this.wanted || !page
+                || !Number.isInteger(page.revision) || !Array.isArray(page.entries)
+                || page.entries.length > 12 || page.revision < this.revision
+                || (this.summary && page.revision < this.summary.revision)) return false;
+        const retry = this.summary && this.summary.attempt !== page.attempt;
+        this.observe(page);
+        // A retry resets the user's page selection to latest. Fetch that
+        // page instead of accepting a response for the previous selection.
+        if (retry && wanted !== -1) return false;
+        this.page = page;
+        this.revision = page.revision;
+        return true;
+    }
+
+    move(delta) {
+        if (!this.page) return false;
+        const target = Math.max(0, Math.min(this.page.pages - 1, this.page.page + delta));
+        if (target === this.page.page) return false;
+        this.wanted = target;
+        return true;
+    }
+}
+
+class ForgeCompletedGallery {
+    constructor(tab, env) {
+        this.tab = tab;
+        this.env = env;
+        this.state = new ForgeCompletedPageState();
+        this.panel = null;
+        this.cards = new Map();
+        this.pageRequest = null;
+        this.mediaRequest = null;
+        this.downloadRequest = null;
+        this.downloadURL = null;
+        this.downloadTimer = null;
+        this.paused = false;
+        this.retryTimer = null;
+    }
+
+    setTask(token) {
+        if (token === this.state.token) return;
+        this.cancel();
+        this.clearCards();
+        this.panel?.remove();
+        this.panel = null;
+        this.state.reset(token);
+        if (token) this.state.wanted = this.env.readPage?.(this.tab, token) ?? -1;
+    }
+
+    rememberPage() {
+        if (this.state.token) this.env.writePage?.(this.tab, this.state.token, this.state.wanted);
+    }
+
+    cancel() {
+        this.pageRequest?.abort();
+        this.mediaRequest?.abort();
+        this.downloadRequest?.abort();
+        this.pageRequest = this.mediaRequest = this.downloadRequest = null;
+        if (this.downloadTimer !== null) clearTimeout(this.downloadTimer);
+        if (this.downloadURL) URL.revokeObjectURL(this.downloadURL);
+        this.downloadURL = this.downloadTimer = null;
+        if (this.retryTimer !== null) clearTimeout(this.retryTimer);
+        this.retryTimer = null;
+    }
+
+    clearCards() {
+        for (const card of this.cards.values()) this.releaseCard(card);
+        this.cards.clear();
+    }
+
+    releaseCard(card) {
+        card.image.removeAttribute("src");
+        if (card.url) URL.revokeObjectURL(card.url);
+        card.node.remove();
+    }
+
+    pause() {
+        this.paused = true;
+        this.cancel();
+        this.clearCards();
+    }
+
+    resume() {
+        if (!this.state.token || !this.env.visible()) return;
+        const wasPaused = this.paused;
+        this.paused = false;
+        this.reconcile();
+        if (wasPaused || !this.state.page || !this.cards.size) this.refresh();
+        else {
+            for (const card of this.cards.values()) if (card.entry.available) card.failed = false;
+            this.pump();
+        }
+    }
+
+    observe(token, summary) {
+        if (token !== this.state.token || !summary) return;
+        const prior = this.state.summary;
+        if (this.state.observe(summary) && !this.paused) {
+            if (prior && prior.attempt !== this.state.summary.attempt) {
+                this.cancel();
+                this.clearCards();
+                this.rememberPage();
+            }
+            this.reconcile();
+            this.refresh();
+        }
+    }
+
+    makePanel() {
+        const panel = document.createElement("details");
+        panel.className = "forge-completed-gallery";
+        panel.open = true;
+        const title = document.createElement("summary");
+        title.textContent = "Completed images";
+        const label = document.createElement("p");
+        label.className = "forge-completed-status";
+        label.setAttribute("role", "status");
+        const nav = document.createElement("div");
+        nav.className = "forge-completed-nav";
+        const prev = document.createElement("button"), next = document.createElement("button"), latest = document.createElement("button");
+        for (const button of [prev, next, latest]) button.type = "button";
+        prev.textContent = "Previous";
+        next.textContent = "Next";
+        latest.textContent = "Latest";
+        prev.addEventListener("click", () => { if (this.state.move(-1)) { this.rememberPage(); this.refresh(true); } });
+        next.addEventListener("click", () => { if (this.state.move(1)) { this.rememberPage(); this.refresh(true); } });
+        latest.addEventListener("click", () => { this.state.wanted = -1; this.rememberPage(); this.refresh(true); });
+        nav.append(prev, latest, next);
+        const grid = document.createElement("div");
+        grid.className = "forge-completed-grid";
+        panel.addEventListener("toggle", () => { if (panel.open) this.pump(); });
+        panel.append(title, label, nav, grid);
+        this.panel = panel;
+        this.nodes = {title, label, prev, next, latest, grid};
+    }
+
+    reconcile() {
+        if (!this.env.enabled()) {
+            if (this.panel) {
+                this.cancel();
+                this.clearCards();
+                this.panel.remove();
+                this.panel = null;
+            }
+            return;
+        }
+        if (!this.state.summary) return;
+        const anchor = this.env.anchor(this.tab);
+        if (!anchor) return;
+        if (!this.panel) this.makePanel();
+        if (this.panel.previousElementSibling !== anchor) anchor.after(this.panel);
+        const summary = this.state.summary, page = this.state.page;
+        const count = summary.expected === null ? String(summary.completed) : summary.completed + "/" + summary.expected;
+        const title = "Completed images — " + count + (summary.finished ? " (finished)" : "");
+        if (this.nodes.title.textContent !== title) this.nodes.title.textContent = title;
+        let message = page ? "Page " + (page.page + 1) + " / " + page.pages : "Loading completed images…";
+        if (summary.attempt > 1) message += " · Attempt " + summary.attempt;
+        if (summary.retained < summary.completed) message += " · " + summary.retained + " recent results retained; check output files for earlier saved images.";
+        if (this.nodes.label.textContent !== message) this.nodes.label.textContent = message;
+        const disabled = [!page || page.page === 0, !page || page.page + 1 >= page.pages, this.state.wanted === -1];
+        for (const [i, button] of [this.nodes.prev, this.nodes.next, this.nodes.latest].entries()) {
+            if (button.disabled !== disabled[i]) button.disabled = disabled[i];
+        }
+    }
+
+    async post(path, data, signal) {
+        return fetch(path, {method: "POST", credentials: "same-origin", cache: "no-store",
+            headers: {"Content-Type": "application/json"}, signal,
+            body: JSON.stringify({recovery_token: this.state.token, recovery_tab: this.tab, ...data})});
+    }
+
+    async refresh(force = false) {
+        if (this.paused || !this.state.token || !this.env.visible() || !this.env.enabled()) return;
+        if (this.pageRequest && !force) return;
+        this.pageRequest?.abort();
+        const controller = new AbortController();
+        this.pageRequest = controller;
+        const token = this.state.token, wanted = this.state.wanted;
+        const timeout = setTimeout(() => controller.abort(), 15000);
+        let again = false;
+        try {
+            const response = await this.post("./internal/completed-gallery", {page: wanted}, controller.signal);
+            if (!response.ok) throw new Error("Page request failed");
+            const page = await response.json();
+            if (controller.signal.aborted || this.pageRequest !== controller || this.state.token !== token) return;
+            if (this.state.accept(token, wanted, page)) {
+                this.reconcile();
+                this.render(page.entries);
+            } else if (page) {
+                again = true;
+            } else if (!page && this.state.summary) {
+                // Expired recovery must not leave controls showing an old page.
+                this.clearCards();
+                this.state.reset(token);
+                this.panel?.remove();
+                this.panel = null;
+            }
+        } catch (_) {
+            // The next progress poll or explicit navigation retries.
+        } finally {
+            clearTimeout(timeout);
+            if (this.pageRequest === controller) {
+                this.pageRequest = null;
+                if (again && !this.paused && this.retryTimer === null) {
+                    this.retryTimer = setTimeout(() => { this.retryTimer = null; this.refresh(); }, 500);
+                }
+            }
+        }
+    }
+
+    render(entries) {
+        if (!this.panel) return;
+        const ids = new Set(entries.map(entry => entry.id));
+        for (const [id, card] of this.cards) {
+            if (!ids.has(id)) {
+                this.releaseCard(card);
+                this.cards.delete(id);
+            }
+        }
+        if (this.mediaRequest && !this.cards.has(this.mediaRequest.imageId)) this.mediaRequest.abort();
+        for (const entry of entries) {
+            if (this.cards.has(entry.id)) continue;
+            const node = document.createElement("article"), image = document.createElement("img");
+            image.alt = "Completed image " + entry.ordinal;
+            image.loading = "lazy";
+            image.decoding = "async";
+            const caption = document.createElement("div");
+            caption.textContent = "#" + entry.ordinal + " · Seed " + entry.seed + " · " + entry.width + "×" + entry.height;
+            const details = document.createElement("details"), label = document.createElement("summary"), info = document.createElement("pre");
+            label.textContent = "Parameters";
+            info.textContent = entry.infotext;
+            details.append(label, info);
+            const download = document.createElement("button");
+            download.type = "button";
+            download.textContent = entry.available ? "Download original" : "Original unavailable";
+            download.disabled = !entry.available;
+            const card = {node, image, entry, download, url: null, failed: !entry.available};
+            download.addEventListener("click", () => this.download(card));
+            node.append(image, caption, details, download);
+            this.cards.set(entry.id, card);
+            this.nodes.grid.append(node);
+        }
+        // Eviction can shift page boundaries; keep displayed order aligned
+        // with the server's completion order without reloading shared cards.
+        for (const [i, entry] of entries.entries()) {
+            const node = this.cards.get(entry.id).node;
+            if (this.nodes.grid.children[i] !== node) this.nodes.grid.insertBefore(node, this.nodes.grid.children[i] || null);
+        }
+        this.pump();
+    }
+
+    async pump() {
+        if (this.paused || this.mediaRequest || !this.panel?.open || !this.env.visible()) return;
+        const card = [...this.cards.values()].find(item => !item.url && !item.failed);
+        if (!card) return;
+        const controller = new AbortController();
+        controller.imageId = card.entry.id;
+        this.mediaRequest = controller;
+        const timeout = setTimeout(() => controller.abort(), 15000);
+        const token = this.state.token;
+        try {
+            const response = await this.post("./internal/completed-image", {image_id: card.entry.id}, controller.signal);
+            if (response.status === 503) {
+                // Another thumbnail encoder is busy; retry without looping.
+                if (this.retryTimer === null) this.retryTimer = setTimeout(() => { this.retryTimer = null; this.pump(); }, 1000);
+                return;
+            }
+            if (!response.ok) throw new Error("Thumbnail unavailable");
+            const blob = await response.blob();
+            if (controller.signal.aborted || this.state.token !== token || this.cards.get(card.entry.id) !== card) return;
+            card.url = URL.createObjectURL(blob);
+            card.image.src = card.url;
+        } catch (_) {
+            if (!controller.signal.aborted || this.mediaRequest === controller) card.failed = true;
+        } finally {
+            clearTimeout(timeout);
+            if (this.mediaRequest === controller) {
+                this.mediaRequest = null;
+                if (this.retryTimer === null) this.pump();
+            }
+        }
+    }
+
+    async download(card) {
+        if (this.downloadRequest || this.paused) return;
+        const controller = new AbortController();
+        this.downloadRequest = controller;
+        card.download.disabled = true;
+        const token = this.state.token;
+        const timeout = setTimeout(() => controller.abort(), 120000);
+        try {
+            const response = await this.post("./internal/completed-image", {image_id: card.entry.id, download: true}, controller.signal);
+            if (!response.ok) throw new Error("Original unavailable");
+            const blob = await response.blob();
+            if (controller.signal.aborted || this.state.token !== token) return;
+            if (this.downloadTimer !== null) clearTimeout(this.downloadTimer);
+            if (this.downloadURL) URL.revokeObjectURL(this.downloadURL);
+            this.downloadURL = URL.createObjectURL(blob);
+            const link = document.createElement("a");
+            link.href = this.downloadURL;
+            const match = /filename="([a-zA-Z0-9._-]+)"/.exec(response.headers.get("Content-Disposition") || "");
+            link.download = match ? match[1] : "completed-image-" + card.entry.ordinal;
+            document.body.append(link);
+            link.click();
+            link.remove();
+            const url = this.downloadURL;
+            this.downloadTimer = setTimeout(() => {
+                URL.revokeObjectURL(url);
+                if (this.downloadURL === url) this.downloadURL = this.downloadTimer = null;
+            }, 30000);
+        } catch (_) {
+            if (!controller.signal.aborted) card.download.textContent = "Original unavailable — retry";
+        } finally {
+            clearTimeout(timeout);
+            if (this.downloadRequest === controller) this.downloadRequest = null;
+            if (this.cards.get(card.entry.id) === card) card.download.disabled = false;
+        }
+    }
+}
+
+if (typeof module !== "undefined" && module.exports) {
+    module.exports = {ForgeCompletedPageState, ForgeCompletedGallery};
+}

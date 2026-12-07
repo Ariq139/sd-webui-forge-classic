@@ -1,4 +1,5 @@
 import html
+import logging
 import os.path
 import time
 import traceback
@@ -20,33 +21,99 @@ def wrap_queued_call(func):
     return f
 
 
-def wrap_gradio_gpu_call(func, extra_outputs=None):
+def wrap_gradio_gpu_call(func, extra_outputs=None, *, result_tab=None):
     @wraps(func)
-    def f(*args, **kwargs):
-
-        # if the first argument is a string that says "task(...)", it is treated as a job id
-        if args and type(args[0]) == str and args[0].startswith("task(") and args[0].endswith(")"):
-            id_task = args[0]
-            progress.add_task_to_queue(id_task)
-        else:
-            id_task = None
-
-        with queue_lock:
+    def run_job(*args, **kwargs):
+        recovery_owner = kwargs.pop("_forge_recovery_owner", None)
+        id_task = args[0] if args and isinstance(args[0], str) and args[0].startswith("task(") and args[0].endswith(")") else None
+        result = None
+        try:
+            if recovery_owner is not None:
+                progress.prepare_private_state()
+            shared.state.begin(job=id_task)
+            progress.start_task(id_task, recovery_owner)
+            result = func(*args, **kwargs)
+        finally:
             try:
-                shared.state.begin(job=id_task)
-                progress.start_task(id_task)
-                res = func(*args, **kwargs)
-                progress.record_results(id_task, res)
+                shared.state.end()
+            except Exception as error:
+                logging.getLogger(__name__).exception("Generation state cleanup failed")
+                if isinstance(result, (tuple, list)) and result and isinstance(result[-1], str):
+                    result = (*result[:-1], result[-1] + f"<div class='error'>Cleanup failed: {html.escape(str(error))}</div>")
             finally:
-                try:
-                    shared.state.end()
-                finally:
-                    _reset_job_state()
-                    progress.finish_task(id_task)
+                _reset_job_state()
+                progress.finish_task(id_task)
+        return result
 
-        return res
+    measured = wrap_gradio_call_no_job(run_job, extra_outputs=extra_outputs, add_stats=True)
 
-    return wrap_gradio_call_no_job(f, extra_outputs=extra_outputs, add_stats=True)
+    @wraps(func)
+    def wrapped(*args, **kwargs):
+        from modules.ui_result_recovery import public_task, reserved_task_id, recovery_ttl, DEFAULT_RECOVERY_MINUTES
+        token = args[0] if result_tab is not None and args else None
+        recovered_id = public_task(token)
+        if recovered_id is not None:
+            args = (recovered_id, *args[1:])
+        elif args and reserved_task_id(args[0]):
+            # Legacy callers cannot impersonate the private ID namespace.
+            args = (progress.create_task_id("legacy"), *args[1:])
+        recovery_owner = (token, result_tab) if recovered_id is not None else None
+        kwargs["_forge_recovery_owner"] = recovery_owner
+        id_task = args[0] if args and isinstance(args[0], str) and args[0].startswith("task(") and args[0].endswith(")") else None
+        if id_task is not None:
+            progress.add_task_to_queue(id_task, recovery_owner)
+        # The shared memory monitor, last_exception and GPU state are owned
+        # by the serialized request, including the final performance report.
+        with queue_lock:
+            from modules.completed_gallery import gallery as completed_gallery
+            main_thread.last_exception = None
+            # Only a capability-bearing built-in UI request owns this ledger.
+            if recovered_id is not None:
+                completed_gallery.start(token, result_tab)
+            try:
+                result = measured(*args, **kwargs)
+                if recovered_id is None:
+                    progress.record_results(id_task, result)
+                return result
+            finally:
+                if recovered_id is not None:
+                    completed_gallery.finish(token, ttl=recovery_ttl(getattr(shared.opts, "forge_recovery_minutes", DEFAULT_RECOVERY_MINUTES)))
+
+    if result_tab is None:
+        return wrapped
+
+    @wraps(func)
+    def deliver(*args, **kwargs):
+        from modules.ui_result_recovery import public_task, receipt, results, recovery_ttl, DEFAULT_RECOVERY_MINUTES, NO_SUBMIT
+        token = args[0] if args else None
+        if token == NO_SUBMIT:
+            import gradio as gr
+            return (gr.skip(),) * 5
+        if public_task(token) is None:
+            return wrapped(*args, **kwargs)
+        if not results.begin(token, result_tab):
+            # Duplicate submissions are result requests, not generation jobs.
+            return progress.restore_ui_result(token, result_tab)
+        result = None
+        try:
+            result = wrapped(*args, **kwargs)
+        finally:
+            try:
+                results.finish(token, result_tab, result, ttl=recovery_ttl(getattr(shared.opts, "forge_recovery_minutes", DEFAULT_RECOVERY_MINUTES)))
+            except Exception:
+                # Recovery bookkeeping must not invalidate an ordinary result.
+                logging.getLogger(__name__).exception("Failed to retain generation result")
+                results.finish(token, result_tab, None, ttl=recovery_ttl(getattr(shared.opts, "forge_recovery_minutes", DEFAULT_RECOVERY_MINUTES)))
+        from modules.mobile_gallery import paginated_token, page_result
+        from modules.ui_result_recovery import resolve_delivery_gallery
+        page = None
+        if paginated_token(token):
+            result, page = page_result(result, retained=results.status(token, result_tab) == "ready")
+        # Retain file references through cache admission and page geometry.
+        result, kind = resolve_delivery_gallery(result)
+        return receipt(result, token, kind, page if kind == "normal" else None)
+
+    return deliver
 
 
 def _reset_job_state():
@@ -79,9 +146,16 @@ def wrap_gradio_call(func, extra_outputs=None, add_stats=False):
 def wrap_gradio_call_no_job(func, extra_outputs=None, add_stats=False):
     @wraps(func)
     def f(*args, extra_outputs_array=extra_outputs, **kwargs):
-        run_memmon = shared.opts.memmon_poll_rate > 0 and not shared.mem_mon.disabled and add_stats
+        monitor_requested = add_stats and shared.opts.memmon_poll_rate > 0
+        run_memmon = monitor_requested and not shared.mem_mon.disabled
+        monitor_warning = "<p class='vram'>VRAM statistics unavailable.</p>" if monitor_requested and not run_memmon else ""
         if run_memmon:
-            shared.mem_mon.monitor()
+            try:
+                shared.mem_mon.monitor()
+            except Exception:
+                logging.getLogger(__name__).warning("Memory monitor start failed", exc_info=True)
+                run_memmon = False
+                monitor_warning = "<p class='vram'>VRAM statistics unavailable.</p>"
         t = time.perf_counter()
 
         try:
@@ -98,7 +172,14 @@ def wrap_gradio_call_no_job(func, extra_outputs=None, add_stats=False):
 
             res = extra_outputs_array + [f"<div class='error'>{html.escape(error_message)}</div>"]
 
-        devices.torch_gc()
+        try:
+            devices.torch_gc()
+        except Exception as e:
+            # Preserve a completed gallery and its timing even when cleanup fails.
+            logging.getLogger(__name__).exception("Post-generation cleanup failed")
+            if not add_stats:
+                raise
+            res[-1] = (res[-1] if isinstance(res[-1], str) else "") + f"<div class='error'>Cleanup failed: {html.escape(str(e))}</div>"
 
         if not add_stats:
             return tuple(res)
@@ -110,8 +191,18 @@ def wrap_gradio_call_no_job(func, extra_outputs=None, add_stats=False):
         if elapsed_m > 0:
             elapsed_text = f"{elapsed_m} min. " + elapsed_text
 
+        mem_stats = None
         if run_memmon:
-            mem_stats = {k: -(v // -(1024 * 1024)) for k, v in shared.mem_mon.stop().items()}
+            try:
+                raw = shared.mem_mon.stop()
+                if all(k in raw for k in ("active_peak", "reserved_peak", "system_peak", "total")):
+                    mem_stats = {k: -(v // -(1024 * 1024)) for k, v in raw.items()}
+                else:
+                    monitor_warning = "<p class='vram'>VRAM statistics unavailable.</p>"
+            except Exception:
+                logging.getLogger(__name__).warning("Memory monitor stop failed", exc_info=True)
+                monitor_warning = "<p class='vram'>VRAM statistics unavailable.</p>"
+        if mem_stats is not None:
             active_peak = mem_stats["active_peak"]
             reserved_peak = mem_stats["reserved_peak"]
             sys_peak = mem_stats["system_peak"]
@@ -128,7 +219,7 @@ def wrap_gradio_call_no_job(func, extra_outputs=None, add_stats=False):
 
             vram_html = f"<p class='vram'>{text_a}, <wbr>{text_r}, <wbr>{text_sys}</p>"
         else:
-            vram_html = ""
+            vram_html = monitor_warning
 
         if shared.opts.profiling_enable and os.path.exists(shared.opts.profiling_filename):
             profiling_html = f"<p class='profile'> [ <a href='{profiling.webpath()}' download>Profile</a> ] </p>"
@@ -136,6 +227,8 @@ def wrap_gradio_call_no_job(func, extra_outputs=None, add_stats=False):
             profiling_html = ""
 
         # last item is always HTML
+        if not isinstance(res[-1], str):
+            res[-1] = ""
         res[-1] += f"<div class='performance'><p class='time'>Time taken: <wbr><span class='measurement'>{elapsed_text}</span></p>{vram_html}{profiling_html}</div>"
 
         return tuple(res)

@@ -3,6 +3,10 @@ import math
 import torch
 
 from backend.memory_management import pytorch_attention_enabled
+from backend.activation_quantization import shared_activation_scope
+from backend.gate_up_packing import try_packed_projection_group, try_packed_gate_up
+from backend.single_gpu_fastpaths import single_gpu_flag
+from backend.sampling.invariant_cache import cache_dependencies_safe
 
 if pytorch_attention_enabled():
     from backend.attention import attention_pytorch as attention_function
@@ -49,8 +53,17 @@ class T5DenseGatedActDense(torch.nn.Module):
         self.act = activations[ff_activation]
 
     def forward(self, x):
-        hidden_gelu = self.act(self.wi_0(x))
-        hidden_linear = self.wi_1(x)
+        if type(self) is T5DenseGatedActDense and single_gpu_flag("remaining_experiments"):
+            with shared_activation_scope(x, (self.wi_0, self.wi_1)):
+                pair = try_packed_gate_up(x, self.wi_0, self.wi_1)
+                if pair is None:
+                    hidden_gelu = self.act(self.wi_0(x))
+                    hidden_linear = self.wi_1(x)
+                else:
+                    hidden_gelu, hidden_linear = self.act(pair[0]), pair[1]
+        else:
+            hidden_gelu = self.act(self.wi_0(x))
+            hidden_linear = self.wi_1(x)
         x = hidden_gelu * hidden_linear
         x = self.wo(x)
         return x
@@ -122,9 +135,14 @@ class T5Attention(torch.nn.Module):
         return values
 
     def forward(self, x, mask=None, past_bias=None):
-        q = self.q(x)
-        k = self.k(x)
-        v = self.v(x)
+        if type(self) is T5Attention and single_gpu_flag("remaining_experiments"):
+            with shared_activation_scope(x, (self.q, self.k, self.v)):
+                packed = try_packed_projection_group(x, self.q, self.k, self.v)
+                q, k, v = (self.q(x), self.k(x), self.v(x)) if packed is None else packed
+        else:
+            q = self.q(x)
+            k = self.k(x)
+            v = self.v(x)
         if self.relative_attention_bias is not None:
             past_bias = self.compute_bias(x.shape[1], x.shape[1], x.device, x.dtype)
 
@@ -178,9 +196,21 @@ class T5Stack(torch.nn.Module):
             mask = mask.masked_fill(mask.to(torch.bool), -torch.finfo(x.dtype).max)
 
         past_bias = None
+        reuse_combined = (type(self) is T5Stack and single_gpu_flag("remaining_experiments")
+                          and mask is not None and x.is_cuda and not torch.is_grad_enabled()
+                          and not torch.cuda.is_current_stream_capturing()
+                          and len(self.block) > 2 and cache_dependencies_safe(self)
+                          and all(type(b) is T5Block and type(b.layer[0]) is T5LayerSelfAttention
+                                  and type(b.layer[0].SelfAttention) is T5Attention
+                                  and (b.layer[0].SelfAttention.relative_attention_bias is not None) == (i == 0)
+                                  for i, b in enumerate(self.block)))
 
         for i, l in enumerate(self.block):
             x, past_bias = l(x, mask, past_bias)
+            if reuse_combined and i == 0 and past_bias is not None:
+                # Subsequent native blocks have no independent learned bias.
+                mask = mask + past_bias
+                past_bias = None
 
         x = self.final_layer_norm(x)
         return x, None

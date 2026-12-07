@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from contextlib import ExitStack, nullcontext
 
 import torch
+from backend.stage_runtime import run_stage
 from einops import rearrange, repeat
 from torch import nn
 
@@ -325,12 +326,12 @@ class SiLUActivation(nn.Module):
 def _rope_assembly_spec(block, q, pe, text_tokens, options):
     # Delaying image normalization until both projections exist must not
     # reorder custom forward behavior. Require the original native operators.
-    if (not single_gpu_flag("fused_flux_rms_rope_assembly") or single_gpu_flag("flux_fused_qk_rope")
+    if (not single_gpu_flag("fused_flux_rms_rope_assembly")
             or type(q) is not torch.Tensor or not q.is_cuda or q.requires_grad
             or q.dtype not in (torch.float16, torch.bfloat16) or q.shape[-1] not in (32, 64, 128, 256)
             or torch.is_grad_enabled() or torch.compiler.is_compiling()
             or torch.is_autocast_enabled(q.device.type)
-            or torch.cuda.get_device_capability(q.device) != (8, 6)
+            or torch.cuda.get_device_capability(q.device) < (8, 0)
             or type(options) is not dict or options.keys() - _ASSEMBLY_SAFE_OPTIONS
             or type(pe) is not torch.Tensor or pe.device != q.device or pe.dtype != torch.float32
             or pe.requires_grad or pe.ndim != 6 or pe.shape[0] not in (1, q.shape[0])
@@ -442,7 +443,11 @@ class DoubleStreamBlock(nn.Module):
             fused_rope = try_flux_rms_rope_assembly((txt_q, txt_k, txt_v), (img_q, img_k, img_v),
                                                     pe, *rope_spec, transformer_options)
             if fused_rope is None:
-                img_q, img_k = self.img_attn.norm(img_q, img_k, img_v)
+                # Prefer the combined assembly, then fall back to the earlier
+                # per-stream fused RoPE, and finally ordinary normalization.
+                img_pair = (self.img_attn.norm.try_fused_rope(img_q, img_k, img_v, pe[:, :, txt.shape[1]:], transformer_options)
+                            if single_gpu_flag("flux_fused_qk_rope") and pe is not None and type(self.img_attn.norm) is QKNorm else None)
+                img_q, img_k = self.img_attn.norm(img_q, img_k, img_v) if img_pair is None else img_pair
         if fused_rope is not None:
             q, k, v = fused_rope
             pe = None
@@ -765,13 +770,14 @@ class IntegratedFluxTransformer2DModel(nn.Module):
         transformer_options["total_blocks"] = len(self.double_blocks)
         transformer_options["block_type"] = "double"
         with ExitStack() as prefetch_stack:
-            prefetch = prefetch_stack.enter_context(weight_prefetch_scope(img.device, transformer_options, enabled=not shard and not patches and not patches_replace and control is None and not self.training))
+            prefetch_signature = (tuple(img.shape), tuple(txt.shape), img.dtype)
+            native_owner = self if type(self) is IntegratedFluxTransformer2DModel else None
+            prefetch = prefetch_stack.enter_context(weight_prefetch_scope(img.device, transformer_options, enabled=not shard and not patches and not patches_replace and control is None and not self.training, owner=native_owner, signature=prefetch_signature))
             bridge_prefetch = prefetch is not None and prefetch.pool is not None and type(self) is IntegratedFluxTransformer2DModel
+            prefetch_blocks = (*self.double_blocks, *self.single_blocks) if bridge_prefetch else self.double_blocks
             for i, block in enumerate(self.double_blocks):
                 if prefetch is not None:
-                    next_block = (self.double_blocks[i + 1] if i + 1 < len(self.double_blocks)
-                                  else self.single_blocks[0] if bridge_prefetch and len(self.single_blocks) else None)
-                    prefetch.stage(next_block, img.dtype)
+                    prefetch.stage_ahead(prefetch_blocks, i, img.dtype)
                 if shard and i == shard[2]:
                     img, txt, vec, pe, attn_mask = (_shard_to(v, shard[1]) for v in (img, txt, vec, pe, attn_mask))
                 transformer_options["block_index"] = i
@@ -787,7 +793,8 @@ class IntegratedFluxTransformer2DModel(nn.Module):
                     img = out["img"]
                 else:
                     with torch.cuda.device(img.device) if shard else nullcontext():
-                        img, txt = block(img=img, txt=txt, vec=vec, pe=pe, attn_mask=attn_mask, transformer_options=transformer_options)
+                        with prefetch.compute_scope() if prefetch is not None else nullcontext():
+                            img, txt = run_stage(block, img, img=img, txt=txt, vec=vec, pe=pe, attn_mask=attn_mask, transformer_options=transformer_options)
 
                 if control is not None:  # Controlnet
                     control_i = control.get("input")
@@ -811,10 +818,11 @@ class IntegratedFluxTransformer2DModel(nn.Module):
             transformer_options["total_blocks"] = len(self.single_blocks)
             transformer_options["block_type"] = "single"
             if not bridge_prefetch:
-                prefetch = prefetch_stack.enter_context(weight_prefetch_scope(img.device, transformer_options, enabled=not shard and not patches and not patches_replace and control is None and not self.training))
+                prefetch = prefetch_stack.enter_context(weight_prefetch_scope(img.device, transformer_options, enabled=not shard and not patches and not patches_replace and control is None and not self.training, owner=native_owner, signature=prefetch_signature))
             for i, block in enumerate(self.single_blocks):
                 if prefetch is not None:
-                    prefetch.stage(self.single_blocks[i + 1] if i + 1 < len(self.single_blocks) else None, img.dtype)
+                    prefetch.stage_ahead(prefetch_blocks if bridge_prefetch else self.single_blocks,
+                                         len(self.double_blocks) + i if bridge_prefetch else i, img.dtype)
                 if shard and len(self.double_blocks) + i == shard[2]:
                     img, vec, pe, attn_mask = (_shard_to(v, shard[1]) for v in (img, vec, pe, attn_mask))
                 transformer_options["block_index"] = i
@@ -829,7 +837,8 @@ class IntegratedFluxTransformer2DModel(nn.Module):
                     img = out["img"]
                 else:
                     with torch.cuda.device(img.device) if shard else nullcontext():
-                        img = block(img, vec=vec, pe=pe, attn_mask=attn_mask, transformer_options=transformer_options)
+                        with prefetch.compute_scope() if prefetch is not None else nullcontext():
+                            img = run_stage(block, img, img, vec=vec, pe=pe, attn_mask=attn_mask, transformer_options=transformer_options)
 
                 if control is not None:  # Controlnet
                     control_o = control.get("output")

@@ -6,7 +6,7 @@ from typing import Final, TypeAlias
 import torch
 
 from backend import memory_management
-from backend.single_gpu_fastpaths import single_gpu_flag
+from backend.single_gpu_fastpaths import device_flag, single_gpu_flag
 
 EMBEDDINGS: TypeAlias = list[int]
 TOKEN_WEIGHTS: TypeAlias = list[list[tuple[int, float]]]
@@ -228,11 +228,20 @@ class SDClipModel(torch.nn.Module, ClipTokenWeightEncoder):
             intermediate_output = self.layer_idx
 
         extra_options = {}
+        from backend.single_gpu_fastpaths import single_gpu_flag
+        if (type(self) is SDClipModel and single_gpu_flag("remaining_experiments")
+                and not embeds_info and all(isinstance(t, numbers.Integral) for row in tokens for t in row)
+                and len(num_tokens) == embeds.shape[0] and all(n == embeds.shape[1] for n in num_tokens)
+                and getattr(self.process_tokens, "__func__", None) is SDClipModel.process_tokens
+                and not self._forward_hooks and not self._forward_pre_hooks):
+            from backend.nn.llm.llama import Qwen3_06B, Qwen3_4B, Qwen3_8B, Qwen35_9B
+            if type(self.transformer) in (Qwen3_06B, Qwen3_4B, Qwen3_8B, Qwen35_9B):
+                extra_options["_forge_unpadded_causal"] = True
         if (getattr(self, "intermediate_only", False) and self.layer != "last"
-                and not self.layer_norm_hidden_state and single_gpu_flag("qwen_intermediate_only")):
-            from backend.nn.llm.llama import Qwen3_4B, Qwen3_8B
+                and not self.layer_norm_hidden_state and device_flag("qwen_intermediate_only", embeds.device)):
+            from backend.nn.llm.llama import Qwen3_4B, Qwen3_8B, Qwen3VL
             from backend.sampling.invariant_cache import cache_dependencies_safe
-            if type(self.transformer) in (Qwen3_4B, Qwen3_8B) and cache_dependencies_safe(self.transformer):
+            if type(self.transformer) in (Qwen3_4B, Qwen3_8B, Qwen3VL) and cache_dependencies_safe(self.transformer):
                 extra_options["intermediate_only"] = True
         outputs = self.transformer(None, attention_mask_model, embeds=embeds, num_tokens=num_tokens, intermediate_output=intermediate_output, final_layer_norm_intermediate=self.layer_norm_hidden_state, dtype=torch.float32, embeds_info=embeds_info, **extra_options)
 

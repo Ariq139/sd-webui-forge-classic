@@ -96,6 +96,8 @@ class LoRAAdapter(WeightAdapterBase):
         function,
         intermediate_dtype=torch.float32,
         original_weight=None,
+        *,
+        bounded=False,
     ):
         v = self.weights
         mat1 = memory_management.cast_to_device(v[0], weight.device, intermediate_dtype)
@@ -123,6 +125,25 @@ class LoRAAdapter(WeightAdapterBase):
                 .reshape(final_shape)
                 .transpose(0, 1)
             )
+        if (bounded and v[3] is None and dora_scale is None and reshape is None
+                and type(weight) is torch.Tensor and weight.ndim == 2 and weight.is_contiguous()
+                and mat1.ndim == mat2.ndim == 2 and mat1.shape[1] == mat2.shape[0]
+                and (mat1.shape[0], mat2.shape[1]) == tuple(weight.shape)
+                and weight.dtype in (torch.float16, torch.bfloat16, torch.float32)
+                and mat1.dtype == mat2.dtype and mat1.dtype in (torch.float16, torch.bfloat16, torch.float32)
+                and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
+                and (not weight.is_cuda or not torch.cuda.is_current_stream_capturing())):
+            from math import isfinite
+            from backend.bounded_lora import merge_tile_rows, bounded_lora_add_
+            scale = strength * alpha
+            scratch = weight.numel() * (2 * mat1.element_size() + weight.element_size())
+            if (isinstance(scale, (int, float)) and isfinite(scale) and scratch >= 64 * 1024**2
+                    and (memory_management.get_free_memory(weight.device) < scratch + 512 * 1024**2
+                         or memory_management.host_pressure_level() > 0)):
+                rows = merge_tile_rows(weight.shape[0], weight.shape[1], mat1.element_size(), weight.element_size())
+                with record_region("forge::lora_merge_bounded"):
+                    return bounded_lora_add_(weight, mat1, mat2, scale, rows)
+
         try:
             with record_region("forge::lora_merge"):
                 lora_diff = torch.mm(mat1.flatten(start_dim=1), mat2.flatten(start_dim=1)).reshape(weight.shape)
