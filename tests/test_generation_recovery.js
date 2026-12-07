@@ -1,7 +1,7 @@
 // Run with node --test tests/test_generation_recovery.js
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const {ForgeGenerationRecovery} = require("../javascript/generationRecovery.js");
+const {ForgeGenerationRecovery, forgePublicTask, forgeGalleryTokenSuffix, forgePaginatedToken, forgeMobileToken} = require("../javascript/generationRecovery.js");
 
 function harness(stored = null) {
     let value = stored, number = 0, visible = true, busy = false, restored = 0, hasReceipt = true, notifications = 0;
@@ -219,4 +219,27 @@ test("unknown after grace period permits a fresh manual submission only", () => 
     assert.equal(h.record.terminal, true);
     assert.match(h.stats[1], /not restarted/);
     assert.notEqual(h.controller.tryBegin(), token);
+});
+
+test("gallery layout modes preserve mobile preview transport and legacy tokens", () => {
+    const prefix = "task(" + "a".repeat(32) + "." + "b".repeat(32);
+    for (const [mode, mobile, suffix, paged] of [
+        ["auto", false, "", false], ["auto", true, ".m", true],
+        ["paged", false, ".p", true], ["paged", true, ".m", true],
+        ["full", false, "", false], ["full", true, ".f", false],
+        ["invalid", true, ".m", true],
+    ]) {
+        assert.equal(forgeGalleryTokenSuffix(mode, mobile), suffix);
+        const token = prefix + suffix + ")";
+        assert.equal(forgePublicTask(token), "task(" + "a".repeat(32) + ")");
+        assert.equal(forgeMobileToken(token), mobile);
+        assert.equal(forgePaginatedToken(token), paged);
+        const h = harness({token, page:2, pages:4, total:40, serverDone:true, delivered:true});
+        assert.equal(h.controller.requestRestore(), token + (paged ? "#2" : ""));
+        h.controller.receive("restore:" + token + ":12345678", paged ? {page:2, pages:4, total:40} : null);
+        assert.equal(h.record.delivered, true);
+        assert.equal(h.record.recover, false);
+        assert.equal(h.record.pages, paged ? 4 : 0);
+    }
+    assert.equal(forgePublicTask(prefix + ".x)"), null);
 });

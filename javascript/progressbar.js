@@ -99,7 +99,7 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
     let failures = 0;
     let progressTimer = null, previewTimer = null;
     let progressRequest = null, previewRequest = null;
-    const mobile = !!recovery?.token.endsWith(".m)");
+    const mobile = !!recovery && forgeMobileToken(recovery.token);
     let mobileFrame = -1, previewURL = null, decodingImage = null, previewFailures = 0;
     let mobileActive = false;
 

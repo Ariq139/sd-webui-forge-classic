@@ -11,7 +11,7 @@ from time import monotonic
 
 from PIL import Image
 
-_TOKEN = re.compile(r"task\(([0-9a-f]{32})\.([0-9a-f]{32})(?:\.m)?\)")
+_TOKEN = re.compile(r"task\(([0-9a-f]{32})\.([0-9a-f]{32})(?:\.[mpf])?\)")
 _TABS = {"txt2img", "img2img"}
 DEFAULT_RECOVERY_MINUTES = 180
 NO_SUBMIT = "forge-workspace-no-submit"

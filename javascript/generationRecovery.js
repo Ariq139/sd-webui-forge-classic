@@ -1,6 +1,22 @@
 // Generation completion and browser delivery are separate events.
-const forgeTokenPattern = /^task\(([0-9a-f]{32})\.([0-9a-f]{32})(?:\.m)?\)$/;
-const forgeReceiptPattern = /^(normal|restore|partial|unavailable):(task\([0-9a-f]{32}\.[0-9a-f]{32}(?:\.m)?\)):[0-9a-f]{8}$/;
+const forgeTokenPattern = /^task\(([0-9a-f]{32})\.([0-9a-f]{32})(?:\.[mpf])?\)$/;
+const forgeReceiptPattern = /^(normal|restore|partial|unavailable):(task\([0-9a-f]{32}\.[0-9a-f]{32}(?:\.[mpf])?\)):[0-9a-f]{8}$/;
+
+// Mobile preview transport and gallery layout are independent. Existing tokens
+// remain valid: no suffix = desktop/full, .m = mobile/paged.
+function forgeGalleryTokenSuffix(mode, mobile) {
+    if (mode === "paged") return mobile ? ".m" : ".p";
+    if (mode === "full") return mobile ? ".f" : "";
+    return mobile ? ".m" : "";
+}
+
+function forgePaginatedToken(token) {
+    return typeof token === "string" && (token.endsWith(".m)") || token.endsWith(".p)"));
+}
+
+function forgeMobileToken(token) {
+    return typeof token === "string" && (token.endsWith(".m)") || token.endsWith(".f)"));
+}
 
 function forgePublicTask(token) {
     const match = forgeTokenPattern.exec(token || "");
@@ -175,7 +191,7 @@ class ForgeGenerationRecovery {
             if (this.attempts < 3 && this.env.visible()) this.watch();
             else this.setBusy(false);
         }, 15000);
-        return token.endsWith(".m)") ? token + "#" + (this.record.page || 0) : token;
+        return forgePaginatedToken(token) ? token + "#" + (this.record.page || 0) : token;
     }
 
     changePage(page) {
@@ -265,5 +281,5 @@ class ForgeGenerationRecovery {
 }
 
 if (typeof module !== "undefined" && module.exports) {
-    module.exports = {ForgeGenerationRecovery, forgePublicTask};
+    module.exports = {ForgeGenerationRecovery, forgePublicTask, forgeGalleryTokenSuffix, forgePaginatedToken, forgeMobileToken};
 }

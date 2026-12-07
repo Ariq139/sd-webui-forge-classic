@@ -1,6 +1,6 @@
 import json
 
-from modules.mobile_gallery import page_result, split_restore_request
+from modules.mobile_gallery import mobile_token, paginated_token, page_result, split_restore_request
 from modules.ui_result_recovery import ResultCache, public_task, receipt
 
 
@@ -65,3 +65,23 @@ def test_large_images_get_smaller_pages_and_saved_dimensions_match(tmp_path):
     data = json.loads(original[2])
     assert gallery_pages(values, data) == [(i, i + 1) for i in range(13)]
     assert gallery_pages(compact_gallery(values), data) == gallery_pages(values, data)
+
+
+def test_layout_token_modes_and_restore_contract():
+    prefix = "task(" + "a" * 32 + "." + "b" * 32
+    for suffix, mobile, paged in (("", False, False), (".m", True, True),
+                                  (".p", False, True), (".f", True, False)):
+        token = prefix + suffix + ")"
+        assert public_task(token) == "task(" + "a" * 32 + ")"
+        assert mobile_token(token) == mobile
+        assert paginated_token(token) == paged
+        assert split_restore_request(token) == (token, 0)
+        assert split_restore_request(token + "#2") == ((token, 2) if paged else (None, 0))
+        cache = ResultCache()
+        assert cache.begin(token, "txt2img")
+        cache.finish(token, "txt2img", make_result())
+        status, value = cache.replay(token, "txt2img", 2 if paged else None)
+        assert status == "ready"
+        assert len(value[0]["value"]) == (7 if paged else 31)
+        assert cache.replay(token, "img2img")[1] is None
+    assert public_task(prefix + ".x)") is None

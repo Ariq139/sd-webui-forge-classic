@@ -159,6 +159,45 @@ function showRestoreProgressButton(tabname, show) {
 
 const generationRecovery = {};
 const completedGalleries = {};
+const forgeGalleryModes = {auto: "Auto", paged: "Paged", full: "Full"};
+const forgeGalleryModePreferences = Object.create(null);
+
+function forgeGalleryMode(tab) {
+    if (!(tab in forgeGalleryModePreferences)) {
+        const saved = forgeWorkspaceStore().read("gallery-mode:" + tab);
+        forgeGalleryModePreferences[tab] = typeof saved === "string" &&
+            Object.prototype.hasOwnProperty.call(forgeGalleryModes, saved) ? saved : "auto";
+    }
+    return forgeGalleryModePreferences[tab];
+}
+
+function renderGalleryMode(tab) {
+    const root = gradioApp();
+    const toolbar = root.getElementById("image_buttons_" + tab);
+    if (!toolbar?.isConnected) return;
+    let select = root.getElementById(tab + "_gallery_mode");
+    if (!select) {
+        select = document.createElement("select");
+        select.id = tab + "_gallery_mode";
+        select.className = "forge-gallery-mode";
+        select.setAttribute("aria-label", "Gallery layout for next generation");
+        select.title = "Gallery layout (next generation): Auto = paged on mobile; Paged = pages on any device; Full = all images at once (higher browser memory use).";
+        for (const [value, label] of Object.entries(forgeGalleryModes)) {
+            const option = document.createElement("option");
+            option.value = value;
+            option.textContent = label;
+            select.appendChild(option);
+        }
+        select.value = forgeGalleryMode(tab);
+        select.addEventListener("change", () => {
+            if (!Object.prototype.hasOwnProperty.call(forgeGalleryModes, select.value)) return;
+            // The in-memory preference also works if storage is unavailable.
+            forgeGalleryModePreferences[tab] = select.value;
+            forgeWorkspaceStore().write("gallery-mode:" + tab, select.value);
+        });
+    }
+    if (select.parentNode !== toolbar) toolbar.appendChild(select);
+}
 
 function completedGallery(tab) {
     if (!completedGalleries[tab]) completedGalleries[tab] = new ForgeCompletedGallery(tab, {
@@ -184,7 +223,7 @@ function recoveryController(tab) {
                 window.crypto.getRandomValues(bytes);
                 const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
                 const mobile = window.matchMedia("(max-width: 700px), (pointer: coarse)").matches;
-                return "task(" + hex.slice(0, 32) + "." + hex.slice(32) + (mobile ? ".m)" : ")");
+                return "task(" + hex.slice(0, 32) + "." + hex.slice(32) + forgeGalleryTokenSuffix(forgeGalleryMode(tab), mobile) + ")";
             },
             visible: () => document.visibilityState !== "hidden" && navigator.onLine !== false,
             buttons(name, busy, restore) {
@@ -386,7 +425,8 @@ function observeGenerationReceipts() {
         if (controller) renderMobilePager(tab, controller.record, controller.restoring);
         completedGalleries[tab]?.reconcile();
         const gallery = gradioApp().getElementById(tab + "_gallery");
-        if (controller?.record?.token.endsWith(".m)")) {
+        if (recoveryOptionsReady && typeof forgeGalleryTokenSuffix === "function") renderGalleryMode(tab);
+        if (typeof forgeMobileToken === "function" && forgeMobileToken(controller?.record?.token)) {
             for (const img of gallery?.querySelectorAll(".thumbnail-item img") || []) {
                 if (img.loading !== "lazy") img.loading = "lazy";
                 if (img.decoding !== "async") img.decoding = "async";

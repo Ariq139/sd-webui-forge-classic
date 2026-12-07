@@ -171,6 +171,23 @@ def test_mobile_queue_pages_large_gallery_without_regeneration(isolated_queue, t
     desktop = wrapped(token(8))
     assert len(desktop[0]["value"]) == count and len(calls) == 2
 
+    desktop_paged = token(16)[:-1] + ".p)"
+    paged = wrapped(desktop_paged)
+    assert len(paged[0]["value"]) == 12 and len(calls) == 3
+    assert json.loads(paged[2])["all_seeds"] == list(range(12))
+    restored = h.progress.restore_ui_result(desktop_paged + "#13", "txt2img")
+    assert json.loads(restored[2])["all_seeds"] == list(range(156, 160))
+    assert len(calls) == 3
+    assert h.progress.restore_ui_result(desktop_paged + "#13", "img2img")[0] == {"__type__": "update"}
+
+    mobile_full = token(17)[:-1] + ".f)"
+    full = wrapped(mobile_full)
+    assert len(full[0]["value"]) == count and len(calls) == 4
+    assert "_forge_mobile_page" not in json.loads(full[2])
+    assert len(h.progress.restore_ui_result(mobile_full, "txt2img")[0]["value"]) == count
+    assert h.progress.restore_ui_result(mobile_full + "#1", "txt2img")[0] == {"__type__": "update"}
+    assert len(calls) == 4
+
 
 def test_binary_preview_requires_capability_and_frame_identity(isolated_queue):
     import io

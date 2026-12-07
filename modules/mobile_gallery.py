@@ -45,7 +45,13 @@ def gallery_pages(values, data):
 
 
 def mobile_token(token):
-    return isinstance(token, str) and token.endswith(".m)")
+    """Mobile preview transport, regardless of final-gallery pagination."""
+    return isinstance(token, str) and token.endswith((".m)", ".f)"))
+
+
+def paginated_token(token):
+    """Paginate only the immutable layout selected for this generation."""
+    return isinstance(token, str) and token.endswith((".m)", ".p)"))
 
 
 def split_restore_request(value):
@@ -54,7 +60,7 @@ def split_restore_request(value):
     token, separator, page = value.partition("#")
     if not separator:
         return token, 0
-    if not mobile_token(token) or not page.isascii() or not page.isdecimal() or len(page) > 7:
+    if not paginated_token(token) or not page.isascii() or not page.isdecimal() or len(page) > 7:
         return None, 0
     return token, int(page)
 
@@ -89,7 +95,7 @@ def page_result(result, page=0, *, retained=True):
         # Do not drop unsaved images when the bounded recovery cache cannot
         # retain the entire job. The ordinary response is the only copy.
         if isinstance(result[-1], str):
-            return (*result[:-1], result[-1] + "<p>Mobile pagination unavailable: delivering the full gallery to preserve all results.</p>"), None
+            return (*result[:-1], result[-1] + "<p>Gallery pagination unavailable: delivering the full gallery to preserve all results.</p>"), None
         return result, None
     page = max(0, min(page, pages - 1))
     start, end = ranges[page]
@@ -120,6 +126,6 @@ def page_result(result, page=0, *, retained=True):
     log = result[-1]
     if not isinstance(log, str):
         return result, None
-    log += ("<p>Mobile gallery: images %d-%d of %d. Save/ZIP applies to the displayed page.</p>"
+    log += ("<p>Gallery page: images %d-%d of %d. Save/ZIP applies to the displayed page.</p>"
             % (start + 1, end, count))
     return (output, result[1], json.dumps(info), infotext, log), info["_forge_mobile_page"]
