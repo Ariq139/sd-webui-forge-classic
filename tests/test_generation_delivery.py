@@ -1,0 +1,135 @@
+"""Exercise the real result/queue/progress modules without loading a GPU model."""
+import importlib.util
+import sys
+import threading
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+
+import pytest
+from PIL import Image
+
+from modules import ui_result_recovery as recovery
+
+
+def token(n):
+    return f"task({n:032x}.{n + 1:032x})"
+
+
+@pytest.fixture
+def isolated_queue(monkeypatch):
+    root = Path(__file__).resolve().parents[1]
+    package = ModuleType("modules")
+    package.__path__ = [str(root / "modules")]
+    monkeypatch.setitem(sys.modules, "modules", package)
+
+    def attach(name, module):
+        setattr(package, name, module)
+        monkeypatch.setitem(sys.modules, "modules." + name, module)
+        return module
+
+    def load(name):
+        spec = importlib.util.spec_from_file_location("modules." + name, root / "modules" / (name + ".py"))
+        module = attach(name, importlib.util.module_from_spec(spec))
+        spec.loader.exec_module(module)
+        return module
+
+    cache = recovery.ResultCache(budget=256 * 1024)
+    monkeypatch.setattr(recovery, "results", cache)
+    attach("ui_result_recovery", recovery)
+    gr = ModuleType("gradio")
+    gr.skip = lambda: {"__type__": "update"}
+    monkeypatch.setitem(sys.modules, "gradio", gr)
+    state = SimpleNamespace(job="", job_count=0, skipped=False, interrupted=False)
+    state.begin = lambda job: setattr(state, "job", job)
+    state.end = lambda: None
+    monitor = SimpleNamespace(disabled=False, monitor=lambda: None,
+                              stop=lambda: {"active_peak": 2**30, "reserved_peak": 2**31,
+                                            "system_peak": 3 * 2**30, "total": 8 * 2**30})
+    shared = attach("shared", SimpleNamespace(state=state, mem_mon=monitor,
+                    opts=SimpleNamespace(memmon_poll_rate=10, profiling_enable=False)))
+    attach("devices", SimpleNamespace(torch_gc=lambda: None))
+    attach("profiling", SimpleNamespace())
+    attach("infinite_generation", SimpleNamespace(progress_text=lambda state: ""))
+    load("fifo_lock")
+    forge = ModuleType("modules_forge")
+    forge.main_thread = SimpleNamespace(last_exception=None)
+    monkeypatch.setitem(sys.modules, "modules_forge", forge)
+    progress = load("progress")
+    queue = load("call_queue")
+    return SimpleNamespace(queue=queue, progress=progress, cache=cache, shared=shared,
+                           forge=forge, devices=package.devices)
+
+
+def status(h, key, tab="txt2img"):
+    return h.progress.progressapi(h.progress.ProgressRequest(
+        id_task=recovery.public_task(key), recovery_token=key, recovery_tab=tab, live_preview=False))
+
+
+def fail():
+    raise RuntimeError("synthetic monitor failure")
+
+
+def test_monitor_failure_and_next_generation_keep_final_stats(isolated_queue):
+    h = isolated_queue
+    calls = []
+
+    def generate(task):
+        calls.append(task)
+        return ([len(calls)], None, "{}", "info", "log")
+
+    wrapped = h.queue.wrap_gradio_gpu_call(generate, extra_outputs=[None, None, "", ""], result_tab="txt2img")
+    good_stop = h.shared.mem_mon.stop
+    h.shared.mem_mon.stop = fail
+    first = wrapped(token(1))
+    assert first[0] == [1] and len(first) == 5
+    assert "Time taken:" in first[-1] and "VRAM statistics unavailable" in first[-1]
+    assert status(h, token(1)).result_status == "ready"
+    assert "Time taken:" in status(h, token(1)).result_stats
+    h.shared.mem_mon.stop = good_stop
+    second = wrapped(token(2))
+    assert second[0] == [2]
+    assert "Time taken:" in second[-1] and "2.00 GB" in second[-1]
+    assert status(h, token(2)).completed
+    assert status(h, token(2), "img2img").result_stats is None
+    assert wrapped(token(2))[0] == [2]
+    assert len(calls) == 2 and h.progress.current_task is None
+    assert h.progress.get_pending_tasks().size == 0
+
+
+def test_saved_high_count_gallery_and_stats_replay(isolated_queue, tmp_path):
+    h = isolated_queue
+    images = []
+    for i in range(160):
+        path = tmp_path / f"{i}.png"
+        image = Image.new("RGB", (64, 64), (i, 0, 0))
+        image.save(path)
+        image.already_saved_as = str(path)
+        images.append(image)
+    wrapped = h.queue.wrap_gradio_gpu_call(
+        lambda task: ({"value": images}, None, "metadata", "info", "log"),
+        extra_outputs=[None, None, "", ""], result_tab="txt2img")
+    normal = wrapped(token(3))
+    assert len(normal[0]["value"]) == 160
+    assert status(h, token(3)).result_status == "ready"
+    restored = h.progress.restore_ui_result(token(3), "txt2img")
+    assert restored[0]["value"] == [str(tmp_path / f"{i}.png") for i in range(160)]
+    assert restored[2] == "metadata" and "Time taken:" in restored[-1]
+    assert h.cache.used <= h.cache.budget
+
+
+def test_cleanup_and_start_failure_preserve_outputs_and_fresh_error(isolated_queue):
+    h = isolated_queue
+    h.forge.main_thread.last_exception = "stale exception"
+    h.shared.mem_mon.monitor = fail
+    h.shared.state.end = fail
+    h.devices.torch_gc = fail
+    wrapped = h.queue.wrap_gradio_gpu_call(
+        lambda task: ([42], None, "{}", "info", ""),
+        extra_outputs=[None, None, "", ""], result_tab="img2img")
+    result = wrapped(token(4))
+    assert result[0] == [42]
+    assert "Cleanup failed" in result[-1] and "Time taken:" in result[-1]
+    assert "VRAM statistics unavailable" in result[-1]
+    assert "stale exception" not in result[-1]
+    assert status(h, token(4), "img2img").result_status == "ready"
+    assert h.progress.current_task is None
