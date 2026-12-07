@@ -41,6 +41,7 @@ def merge_lora_to_weight(patches: list[tuple], weight: torch.Tensor, key: str, c
         strength_model = p[2]
         offset = p[3]
         function = p[4]
+        identity_function = function is None
         if function is None:
             function = lambda a: a
 
@@ -56,7 +57,14 @@ def merge_lora_to_weight(patches: list[tuple], weight: torch.Tensor, key: str, c
             v = (merge_lora_to_weight(v[1:], v[0][1](memory_management.cast_to_device(v[0][0], weight.device, computation_dtype, copy=True), inplace=True), key, computation_dtype=computation_dtype),)
 
         if isinstance(v, weight_adapter.WeightAdapterBase):
-            output = v.calculate_weight(weight, key, strength, strength_model, offset, function, computation_dtype)
+            from backend.single_gpu_fastpaths import single_gpu_flag
+            from modules_forge.packages.comfy.weight_adapter.lora import LoRAAdapter
+            if (type(v) is LoRAAdapter and identity_function and offset is None
+                    and single_gpu_flag("memory_safeguards")):
+                output = v.calculate_weight(weight, key, strength, strength_model, offset, function,
+                                            computation_dtype, bounded=True)
+            else:
+                output = v.calculate_weight(weight, key, strength, strength_model, offset, function, computation_dtype)
             if output is None:
                 logger.error("Calculate Weight Failed: {} {}".format(v.name, key))
             else:

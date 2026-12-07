@@ -644,6 +644,11 @@ class LoadedModel:
 
     def model_unload(self, memory_to_free=None, unpatch_weights=True):
         self._resident_state = None
+        # At severe host pressure, an inactive immutable text encoder can
+        # become pageable file-backed storage rather than anonymous RAM.
+        spill_encoder = unpatch_weights and host_pressure_level() >= 2 and encoder_spill_eligible(self.model)
+        if spill_encoder:
+            memory_to_free = None
         if hasattr(self.model, "resident_devices"):
             memory_to_free = None
         if memory_to_free is not None:
@@ -652,6 +657,8 @@ class LoadedModel:
                 if freed >= memory_to_free:
                     return False
         self.model.detach(unpatch_weights)
+        if spill_encoder:
+            spill_text_encoder(self.model)
         if self.model_finalizer is not None:
             self.model_finalizer.detach()
         self.model_finalizer = None
@@ -795,6 +802,16 @@ def load_models_gpu(models: list["ModelPatcher"], memory_required: float = 0, fo
             models_temp.add(mm)
 
     models = models_temp
+
+    if host_pressure_level() >= 2:
+        target_models = {id(patcher.model) for patcher in models}
+        for loaded in list(current_loaded_models):
+            patcher = loaded.model
+            if (patcher is not None and id(patcher.model) not in target_models
+                    and encoder_spill_eligible(patcher)
+                    and all(p.device.type == "cpu" for p in patcher.model.parameters())):
+                if loaded.model_unload():
+                    current_loaded_models.remove(loaded)
 
     models_to_load: list["LoadedModel"] = []
 
@@ -1726,6 +1743,51 @@ def host_pressure_level(force=False):
 
 def runtime_prefetch_budget(budget):
     return transfer_limits(host_pressure_level(), NUM_STREAMS, budget)[1]
+
+
+def encoder_spill_eligible(patcher):
+    from backend.patcher.clip import JointTextEncoder
+    if (patcher is None or type(patcher.model) is not JointTextEncoder
+            or patcher.offload_device.type != "cpu" or patcher.patches
+            or patcher.weight_wrapper_patches or patcher.backup
+            or patcher.object_patches or patcher.object_patches_backup
+            or patcher.model_options != {"transformer_options": {}}
+            or getattr(patcher, "extra_model_patchers_during_sampling", None)):
+        return False
+    if torch.nn.modules.module._global_forward_hooks or torch.nn.modules.module._global_forward_pre_hooks:
+        return False
+    return not any(m._forward_hooks or m._forward_pre_hooks
+                   or any(name in vars(m) for name in ("forward", "_forward", "_call_impl"))
+                   for m in patcher.model.modules())
+
+
+def spill_text_encoder(patcher):
+    from backend.file_backed_weights import eligible_raw, plain_description, spill_weights
+    from backend.operations_gguf import ParameterGGUF
+    from backend.quantized_storage import packed_storage
+    if not encoder_spill_eligible(patcher) or patcher.pinned:
+        return
+    device = get_torch_device()
+    if is_device_cuda(device):
+        if torch.cuda.is_current_stream_capturing():
+            return
+        torch.cuda.synchronize(device)
+
+    def describe(parameter):
+        if type(parameter) is ParameterGGUF:
+            # Keep original GGUF mmap-backed weights rather than copying them.
+            if parameter.baked and eligible_raw(parameter.data):
+                return parameter.data, parameter.copy_with_data
+            return None
+        storage = packed_storage(parameter)
+        if storage is not None:
+            return storage.parts[0], lambda raw: torch.nn.Parameter(
+                storage.rebuild((raw, *storage.parts[1:])), requires_grad=False)
+        return plain_description(parameter)
+
+    size = spill_weights(patcher.model, describe=describe)
+    if size:
+        logger.info("Host memory pressure: file-backed %.0f MiB of inactive text encoder weights", size / 1024**2)
 
 
 def reclaim_host_pins():
