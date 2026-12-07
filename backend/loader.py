@@ -1091,10 +1091,10 @@ def process_pid(state_dict: dict[str, torch.Tensor]):
     state_dict.update(out)
 
 
-def _load_unet(path: os.PathLike):
+def _load_unet(path: os.PathLike, load_file=load_torch_file):
     import huggingface_guess
 
-    sd, metadata = load_torch_file(path, return_metadata=True)
+    sd, metadata = load_file(path, return_metadata=True)
     sd, metadata = convert_quantization(sd, metadata)
     sd = preprocess_state_dict(sd)
     guess = huggingface_guess.guess(sd)
@@ -1102,10 +1102,10 @@ def _load_unet(path: os.PathLike):
     return sd, metadata, guess
 
 
-def _load_diffuser(path: os.PathLike):
+def _load_diffuser(path: os.PathLike, load_file=load_torch_file):
     import huggingface_guess
 
-    sd, metadata = load_torch_file(path, return_metadata=True)
+    sd, metadata = load_file(path, return_metadata=True)
     sd, metadata = convert_quantization(sd, metadata)
     if (sd := convert_diffusers_mmdit(sd, "")) is None:
         raise ModuleNotFoundError("Failed to recognize model...")
@@ -1115,11 +1115,11 @@ def _load_diffuser(path: os.PathLike):
     return sd, metadata, guess
 
 
-def split_state_dict(path: os.PathLike, additional_state_dicts: list[os.PathLike] = None):
+def split_state_dict(path: os.PathLike, additional_state_dicts: list[os.PathLike] = None, *, load_file=load_torch_file):
     try:
-        sd, metadata, guess = _load_unet(path)
+        sd, metadata, guess = _load_unet(path, load_file)
     except ModuleNotFoundError:
-        sd, metadata, guess = _load_diffuser(path)
+        sd, metadata, guess = _load_diffuser(path, load_file)
     finally:
         memory_management.soft_empty_cache(force=True)
 
@@ -1139,7 +1139,7 @@ def split_state_dict(path: os.PathLike, additional_state_dicts: list[os.PathLike
     has_external_vae = False
     if isinstance(additional_state_dicts, list):
         for asd in additional_state_dicts:
-            _asd, _meta = load_torch_file(asd, return_metadata=True)
+            _asd, _meta = load_file(asd, return_metadata=True)
             _asd, _meta = convert_quantization(_asd, _meta)
             has_external_vae |= _is_detectable_standalone_vae(_asd)
             sd = replace_state_dict(sd, _asd, guess, asd, metadata=_meta)
@@ -1177,7 +1177,7 @@ def split_state_dict(path: os.PathLike, additional_state_dicts: list[os.PathLike
 
 
 @torch.inference_mode()
-def _forge_loader_from_components(state_dicts, estimated_config, sd: os.PathLike) -> "ForgeDiffusionEngine":
+def _forge_loader_from_components(state_dicts, estimated_config, sd: os.PathLike, *, metadata_plan=False) -> "ForgeDiffusionEngine":
     repo_name: str = estimated_config.huggingface_repo
 
     backend.args.dynamic_args.reset()
@@ -1208,6 +1208,9 @@ def _forge_loader_from_components(state_dicts, estimated_config, sd: os.PathLike
         if isinstance(v, list) and len(v) == 2:
             lib_name, cls_name = v
             component_sd = state_dicts.pop(component_name, None)
+            if metadata_plan:
+                from backend.metadata_checkpoint import materialize_component
+                materialize_component(component_sd)
             component = load_huggingface_component(estimated_config, component_name, lib_name, cls_name, local_path, component_sd)
             if component_sd is not None:
                 del component_sd
@@ -1254,5 +1257,32 @@ def _forge_loader_from_components(state_dicts, estimated_config, sd: os.PathLike
 @torch.inference_mode()
 def forge_loader(sd: os.PathLike, additional_state_dicts: list[os.PathLike] = None) -> "ForgeDiffusionEngine":
     """Load a checkpoint through Forge's normal component loader."""
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    from backend.metadata_checkpoint import MetadataCheckpoint, MetadataPlanUnsupported, component_metadata_supported
+    files = [sd, *(additional_state_dicts or [])]
+    if (single_gpu_flag("memory_safeguards") and all(str(path).lower().endswith((".safetensors", ".sft")) for path in files)):
+        # Admit only the audited native shape/key detection paths. Data
+        # transformations and unrecognized models retain the eager loader.
+        from modules_forge.packages.huggingface_guess import model_list
+        supported = (model_list.Flux, model_list.FluxSchnell, model_list.Flux2K4B,
+                     model_list.Flux2K9B, model_list.ZImage, model_list.Anima, model_list.Krea2)
+        with MetadataCheckpoint(disable_mmap=utils.DISABLE_MMAP) as plan:
+            try:
+                state_dicts, estimated_config = split_state_dict(sd, additional_state_dicts=additional_state_dicts,
+                                                                 load_file=plan.load_file)
+                # huggingface_guess is exposed as a top-level package too;
+                # compare against the exact module imported by guess().
+                import huggingface_guess.model_list as native_models
+                supported = tuple(getattr(native_models, cls.__name__) for cls in supported)
+                if (type(estimated_config) not in supported or getattr(estimated_config, "nunchaku", False)
+                        or not component_metadata_supported(state_dicts)):
+                    raise MetadataPlanUnsupported("Unaudited component routing")
+            except (MetadataPlanUnsupported, AttributeError, TypeError, NotImplementedError, ModuleNotFoundError):
+                # No model has been constructed yet. Drop descriptors/small
+                # tensors before the standard load; never retry a partial model.
+                state_dicts = estimated_config = None
+                logger.debug("Metadata-first checkpoint planning declined; using native eager loading")
+            else:
+                return _forge_loader_from_components(state_dicts, estimated_config, sd, metadata_plan=True)
     state_dicts, estimated_config = split_state_dict(sd, additional_state_dicts=additional_state_dicts)
     return _forge_loader_from_components(state_dicts, estimated_config, sd)
