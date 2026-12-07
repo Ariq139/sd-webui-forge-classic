@@ -372,3 +372,36 @@ def try_chunked_gguf_linear(weight, x, bias=None):
             out[..., start:end].copy_(part)
             del part, dense, selected
     return out
+
+
+def fused_gguf_linear_candidate(weight, x, bias=None):
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    if (not single_gpu_flag("remaining_experiments") or type(weight) is not ParameterGGUF
+            or weight.gguf_cls not in _ROW_QUANTS or len(weight.shape) != 2
+            or x.dtype != weight.computation_dtype or x.ndim < 2):
+        return False
+    from backend.packed_linear_kernels import launch_allowed, packed_geometry
+    if not launch_allowed(x) or x.dtype not in (torch.float16, torch.bfloat16):
+        return False
+    n, k = weight.shape
+    raw = weight.data
+    if (x.shape[-1] != k or raw.dtype != torch.uint8 or not raw.is_contiguous()
+            or raw.data_ptr() % 2 or not packed_geometry(weight.gguf_cls.qtype.name, weight.baked, n, k, raw.numel())
+            or bias is not None and (bias.dtype != x.dtype or tuple(bias.shape) != (n,))):
+        return False
+    m = x.numel() // k
+    dense_bytes = n * k * x.element_size()
+    if not 0 < m <= 8192 or dense_bytes < 16 * 1024**2:
+        return False
+    # Decode work repeats per activation tile; prefer cuBLAS for large
+    # batches with ample memory. Never displace successful llama.cpp kernels.
+    return m <= 128 or torch.cuda.mem_get_info(x.device)[0] < (
+        512 * 1024**2 + dense_bytes + m * n * x.element_size())
+
+
+def try_fused_gguf_linear(weight, x, bias=None):
+    if not fused_gguf_linear_candidate(weight, x, bias) or weight.device != x.device:
+        return None
+    from backend.packed_linear_kernels import try_gguf_gemm
+    with record_region("forge::gguf_fused_packed_gemm"):
+        return try_gguf_gemm(x, weight.data, weight.shape, weight.gguf_cls.qtype.name, weight.baked, bias)

@@ -498,7 +498,8 @@ class ForgeOperations:
 
 from backend.operations_gguf import (can_use_llamacpp_cuda_linear, dequantize_tensor,
     try_llamacpp_cuda_embedding, try_llamacpp_cuda_linear, try_cpu_gguf_embedding,
-    chunked_gguf_linear_candidate, try_chunked_gguf_linear)
+    chunked_gguf_linear_candidate, try_chunked_gguf_linear,
+    fused_gguf_linear_candidate, try_fused_gguf_linear)
 
 
 def _gguf_nvfp4_to_tensorcore(weight, device, dtype):
@@ -596,6 +597,7 @@ class ForgeOperationsGGUF(ForgeOperations):
                 and base_only
                 and not self.bias_function
                 and (can_use_llamacpp_cuda_linear(self.weight, x, self.bias)
+                     or fused_gguf_linear_candidate(self.weight, x, self.bias)
                      or chunked_gguf_linear_candidate(self.weight, x, self.bias))
             ):
                 # Keep the transferred copy packed and byte-exact. The copy is
@@ -608,6 +610,9 @@ class ForgeOperationsGGUF(ForgeOperations):
                     fast_output = try_llamacpp_cuda_linear(weight, x, bias)
                     if fast_output is not None:
                         return apply_activation_space_lora(fast_output, x, activation_loras)
+                    fused = try_fused_gguf_linear(weight, x, bias)
+                    if fused is not None:
+                        return apply_activation_space_lora(fused, x, activation_loras)
                     bounded = try_chunked_gguf_linear(weight, x, bias)
                     if bounded is not None:
                         return apply_activation_space_lora(bounded, x, activation_loras)

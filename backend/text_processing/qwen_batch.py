@@ -48,12 +48,12 @@ def encode_prompt_pairs(encoder, tokenizer, formatted_lines, format_condition, *
             groups.setdefault(len(row), []).append(line)
     cache = {}
     # A complete token prefix can be recovered from the longer causal output
-    # without a KV cache. Never reuse padded, weighted, or divergent suffixes.
+    # without a KV cache. A separate layerwise path handles divergent suffixes.
     prefix_sources = {}
     if single_gpu_flag("remaining_experiments"):
-        from backend.text_processing._comfy import SDClipModel
         from backend.remaining_performance import complete_prefix_sources
-        if (type(encoder) is SDClipModel and cache_dependencies_safe(encoder)
+        from backend.text_processing.prefix_reuse import clip_wrapper_safe
+        if (clip_wrapper_safe(encoder)
                 and encoder.enable_attention_masks and not getattr(encoder, "zero_out_masked", False)
                 and not torch.compiler.is_compiling() and not torch.cuda.is_current_stream_capturing()
                 and not torch.is_autocast_enabled(device.type)
@@ -73,6 +73,15 @@ def encode_prompt_pairs(encoder, tokenizer, formatted_lines, format_condition, *
                 if owner == source:
                     cache[line] = format_condition(result[..., :len(tokens[line]), :].clone())
             cache[source] = format_condition(result)
+    if single_gpu_flag("remaining_experiments") and len(unique) <= 8:
+        from backend.text_processing.prefix_reuse import common_prefix_pairs, try_shared_prefix_pair
+        candidates = {name: row for name, row in tokens.items() if name not in cache}
+        forbidden = tuple(v for k, v in encoder.special_tokens.items() if k in ("pad", "end"))
+        for a, b, prefix in common_prefix_pairs(candidates, forbidden=forbidden):
+            result = try_shared_prefix_pair(encoder, tokens[a], tokens[b], prefix, device)
+            if result is not None:
+                for line, row in zip((a, b), result):
+                    cache[line] = format_condition(row.float().to(device=memory_management.intermediate_device()))
     for length, group in groups.items():
         group = [line for line in group if line not in cache]
         for i in range(0, len(group) - 1, 2):
