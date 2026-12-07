@@ -21,6 +21,7 @@ _TXT = {
     "txt2img_hr-checkbox", "txt2img_hr_scale", "txt2img_hr_upscaler",
     "txt2img_hires_steps", "txt2img_hr_resize_x", "txt2img_hr_resize_y",
     "hr_sampler", "hr_scheduler", "hires_prompt", "hires_neg_prompt",
+    "hr_checkpoint", "hr_vae_te",
     "txt2img_hr_cfg", "txt2img_hr_distilled_cfg",
 }
 _IMG = {

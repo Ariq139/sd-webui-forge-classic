@@ -70,3 +70,23 @@ test("latest durable record wins over older session record", () => {
     const env = {...b.env, storage: kind => kind === "session" ? oldSession : b.env.storage(kind)};
     assert.equal(new ForgeWorkspaceStore(env).read("result:txt2img").token, "new");
 });
+
+
+test("late update cannot replace a newer generation record", () => {
+    const b = browser(), store = new ForgeWorkspaceStore(b.env);
+    assert.equal(store.writeResult("txt2img", {token:"first", startedAt:1}), true);
+    assert.equal(store.writeResult("txt2img", {token:"second", startedAt:2}), true);
+    assert.equal(store.writeResult("txt2img", {token:"first", startedAt:1, serverDone:true}), false);
+    assert.equal(store.read("result:txt2img").token, "second");
+});
+
+test("saved workspace chooser lists only same-path local workspaces", () => {
+    const b = browser(), first = new ForgeWorkspaceStore(b.env);
+    first.writeResult("txt2img", {token:"private", startedAt:1});
+    b.open("http://host:7860/proxy/");
+    const second = new ForgeWorkspaceStore(b.env);
+    assert.equal(second.recent()[0].id, first.id);
+    assert.equal(second.recent()[0].active, true);
+    b.open("http://host:7860/other/");
+    assert.equal(new ForgeWorkspaceStore(b.env).recent().length, 0);
+});

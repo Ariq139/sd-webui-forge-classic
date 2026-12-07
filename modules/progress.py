@@ -124,6 +124,10 @@ def progressapi(req: ProgressRequest):
                     if result_status in ("ready", "partial", "unavailable") else None)
     gallery_summary = (completed_gallery.summary(req.recovery_token, req.recovery_tab)
                        if req.recovery_token and public_task(req.recovery_token) == req.id_task else None)
+    if result_status == "unknown" and gallery_summary and gallery_summary.get("finished"):
+        # A bounded final-gallery cache can be evicted before the independent
+        # completed-image ledger. Report recoverable partial completion.
+        result_status = "partial"
 
     if not active:
         textinfo = "Waiting..."

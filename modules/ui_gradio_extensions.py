@@ -84,6 +84,7 @@ def javascript_js():
         }});
     }}
     {theme_js}
+    window.dispatchEvent(new Event("forge-scripts-ready"));
 }}'''
 
 

@@ -178,7 +178,7 @@ function recoveryController(tab) {
     if (!generationRecovery[tab]) {
         generationRecovery[tab] = new ForgeGenerationRecovery(tab, {
             read(name) { return forgeWorkspaceStore().read("result:" + name); },
-            write(name, record) { forgeWorkspaceStore().write("result:" + name, record); },
+            write(name, record) { forgeWorkspaceStore().writeResult(name, record); },
             token() {
                 const bytes = new Uint8Array(32);
                 window.crypto.getRandomValues(bytes);
@@ -268,6 +268,10 @@ function recoveryController(tab) {
 
 function submitGeneration(tab, args, upscale = false, workspaceFields = []) {
     const res = Array.from(args);
+    if (!recoveryScriptsReady || typeof forgeWorkspaceStore !== "function") {
+        res[0] = "forge-workspace-no-submit";
+        return res;
+    }
     const controller = recoveryController(tab);
     if (!forgeWorkspaceDraftReady(tab)) {
         res[0] = "forge-workspace-no-submit";
@@ -355,6 +359,7 @@ function renderMobilePager(tab, record, restoring) {
 }
 
 function observeGenerationReceipts() {
+    if (!recoveryScriptsReady) return;
     for (const tab of ["txt2img", "img2img"]) {
         const log = gradioApp().getElementById("html_log_" + tab);
         const marker = log?.querySelector("[data-forge-result]");
@@ -384,6 +389,7 @@ function observeGenerationReceipts() {
 const recoveryMounts = {};
 let recoveryMountTimer = null;
 let recoveryOptionsReady = false;
+let recoveryScriptsReady = false;
 
 function restoreProgressAfterPageResume(reload = false) {
     if (document.visibilityState === "hidden" || navigator.onLine === false) {
@@ -391,7 +397,7 @@ function restoreProgressAfterPageResume(reload = false) {
         for (const gallery of Object.values(completedGalleries)) gallery.pause();
         return;
     }
-    if (!recoveryOptionsReady) return;
+    if (!recoveryScriptsReady || !recoveryOptionsReady) return;
     observeGenerationReceipts();
     for (const tab of ["txt2img", "img2img"]) {
         const root = gradioApp();
@@ -411,10 +417,11 @@ function restoreProgressAfterPageResume(reload = false) {
         showRestoreProgressButton(tab, !!controller.record);
     }
     forgeRestoreView();
+    forgeRenderWorkspaceChooser();
 }
 
 function reconcileRecoveryMounts() {
-    if (!recoveryOptionsReady || recoveryMountTimer !== null) return;
+    if (!recoveryScriptsReady || !recoveryOptionsReady || recoveryMountTimer !== null) return;
     const root = gradioApp();
     if (["txt2img", "img2img"].every(tab => recoveryMounts[tab] && recoveryMounts[tab] === root.getElementById(tab + "_gallery_container") && forgeWorkspaceDraftReady(tab))) return;
     recoveryMountTimer = setTimeout(() => {
@@ -427,6 +434,14 @@ onUiUpdate(reconcileRecoveryMounts);
 onAfterUiUpdate(observeGenerationReceipts);
 onOptionsAvailable(() => {
     recoveryOptionsReady = true;
+    restoreProgressAfterPageResume();
+});
+window.addEventListener("forge-scripts-ready", () => {
+    recoveryScriptsReady = true;
+    // The legacy one-shot onUiLoaded hook may have fired before ui.js was
+    // fetched. Load settings here as well, without duplicate subscriptions.
+    if (!Object.keys(opts).length) load_webui_settings();
+    if (getUIOption("forge_persist_workspace", null) !== null) recoveryOptionsReady = true;
     restoreProgressAfterPageResume();
 });
 document.addEventListener("visibilitychange", () => restoreProgressAfterPageResume());
@@ -579,16 +594,23 @@ function confirm_clear_prompt(prompt, negative_prompt) {
     return [prompt, negative_prompt];
 }
 
+let forgeSettingsTextarea = null;
+let forgeSettingsRetry = null;
 function load_webui_settings() {
     const json_elem = gradioApp().getElementById("settings_json");
-    if (json_elem == null) {
-        setTimeout(load_webui_settings, 50);
+    const textarea = json_elem?.querySelector("textarea");
+    let values = null;
+    try { values = JSON.parse(textarea?.value || "null"); } catch (_) {}
+    if (!textarea || !values || typeof values !== "object" || Array.isArray(values) || !Object.keys(values).length) {
+        if (forgeSettingsRetry === null) forgeSettingsRetry = setTimeout(() => {
+            forgeSettingsRetry = null;
+            load_webui_settings();
+        }, 100);
         return;
     }
-
-    const textarea = json_elem.querySelector("textarea");
-    const jsdata = textarea.value;
-    opts = JSON.parse(jsdata);
+    if (forgeSettingsTextarea === textarea) return;
+    forgeSettingsTextarea = textarea;
+    opts = values;
 
     executeCallbacks(optionsAvailableCallbacks); // global optionsAvailableCallbacks
     executeCallbacks(optionsChangedCallbacks); // global optionsChangedCallbacks

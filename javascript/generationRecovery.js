@@ -76,7 +76,7 @@ class ForgeGenerationRecovery {
         this.stop();
         this.restoring = false;
         this.attempts = 0;
-        this.record = {token: this.env.token(), delivered: false, serverDone: false, recover: false, terminal: false, stats: "", warning: "", page: 0, pages: 0, total: 0};
+        this.record = {token: this.env.token(), startedAt: Date.now(), delivered: false, serverDone: false, recover: false, terminal: false, stats: "", warning: "", page: 0, pages: 0, total: 0};
         this.persist();
         this.refreshStats();
         this.setBusy(true);
