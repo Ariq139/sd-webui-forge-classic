@@ -486,7 +486,8 @@ class VAE:
 
         estimate = self._tile_estimate(pixel_samples, output_device, encode=True, tile_t=tile_t)
         available = lambda: int(memory_management.get_free_memory(self.device) * 0.85)
-        alignment = max(1, int(self.downscale_ratio[-1] if self.is_wan else self.downscale_ratio))
+        alignment = (max(1, int(self.downscale_ratio[-1] if self.is_wan else self.downscale_ratio))
+                     if _adaptive and estimate is not None else 1)
         def run(x, y, o):
             memory_used = estimate(x, y) if estimate is not None else self.memory_used_encode(pixel_samples.shape, self.vae_dtype)
             memory_management.load_models_gpu([self.patcher], memory_required=memory_used)
