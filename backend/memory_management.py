@@ -523,7 +523,8 @@ def bake_gguf_model(model, *, defer_cpu=False):
             if id(p) in lazy and p.device.type == "cpu" and not p.baked:
                 deferred = True
                 continue
-            gguf_cls.bake(p)
+            from backend.operations_gguf import bake_gguf_parameter
+            bake_gguf_parameter(p)
     model._forge_deferred_gguf_bake = deferred
 
     global signal_empty_cache

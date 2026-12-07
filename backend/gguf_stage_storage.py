@@ -8,7 +8,8 @@ from backend.packed_weight_identity import TransferSource
 
 def _metadata(value):
     return (value.tensor_type, value.gguf_cls, tuple(value.real_shape),
-            value.computation_dtype, value.baked, getattr(value, "is_largest_weight", False))
+            value.computation_dtype, value.baked, getattr(value, "is_largest_weight", False),
+            getattr(value, "_forge_preserved_embedding_fp16", False))
 
 
 @dataclass(frozen=True)

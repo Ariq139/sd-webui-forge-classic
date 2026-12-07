@@ -228,8 +228,6 @@ class ParameterGGUF(torch.nn.Parameter):
         return super().__new__(cls, torch_tensor, requires_grad=False)
 
     def dequantize_as_pytorch_parameter(self):
-        if self.gguf_cls is not None:
-            self.gguf_cls.bake(self)
         data = dequantize_tensor(self)
         if isinstance(data, ParameterGGUF):
             data = torch.Tensor(data)
@@ -254,6 +252,32 @@ class ParameterGGUF(torch.nn.Parameter):
         return self.copy_with_data(self.data.pin_memory(device=device))
 
 
+def bake_gguf_parameter(weight):
+    """Limit transient CPU bake allocations without changing packed bytes."""
+    quant = weight.gguf_cls
+    if quant is None or weight.baked:
+        return
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    raw = weight.data
+    if (single_gpu_flag("remaining_experiments") and type(weight) is ParameterGGUF
+            and quant in (quants.Q4_0, quants.Q4_1, quants.Q4_K, quants.Q8_0)
+            and raw.device.type == "cpu" and raw.dtype == torch.uint8
+            and raw.is_contiguous() and raw.numel() % quant.type_size == 0
+            and raw.numel() >= 32 * 1024**2
+            and weight.computation_dtype in (torch.float16, torch.bfloat16)):
+        from backend.gguf_remap_tiles import bake_block_tiles
+        def bake(blocks):
+            selected = weight.copy_with_data(blocks)
+            quant.bake(selected)
+            return selected.data
+        blocks_per_tile = max(1, 16 * 1024**2 // (quant.block_size * 16 + quant.type_size * 4))
+        baked = bake_block_tiles(raw, quant.type_size, bake, blocks_per_tile)
+        weight.data = baked
+        weight.baked = True
+        return
+    quant.bake(weight)
+
+
 def dequantize_tensor(tensor: "ParameterGGUF", *, input: torch.Tensor = None) -> torch.Tensor:
     if tensor is None:
         return None
@@ -264,7 +288,7 @@ def dequantize_tensor(tensor: "ParameterGGUF", *, input: torch.Tensor = None) ->
     if (gguf_cls := tensor.gguf_cls) is not None:
         with record_region("forge::gguf_dequantize"):
             if not getattr(tensor, "baked", False):
-                gguf_cls.bake(tensor)
+                bake_gguf_parameter(tensor)
             if input is not None and input.is_cuda and gguf_cls in (quants.Q2_K, quants.Q3_K, quants.Q4_K, quants.Q5_K, quants.Q6_K):
                 from modules_forge.packages.gguf.kquant_triton import try_dequantize
 
@@ -293,6 +317,39 @@ def _packed_k_rows(weight):
     return packed_row_view(data, weight.shape[0], weight.shape[1], quant.block_size, block_bytes)
 
 
+# Additional independent CPU block decoders. Do not broaden native GEMM
+# admission: the runtime K-quant allowlist above remains separate.
+_CHECKPOINT_EXTRA_QUANTS = (quants.Q4_1, quants.Q5_0, quants.Q5_1, quants.IQ4_NL, quants.IQ4_XS,
+                            quants.BF16, quants.NVFP4)
+
+
+def _checkpoint_packed_rows(weight):
+    rows = _packed_k_rows(weight)
+    if rows is not None:
+        return rows
+    if (type(weight) is not ParameterGGUF or weight.gguf_cls not in _CHECKPOINT_EXTRA_QUANTS
+            or len(weight.shape) != 2 or weight.computation_dtype not in (torch.float16, torch.bfloat16)):
+        return None
+    from backend.remaining_performance import packed_row_view
+    quant = weight.gguf_cls
+    return packed_row_view(weight.data, weight.shape[0], weight.shape[1], quant.block_size, quant.type_size)
+
+
+def try_bounded_checkpoint_decode(weight):
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    if (not single_gpu_flag("remaining_experiments") or weight.device.type != "cpu"
+            or len(weight.shape) != 2 or weight.shape[0] * weight.shape[1] * 2 < 32 * 1024**2):
+        return None
+    rows = _checkpoint_packed_rows(weight)
+    if rows is None:
+        return None
+    from backend.gguf_remap_tiles import decode_checkpoint_rows
+    def decode(start, stop):
+        selected = _row_subset(weight, rows[start:stop].clone())
+        return dequantize_tensor(selected)
+    return decode_checkpoint_rows(*weight.shape, decode)
+
+
 def _row_subset(weight, rows):
     quant = weight.gguf_cls
     block_bytes = 160 if weight.baked and quant is quants.Q4_K else quant.type_size
@@ -317,7 +374,7 @@ def try_preserved_gguf_embedding(layer, indices):
             or layer.weight_function or layer.bias_function or not cache_dependencies_safe(layer)
             or getattr(layer, "forge_force_cast_weights", False)):
         return None
-    rows = _packed_k_rows(weight)
+    rows = _checkpoint_packed_rows(weight)
     if rows is None:
         return None
     ids = indices.detach().to(device=rows.device, dtype=torch.long).flatten()

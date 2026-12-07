@@ -65,3 +65,6 @@ The public progress API constructor no longer passes an undeclared task identifi
 
 
 Experimental metadata planning also admits audited canonical INT8, FP8, NVFP4, AWQ and W4A8 leaf markers. Only small marker payloads are loaded for dispatch before the destination module consumes its weight and companions. Unknown or implicit formats, mismatched storage dtypes, unexpected quantization companions and custom non-leaf loaders keep eager loading. The mixed-precision decoder and layout constructors remain unchanged.
+
+
+Experimental GGUF checkpoint paths now include additional independent CPU codecs (Q4_1, Q5_0, Q5_1, IQ4_NL/XS and, for dense remapping only, BF16/NVFP4). Eligible large CPU Q4_0/Q4_1/Q4_K/Q8_0 weights bake block tiles into the final packed allocation instead of allocating full-sized bake intermediates. The dense remapping fallback also decodes row groups, preserving the original decoder dtype. Native GPU kernel eligibility is unchanged; original mapped storage remains immutable. Added codec tests cover packed byte equivalence; runtime and host-peak measurements still require real checkpoints.

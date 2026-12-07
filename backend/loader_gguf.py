@@ -19,18 +19,14 @@ def is_quantized(tensor) -> bool:
 def dequantize(p: torch.nn.Parameter, dtype: torch.dtype) -> torch.Tensor:
     from backend.operations_gguf import dequantize_tensor
 
-    gguf_cls = getattr(p, "gguf_cls", None)
-    if gguf_cls is not None:
-        gguf_cls.bake(p)
-
     return dequantize_tensor(p).to(dtype=dtype)
 
 
 def _remap_qwen35_rows(weight, order, bounded):
     if bounded and weight.device.type == "cpu":
         from backend.gguf_remap_tiles import permute_rows
-        from backend.operations_gguf import _packed_k_rows
-        rows = _packed_k_rows(weight)
+        from backend.operations_gguf import _checkpoint_packed_rows
+        rows = _checkpoint_packed_rows(weight)
         if rows is not None:
             raw = weight.data
             weight.data = permute_rows(rows, order).reshape(raw.shape).view(raw.dtype)
@@ -44,8 +40,8 @@ def _remap_qwen35_rows(weight, order, bounded):
 def _remap_qwen35_columns(weight, order, bounded):
     if bounded and weight.device.type == "cpu" and len(weight.shape) == 2:
         from backend.gguf_remap_tiles import permute_decoded_columns
-        from backend.operations_gguf import _packed_k_rows, _row_subset
-        rows = _packed_k_rows(weight)
+        from backend.operations_gguf import _checkpoint_packed_rows, _row_subset
+        rows = _checkpoint_packed_rows(weight)
         if rows is not None:
             def decode(start, stop):
                 # Baking a tile must never mutate its mmap-backed source.
@@ -64,13 +60,18 @@ def _remap_text_embedding(weight, architecture):
     if (single_gpu_flag("remaining_experiments")
             and architecture in ("qwen3", "qwen3vl", "qwen35", "t5", "t5encoder")
             and weight.device.type == "cpu"):
-        from backend.operations_gguf import _packed_k_rows
+        from backend.operations_gguf import _checkpoint_packed_rows, quants
         if (not weight.baked and weight.computation_dtype == torch.float16
-                and _packed_k_rows(weight) is not None):
+                and weight.gguf_cls not in (quants.BF16, quants.NVFP4)
+                and _checkpoint_packed_rows(weight) is not None):
             # Match the old remapper's CPU FP16 dequantization, not the
             # later encoder's potentially different computation dtype.
             weight._forge_preserved_embedding_fp16 = True
             return weight
+    from backend.operations_gguf import try_bounded_checkpoint_decode
+    dense = try_bounded_checkpoint_decode(weight)
+    if dense is not None:
+        return torch.nn.Parameter(dense, requires_grad=False)
     return weight.dequantize_as_pytorch_parameter()
 
 
