@@ -361,9 +361,9 @@ class Block(nn.Module):
                         and type(b[0]) is nn.SiLU and not b[0].inplace
                         and dense_tokenwise_head(b) for b in branches)):
             activated = branches[0][0](emb_B_T_D)
-            mods = tuple(b[2](b[1](activated)) for b in branches)
+            mods = (b[2](b[1](activated)) for b in branches)
         else:
-            mods = tuple(b(emb_B_T_D) for b in branches)
+            mods = (b(emb_B_T_D) for b in branches)
         (shift_self_attn_B_T_D, scale_self_attn_B_T_D, gate_self_attn_B_T_D), (
             shift_cross_attn_B_T_D, scale_cross_attn_B_T_D, gate_cross_attn_B_T_D), (
             shift_mlp_B_T_D, scale_mlp_B_T_D, gate_mlp_B_T_D) = (

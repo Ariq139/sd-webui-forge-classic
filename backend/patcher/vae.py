@@ -45,9 +45,14 @@ def _quantize_fp8_vae_weights(model: torch.nn.Module, storage_dtype: torch.dtype
 
 
 @torch.inference_mode()
-def tiled_scale_multidim(samples, function, tile=(64, 64), overlap=8, upscale_amount=4, out_channels=3, output_device="cpu", downscale=False, index_formulas=None):
+def tiled_scale_multidim(samples, function, tile=(64, 64), overlap=8, upscale_amount=4, out_channels=3, output_device="cpu", downscale=False, index_formulas=None, *, allow_pair=None):
     """https://github.com/comfyanonymous/ComfyUI/blob/v0.3.64/comfy/utils.py#L901"""
     dims = len(tile)
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    from backend.remaining_performance import consecutive_tile_groups, feather_mask
+    reuse_masks = dims == 2 and single_gpu_flag("remaining_experiments")
+    masks = {}
+    mask_bytes = 0
 
     if not (isinstance(upscale_amount, (tuple, list))):
         upscale_amount = [upscale_amount] * dims
@@ -116,43 +121,64 @@ def tiled_scale_multidim(samples, function, tile=(64, 64), overlap=8, upscale_am
 
         positions = [range(0, s.shape[d + 2] - overlap[d], tile[d] - overlap[d]) if s.shape[d + 2] > tile[d] else [0] for d in range(dims)]
 
-        for it in itertools.product(*positions):
-            s_in = s
-            upscaled = []
+        def tiles():
+            for it in itertools.product(*positions):
+                s_in = s
+                upscaled = []
+                for d in range(dims):
+                    pos = max(0, min(s.shape[d + 2] - overlap[d], it[d]))
+                    length = min(tile[d], s.shape[d + 2] - pos)
+                    s_in = s_in.narrow(d + 2, pos, length)
+                    upscaled.append(round(get_pos(d, pos)))
+                yield s_in, upscaled
 
-            for d in range(dims):
-                pos = max(0, min(s.shape[d + 2] - overlap[d], it[d]))
-                l = min(tile[d], s.shape[d + 2] - pos)
-                s_in = s_in.narrow(d + 2, pos, l)
-                upscaled.append(round(get_pos(d, pos)))
+        groups = consecutive_tile_groups(tiles(), allow_pair) if allow_pair is not None else (
+            (item,) for item in tiles())
+        for group in groups:
+            if len(group) == 2:
+                decoded = function(torch.cat([item[0] for item in group], dim=0)).to(output_device)
+                if decoded.shape[0] != 2:
+                    raise RuntimeError("Native tiled VAE decode changed batch size")
+                outputs = decoded.split(1)
+            else:
+                outputs = (function(group[0][0]).to(output_device),)
+            for (_, upscaled), ps in zip(group, outputs):
+                feathers = tuple(round(get_scale(d, overlap[d])) for d in range(dims))
+                if reuse_masks and type(ps) is torch.Tensor:
+                    key = (tuple(ps.shape[2:]), feathers, ps.dtype, ps.device)
+                    mask = masks.get(key)
+                    if mask is None:
+                        mask = feather_mask(key[0], feathers, dtype=ps.dtype, device=ps.device)
+                        size = mask.numel() * mask.element_size()
+                        if mask_bytes + size <= 8 * 1024**2:
+                            masks[key] = mask
+                            mask_bytes += size
+                else:
+                    mask = torch.ones_like(ps)
+                    for d in range(2, dims + 2):
+                        feather = feathers[d - 2]
+                        if feather >= mask.shape[d]:
+                            continue
+                        for t in range(feather):
+                            a = (t + 1) / feather
+                            mask.narrow(d, t, 1).mul_(a)
+                            mask.narrow(d, mask.shape[d] - 1 - t, 1).mul_(a)
 
-            ps = function(s_in).to(output_device)
-            mask = torch.ones_like(ps)
+                o = out
+                o_d = out_div
+                for d in range(dims):
+                    o = o.narrow(d + 2, upscaled[d], mask.shape[d + 2])
+                    o_d = o_d.narrow(d + 2, upscaled[d], mask.shape[d + 2])
 
-            for d in range(2, dims + 2):
-                feather = round(get_scale(d - 2, overlap[d - 2]))
-                if feather >= mask.shape[d]:
-                    continue
-                for t in range(feather):
-                    a = (t + 1) / feather
-                    mask.narrow(d, t, 1).mul_(a)
-                    mask.narrow(d, mask.shape[d] - 1 - t, 1).mul_(a)
-
-            o = out
-            o_d = out_div
-            for d in range(dims):
-                o = o.narrow(d + 2, upscaled[d], mask.shape[d + 2])
-                o_d = o_d.narrow(d + 2, upscaled[d], mask.shape[d + 2])
-
-            o.add_(ps * mask)
-            o_d.add_(mask)
+                o.add_(ps * mask)
+                o_d.add_(mask)
 
         output[b : b + 1] = out / out_div
     return output
 
 
-def tiled_scale(samples, function, tile_x=64, tile_y=64, overlap=8, upscale_amount=4, out_channels=3, output_device="cpu"):
-    return tiled_scale_multidim(samples, function, (tile_y, tile_x), overlap=overlap, upscale_amount=upscale_amount, out_channels=out_channels, output_device=output_device)
+def tiled_scale(samples, function, tile_x=64, tile_y=64, overlap=8, upscale_amount=4, out_channels=3, output_device="cpu", *, allow_pair=None):
+    return tiled_scale_multidim(samples, function, (tile_y, tile_x), overlap=overlap, upscale_amount=upscale_amount, out_channels=out_channels, output_device=output_device, allow_pair=allow_pair)
 
 
 class VAE:
@@ -287,7 +313,26 @@ class VAE:
     def decode_tiled_(self, samples, tile_x=64, tile_y=64, overlap=16, output_device=None):
         output_device = self.output_device if output_device is None else output_device
         decode_fn = lambda a: self.first_stage_model.decode(a.to(self.vae_dtype).to(self.device)).float()
-        output = self.process_output((tiled_scale(samples, decode_fn, tile_x // 2, tile_y * 2, overlap, upscale_amount=self.upscale_ratio, out_channels=self.output_channels, output_device=output_device) + tiled_scale(samples, decode_fn, tile_x * 2, tile_y // 2, overlap, upscale_amount=self.upscale_ratio, out_channels=self.output_channels, output_device=output_device) + tiled_scale(samples, decode_fn, tile_x, tile_y, overlap, upscale_amount=self.upscale_ratio, out_channels=self.output_channels, output_device=output_device)) / 3.0)
+        allow_pair = None
+        from backend.single_gpu_fastpaths import single_gpu_flag
+        if single_gpu_flag("remaining_experiments") and samples.ndim == 4 and self.device.type == "cuda":
+            from backend.nn.vae import IntegratedAutoencoderKL, AutoencoderKLFlux2
+            from backend.sampling.invariant_cache import cache_dependencies_safe
+            model = self.first_stage_model
+            if (type(model) in (IntegratedAutoencoderKL, AutoencoderKLFlux2)
+                    and not torch.cuda.is_current_stream_capturing()
+                    and cache_dependencies_safe(model)
+                    and all(p.device == self.device for p in model.parameters())
+                    and not any(getattr(m, "weight_function", None) or getattr(m, "bias_function", None)
+                                for m in model.modules())):
+                def allow_pair(tile):
+                    estimated = 2 * self.memory_used_decode(tile.shape, self.vae_dtype)
+                    return torch.cuda.mem_get_info(self.device)[0] >= 512 * 1024**2 + estimated
+        common = dict(upscale_amount=self.upscale_ratio, out_channels=self.output_channels,
+                      output_device=output_device, allow_pair=allow_pair)
+        output = self.process_output((tiled_scale(samples, decode_fn, tile_x // 2, tile_y * 2, overlap, **common)
+                                      + tiled_scale(samples, decode_fn, tile_x * 2, tile_y // 2, overlap, **common)
+                                      + tiled_scale(samples, decode_fn, tile_x, tile_y, overlap, **common)) / 3.0)
         return output
 
     def decode_tiled_3d(self, samples, tile_t=999, tile_x=32, tile_y=32, overlap=(1, 8, 8), output_device=None):

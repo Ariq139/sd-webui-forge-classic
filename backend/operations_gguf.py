@@ -184,7 +184,7 @@ def try_llamacpp_cuda_linear(weight, input_tensor, bias):
 
 
 def try_llamacpp_cuda_embedding(weight, input_tensor, dtype):
-    if input_tensor.device.type != "cuda" or getattr(weight, "gguf_cls", None) is None:
+    if input_tensor.device.type != "cuda" or not gguf_cuda_linear_layout_compatible(weight):
         return None
 
     module = _llamacpp_cuda_module()
@@ -271,3 +271,100 @@ def dequantize_tensor(tensor: "ParameterGGUF", *, input: torch.Tensor = None) ->
             return gguf_cls.dequantize_pytorch(tensor)
 
     return tensor
+
+
+# Only formats whose row boundaries and baking operations are audited here.
+_ROW_QUANTS = (quants.Q2_K, quants.Q3_K, quants.Q4_K, quants.Q5_K, quants.Q6_K)
+
+
+def _packed_k_rows(weight):
+    from backend.remaining_performance import packed_row_view
+    if type(weight) is not ParameterGGUF or weight.gguf_cls not in _ROW_QUANTS or len(weight.shape) != 2:
+        return None
+    quant = weight.gguf_cls
+    block_bytes = 160 if weight.baked and quant is quants.Q4_K else quant.type_size
+    return packed_row_view(weight.data, weight.shape[0], weight.shape[1], quant.block_size, block_bytes)
+
+
+def _row_subset(weight, rows):
+    quant = weight.gguf_cls
+    block_bytes = 160 if weight.baked and quant is quants.Q4_K else quant.type_size
+    selected = weight.copy_with_data(rows.reshape(-1, block_bytes).contiguous())
+    selected.real_shape = torch.Size((rows.shape[0], weight.shape[1]))
+    return selected
+
+
+def try_cpu_gguf_embedding(layer, indices):
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    from backend.sampling.invariant_cache import cache_dependencies_safe
+    from backend.remaining_performance import gather_packed_rows
+    weight = layer.weight
+    if (not single_gpu_flag("remaining_experiments") or torch.is_grad_enabled()
+            or torch.compiler.is_compiling() or indices.device.type not in ("cpu", "cuda")
+            or indices.is_cuda and torch.cuda.is_current_stream_capturing()
+            or weight is None or weight.device.type != "cpu" or layer.padding_idx is not None
+            or layer.max_norm is not None or layer.scale_grad_by_freq or layer.sparse
+            or layer.weight_function or layer.bias_function or not cache_dependencies_safe(layer)
+            or getattr(layer, "forge_force_cast_weights", False)
+            or type(indices) is not torch.Tensor or not 0 < indices.numel() <= 2048
+            or weight.computation_dtype not in (torch.float16, torch.bfloat16)):
+        return None
+    rows = _packed_k_rows(weight)
+    if rows is None or indices.numel() * 4 >= rows.shape[0]:
+        return None
+    gathered = gather_packed_rows(rows, indices)
+    if gathered is None:
+        return None
+    packed, inverse = gathered
+    selected = _row_subset(weight, packed.to(indices.device))
+    inverse = inverse.to(indices.device)
+    with record_region("forge::gguf_embedding_row_gather"):
+        result = try_llamacpp_cuda_embedding(selected, inverse, layer._dtype)
+        if result is None:
+            result = torch.nn.functional.embedding(inverse, dequantize_tensor(selected)).to(layer._dtype)
+    return result
+
+
+def chunked_gguf_linear_candidate(weight, x, bias=None):
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    if (not single_gpu_flag("remaining_experiments") or not x.is_cuda
+            or type(x) is not torch.Tensor or x.ndim < 2
+            or not x.is_contiguous() or torch.is_grad_enabled() or torch.compiler.is_compiling()
+            or torch.is_autocast_enabled(x.device.type) or torch.cuda.is_current_stream_capturing()
+            or x.dtype not in (torch.float16, torch.bfloat16)
+            or getattr(weight, "computation_dtype", None) != x.dtype
+            or len(weight.shape) != 2 or weight.shape[1] != x.shape[-1]
+            or bias is not None and (bias.dtype != x.dtype or tuple(bias.shape) != (weight.shape[0],))):
+        return False
+    rows = _packed_k_rows(weight)
+    if rows is None:
+        return False
+    # A bounded fallback, not a substitute for a working native quantized GEMM.
+    dense_bytes = weight.shape[0] * weight.shape[1] * x.element_size()
+    return dense_bytes >= 64 * 1024**2
+
+
+def try_chunked_gguf_linear(weight, x, bias=None):
+    if not chunked_gguf_linear_candidate(weight, x, bias) or weight.device != x.device:
+        return None
+    rows = _packed_k_rows(weight)
+    n, k = weight.shape
+    tile_rows = max(128, (16 * 1024**2 // (k * x.element_size())) // 128 * 128)
+    if tile_rows >= n:
+        return None
+    # Reserve the final output and headroom before allocating the first dense tile.
+    out_bytes = x.numel() // k * n * x.element_size()
+    if torch.cuda.mem_get_info(x.device)[0] < out_bytes + 128 * 1024**2:
+        return None
+    out = torch.empty((*x.shape[:-1], n), device=x.device, dtype=x.dtype)
+    with record_region("forge::gguf_chunked_linear"):
+        for start in range(0, n, tile_rows):
+            end = min(start + tile_rows, n)
+            # Baking may rewrite a view; clone the packed slice, never mutate the
+            # original or the shared prefetch storage.
+            selected = _row_subset(weight, rows[start:end].clone())
+            dense = dequantize_tensor(selected)
+            part = torch.nn.functional.linear(x, dense, None if bias is None else bias[start:end])
+            out[..., start:end].copy_(part)
+            del part, dense, selected
+    return out

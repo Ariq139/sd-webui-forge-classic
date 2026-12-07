@@ -79,3 +79,56 @@ def eager_int8_epilogue(acc, row_scale, weight_scale, bias, dtype):
     if bias is not None:
         output = output + bias.to(device=output.device, dtype=dtype).reshape(1, -1)
     return output
+
+
+def complete_prefix_sources(rows, *, special_tokens=()):
+    """Map a complete unpadded token prefix to its longest available extension.
+
+    This intentionally does not infer shared KV state for divergent suffixes.
+    """
+    valid = {name: row for name, row in rows.items()
+             if row and not any(token in special_tokens for token in row)}
+    sources = {}
+    for name, row in valid.items():
+        longer = [other for other, candidate in valid.items()
+                  if len(candidate) > len(row) and candidate[:len(row)] == row]
+        if longer:
+            sources[name] = max(longer, key=lambda key: len(valid[key]))
+    return sources
+
+
+def consecutive_tile_groups(tiles, allow_pair):
+    """Yield pairs only for adjacent, equal-shaped tiles, preserving stitch order."""
+    pending = None
+    for tile in tiles:
+        if pending is None:
+            pending = tile
+        elif pending[0].shape == tile[0].shape and allow_pair(pending[0]):
+            yield (pending, tile)
+            pending = None
+        else:
+            yield (pending,)
+            pending = tile
+    if pending is not None:
+        yield (pending,)
+
+
+def bounded_int8_row_chunks(m, n, max_bytes=32 * 1024**2):
+    """Keep GEMM row alignment and avoid a very short final CUDA tile."""
+    if m < 64 or m % 8 or n <= 0 or m * n * 4 <= max_bytes:
+        return None
+    limit = min(m, max_bytes // (n * 4))
+    limit -= limit % 8
+    if limit < 32:
+        return None
+    chunks = []
+    start = 0
+    while start < m:
+        end = min(m, start + limit)
+        if 0 < m - end < 32:
+            end = m - 32
+        if end - start < 32:
+            return None
+        chunks.append((start, end))
+        start = end
+    return chunks if len(chunks) > 1 else None

@@ -496,7 +496,9 @@ class ForgeOperations:
 # region GGUF
 
 
-from backend.operations_gguf import can_use_llamacpp_cuda_linear, dequantize_tensor, try_llamacpp_cuda_embedding, try_llamacpp_cuda_linear
+from backend.operations_gguf import (can_use_llamacpp_cuda_linear, dequantize_tensor,
+    try_llamacpp_cuda_embedding, try_llamacpp_cuda_linear, try_cpu_gguf_embedding,
+    chunked_gguf_linear_candidate, try_chunked_gguf_linear)
 
 
 def _gguf_nvfp4_to_tensorcore(weight, device, dtype):
@@ -593,7 +595,8 @@ class ForgeOperationsGGUF(ForgeOperations):
                 getattr(self.weight, "gguf_cls", None) is not None
                 and base_only
                 and not self.bias_function
-                and can_use_llamacpp_cuda_linear(self.weight, x, self.bias)
+                and (can_use_llamacpp_cuda_linear(self.weight, x, self.bias)
+                     or chunked_gguf_linear_candidate(self.weight, x, self.bias))
             ):
                 # Keep the transferred copy packed and byte-exact. The copy is
                 # temporary, so a failed kernel can bake/dequantize it in place.
@@ -605,6 +608,9 @@ class ForgeOperationsGGUF(ForgeOperations):
                     fast_output = try_llamacpp_cuda_linear(weight, x, bias)
                     if fast_output is not None:
                         return apply_activation_space_lora(fast_output, x, activation_loras)
+                    bounded = try_chunked_gguf_linear(weight, x, bias)
+                    if bounded is not None:
+                        return apply_activation_space_lora(bounded, x, activation_loras)
                     with record_region("forge::gguf_dequantize_fallback"):
                         weight = dequantize_tensor(weight, input=x) if args.enable_triton_backend else dequantize_tensor(weight)
                     output = torch.nn.functional.linear(x, weight, bias)
@@ -681,14 +687,18 @@ class ForgeOperationsGGUF(ForgeOperations):
 
         def forward(self, x):
             if getattr(self.weight, "gguf_cls", None) is not None:
+                selected = try_cpu_gguf_embedding(self, x)
+                if selected is not None:
+                    return selected
                 weight, bias, signal = weights_manual_cast(self, x, weight_fn=lambda value: value, skip_weight_dtype=True, skip_bias_dtype=True)
-                fast_output = try_llamacpp_cuda_embedding(weight, x, self._dtype)
-                if fast_output is not None:
-                    with main_stream_worker(weight, bias, signal):
+                with main_stream_worker(weight, bias, signal):
+                    fast_output = try_llamacpp_cuda_embedding(weight, x, self._dtype)
+                    if fast_output is not None:
                         return fast_output
-                weight = dequantize_tensor(weight)
-            else:
-                weight, bias, signal = weights_manual_cast(self, x, weight_fn=dequantize_tensor, skip_weight_dtype=True, skip_bias_dtype=True)
+                    dense = dequantize_tensor(weight)
+                    o = torch.nn.functional.embedding(x, dense, self.padding_idx, self.max_norm, self.norm_type, self.scale_grad_by_freq, self.sparse)
+                    return o.to(dtype=self._dtype)
+            weight, bias, signal = weights_manual_cast(self, x, weight_fn=dequantize_tensor, skip_weight_dtype=True, skip_bias_dtype=True)
             with main_stream_worker(weight, bias, signal):
                 o = torch.nn.functional.embedding(x, weight, self.padding_idx, self.max_norm, self.norm_type, self.scale_grad_by_freq, self.sparse)
                 return o.to(dtype=self._dtype)

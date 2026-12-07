@@ -63,3 +63,33 @@ def test_int8_epilogue_cast_then_bias(dtype):
     bias = torch.linspace(-1, 1, 8)
     expected = (acc.float() * (row * scale)).to(dtype) + bias.to(dtype)
     torch.testing.assert_close(eager_int8_epilogue(acc, row, scale, bias, dtype), expected, atol=0, rtol=0)
+
+
+from backend.remaining_performance import (bounded_int8_row_chunks, complete_prefix_sources,
+    consecutive_tile_groups)
+
+
+def test_prefix_sources_only_complete_unpadded_prefix():
+    rows = {"a": [1, 2], "b": [1, 2, 3], "c": [1, 2, 3, 4],
+            "divergent": [1, 2, 7], "pad": [1, 2, 99], "missing": None}
+    assert complete_prefix_sources(rows, special_tokens=(99,)) == {"a": "c", "b": "c"}
+
+
+def test_consecutive_tile_groups_order_and_shape():
+    tiles = [(torch.zeros((1, 2, width)), index)
+             for index, width in enumerate([4, 4, 3, 4, 4, 4])]
+    groups = list(consecutive_tile_groups(tiles, lambda t: t.shape[-1] == 4))
+    assert [[i for _, i in group] for group in groups] == [[0, 1], [2], [3, 4], [5]]
+    assert all(len(group) == 1 for group in consecutive_tile_groups(tiles, lambda _: False))
+
+
+@pytest.mark.parametrize("m,n,budget", [(512, 16384, 8 * 1024**2),
+                                        (1040, 4096, 2 * 1024**2),
+                                        (264, 4096, 1024**2)])
+def test_int8_chunk_alignment_and_limit(m, n, budget):
+    chunks = bounded_int8_row_chunks(m, n, budget)
+    assert chunks and chunks[0][0] == 0 and chunks[-1][1] == m
+    assert all((end - start) >= 32 and (end - start) % 8 == 0
+               and (end - start) * n * 4 <= budget for start, end in chunks)
+    assert all(a[1] == b[0] for a, b in zip(chunks, chunks[1:]))
+    assert bounded_int8_row_chunks(65, n, budget) is None

@@ -198,6 +198,7 @@ class T5Stack(torch.nn.Module):
         past_bias = None
         reuse_combined = (type(self) is T5Stack and single_gpu_flag("remaining_experiments")
                           and mask is not None and x.is_cuda and not torch.is_grad_enabled()
+                          and not torch.cuda.is_current_stream_capturing()
                           and len(self.block) > 2 and cache_dependencies_safe(self)
                           and all(type(b) is T5Block and type(b.layer[0]) is T5LayerSelfAttention
                                   and type(b.layer[0].SelfAttention) is T5Attention

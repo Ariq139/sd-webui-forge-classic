@@ -324,8 +324,12 @@ class MLP(nn.Module):
         if type(self) is MLP and single_gpu_flag("remaining_experiments"):
             with shared_activation_scope(x, (self.gate_proj, self.up_proj)):
                 pair = try_packed_gate_up(x, self.gate_proj, self.up_proj)
-                gate, up = (self.gate_proj(x), self.up_proj(x)) if pair is None else pair
-            return self.down_proj(self.activation(gate) * up)
+                if pair is None:
+                    gate = self.activation(self.gate_proj(x))
+                    up = self.up_proj(x)
+                else:
+                    gate, up = self.activation(pair[0]), pair[1]
+            return self.down_proj(gate * up)
         return self.down_proj(self.activation(self.gate_proj(x)) * self.up_proj(x))
 
 
@@ -481,6 +485,7 @@ class Llama2_(nn.Module):
         causal = (type(self) is Llama2_ and single_gpu_flag("remaining_experiments")
                   and type(self.config) in (Qwen3_06BConfig, Qwen3_4BConfig, Qwen3_8BConfig)
                   and attention_function is attention_pytorch and x.is_cuda
+                  and not torch.version.hip and torch.cuda.get_device_capability(x.device) >= (8, 0)
                   and not torch.is_grad_enabled() and not torch.cuda.is_current_stream_capturing()
                   and not embeds_info and deepstack_embeds is None and visual_pos_masks is None
                   and cache_dependencies_safe(self)

@@ -140,6 +140,34 @@ def _eager_linear_from_shared_rows(source, weight, weight_scale, bias, cache, qu
         with record_region("forge::shared_int8_rowwise_hit"):
             pass
     q, row_scale = rows
+    from backend.remaining_performance import bounded_int8_row_chunks, eager_int8_epilogue
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    if (single_gpu_flag("remaining_experiments") and source.is_cuda
+            and not torch.cuda.is_current_stream_capturing()):
+        from backend.fused_pointwise import _run
+        m, n = q.shape[0], weight.shape[0]
+        chunks = bounded_int8_row_chunks(m, n)
+        transposed = weight.T.contiguous()
+        scales = weight_scale.to(device=source.device, dtype=torch.float32).reshape(1, -1)
+        if chunks is not None:
+            output = torch.empty((m, n), device=source.device, dtype=source.dtype)
+            for start, end in chunks:
+                acc = matmul(q[start:end], transposed)
+                output[start:end].copy_(_run(eager_int8_epilogue, acc, row_scale[start:end], scales, bias, source.dtype))
+                del acc
+        else:
+            acc = matmul(q, transposed)
+            # Keep the baseline's bounded conversion for a shape whose GEMM
+            # cannot be partitioned with the required row alignment.
+            if m * n * 4 > 32 * 1024**2:
+                output = torch.empty((m, n), device=source.device, dtype=source.dtype)
+                conversion_rows = max(1, 32 * 1024**2 // (n * 4))
+                for start in range(0, m, conversion_rows):
+                    end = min(m, start + conversion_rows)
+                    output[start:end].copy_(_run(eager_int8_epilogue, acc[start:end], row_scale[start:end], scales, bias, source.dtype))
+            else:
+                output = _run(eager_int8_epilogue, acc, row_scale, scales, bias, source.dtype)
+        return output.reshape(*source.shape[:-1], n)
     acc = matmul(q, weight.T.contiguous())
     m, n = acc.shape
     chunk_size = max(1, min(m, 256 * 1024 * 1024 // (n * 4)))
