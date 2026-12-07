@@ -65,13 +65,48 @@ def choose_microbatch(requested, estimate, available):
     return low
 
 
+class ByteLRU:
+    """Bound the actual retained payload; no eviction callback can retain it."""
+    def __init__(self, budget, limit):
+        self.budget, self.limit = budget, limit
+        self.entries = OrderedDict()
+        self.used = 0
+
+    def get(self, key):
+        entry = self.entries.pop(key, None)
+        if entry is None:
+            return None
+        self.entries[key] = entry
+        return entry[1]
+
+    def put(self, key, value, size):
+        if size <= 0 or size > self.budget:
+            return False
+        old = self.entries.pop(key, None)
+        if old is not None:
+            self.used -= old[0]
+        while self.entries and (len(self.entries) >= self.limit or self.used + size > self.budget):
+            _, (cost, _) = self.entries.popitem(last=False)
+            self.used -= cost
+        self.entries[key] = size, value
+        self.used += size
+        return True
+
+    def clear(self):
+        self.entries.clear()
+        self.used = 0
+
+
+def keep_idle_allocator(free_driver, requested, cached):
+    """Avoid global trims only with ample driver memory and bounded idle cache."""
+    return free_driver >= requested + 512 * 1024**2 and cached <= 1024**3
+
+
 class BulkState:
     def __init__(self):
         self.timing = OrderedDict()
-        self.conditions = OrderedDict()
-        self.condition_bytes = 0
-        self.modulations = OrderedDict()
-        self.modulation_bytes = 0
+        self.conditions = ByteLRU(64 * 1024**2, 8)
+        self.modulations = ByteLRU(32 * 1024**2, 128)
         self.graph = None
 
     def close(self):
@@ -101,3 +136,15 @@ def bulk_scope(enabled):
 
 def current_bulk():
     return _BULK.get()
+
+
+def evict_bulk_graph(model=None):
+    """A retained (not executing) graph cannot survive owner mutation."""
+    state = current_bulk()
+    if state is None or state.graph is None:
+        return
+    slot = state.graph
+    owner = getattr(model, "diffusion_model", model)
+    if model is None or slot.key is not None and slot.key[0] == id(owner):
+        state.graph = None
+        slot.clear()

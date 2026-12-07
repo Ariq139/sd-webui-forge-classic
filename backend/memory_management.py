@@ -697,7 +697,12 @@ def minimum_inference_memory() -> float:
 
 def free_memory(memory_required: float, device: torch.device, keep_loaded: list["LoadedModel"] = []):
     from backend.prefetch_runtime import release_idle_prefetch
+    from modules.batch_resources import current_bulk, evict_bulk_graph
     release_idle_prefetch()
+    bulk = current_bulk()
+    if bulk is not None and bulk.graph is not None and device.type == "cuda":
+        if DISABLE_SMART_MEMORY or get_free_memory(device) < memory_required + 512 * 1024**2:
+            evict_bulk_graph()
     cleanup_models_gc()
     unloaded_model = []
     can_unload = []
@@ -738,7 +743,10 @@ def free_memory(memory_required: float, device: torch.device, keep_loaded: list[
         if vram_state is not VRAMState.HIGH_VRAM:
             mem_free_total, mem_free_torch = get_free_memory(device, torch_free_too=True)
             if mem_free_torch > mem_free_total * 0.25:
-                soft_empty_cache(force=True)
+                from modules.batch_resources import keep_idle_allocator
+                if not (bulk is not None and device.type == "cuda"
+                        and keep_idle_allocator(torch.cuda.mem_get_info(device)[0], memory_required, mem_free_torch)):
+                    soft_empty_cache(force=True)
     return unloaded_models
 
 
@@ -1604,7 +1612,9 @@ def soft_empty_cache(force=True):
         return
 
     from backend.prefetch_runtime import release_idle_prefetch
+    from modules.batch_resources import evict_bulk_graph
     release_idle_prefetch()
+    evict_bulk_graph()
     if cpu_state is CPUState.MPS:
         torch.mps.empty_cache()
     elif is_intel_xpu():

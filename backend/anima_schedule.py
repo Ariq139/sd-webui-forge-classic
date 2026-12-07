@@ -34,6 +34,7 @@ class FixedSchedule:
         self.entries = {}
         self.owner = None
         self.times = None
+        self.bulk_key = None
         self.disabled = self.stamp is None
 
     def close(self):
@@ -41,6 +42,7 @@ class FixedSchedule:
         self.used = 0
         self.times = None
         self.owner = None
+        self.bulk_key = None
         self.disabled = True
 
     def valid(self):
@@ -57,6 +59,47 @@ class FixedSchedule:
             self.close()
             return False
         return True
+
+    def enable_bulk(self, model):
+        # Exact schedule bytes, not a hash of rounded or nominal sigma values.
+        # Reading at most 65 values once per image is deliberately bounded.
+        from modules.batch_resources import current_bulk
+        if (self.bulk_key is None and current_bulk() is not None
+                and self.sigmas.dtype in (torch.float32, torch.float64)
+                and self.valid() and self.owner is not None):
+            from weakref import ref
+            values = self.sigmas.detach().cpu().contiguous().numpy().tobytes()
+            self.bulk_key = (ref(model), self.owner, self.sigmas.dtype, self.ones.dtype, values)
+
+    @staticmethod
+    def persistent_stamp(stamp):
+        # Parameter stamp tuples have seven fields. Versionless inference
+        # weights are allowed in the original single-run cache, not this one.
+        return stamp is not None and all(len(item) != 7 or item[1] is not None for item in stamp)
+
+    def restore_bulk(self, key, stamp, device):
+        from modules.batch_resources import current_bulk
+        bulk = current_bulk()
+        if bulk is None or self.bulk_key is None or not self.persistent_stamp(stamp):
+            return None
+        values = bulk.modulations.get((self.bulk_key, key, stamp))
+        if values is None:
+            return None
+        return tuple(value.to(device=device, copy=True) for value in values)
+
+    def publish_bulk(self):
+        from modules.batch_resources import current_bulk
+        bulk = current_bulk()
+        if bulk is None or self.bulk_key is None or not self.valid():
+            return
+        for key, (stamp, values) in self.entries.items():
+            if not self.persistent_stamp(stamp):
+                continue
+            namespace = (self.bulk_key, key, stamp)
+            if bulk.modulations.get(namespace) is None:
+                cpu = tuple(value.detach().to(device="cpu", copy=True) for value in values)
+                size = sum(value.untyped_storage().nbytes() for value in cpu)
+                bulk.modulations.put(namespace, cpu, size)
 
     def model_times(self, transform):
         if self.times is None:
@@ -92,7 +135,9 @@ class FixedSchedule:
                 or device.type == "cuda" and torch.cuda.mem_get_info(device)[0] < _HEADROOM + expected):
             return None
         try:
-            value = fn()
+            value = self.restore_bulk(key, stamp, device) if self.bulk_key is not None else None
+            if value is None:
+                value = fn()
         except torch.OutOfMemoryError:
             self.close()
             value = None
@@ -126,11 +171,17 @@ def fixed_schedule(model, sigmas, ones, *, enabled=True):
                 and not torch.nn.modules.module._global_forward_hooks
                 and not torch.nn.modules.module._global_forward_pre_hooks):
             state = FixedSchedule(sigmas, ones)
+    completed = False
     try:
         yield state
+        completed = True
     finally:
         if state is not None:
-            state.close()
+            try:
+                if completed and state.bulk_key is not None:
+                    state.publish_bulk()
+            finally:
+                state.close()
 
 
 @contextmanager
@@ -175,6 +226,8 @@ def native_schedule_model(model, sigma, x, *, admitted):
                      getattr(model.predictor, "multiplier", None), x.device,
                      tuple(x.shape), model.computation_dtype, sigma.dtype)
             if state.bind(owner, index):
+                if index == 0:
+                    state.enable_bulk(model)
                 times = state.model_times(model.predictor.timestep)
                 active = ModelEvaluation(state, index, model.diffusion_model, times)
     token = _MODEL.set(active)

@@ -74,6 +74,7 @@ class TransferTiming:
 class PrefetchSession:
     def __init__(self):
         self.key = self.owner = None
+        self.bulk_key = None
         self.pool = None
         self.timing = None
         self.headroom = None
@@ -89,6 +90,18 @@ class PrefetchSession:
             self.timing = TransferTiming()
             self.pool = None
             self.headroom = TransferHeadroom()
+            from modules.batch_resources import current_bulk
+            from backend.sampling.invariant_cache import current_invariant_revision
+            bulk = current_bulk()
+            revision = current_invariant_revision()
+            self.bulk_key = (key, revision) if revision is not None else None
+            if bulk is not None and self.bulk_key is not None:
+                saved = bulk.timing.get(self.bulk_key)
+                if saved is not None and saved[0]() is owner:
+                    _, copy_ms, compute_ms, samples, deep, margin = saved
+                    self.timing.copy_ms, self.timing.compute_ms = copy_ms, compute_ms
+                    self.timing.samples, self.timing.deep = samples, deep
+                    self.headroom.margin = min(self.headroom.ceiling, max(self.headroom.floor, margin))
             if persistent:
                 self.pool = StagingBufferPool(budget)
         return self.timing, self.pool
@@ -127,21 +140,40 @@ class PrefetchSession:
         self.stage_pools = {}
         self.stage_headrooms = {}
 
-    def reset(self):
-        self.release_weight_idle()
-        self.key = self.owner = self.pool = self.timing = self.headroom = None
-        self.reset_stages()
+    def reset(self, *, remember=False):
+        try:
+            if remember and self.bulk_key is not None and self.timing is not None:
+                from modules.batch_resources import current_bulk
+                from weakref import ref
+                bulk = current_bulk()
+                if bulk is not None:
+                    self.timing.poll()
+                    if self.timing.samples >= 3:
+                        bulk.timing[self.bulk_key] = (ref(self.owner), self.timing.copy_ms, self.timing.compute_ms,
+                                                      self.timing.samples, self.timing.deep, self.headroom.margin)
+                        bulk.timing.move_to_end(self.bulk_key)
+                        while len(bulk.timing) > 8:
+                            bulk.timing.popitem(last=False)
+        finally:
+            self.release_weight_idle()
+            self.key = self.owner = self.pool = self.timing = self.headroom = None
+            self.bulk_key = None
+            self.reset_stages()
 
 
 @contextmanager
 def sampling_prefetch_scope():
     session = PrefetchSession()
     token = _SESSION.set(session)
+    completed = False
     try:
         yield session
+        completed = True
     finally:
-        session.reset()
-        _SESSION.reset(token)
+        try:
+            session.reset(remember=completed)
+        finally:
+            _SESSION.reset(token)
 
 
 def current_prefetch_session():

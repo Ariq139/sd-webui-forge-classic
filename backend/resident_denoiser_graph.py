@@ -138,6 +138,13 @@ def sampling_graph_scope():
     from backend.single_gpu_fastpaths import single_gpu_flag
     budget = max(0, getattr(args, "resident_denoiser_graph_mib", 0)) * 1024**2
     slot = ReplaySlot(budget) if budget and single_gpu_flag("resident_denoiser_graph_mib") else None
+    from modules.batch_resources import current_bulk, evict_bulk_graph
+    bulk = current_bulk()
+    if bulk is not None and bulk.graph is not None:
+        if slot is not None and bulk.graph.budget == budget:
+            slot, bulk.graph = bulk.graph, None
+        else:
+            evict_bulk_graph()
     token = _SLOT.set(slot)
     try:
         yield
@@ -150,7 +157,13 @@ def sampling_graph_scope():
         raise
     else:
         if slot is not None:
-            slot.clear()
+            if bulk is not None and slot.graph is not None and not slot.disabled:
+                # Recheck every weight stamp and input signature before replay.
+                # The loader evicts this dormant graph before weight mutation
+                # or a competing memory request.
+                bulk.graph = slot
+            else:
+                slot.clear()
     finally:
         _SLOT.reset(token)
 

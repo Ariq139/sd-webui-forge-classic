@@ -476,6 +476,9 @@ class ModelPatcher:
         if key not in self.patches and not force_cast:
             return weight
 
+        from modules.batch_resources import evict_bulk_graph
+        if not return_weight:
+            evict_bulk_graph(self.model)
         inplace_update = self.weight_inplace_update or inplace_update
 
         if key not in self.backup and not return_weight:
@@ -583,6 +586,8 @@ class ModelPatcher:
         return loading
 
     def load(self, device_to=None, lowvram_model_memory=0, force_patch_weights=False, full_load=False):
+        from modules.batch_resources import evict_bulk_graph
+        evict_bulk_graph(self.model)
         mem_counter = 0
         patch_counter = 0
         lowvram_counter = 0
@@ -781,6 +786,8 @@ class ModelPatcher:
         return self.model
 
     def unpatch_model(self, device_to=None, unpatch_weights=True):
+        from modules.batch_resources import evict_bulk_graph
+        evict_bulk_graph(self.model)
         if unpatch_weights:
             self.unpin_all_weights()
             if self.model.model_lowvram:
@@ -819,6 +826,8 @@ class ModelPatcher:
         self.object_patches_backup.clear()
 
     def partially_unload(self, device_to, memory_to_free=0, force_patch_weights=False):
+        from modules.batch_resources import evict_bulk_graph
+        evict_bulk_graph(self.model)
         memory_freed = 0
         patch_counter = 0
         unload_list = self._load_list()
@@ -921,6 +930,8 @@ class ModelPatcher:
         return self.model.model_loaded_weight_memory - current_used
 
     def detach(self, unpatch_all=True):
+        from modules.batch_resources import evict_bulk_graph
+        evict_bulk_graph(self.model)
         self.model_patches_to(self.offload_device)
         if unpatch_all:
             self.unpatch_model(self.offload_device, unpatch_weights=unpatch_all)
