@@ -99,6 +99,21 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
     let failures = 0;
     let progressTimer = null, previewTimer = null;
     let progressRequest = null, previewRequest = null;
+    const mobile = !!recovery?.token.endsWith(".m)");
+    let mobileFrame = -1, previewURL = null, decodingImage = null, previewFailures = 0;
+    let mobileActive = false;
+
+    function mobilePolicy() {
+        const connection = navigator.connection;
+        const slow = connection?.saveData || ["slow-2g", "2g", "3g"].includes(connection?.effectiveType);
+        return {side: slow ? 384 : Math.min(window.innerWidth || 512, 512) <= 384 ? 384 : 512,
+            delay: slow ? 3000 : 1200};
+    }
+
+    function progressDelay(active) {
+        const configured = Number(getUIOption("live_preview_refresh_period", 500)) || 500;
+        return mobile ? Math.max(configured, active ? 1000 : 2000) : configured;
+    }
 
     if (gallery && gallery.classList.contains("hidden")) gallery = gallery.parentElement.querySelector(".gradio-video");
 
@@ -148,6 +163,13 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
         setTitle("");
         divProgress.remove();
         if (livePreview) livePreview.remove();
+        if (decodingImage) {
+            decodingImage.onload = decodingImage.onerror = null;
+            decodingImage.removeAttribute("src");
+            decodingImage = null;
+        }
+        if (previewURL) URL.revokeObjectURL(previewURL);
+        previewURL = null;
         divProgress = null;
         clearTimeout(progressTimer);
         clearTimeout(previewTimer);
@@ -194,6 +216,7 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
                 let elapsedFromStart = (new Date() - dateStart) / 1000;
 
                 if (res.active) wasEverActive = true;
+                mobileActive = res.active;
 
                 if (!recovery && !res.active && wasEverActive) {
                     removeProgressBar();
@@ -211,7 +234,7 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
 
                 progressTimer = setTimeout(() => {
                     funProgress(id_task, res.id_live_preview);
-                }, getUIOption("live_preview_refresh_period", 500) || 500);
+                }, progressDelay(res.active));
             },
             function () {
                 if (!divProgress) return;
@@ -223,6 +246,68 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
         );
     };
 
+    async function pollMobilePreview() {
+        if (!divProgress || document.hidden) return;
+        const policy = mobilePolicy();
+        const schedule = delay => {
+            if (divProgress && !document.hidden) previewTimer = setTimeout(pollMobilePreview, delay);
+        };
+        if (!mobileActive || !getUIOption("live_previews_enable", true)) {
+            schedule(2000);
+            return;
+        }
+        const controller = new AbortController();
+        previewRequest = controller;
+        const timeout = setTimeout(() => controller.abort(), 15000);
+        let url = null;
+        try {
+            const res = await fetch("./internal/mobile-preview", {
+                method: "POST", credentials: "same-origin", cache: "no-store",
+                headers: {"Content-Type": "application/json"}, signal: controller.signal,
+                body: JSON.stringify({recovery_token: recovery.token, recovery_tab: recovery.tab,
+                    id_live_preview: mobileFrame, side: policy.side})
+            });
+            if (!divProgress) return;
+            if (res.status === 204) {
+                previewFailures = 0;
+                return;
+            }
+            if (!res.ok) throw new Error("Preview request failed: " + res.status);
+            const frame = Number(res.headers.get("X-Forge-Preview-Id"));
+            if (!Number.isSafeInteger(frame) || frame <= mobileFrame) return;
+            const blob = await res.blob();
+            if (!divProgress || controller.signal.aborted) return;
+            url = URL.createObjectURL(blob);
+            const img = new Image();
+            decodingImage = img;
+            img.src = url;
+            await Promise.race([img.decode(), new Promise((_, reject) => {
+                controller.signal.addEventListener("abort", () => reject(new Error("Preview cancelled")), {once: true});
+            })]);
+            if (!divProgress || controller.signal.aborted || !gallery?.isConnected) return;
+            if (!livePreview) {
+                livePreview = document.createElement("div");
+                livePreview.className = "livePreview";
+                gallery.insertBefore(livePreview, gallery.firstElementChild);
+            }
+            livePreview.replaceChildren(img);
+            if (previewURL) URL.revokeObjectURL(previewURL);
+            previewURL = url;
+            url = null;
+            mobileFrame = frame;
+            previewFailures = 0;
+        } catch (_) {
+            previewFailures = Math.min(previewFailures + 1, 4);
+        } finally {
+            clearTimeout(timeout);
+            if (url) URL.revokeObjectURL(url);
+            decodingImage = null;
+            if (previewRequest === controller) previewRequest = null;
+            schedule(Math.min(12000, Math.max(policy.delay, progressDelay(true)) * 2 ** previewFailures));
+        }
+    }
+
+    let newestPreview = -1;
     let funLivePreview = function (id_task, id_live_preview) {
         if (!divProgress) return;
         previewRequest = request(
@@ -233,10 +318,12 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
                     return;
                 }
 
-                if (res.live_preview && gallery) {
+                if (res.live_preview && gallery && res.id_live_preview > newestPreview) {
+                    const frame = res.id_live_preview;
+                    newestPreview = frame;
                     let img = new Image();
                     img.onload = function () {
-                        if (!divProgress || !gallery.isConnected) return;
+                        if (!divProgress || !gallery.isConnected || frame !== newestPreview) return;
                         if (!livePreview) {
                             livePreview = document.createElement("div");
                             livePreview.className = "livePreview";
@@ -270,7 +357,8 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
     funProgress(id_task, 0);
 
     if (gallery) {
-        funLivePreview(id_task, 0);
+        if (mobile) pollMobilePreview();
+        else funLivePreview(id_task, 0);
     }
     return () => removeProgressBar(false);
 }

@@ -315,7 +315,7 @@ function renderMobilePager(tab, record, restoring) {
         bar.append(prev, label, next);
     }
     if (bar.previousElementSibling !== gallery) gallery.after(bar);
-    const label = "Page " + (record.page + 1) + " / " + record.pages + " (" + record.total + " images)";
+    const label = (restoring ? "Loading page " : "Page ") + (record.page + 1) + " / " + record.pages + " (" + record.total + " images)";
     if (bar.children[1].textContent !== label) bar.children[1].textContent = label;
     bar.children[0].disabled = !!restoring || !!record.terminal || record.page === 0;
     bar.children[2].disabled = !!restoring || !!record.terminal || record.page + 1 >= record.pages;
@@ -346,7 +346,7 @@ function observeGenerationReceipts() {
 }
 
 function restoreProgressAfterPageResume(reload = false) {
-    if (document.visibilityState === "hidden") {
+    if (document.visibilityState === "hidden" || navigator.onLine === false) {
         for (const controller of Object.values(generationRecovery)) controller.background();
         return;
     }
@@ -360,6 +360,10 @@ onAfterUiUpdate(observeGenerationReceipts);
 document.addEventListener("visibilitychange", () => restoreProgressAfterPageResume());
 window.addEventListener("pageshow", event => restoreProgressAfterPageResume(event.persisted));
 window.addEventListener("online", () => restoreProgressAfterPageResume());
+window.addEventListener("offline", () => restoreProgressAfterPageResume());
+window.addEventListener("pagehide", () => {
+    for (const controller of Object.values(generationRecovery)) controller.background();
+});
 
 function syncPresetTabOverflow() {
     // Use the browser document here because this helper also runs while the

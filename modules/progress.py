@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import base64
-import io
+from fastapi.responses import Response
 import random
 import string
 import time
@@ -15,6 +15,7 @@ import modules.shared as shared
 from modules.shared import opts
 from modules.infinite_generation import progress_text
 from modules.ui_result_recovery import public_task, receipt, results as recoverable_results
+from modules.preview_delivery import previews
 
 current_task = None
 pending_tasks = OrderedDict()
@@ -26,6 +27,7 @@ recorded_results_limit = 2
 def start_task(id_task):
     global current_task
 
+    previews.clear(id_task)
     current_task = id_task
     pending_tasks.pop(id_task, None)
 
@@ -35,6 +37,7 @@ def finish_task(id_task):
 
     if current_task == id_task:
         current_task = None
+        previews.clear()
 
     pending_tasks.pop(id_task, None)
     finished_tasks.append(id_task)
@@ -86,6 +89,7 @@ class ProgressResponse(BaseModel):
 
 def setup_progress_api(app):
     app.add_api_route("/internal/pending-tasks", get_pending_tasks, methods=["GET"])
+    app.add_api_route("/internal/mobile-preview", mobile_preview, methods=["POST"])
     return app.add_api_route("/internal/progress", progressapi, methods=["POST"], response_model=ProgressResponse)
 
 
@@ -140,30 +144,13 @@ def progressapi(req: ProgressRequest):
     id_live_preview = req.id_live_preview
 
     if opts.live_previews_enable and req.live_preview:
-
-        if shared.state.id_live_preview != req.id_live_preview:
-            image = shared.state.current_image
-            if image is not None:
-                _video: bool = getattr(image, "is_animated", False)
-                _format = "gif" if _video else opts.live_previews_image_format
-                buffered = io.BytesIO()
-
-                if _format == "png":
-                    # using optimize for large images takes an enormous amount of time
-                    if max(*image.size) <= 256:
-                        save_kwargs = {"optimize": True}
-                    else:
-                        save_kwargs = {"optimize": False, "compress_level": 1}
-                elif _format == "gif":
-                    save_kwargs = {"save_all": True, "loop": 0}
-                else:
-                    image = image.convert("RGB")
-                    save_kwargs = {}
-
-                image.save(buffered, format=_format, **save_kwargs)
-                base64_image = base64.b64encode(buffered.getvalue()).decode("ascii")
-                live_preview = f"data:image/{_format};base64,{base64_image}"
-                id_live_preview = shared.state.id_live_preview
+        frame, image = shared.state.preview_snapshot()
+        if frame != req.id_live_preview and image is not None:
+            encoded = previews.encode(req.id_task, frame, image, opts.live_previews_image_format)
+            if encoded is not None:
+                fmt, payload = encoded
+                live_preview = f"data:image/{fmt};base64,{base64.b64encode(payload).decode('ascii')}"
+                id_live_preview = frame
 
     if current_task != req.id_task:
         # A slow preview encode may outlive its generation. Never associate
@@ -171,6 +158,30 @@ def progressapi(req: ProgressRequest):
         return ProgressResponse(active=False, queued=False, completed=req.id_task in finished_tasks,
                                 id_live_preview=-1, result_status=result_status, result_stats=result_stats)
     return ProgressResponse(active=active, queued=queued, completed=completed, progress=progress, eta=eta, live_preview=live_preview, id_live_preview=id_live_preview, textinfo=textinfo, result_status=result_status, result_stats=result_stats)
+
+
+class MobilePreviewRequest(BaseModel):
+    recovery_token: str
+    recovery_tab: str
+    id_live_preview: int = -1
+    side: int = 512
+
+
+def mobile_preview(req: MobilePreviewRequest):
+    headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+    task = public_task(req.recovery_token)
+    if (task is None or task != current_task
+            or recoverable_results.status(req.recovery_token, req.recovery_tab) != "pending"
+            or not opts.live_previews_enable or req.side not in (384, 512, 768)):
+        return Response(status_code=204, headers=headers)
+    frame, image = shared.state.preview_snapshot()
+    if image is None or frame == req.id_live_preview:
+        return Response(status_code=204, headers=headers)
+    encoded = previews.encode(task, frame, image, "jpeg", req.side)
+    if encoded is None or task != current_task:
+        return Response(status_code=204, headers=headers)
+    fmt, payload = encoded
+    return Response(payload, media_type=f"image/{fmt}", headers={**headers, "X-Forge-Preview-Id": str(frame)})
 
 
 def restore_progress(id_task):

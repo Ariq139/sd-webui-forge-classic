@@ -2555,3 +2555,8 @@ div.xyz_entries button.secondary {
 /* Render the actual button for mobile recovery; visibility is controlled by JS. */
 .forge-restore-progress { display: none !important; }
 .forge-recovery-stats { margin-top: .25rem; font-size: .9em; }
+
+/* Only the current mobile page is delivered to the native gallery. */
+.forge-mobile-pager { display: flex; align-items: center; justify-content: space-between; gap: .5rem; flex-wrap: wrap; margin: .4rem 0; }
+.forge-mobile-pager button { min-height: 44px; padding: .4rem .75rem; border: 1px solid var(--border-color-primary); border-radius: .4rem; }
+.forge-mobile-pager button:disabled { opacity: .45; }
