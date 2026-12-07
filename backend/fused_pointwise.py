@@ -27,7 +27,11 @@ def fusion_enabled(x):
 
 
 def can_fuse_silu(module, x):
-    return (fusion_enabled(x) and type(module) is torch.nn.SiLU and not module.inplace
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    admitted = fusion_enabled(x) or (single_gpu_flag("memory_safeguards")
+                                     and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
+                                     and not torch.is_autocast_enabled(x.device.type))
+    return (admitted and type(module) is torch.nn.SiLU and not module.inplace
             and not module._forward_hooks and not module._forward_pre_hooks
             and not any(name in vars(module) for name in ("forward", "_forward", "_call_impl"))
             and not torch.nn.modules.module._global_forward_hooks
@@ -99,7 +103,24 @@ def _scale_modulation(x, scale):
     return x * (1 + scale.unsqueeze(1))
 
 
+def disposable_silu_gate(x, y, *, fix_fp16=False):
+    # SiLU produces a fresh tensor. Multiplication can consume that storage
+    # without changing either input or the dtype/rounding of the result.
+    result = F.silu(x)
+    result.mul_(y)
+    if fix_fp16 and result.dtype == torch.float16:
+        result.nan_to_num_(nan=0.0, posinf=65504, neginf=-65504)
+    return result
+
+
 def silu_gate(x, y, *, fix_fp16=False):
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    if (single_gpu_flag("memory_safeguards") and not fusion_enabled(x)
+            and type(x) is type(y) is torch.Tensor and x.device == y.device
+            and x.dtype == y.dtype and x.shape == y.shape
+            and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
+            and not torch.is_autocast_enabled(x.device.type)):
+        return disposable_silu_gate(x, y, fix_fp16=fix_fp16)
     return _run(_silu_gate_fp16_fix if fix_fp16 else _silu_gate, x, y)
 
 

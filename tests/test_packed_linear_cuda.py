@@ -20,6 +20,7 @@ def device():
 @pytest.mark.parametrize("qtype,baked", [
     ("Q2_K", False), ("Q3_K", False), ("Q4_K", False),
     ("Q4_K", True), ("Q5_K", False), ("Q6_K", False),
+    ("Q4_0", False), ("Q4_0", True), ("Q8_0", False), ("Q8_0", True),
 ])
 @torch.inference_mode()
 def test_fused_kquant_matches_forge_decode(device, qtype, baked, dtype):
@@ -28,9 +29,10 @@ def test_fused_kquant_matches_forge_decode(device, qtype, baked, dtype):
 
     torch.manual_seed(17)
     n, k = 64, 512
-    raw = torch.randint(0, 256, (n * k // 256, gguf_block_bytes(qtype, False)), dtype=torch.uint8)
+    from backend.packed_linear_kernels import gguf_block_size
+    raw = torch.randint(0, 256, (n * k // gguf_block_size(qtype), gguf_block_bytes(qtype, False)), dtype=torch.uint8)
     scale_offsets = {"Q2_K": (80, 82), "Q3_K": (108,), "Q4_K": (0, 2),
-                     "Q5_K": (0, 2), "Q6_K": (208,)}
+                     "Q5_K": (0, 2), "Q6_K": (208,), "Q4_0": (0,), "Q8_0": (0,)}
     for i, offset in enumerate(scale_offsets[qtype]):
         raw[:, offset:offset + 2] = torch.tensor([0.0078125 / (i + 1)], dtype=torch.float16).view(torch.uint8)
     if qtype == "Q6_K":
@@ -40,6 +42,8 @@ def test_fused_kquant_matches_forge_decode(device, qtype, baked, dtype):
     parameter.computation_dtype = dtype
     dense = dequantize_tensor(parameter)
     packed = parameter.data if baked else raw
+    if packed.dtype == torch.int8:
+        packed = packed.view(torch.uint8)
     assert parameter.baked
     x = (torch.randn(1, 37, k, device=device) * .1).to(dtype)
     bias = (torch.randn(n, device=device) * .1).to(dtype)

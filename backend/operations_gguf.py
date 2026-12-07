@@ -384,22 +384,28 @@ def packed_transfer_pressure(weight, x):
     return memory_management.get_free_memory(x.device) < packed_bytes + output_bytes + 128 * 1024**2
 
 
-def _chunked_linear_once(weight, x, bias, rows, tile_rows):
+def _chunked_linear_once(weight, x, bias, rows, tile_rows, *, overlap=False):
     n, k = weight.shape
     if type(bias) is ParameterGGUF:
         bias = bias.data
     out = torch.empty((*x.shape[:-1], n), device=x.device, dtype=x.dtype)
-    with record_region("forge::gguf_chunked_linear"):
-        for start in range(0, n, tile_rows):
-            end = min(start + tile_rows, n)
-            # Transfer only active packed rows, and retain no full GPU copy.
-            packed = rows[start:end].to(device=x.device, copy=True, non_blocking=False)
+    from backend.gguf_tile_transfer import packed_tiles
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    with record_region("forge::gguf_chunked_linear"), packed_tiles(rows, x.device, tile_rows, overlap=overlap) as tiles:
+        for start, end, packed in tiles:
             selected = _row_subset(weight, packed)
-            dense = dequantize_tensor(selected)
             tile_bias = None if bias is None else bias[start:end].to(device=x.device)
-            part = torch.nn.functional.linear(x, dense, tile_bias)
+            part = None
+            # Small native packed tiles remain experimental until CUDA
+            # kernel equivalence and throughput are established.
+            if single_gpu_flag("remaining_experiments"):
+                part = try_fused_gguf_linear(selected, x, tile_bias, tile=True)
+            if part is None:
+                dense = dequantize_tensor(selected)
+                part = torch.nn.functional.linear(x, dense, tile_bias)
+                del dense
             out[..., start:end].copy_(part)
-            del part, dense, selected, packed, tile_bias
+            del part, selected, packed, tile_bias
     return out
 
 
@@ -418,8 +424,14 @@ def try_chunked_gguf_linear(weight, x, bias=None, *, after_oom=False):
         tile_rows = max(1, n // 2)
     if memory_management.get_free_memory(x.device) < out_bytes + tile_rows * per_row + 128 * 1024**2:
         return None
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    overlap = (not after_oom and single_gpu_flag("remaining_experiments")
+               and memory_management.host_pressure_level() == 0
+               and rows.device.type == "cpu" and rows.is_pinned()
+               and 2 * tile_rows * rows.shape[1] <= memory_management.runtime_prefetch_budget(16 * 1024**2)
+               and tile_rows < n)
     try:
-        return _chunked_linear_once(weight, x, bias, rows, tile_rows)
+        return _chunked_linear_once(weight, x, bias, rows, tile_rows, overlap=overlap)
     except RuntimeError as error:
         if not gguf_allocation_oom(error) or tile_rows <= 1 or after_oom:
             raise
@@ -429,11 +441,14 @@ def try_chunked_gguf_linear(weight, x, bias=None, *, after_oom=False):
     return _chunked_linear_once(weight, x, bias, rows, smaller)
 
 
-def fused_gguf_linear_candidate(weight, x, bias=None):
+def fused_gguf_linear_candidate(weight, x, bias=None, *, tile=False):
     from backend.single_gpu_fastpaths import single_gpu_flag
-    if (not single_gpu_flag("remaining_experiments") or type(weight) is not ParameterGGUF
+    experimental = single_gpu_flag("remaining_experiments")
+    automatic = single_gpu_flag("memory_safeguards")
+    if (not (experimental or automatic) or type(weight) is not ParameterGGUF
             or type(x) is not torch.Tensor or not x.is_cuda
-            or weight.gguf_cls not in _ROW_QUANTS or len(weight.shape) != 2
+            or weight.gguf_cls not in (_ROW_QUANTS + (quants.Q4_0, quants.Q8_0) if experimental else _ROW_QUANTS)
+            or tile and not experimental or len(weight.shape) != 2
             or x.dtype != weight.computation_dtype or x.ndim < 2):
         return False
     from backend.packed_linear_kernels import launch_allowed, packed_geometry
@@ -441,26 +456,36 @@ def fused_gguf_linear_candidate(weight, x, bias=None):
         return False
     n, k = weight.shape
     raw = weight.data
+    if raw.dtype == torch.int8 and weight.baked and weight.gguf_cls is quants.Q8_0:
+        raw = raw.view(torch.uint8)
     if (x.shape[-1] != k or raw.dtype != torch.uint8 or not raw.is_contiguous()
             or raw.data_ptr() % 2 or not packed_geometry(weight.gguf_cls.qtype.name, weight.baked, n, k, raw.numel())
             or bias is not None and (bias.dtype != x.dtype or tuple(bias.shape) != (n,))):
         return False
     m = x.numel() // k
     dense_bytes = n * k * x.element_size()
-    if not 0 < m <= 8192 or m * n >= 2**31 or dense_bytes < 16 * 1024**2:
+    if not 0 < m <= 8192 or m * n >= 2**31 or dense_bytes < (1 if tile else 16) * 1024**2:
         return False
-    # Decode work repeats per activation tile; prefer cuBLAS for large
-    # batches with ample memory. Never displace successful llama.cpp kernels.
-    return m <= 128 or torch.cuda.mem_get_info(x.device)[0] < (
-        512 * 1024**2 + dense_bytes + m * n * x.element_size())
+    if tile:
+        return m <= 128
+    # Prefer existing native packed kernels or dense cuBLAS when memory
+    # permits. Automatic mode only admits the existing K-quant kernel as a
+    # memory-pressure alternative, not a blanket change of rounding.
+    packed_bytes = raw.numel() if weight.device != x.device else 0
+    pressure = memory_management.get_free_memory(x.device) < (
+        512 * 1024**2 + packed_bytes + dense_bytes + m * n * x.element_size())
+    return pressure or (experimental and m <= 128)
 
 
-def try_fused_gguf_linear(weight, x, bias=None):
-    if not fused_gguf_linear_candidate(weight, x, bias) or weight.device != x.device:
+def try_fused_gguf_linear(weight, x, bias=None, *, tile=False):
+    if not fused_gguf_linear_candidate(weight, x, bias, tile=tile) or weight.device != x.device:
         return None
     from backend.packed_linear_kernels import try_gguf_gemm
+    raw = weight.data
+    if raw.dtype == torch.int8 and weight.baked and weight.gguf_cls is quants.Q8_0:
+        raw = raw.view(torch.uint8)
     with record_region("forge::gguf_fused_packed_gemm"):
-        return try_gguf_gemm(x, weight.data, weight.shape, weight.gguf_cls.qtype.name, weight.baked, bias)
+        return try_gguf_gemm(x, raw, weight.shape, weight.gguf_cls.qtype.name, weight.baked, bias)
 
 
 def try_packed_linear_with_recovery(weight, x, bias, *, allow_chunked=True):

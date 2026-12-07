@@ -17,13 +17,18 @@ except (ImportError, OSError):
 
 def gguf_block_bytes(qtype, baked):
     return {"Q2_K": 84, "Q3_K": 110, "Q4_K": 160 if baked else 144,
-            "Q5_K": 176, "Q6_K": 210}.get(qtype)
+            "Q5_K": 176, "Q6_K": 210, "Q4_0": 18, "Q8_0": 34}.get(qtype)
+
+
+def gguf_block_size(qtype):
+    return 32 if qtype in ("Q4_0", "Q8_0") else 256
 
 
 def packed_geometry(qtype, baked, n, k, packed_bytes):
     size = gguf_block_bytes(qtype, baked)
+    block = gguf_block_size(qtype)
     return (size is not None and n > 0 and n % 32 == 0 and 0 < k <= 65536
-            and k % 256 == 0 and n <= 262144 and packed_bytes == n * (k // 256) * size)
+            and k % max(block, 64) == 0 and n <= 262144 and packed_bytes == n * (k // block) * size)
 
 
 @lru_cache(maxsize=16)
@@ -67,7 +72,21 @@ if triton is not None:
     def _decode_k_tile(base, local, QTYPE: tl.constexpr, BAKED: tl.constexpr,
                        DTYPE: tl.constexpr):
         # Match the existing Forge K-quant decoder's intermediate rounding.
-        if QTYPE == "Q2_K":
+        if QTYPE == "Q4_0" or QTYPE == "Q8_0":
+            if BAKED:
+                d = tl.load(base.to(tl.pointer_type(DTYPE))).to(tl.float32)
+            else:
+                d = tl.load(base.to(tl.pointer_type(tl.float16))).to(DTYPE).to(tl.float32)
+            if QTYPE == "Q8_0":
+                code = tl.load(base + 2 + local).to(tl.int8).to(tl.float32)
+            elif BAKED:
+                byte = tl.load(base + 2 + local // 2)
+                code = ((byte >> (local % 2 * 4)) & 15).to(tl.float32) - 8
+            else:
+                byte = tl.load(base + 2 + local % 16)
+                code = ((byte >> (local // 16 * 4)) & 15).to(tl.float32) - 8
+            w = d * code
+        elif QTYPE == "Q2_K":
             group = local // 16
             d = tl.load((base + 80).to(tl.pointer_type(tl.float16))).to(DTYPE).to(tl.float32)
             dm = tl.load((base + 82).to(tl.pointer_type(tl.float16))).to(DTYPE).to(tl.float32)
@@ -131,7 +150,7 @@ if triton is not None:
     @triton.jit(do_not_specialize=["M"])
     def _gguf_gemm(X, W, B, Y, M, N: tl.constexpr, K: tl.constexpr,
                    QTYPE: tl.constexpr, BAKED: tl.constexpr, SIZE: tl.constexpr,
-                   HAS_BIAS: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
+                   BLOCK: tl.constexpr, HAS_BIAS: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
                    BK: tl.constexpr):
         rm = tl.program_id(0) * BM + tl.arange(0, BM)
         rn = tl.program_id(1) * BN + tl.arange(0, BN)
@@ -140,8 +159,8 @@ if triton is not None:
         for block in range(K // BK):
             rk = block * BK + r
             a = tl.load(X + rm[:, None] * K + rk[None, :], rm[:, None] < M, 0)
-            offsets = (rn[None, :].to(tl.int64) * (K // 256) + rk[:, None] // 256) * SIZE
-            b = _decode_k_tile(W + offsets, rk[:, None] % 256, QTYPE, BAKED, X.dtype.element_ty)
+            offsets = (rn[None, :].to(tl.int64) * (K // BLOCK) + rk[:, None] // BLOCK) * SIZE
+            b = _decode_k_tile(W + offsets, rk[:, None] % BLOCK, QTYPE, BAKED, X.dtype.element_ty)
             acc = tl.dot(a, b, acc)
         if HAS_BIAS:
             acc += tl.load(B + rn)[None, :].to(tl.float32)
@@ -194,7 +213,7 @@ def try_gguf_gemm(x, raw, shape, qtype, baked, bias=None):
         with torch.cuda.device(x.device):
             _gguf_gemm[(triton.cdiv(m, 32), n // 32)](
                 x, raw, x if bias is None else bias, out, m, n, k,
-                qtype, baked, gguf_block_bytes(qtype, baked), bias is not None,
+                qtype, baked, gguf_block_bytes(qtype, baked), gguf_block_size(qtype), bias is not None,
                 32, 32, 64, num_warps=4, num_stages=2, enable_fp_fusion=False)
         return out
 

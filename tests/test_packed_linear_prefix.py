@@ -84,3 +84,11 @@ def test_divergent_prefix_layer_outputs(requested):
     for a, e in zip(actual, expected):
         torch.testing.assert_close(a, e, rtol=1e-5, atol=1e-6)
     assert layers[0].calls == [5, 3, 2]
+
+
+@pytest.mark.parametrize("qtype,size", [("Q4_0", 18), ("Q8_0", 34)])
+def test_small_gguf_block_geometry(qtype, size):
+    assert gguf_block_bytes(qtype, False) == gguf_block_bytes(qtype, True) == size
+    assert packed_geometry(qtype, False, 64, 128, 64 * 4 * size)
+    assert not packed_geometry(qtype, False, 64, 96, 64 * 3 * size)
+    assert not packed_geometry(qtype, False, 64, 128, 64 * 4 * size - 1)
