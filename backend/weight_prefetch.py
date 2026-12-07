@@ -23,6 +23,10 @@ _SAFE_OPTIONS = frozenset({"cond_or_uncond", "sigmas", "cond_mark", "cond_indice
 _MIN_HEADROOM = 384 * 1024 * 1024
 
 
+def prefetch_active():
+    return _ACTIVE.get() is not None
+
+
 def _gguf_metadata(source):
     return (source.tensor_type, source.gguf_cls, tuple(source.real_shape), source.baked, source.computation_dtype)
 
@@ -125,7 +129,8 @@ class WeightPrefetch:
         self._reap()
         # Permit a single large packed matrix to occupy the remaining budget;
         # in-flight and retired buffers are still charged until completion.
-        allowance = self.budget - self.bytes
+        from backend import memory_management
+        allowance = memory_management.runtime_prefetch_budget(self.budget) - self.bytes
         if allowance <= 0:
             return
         from backend.operations_gguf import ParameterGGUF
@@ -317,7 +322,8 @@ class WeightPrefetch:
 @contextmanager
 def weight_prefetch_scope(device, options, enabled=True, *, owner=None, signature=None):
     from backend.performance_profile import feature_value
-    budget = feature_value(args, "weight_prefetch_mib", 0) * 1024 * 1024
+    from backend import memory_management
+    budget = memory_management.runtime_prefetch_budget(feature_value(args, "weight_prefetch_mib", 0) * 1024 * 1024)
     enabled = (enabled and budget > 0 and device.type == "cuda"
                and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
                and not torch.is_autocast_enabled(device.type)

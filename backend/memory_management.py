@@ -699,6 +699,7 @@ def free_memory(memory_required: float, device: torch.device, keep_loaded: list[
     from backend.prefetch_runtime import release_idle_prefetch
     from modules.batch_resources import current_bulk, evict_bulk_graph
     release_idle_prefetch()
+    reclaim_host_pins()
     bulk = current_bulk()
     if bulk is not None and bulk.graph is not None and device.type == "cuda":
         if DISABLE_SMART_MEMORY or get_free_memory(device) < memory_required + 512 * 1024**2:
@@ -752,6 +753,7 @@ def free_memory(memory_required: float, device: torch.device, keep_loaded: list[
 
 def load_models_gpu(models: list["ModelPatcher"], memory_required: float = 0, force_patch_weights: bool = False, minimum_memory_required: float = None, force_full_load: bool = False):
     execution_start_time = time.perf_counter()
+    reclaim_host_pins()
     cleanup_models_gc(target=models)
 
     inference_memory = minimum_inference_memory()
@@ -1682,6 +1684,48 @@ def current_stream(device: torch.device):
 
 stream_counters: dict[torch.device, int] = {}
 
+from backend.memory_pressure import PressureMonitor, transfer_limits
+_HOST_PRESSURE = PressureMonitor(psutil.virtual_memory)
+
+
+def host_pressure_level(force=False):
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    if not single_gpu_flag("memory_safeguards"):
+        return 0
+    try:
+        return _HOST_PRESSURE.sample(force)
+    except (OSError, RuntimeError, ValueError):
+        # A failed optional probe must not make generation unusable.
+        return 0
+
+
+def runtime_prefetch_budget(budget):
+    return transfer_limits(host_pressure_level(), NUM_STREAMS, budget)[1]
+
+
+def reclaim_host_pins():
+    """Release owned registrations only at model-placement boundaries."""
+    if not TOTAL_PINNED_MEMORY or host_pressure_level(force=True) < 2:
+        return 0
+    device = get_torch_device()
+    if not is_device_cuda(device) or torch.cuda.is_current_stream_capturing():
+        return 0
+    from backend.weight_prefetch import prefetch_active
+    if prefetch_active():
+        return 0
+    # A registration can be used by multiple streams. Keep owners and all
+    # allocation references intact until every outstanding copy completes.
+    torch.cuda.synchronize(device)
+    before = TOTAL_PINNED_MEMORY
+    for loaded in list(current_loaded_models):
+        patcher = loaded.model
+        if patcher is not None and getattr(patcher, "pinned", None):
+            patcher.unpin_all_weights()
+    freed = before - TOTAL_PINNED_MEMORY
+    if freed > 0:
+        logger.info("Host memory pressure: made %.0f MiB of pinned weights pageable", freed / 1024**2)
+    return freed
+
 
 def async_transfers_enabled() -> bool:
     return args.cuda_stream is not None
@@ -1756,7 +1800,8 @@ def w4a16_embedding_rowwise_enabled() -> bool:
 def get_offload_stream(device: torch.device):
     if device is None or not (is_device_cuda(device) or is_device_xpu(device)):
         return None
-    count = min(NUM_STREAMS, device_stream_count(args, device, NUM_STREAMS))
+    configured = min(NUM_STREAMS, device_stream_count(args, device, NUM_STREAMS))
+    count = transfer_limits(host_pressure_level(), configured, 0)[0]
     if count == 0:
         return None
     if torch.compiler.is_compiling():
@@ -1765,8 +1810,11 @@ def get_offload_stream(device: torch.device):
     stream_counter = stream_counters.get(device, 0)
 
     streams = STREAMS.get(device)
-    if streams is not None and len(streams) != count:
-        # Keep old streams alive until this call finishes.
+    if streams is not None and len(streams) != configured:
+        # Static device configuration changed. Drain old streams before
+        # replacing them. Live pressure only changes the active subset.
+        for old in streams:
+            old.synchronize()
         del STREAMS[device]
         stream_counters.pop(device, None)
         streams = None
@@ -1774,29 +1822,29 @@ def get_offload_stream(device: torch.device):
 
     if streams is not None:
         active_stream = current_stream(device)
-        selected = streams[stream_counter]
+        selected = streams[stream_counter % count]
         selected.wait_stream(active_stream)
-        stream_counters[device] = (stream_counter + 1) % len(streams)
+        stream_counters[device] = (stream_counter + 1) % count
         return selected
     if is_device_cuda(device):
         ss = []
-        for _ in range(count):
+        for _ in range(configured):
             s1 = torch.cuda.Stream(device=device, priority=0)
             ss.append(s1)
         STREAMS[device] = ss
         s = ss[stream_counter]
         s.wait_stream(current_stream(device))
-        stream_counters[device] = (stream_counter + 1) % len(ss)
+        stream_counters[device] = (stream_counter + 1) % count
         return s
     elif is_device_xpu(device):
         ss = []
-        for _ in range(count):
+        for _ in range(configured):
             s1 = torch.xpu.Stream(device=device, priority=0)
             ss.append(s1)
         STREAMS[device] = ss
         s = ss[stream_counter]
         s.wait_stream(current_stream(device))
-        stream_counters[device] = (stream_counter + 1) % len(ss)
+        stream_counters[device] = (stream_counter + 1) % count
         return s
 
     return None
@@ -1901,7 +1949,9 @@ def _pin_raw_memory_locked(tensor):
         return False
 
     size = tensor.numel() * tensor.element_size()
-    if (TOTAL_PINNED_MEMORY + size) > MAX_PINNED_MEMORY:
+    level = host_pressure_level()
+    limit = 0 if level >= 2 else MAX_PINNED_MEMORY // 2 if level == 1 else MAX_PINNED_MEMORY
+    if (TOTAL_PINNED_MEMORY + size) > limit:
         return False
 
     # Skip pinning when host memory is low.

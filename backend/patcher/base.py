@@ -526,8 +526,9 @@ class ModelPatcher:
         raw = memory_management.packed_gguf_pin_storage(weight)
         if memory_management.pin_memory(weight):
             self.pinned.add(key)
-            if raw is not None:
-                self.pinned_quantized_sources[key] = [raw]
+            # Retain the actual allocation for ordinary weights as well.
+            # A parameter rebind must not lose the registration owner.
+            self.pinned_quantized_sources[key] = [raw if raw is not None else weight.detach()]
 
     def pin_projection_group(self, keys, raw):
         # A whole-allocation registration is shared by every projection member.
@@ -548,7 +549,8 @@ class ModelPatcher:
                 del self.pinned_quantized_sources[key]
             else:
                 weight, _, _ = get_key_weight(self.model, key)
-                memory_management.unpin_memory(weight)
+                if not memory_management.unpin_memory(weight):
+                    raise RuntimeError(f"Unable to unregister weight storage: {key}")
             self.pinned.remove(key)
 
     def unpin_all_weights(self):
