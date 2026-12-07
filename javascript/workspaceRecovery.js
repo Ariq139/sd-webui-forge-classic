@@ -245,7 +245,7 @@ if (typeof module !== "undefined" && module.exports) module.exports = {ForgeWork
 // states, not rendered labels or transient dropdown search text.
 const forgeDrafts = {};
 function forgeDraftState(tab) {
-    if (!forgeDrafts[tab]) forgeDrafts[tab] = {ready: false, restoring: false, nonce: "", timer: null};
+    if (!forgeDrafts[tab]) forgeDrafts[tab] = {ready: false, restoring: false, nonce: "", timer: null, waiting: null};
     return forgeDrafts[tab];
 }
 
@@ -283,6 +283,21 @@ function forgeWorkspaceDraftRequest(tab) {
     return JSON.stringify({nonce: state.nonce, fields: forgeWorkspaceStore().read("draft:" + tab) || {}});
 }
 
+function forgeWorkspaceDraftMessage(tab, message) {
+    const root = gradioApp(), anchor = root.getElementById(tab + "_gallery_container");
+    if (!anchor) return;
+    let status = root.getElementById(tab + "_workspace_status");
+    if (!message) { status?.remove(); return; }
+    if (!status) {
+        status = document.createElement("p");
+        status.id = tab + "_workspace_status";
+        status.className = "forge-recovery-stats";
+        status.setAttribute("role", "status");
+        anchor.after(status);
+    }
+    if (status.textContent !== message) status.textContent = message;
+}
+
 function forgeWorkspaceDraftDone(tab, nonce) {
     const state = forgeDraftState(tab);
     if (!state.restoring || state.nonce !== nonce) return [];
@@ -290,6 +305,7 @@ function forgeWorkspaceDraftDone(tab, nonce) {
     state.timer = null;
     state.restoring = false;
     state.ready = true;
+    forgeWorkspaceDraftMessage(tab, "");
     return [];
 }
 
@@ -298,12 +314,29 @@ function forgeRestoreDraft(tab) {
     if (state.ready || state.restoring) return;
     if (!forgeWorkspaceEnabled()) { state.ready = true; return; }
     const root = gradioApp();
-    const element = root.getElementById(tab + "_workspace_restore");
-    const button = element?.matches("button") ? element : element?.querySelector("button");
-    if (!button?.isConnected) return;
     const fields = forgeWorkspaceStore().read("draft:" + tab);
     if (!fields || !Object.keys(fields).length) { state.ready = true; return; }
+    const element = root.getElementById(tab + "_workspace_restore");
+    const button = element?.matches("button") ? element : element?.querySelector("button");
+    if (!button?.isConnected || !root.querySelector("#forge_preset_hydrated [data-forge-preset-ready]")) {
+        // Wait for native preset defaults; otherwise their late response can
+        // overwrite the restored values or be captured as the user's draft.
+        if (state.waiting === null) {
+            forgeWorkspaceDraftMessage(tab, "Waiting for preset initialization before restoring saved settings.");
+            state.waiting = setTimeout(() => {
+                state.waiting = null;
+                if (!state.ready && !state.restoring) {
+                    state.ready = true;
+                    forgeWorkspaceDraftMessage(tab, "Saved settings could not be restored. Check the displayed fields before generating.");
+                }
+            }, 15000);
+        }
+        return;
+    }
+    if (state.waiting !== null) clearTimeout(state.waiting);
+    state.waiting = null;
     state.restoring = true;
+    forgeWorkspaceDraftMessage(tab, "Restoring saved generation settings…");
     state.nonce = forgeRandomWorkspaceId();
     state.timer = setTimeout(() => {
         // Don't block generation forever if Gradio's restore event failed.
@@ -311,7 +344,7 @@ function forgeRestoreDraft(tab) {
         state.restoring = false;
         state.ready = true;
         state.timer = null;
-        forgeWorkspaceStorageWarning = true;
+        forgeWorkspaceDraftMessage(tab, "Saved settings could not be restored. Check the displayed fields before generating.");
     }, 15000);
     button.click();
 }

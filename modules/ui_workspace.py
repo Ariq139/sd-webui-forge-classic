@@ -95,7 +95,10 @@ def restore_fields(raw, fields):
             pass
     output = []
     for key, component in fields.items():
-        value = validated_value(component, data[key]) if key in data else _INVALID
+        try:
+            value = validated_value(component, data[key]) if key in data else _INVALID
+        except (ValueError, TypeError, OverflowError, UnicodeError):
+            value = _INVALID
         output.append(gr.skip() if value is _INVALID else value)
     return (*output, nonce if isinstance(nonce, str) and len(nonce) <= 64 else "")
 

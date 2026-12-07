@@ -268,13 +268,24 @@ function recoveryController(tab) {
 
 function submitGeneration(tab, args, upscale = false, workspaceFields = []) {
     const res = Array.from(args);
-    if (!recoveryScriptsReady || typeof forgeWorkspaceStore !== "function") {
-        res[0] = "forge-workspace-no-submit";
+    if (typeof forgeWorkspaceStore !== "function" || typeof ForgeGenerationRecovery !== "function" || typeof ForgeCompletedGallery !== "function") {
+        // An unrelated failed script load must not make native Generate
+        // unusable; explicit submits can still use the legacy task path.
+        const id = randomId();
+        const container = gradioApp().getElementById(tab + "_gallery_container");
+        if (container) {
+            showSubmitButtons(tab, false);
+            requestProgress(id, container, gradioApp().getElementById(tab + "_gallery"), () => showSubmitButtons(tab, true));
+        }
+        res[0] = id;
+        if (upscale) res[2] = selected_gallery_index();
         return res;
     }
     const controller = recoveryController(tab);
+    forgeRestoreDraft(tab);
     if (!forgeWorkspaceDraftReady(tab)) {
         res[0] = "forge-workspace-no-submit";
+        forgeWorkspaceDraftMessage(tab, "Restoring saved generation settings. Generate is temporarily blocked.");
         return res;
     }
     res[0] = controller.tryBegin();
@@ -359,7 +370,7 @@ function renderMobilePager(tab, record, restoring) {
 }
 
 function observeGenerationReceipts() {
-    if (!recoveryScriptsReady) return;
+    if (!recoveryScriptsReady || typeof forgeWorkspaceStore !== "function") return;
     for (const tab of ["txt2img", "img2img"]) {
         const log = gradioApp().getElementById("html_log_" + tab);
         const marker = log?.querySelector("[data-forge-result]");
@@ -397,7 +408,7 @@ function restoreProgressAfterPageResume(reload = false) {
         for (const gallery of Object.values(completedGalleries)) gallery.pause();
         return;
     }
-    if (!recoveryScriptsReady || !recoveryOptionsReady) return;
+    if (!recoveryScriptsReady || !recoveryOptionsReady || typeof forgeWorkspaceStore !== "function") return;
     observeGenerationReceipts();
     for (const tab of ["txt2img", "img2img"]) {
         const root = gradioApp();
@@ -421,7 +432,7 @@ function restoreProgressAfterPageResume(reload = false) {
 }
 
 function reconcileRecoveryMounts() {
-    if (!recoveryScriptsReady || !recoveryOptionsReady || recoveryMountTimer !== null) return;
+    if (!recoveryScriptsReady || !recoveryOptionsReady || typeof forgeWorkspaceStore !== "function" || recoveryMountTimer !== null) return;
     const root = gradioApp();
     if (["txt2img", "img2img"].every(tab => recoveryMounts[tab] && recoveryMounts[tab] === root.getElementById(tab + "_gallery_container") && forgeWorkspaceDraftReady(tab))) return;
     recoveryMountTimer = setTimeout(() => {

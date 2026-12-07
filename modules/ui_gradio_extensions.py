@@ -73,18 +73,21 @@ def javascript_js():
     return f'''async function() {{
     {localization_js};
     const scripts = {scripts_json};
-    for (const item of scripts) {{
-        await new Promise((resolve, reject) => {{
-            const script = document.createElement("script");
-            script.type = item.module ? "module" : "text/javascript";
-            script.src = item.src;
-            script.onload = resolve;
-            script.onerror = reject;
-            document.head.appendChild(script);
-        }});
+    try {{
+        for (const item of scripts) {{
+            await new Promise((resolve, reject) => {{
+                const script = document.createElement("script");
+                script.type = item.module ? "module" : "text/javascript";
+                script.src = item.src;
+                script.onload = resolve;
+                script.onerror = reject;
+                document.head.appendChild(script);
+            }});
+        }}
+        {theme_js}
+    }} finally {{
+        window.dispatchEvent(new Event("forge-scripts-ready"));
     }}
-    {theme_js}
-    window.dispatchEvent(new Event("forge-scripts-ready"));
 }}'''
 
 
