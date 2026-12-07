@@ -83,10 +83,13 @@ def try_bounded_mixed_linear(layer, x):
         return None
     # Account for packed bytes, scale conversion, dense tile and GEMM output.
     per_row = max(1, 12 * k + output_bytes // n)
-    rows = min(n, max(1, 16 * 1024**2 // per_row))
+    available = free - output_bytes - 128 * 1024**2
+    if available < per_row:
+        return None
+    rows = min(n, max(1, min(16 * 1024**2, int(available)) // per_row))
     if rows >= 128:
         rows -= rows % 128
-    if rows >= n or free < output_bytes + rows * per_row + 128 * 1024**2:
+    if rows >= n:
         return None
     decode = lambda start, stop: dequantize_packed_rows(w, start, stop, x.device)
     return retry_row_tiles(lambda count: linear_row_tiles(x, n, count, decode, b), rows,

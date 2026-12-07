@@ -62,8 +62,9 @@ class ToyBlock(torch.nn.Module):
 
 @pytest.mark.parametrize("requested", [None, 1, (0, 2)])
 @pytest.mark.parametrize("reuse_workspace", [False, True])
+@pytest.mark.parametrize("direct_snapshots", [False, True])
 @torch.no_grad()
-def test_divergent_prefix_layer_outputs(requested, reuse_workspace):
+def test_divergent_prefix_layer_outputs(requested, reuse_workspace, direct_snapshots):
     torch.manual_seed(13)
     layers = torch.nn.ModuleList([ToyBlock() for _ in range(3)])
     norm = torch.nn.LayerNorm(8)
@@ -88,7 +89,7 @@ def test_divergent_prefix_layer_outputs(requested, reuse_workspace):
         layer.calls.clear()
     actual = run_shared_prefix(layers, prefix, suffixes, position[:, :5],
                                [position[:, 5:5 + s.shape[1]] for s in suffixes],
-                               F.scaled_dot_product_attention, requested, norm, reuse_workspace=reuse_workspace)
+                               F.scaled_dot_product_attention, requested, norm, reuse_workspace=reuse_workspace, direct_snapshots=direct_snapshots)
     for a, e in zip(actual, expected):
         torch.testing.assert_close(a, e, rtol=1e-5, atol=1e-6)
     assert layers[0].calls == [5, 3, 2]

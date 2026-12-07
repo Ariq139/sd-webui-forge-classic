@@ -128,3 +128,22 @@ def test_owned_norm_keeps_storage_and_matches_reference():
     actual = normalize_owned_tiles(value, norm, 7)
     assert actual.data_ptr() == pointer
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@torch.no_grad()
+def test_cuda_stationary_mlp_and_owned_norm(dtype):
+    from backend.bounded_execution import stationary_offloaded_mlp, normalize_owned_tiles
+    device = torch.device("cuda", torch.cuda.current_device())
+    if dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
+        pytest.skip("BF16 CUDA required")
+    torch.manual_seed(71)
+    x = torch.randn(2, 65, 128, device=device, dtype=dtype) * .1
+    gate, up, down = [(torch.randn(shape) * .05).to(dtype) for shape in ((256,128),(256,128),(128,256))]
+    expected = F.linear(F.silu(F.linear(x, gate.to(device))) * F.linear(x, up.to(device)), down.to(device))
+    actual = stationary_offloaded_mlp(x, gate, up, down, F.silu, 16)
+    torch.testing.assert_close(actual, expected, rtol=.02, atol=.002)
+    norm = torch.nn.RMSNorm(128, device=device, dtype=dtype)
+    reference = norm(actual)
+    torch.testing.assert_close(normalize_owned_tiles(actual, norm, 16), reference, rtol=.02, atol=.002)

@@ -991,7 +991,7 @@ def replace_state_dict(sd: dict[str, torch.Tensor], asd: dict[str, torch.Tensor]
                         sd[new_k] = v
 
     if "encoder.block.0.layer.0.SelfAttention.k.weight" in asd:
-        _key = "umt5xxl" if asd["shared.weight"].size(0) == 256384 else "t5xxl"
+        _key = "umt5xxl" if asd["shared.weight"].shape[0] == 256384 else "t5xxl"
         keys_to_delete = [k for k in sd if k.startswith(f"{text_encoder_key_prefix}{_key}.")]
         for k in keys_to_delete:
             del sd[k]
