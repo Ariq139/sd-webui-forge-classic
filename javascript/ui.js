@@ -217,7 +217,7 @@ function recoveryController(tab) {
     if (!generationRecovery[tab]) {
         generationRecovery[tab] = new ForgeGenerationRecovery(tab, {
             read(name) { return forgeWorkspaceStore().read("result:" + name); },
-            write(name, record, baseline, selectPage) { return forgeWorkspaceStore().writeResult(name, record, baseline, selectPage); },
+            write(name, record, baseline, selectPage, newTask) { return forgeWorkspaceStore().writeResult(name, record, baseline, selectPage, newTask); },
             token() {
                 const bytes = new Uint8Array(32);
                 window.crypto.getRandomValues(bytes);
@@ -305,7 +305,7 @@ function recoveryController(tab) {
     return generationRecovery[tab];
 }
 
-function submitGeneration(tab, args, upscale = false, workspaceFields = []) {
+async function submitGeneration(tab, args, upscale = false, workspaceFields = []) {
     const res = Array.from(args);
     if (typeof forgePresetReady === "function" && !forgePresetReady()) {
         res[0] = "forge-workspace-no-submit";
@@ -332,8 +332,21 @@ function submitGeneration(tab, args, upscale = false, workspaceFields = []) {
         forgeWorkspaceDraftMessage(tab, "Restoring saved generation settings. Generate is temporarily blocked.");
         return res;
     }
-    res[0] = controller.tryBegin();
-    if (res[0] !== "forge-workspace-no-submit") forgeWorkspaceSubmitted(tab, workspaceFields, res);
+    res[0] = await forgeWorkspaceSubmitClaim(tab, () => {
+        if (!forgeWorkspaceDraftReady(tab)) return "forge-workspace-no-submit";
+        const token = controller.tryBegin();
+        if (token !== "forge-workspace-no-submit") {
+            // A private submission must publish its head before releasing
+            // the mutex. A session-only write cannot coordinate other tabs.
+            if (forgeWorkspaceEnabled() && !forgeWorkspaceStore().hasDurableResult(tab, token)) {
+                controller.abortUnsubmitted(token);
+                forgeWorkspaceDraftMessage(tab, "Browser storage could not save this workspace. Free storage or disable persistent workspace recovery before generating.");
+                return "forge-workspace-no-submit";
+            }
+            forgeWorkspaceSubmitted(tab, workspaceFields, res);
+        }
+        return token;
+    });
     if (upscale) res[2] = selected_gallery_index();
     return res;
 }

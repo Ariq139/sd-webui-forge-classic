@@ -39,10 +39,10 @@ class ForgeGenerationRecovery {
         this.lastReceipt = null;
     }
 
-    persist(selectPage = false) {
-        if (this.env.write(this.tab, this.record, this.persistedRecord, selectPage) !== false) {
-            this.persistedRecord = this.record ? {...this.record} : null;
-        }
+    persist(selectPage = false, newTask = false) {
+        const saved = this.env.write(this.tab, this.record, this.persistedRecord, selectPage, newTask) !== false;
+        if (saved) this.persistedRecord = this.record ? {...this.record} : null;
+        return saved;
     }
 
     refreshStats() {
@@ -78,9 +78,10 @@ class ForgeGenerationRecovery {
             const same = saved.token === this.record?.token;
             const completedElsewhere = same && !this.record.serverDone &&
                 (saved.serverDone || saved.terminal);
-            const newerPending = !same && !saved.serverDone && !saved.terminal &&
+            const newer = !same &&
                 (!this.record || (saved.startedAt || 0) >= (this.record.startedAt || 0));
-            if (completedElsewhere || newerPending) {
+            const newerPending = newer && !saved.serverDone && !saved.terminal;
+            if (completedElsewhere || newer) {
                 this.stop();
                 this.record = {...saved};
                 this.persistedRecord = {...saved};
@@ -106,12 +107,26 @@ class ForgeGenerationRecovery {
         this.stop();
         this.restoring = false;
         this.attempts = 0;
-        this.record = {token: this.env.token(), startedAt: Date.now(), delivered: false, serverDone: false, recover: false, terminal: false, stats: "", warning: "", page: 0, pages: 0, total: 0};
-        this.persist();
+        const startedAt = Math.max(Date.now(), (this.record?.startedAt || 0) + 1,
+            (this.env.read(this.tab)?.startedAt || 0) + 1);
+        this.record = {token: this.env.token(), startedAt, delivered: false, serverDone: false, recover: false, terminal: false, stats: "", warning: "", page: 0, pages: 0, total: 0};
+        this.persist(false, true);
         this.refreshStats();
         this.setBusy(true);
         this.watch();
         return this.record.token;
+    }
+
+    abortUnsubmitted(token) {
+        if (this.record?.token !== token) return;
+        this.stop();
+        this.record.serverDone = true;
+        this.record.terminal = true;
+        this.record.recover = false;
+        this.record.warning = "Generation was not submitted because the workspace could not be saved.";
+        this.persist();
+        this.refreshStats();
+        this.setBusy(false);
     }
 
     watch() {

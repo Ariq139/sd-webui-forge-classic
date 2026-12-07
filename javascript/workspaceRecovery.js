@@ -39,7 +39,7 @@ class ForgeWorkspaceStore {
         try { this.env.storage(kind).removeItem(key); } catch (_) {}
     }
 
-    read(name) {
+    readValue(name) {
         const key = this.prefix + name;
         const session = this.parse(this.get("session", key));
         const local = this.env.enabled() ? this.parse(this.get("local", key)) : null;
@@ -47,6 +47,44 @@ class ForgeWorkspaceStore {
         // workspace can update the durable record while this tab is open.
         const item = local && (!session || local.updated >= session.updated) ? local : session;
         return item && Object.prototype.hasOwnProperty.call(item, "value") ? item.value : null;
+    }
+
+    resultStateKey(tab, token) {
+        return "result-state:" + tab + ":" + encodeURIComponent(token);
+    }
+
+    read(name) {
+        const head = this.readValue(name);
+        if (!name.startsWith("result:") || typeof head?.token !== "string") return head;
+        const key = this.resultStateKey(name.slice(7), head.token);
+        const record = {...(this.readValue(key) || head)};
+        // Separate, write-once marks cannot be reverted by an overlapping
+        // localStorage read/modify/write of the same token.
+        for (const flag of ["serverDone", "delivered", "notified"]) {
+            if (this.readValue(key + ":" + flag) === true) record[flag] = true;
+        }
+        const view = this.readValue(key + ":view");
+        if (Number.isInteger(view)) record.page = view;
+        return record;
+    }
+
+    hasDurableResult(tab, token) {
+        return this.parse(this.get("local", this.prefix + "result:" + tab))?.value?.token === token;
+    }
+
+    pruneResultStates(tab, token) {
+        const prefix = this.prefix + "result-state:" + tab + ":";
+        const keep = this.prefix + this.resultStateKey(tab, token);
+        for (const kind of ["session", "local"]) {
+            if (this.parse(this.get(kind, this.prefix + "result:" + tab))?.value?.token !== token) continue;
+            try {
+                const storage = this.env.storage(kind);
+                for (let i = storage.length - 1; i >= 0; i--) {
+                    const key = storage.key(i);
+                    if (key?.startsWith(prefix) && key !== keep && !key.startsWith(keep + ":")) this.remove(kind, key);
+                }
+            } catch (_) {}
+        }
     }
 
     write(name, value) {
@@ -65,13 +103,19 @@ class ForgeWorkspaceStore {
         return saved;
     }
 
-    writeResult(tab, record, baseline = null, selectPage = false) {
+    writeResult(tab, record, baseline = null, selectPage = false, newTask = baseline === null) {
+        if (typeof record?.token !== "string") return false;
         const key = "result:" + tab;
+        const stateKey = this.resultStateKey(tab, record.token);
         const previous = this.read(key);
-        if (!previous || !record) return this.write(key, record);
-        if (previous.token !== record.token) {
-            if ((previous.startedAt || 0) > (record.startedAt || 0)) return false;
-            return this.write(key, record);
+        if (!previous || previous.token !== record.token) {
+            // Only the explicit submission path advances the durable head.
+            // Old asynchronous callbacks write token-specific keys instead,
+            // so even a concurrent stale write cannot replace a newer head.
+            if (!newTask || (previous && (previous.startedAt || 0) >= (record.startedAt || 0))) return false;
+            const saved = this.write(key, record);
+            if (saved) this.pruneResultStates(tab, record.token);
+            return saved;
         }
         // Completion, delivery and notification are irreversible for a token.
         // A controller writes only fields it actually changed since its last
@@ -97,7 +141,14 @@ class ForgeWorkspaceStore {
             }
             merged[field] = value;
         }
-        return this.write(key, merged);
+        const saved = this.write(stateKey, merged);
+        for (const flag of ["serverDone", "delivered", "notified"]) {
+            if (merged[flag] === true && this.readValue(stateKey + ":" + flag) !== true) {
+                this.write(stateKey + ":" + flag, true);
+            }
+        }
+        if (selectPage && Number.isInteger(record.page)) this.write(stateKey + ":view", record.page);
+        return saved;
     }
 
     recent() {
@@ -115,8 +166,13 @@ class ForgeWorkspaceStore {
                 const entry = found.get(id) || {id, updated: 0, active: false, keys: []};
                 entry.updated = Math.max(entry.updated, data.updated);
                 entry.keys.push(key);
-                if (rest.slice(33).startsWith("result:") && data.value?.token &&
-                        !data.value.serverDone && !data.value.terminal) entry.active = true;
+                const name = rest.slice(33);
+                if (name.startsWith("result:") && typeof data.value?.token === "string") {
+                    const stateKey = this.root + id + ":" + this.resultStateKey(name.slice(7), data.value.token);
+                    const state = this.parse(storage.getItem(stateKey))?.value || data.value;
+                    const done = this.parse(storage.getItem(stateKey + ":serverDone"))?.value === true;
+                    if (!done && !state.serverDone && !state.terminal) entry.active = true;
+                }
                 found.set(id, entry);
             }
         } catch (_) {}
@@ -167,6 +223,63 @@ function forgeWorkspaceStore() {
 
 function forgeWorkspaceEnabled() {
     return getUIOption("forge_persist_workspace", true);
+}
+
+// IndexedDB readwrite transactions on one object store serialize across
+// same-origin tabs, including insecure LAN HTTP where Web Locks may be absent.
+// The callback is synchronous and persists the new head before returning;
+// no lock is held while generation itself runs.
+function forgeWithWorkspaceSubmitLock(factory, key, callback, timeout = 4000) {
+    return new Promise(resolve => {
+        let settled = false, db = null, transaction = null;
+        const finish = result => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            try { db?.close(); } catch (_) {}
+            resolve(result);
+        };
+        const timer = setTimeout(() => {
+            try { transaction?.abort(); } catch (_) {}
+            finish({ok: false});
+        }, timeout);
+        let open;
+        try { open = factory.open("forge-workspace-submit-v1", 1); }
+        catch (_) { finish({ok: false}); return; }
+        open.onupgradeneeded = () => {
+            if (!open.result.objectStoreNames.contains("claims")) open.result.createObjectStore("claims");
+        };
+        open.onerror = open.onblocked = () => finish({ok: false});
+        open.onsuccess = () => {
+            db = open.result;
+            if (settled) { db.close(); return; }
+            try {
+                transaction = db.transaction("claims", "readwrite");
+                transaction.onerror = transaction.onabort = () => finish({ok: false});
+                const request = transaction.objectStore("claims").get(key);
+                request.onsuccess = () => {
+                    if (settled) return;
+                    // No IDB data is modified. The readwrite transaction is
+                    // only a cross-tab mutex for the localStorage decision.
+                    try { finish({ok: true, value: callback()}); }
+                    catch (_) { finish({ok: false}); }
+                };
+                request.onerror = () => finish({ok: false});
+            } catch (_) { finish({ok: false}); }
+        };
+    });
+}
+
+async function forgeWorkspaceSubmitClaim(tab, callback) {
+    if (!forgeWorkspaceEnabled()) return callback();
+    let factory;
+    try { factory = window.indexedDB; } catch (_) {}
+    const result = factory ? await forgeWithWorkspaceSubmitLock(factory, forgeWorkspaceStore().prefix + tab, callback) : {ok: false};
+    if (result.ok) return result.value;
+    // Never fall back to an unlocked shared-workspace submit. Users may
+    // disable persistent recovery to use the independent session path.
+    forgeWorkspaceDraftMessage(tab, "Could not coordinate this workspace with other tabs. Try Generate again, or disable persistent workspace recovery if browser storage is unavailable.");
+    return "forge-workspace-no-submit";
 }
 
 function forgeRenderWorkspaceChooser() {
@@ -264,7 +377,7 @@ if (typeof document !== "undefined") {
     });
 }
 
-if (typeof module !== "undefined" && module.exports) module.exports = {ForgeWorkspaceStore};
+if (typeof module !== "undefined" && module.exports) module.exports = {ForgeWorkspaceStore, forgeWithWorkspaceSubmitLock};
 
 
 // Native Gradio values are captured, including dropdown values and checkbox
@@ -386,7 +499,7 @@ function forgeRestoreDraft(tab) {
         }
         return;
     }
-    if (state.waiting !== null) clearTimeout(state.waiting);
+    if (state.waiting !== null && state.waiting !== -1) clearTimeout(state.waiting);
     state.waiting = null;
     if (!forgeWorkspaceEnabled()) { state.ready = true; forgeWorkspaceDraftMessage(tab, ""); return; }
     const root = gradioApp();
@@ -396,7 +509,7 @@ function forgeRestoreDraft(tab) {
     const button = element?.matches("button") ? element : element?.querySelector("button");
     if (!button?.isConnected) {
         // There is no in-flight restore yet; allow user edits to cancel it.
-        forgeWorkspaceDraftMessage(tab, "Waiting for saved settings controls.");
+        forgeWorkspaceDraftMessage(tab, "Waiting for saved settings controls. Edit a field to continue without restoring.");
         return;
     }
     state.restoring = true;
@@ -432,7 +545,7 @@ if (typeof document !== "undefined") {
             // A real edit or preset selection invalidates the restore epoch.
             // Do not treat scrolling, focus or a Generate click as an edit.
             if (!generating && ["click", "beforeinput", "input", "change"].includes(type) &&
-                    (type !== "click" || pathMatches(event, "button, input, select, textarea, [role=option], [role=combobox], [role=checkbox], [role=slider]"))) {
+                    (type !== "click" || pathMatches(event, "button, input[type=checkbox], input[type=radio], input[type=range], select, [role=option], [role=combobox], [role=checkbox], [role=slider]"))) {
                 for (const tab of preset ? Object.keys(generationInputs) : tabs) {
                     forgeCancelDraft(tab, "Saved settings restore canceled by user input. Check the displayed fields before generating.");
                 }

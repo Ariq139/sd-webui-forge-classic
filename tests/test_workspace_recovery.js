@@ -1,6 +1,6 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const {ForgeWorkspaceStore} = require("../javascript/workspaceRecovery.js");
+const {ForgeWorkspaceStore, forgeWithWorkspaceSubmitLock} = require("../javascript/workspaceRecovery.js");
 
 function browser() {
     let n = 0, time = 0, href = "http://host:7860/proxy/?x=1#old";
@@ -157,4 +157,81 @@ test("late draft response is ignored after timeout, user edit or nonce replaceme
     assert.equal(forgeWorkspaceApply("txt2img", payload, 2).every(v => v.__type__ === "update"), true);
     presetReady = false; enabled = false;
     assert.equal(forgeWorkspaceDraftReady("txt2img"), false);
+});
+
+
+test("old state writes cannot replace new head; monotonic markers survive conflicting state writes", () => {
+    const b = browser(), store = new ForgeWorkspaceStore(b.env);
+    const old = {token:"old", startedAt:1, serverDone:false, delivered:false, page:0};
+    store.writeResult("txt2img", old);
+    const completed = {...old, serverDone:true, delivered:true, page:2};
+    store.writeResult("txt2img", completed, old, true);
+    // Emulate an already-started concurrent callback's last storage write.
+    store.write(store.resultStateKey("txt2img", old.token), old);
+    const read = store.read("result:txt2img");
+    assert.equal(read.serverDone, true);
+    assert.equal(read.delivered, true);
+    assert.equal(read.page, 2);
+    const next = {token:"new", startedAt:2, serverDone:false};
+    store.writeResult("txt2img", next, completed, false, true);
+    store.write(store.resultStateKey("txt2img", old.token), completed);
+    assert.equal(store.read("result:txt2img").token, "new");
+    assert.equal(store.writeResult("txt2img", completed, old, false, false), false);
+    assert.equal(store.hasDurableResult("txt2img", "new"), true);
+});
+
+function fakeIndexedDB() {
+    const waiting = [];
+    let active = false;
+    function drain() {
+        if (active || !waiting.length) return;
+        active = true;
+        Promise.resolve().then(waiting.shift());
+    }
+    return {
+        open() {
+            const request = {};
+            Promise.resolve().then(() => {
+                let ownsTransaction = false;
+                request.result = {
+                    close() { if (ownsTransaction) { ownsTransaction = false; active = false; drain(); } },
+                    transaction(_, mode) {
+                        assert.equal(mode, "readwrite");
+                        return {objectStore: () => ({get: () => {
+                            const read = {};
+                            waiting.push(() => { ownsTransaction = true; read.onsuccess(); });
+                            drain();
+                            return read;
+                        }})};
+                    },
+                };
+                request.onsuccess();
+            });
+            return request;
+        },
+    };
+}
+
+test("simultaneous shared-workspace submissions serialize the read and publish decision", async () => {
+    const b = browser(), a = new ForgeWorkspaceStore(b.env);
+    const session = b.env.storage("session");
+    b.reload();
+    const other = new ForgeWorkspaceStore({...b.env, storage: kind => kind === "session" ? session : b.env.storage(kind)});
+    const factory = fakeIndexedDB();
+    let submissions = 0;
+    const submit = store => {
+        if (store.read("result:txt2img")?.serverDone === false) return "blocked";
+        const token = "token-" + (++submissions);
+        store.writeResult("txt2img", {token, startedAt:submissions, serverDone:false});
+        return token;
+    };
+    const outcomes = await Promise.all([
+        forgeWithWorkspaceSubmitLock(factory, a.prefix + "txt2img", () => submit(a)),
+        forgeWithWorkspaceSubmitLock(factory, other.prefix + "txt2img", () => submit(other)),
+    ]);
+    assert.equal(submissions, 1);
+    assert.deepEqual(outcomes.map(result => result.value).sort(), ["blocked", "token-1"]);
+    assert.equal(other.read("result:txt2img").token, "token-1");
+    const failed = await forgeWithWorkspaceSubmitLock({open() { throw Error("disabled"); }}, "test", () => { throw Error("must not run"); });
+    assert.equal(failed.ok, false);
 });

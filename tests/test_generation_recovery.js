@@ -270,3 +270,27 @@ test("newer pending workspace task is adopted instead of resubmitted", () => {
     assert.equal(h.record.token, next);
     assert.equal(h.watches.at(-1).token, next);
 });
+
+
+test("a newer completed durable task permits the next manual generation", () => {
+    const a = "task(" + "b".repeat(32) + "." + "c".repeat(32) + ")";
+    const b = "task(" + "d".repeat(32) + "." + "e".repeat(32) + ")";
+    const h = harness({token:a, startedAt:1, serverDone:false, delivered:false});
+    h.durable({token:b, startedAt:2, serverDone:true, delivered:true});
+    const next = h.controller.tryBegin();
+    assert.notEqual(next, "forge-workspace-no-submit");
+    assert.notEqual(next, a);
+    assert.notEqual(next, b);
+    assert.equal(h.record.token, next);
+});
+
+test("failed durable publish abandons an unsubmitted generation", () => {
+    const h = harness();
+    const token = h.controller.begin();
+    h.controller.abortUnsubmitted(token);
+    assert.equal(h.record.serverDone, true);
+    assert.equal(h.record.terminal, true);
+    assert.equal(h.busy, false);
+    assert.match(h.record.warning, /not submitted/);
+    assert.equal(h.notifications, 0);
+});
