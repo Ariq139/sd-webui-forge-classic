@@ -13,6 +13,8 @@ from backend.performance_profile import feature_value
 _ACTIVE = ContextVar("forge_shared_activation_quantization", default=None)
 _NATIVE_CACHE = object()
 _DESTINATIONS = object()
+_FP8_ALLOWED = object()
+_FP8_LAYOUTS = ("TensorCoreFP8Layout", "TensorCoreFP8E4M3Layout", "TensorCoreFP8E5M2Layout")
 MAX_SHARED_BYTES = 32 * 1024**2
 _MIN_HEADROOM = 384 * 1024**2
 
@@ -24,13 +26,13 @@ def _storage_bytes(value):
         sizes = [_storage_bytes(part) for part in value]
         return sum(sizes) if all(size is not None for size in sizes) else None
     if (type(value).__name__ == "QuantizedTensor"
-            and getattr(value, "_layout_cls", None) == "TensorWiseINT8Layout"):
+            and getattr(value, "_layout_cls", None) in ("TensorWiseINT8Layout", *_FP8_LAYOUTS)):
         return _storage_bytes((value._qdata, value._params.scale))
     return None
 
 
 def _retained_bytes(cache, *, include_native=True):
-    values = [value for key, value in cache.items() if key not in (_NATIVE_CACHE, _DESTINATIONS)]
+    values = [value for key, value in cache.items() if key not in (_NATIVE_CACHE, _DESTINATIONS, _FP8_ALLOWED)]
     if include_native:
         values.extend(cache.get(_NATIVE_CACHE, {}).values())
     sizes = [_storage_bytes(value) for value in values]
@@ -55,6 +57,7 @@ def shared_activation_scope(source, modules=()):
                and not torch.is_grad_enabled()
                and not torch.is_autocast_enabled(source.device.type)
                and not torch.compiler.is_compiling()
+               and not torch.cuda.is_current_stream_capturing()
                and not torch.nn.modules.module._global_forward_hooks
                and not torch.nn.modules.module._global_forward_pre_hooks
                and not any(m.training or m._forward_hooks or m._forward_pre_hooks
@@ -76,6 +79,12 @@ def shared_activation_scope(source, modules=()):
                 and source.ndim >= 2 and source.shape[-1] and source.is_contiguous()):
             from backend.projection_packing import ProjectionDestinations
             cache[_DESTINATIONS] = ProjectionDestinations(source, [(m, m.out_features) for m in modules])
+    if enabled and modules and feature_value(args, "remaining_experiments"):
+        from backend.operations_mixed_precision import is_native_mixed_linear
+        if all(is_native_mixed_linear(m) and getattr(m, "layout_type", None) in _FP8_LAYOUTS
+               and getattr(m, "input_scale", None) is None
+               and not getattr(m, "forge_force_cast_weights", False) for m in modules):
+            cache[_FP8_ALLOWED] = True
     # Only retain a single activation within an explicitly read-only group.
     token = _ACTIVE.set((source, cache) if enabled else None)
     try:
@@ -93,9 +102,23 @@ def _source_version(source):
 
 def quantize_shared_activation(source, reshaped, layout, scale, quantize):
     active = _ACTIVE.get()
-    if (active is None or active[0] is not source
-            or layout != "TensorWiseINT8Layout" or scale is not None):
+    if active is None or active[0] is not source or scale is not None:
         return quantize(reshaped, layout, scale=scale)
+    if layout != "TensorWiseINT8Layout":
+        if layout not in _FP8_LAYOUTS or not active[1].get(_FP8_ALLOWED):
+            return quantize(reshaped, layout, scale=scale)
+        # Forge registers deterministic scale=1, non-stochastic FP8
+        # quantizers. Reject a replaced registry or dependency version.
+        from backend.quant_ops import (QuantizedTensor, get_layout_class,
+                                        TensorCoreFP8E4M3Layout, TensorCoreFP8E5M2Layout)
+        from importlib.metadata import PackageNotFoundError
+        try:
+            expected = TensorCoreFP8E5M2Layout if layout.endswith("E5M2Layout") else TensorCoreFP8E4M3Layout
+            if (version("comfy-kitchen") != "0.2.40" or get_layout_class(layout) is not expected
+                    or getattr(quantize, "__self__", None) is not QuantizedTensor):
+                return quantize(reshaped, layout, scale=scale)
+        except (PackageNotFoundError, KeyError):
+            return quantize(reshaped, layout, scale=scale)
     stream = torch.cuda.current_stream(source.device).cuda_stream if source.is_cuda else None
     key = (layout, stream, source.data_ptr(), source.dtype, source.device,
            tuple(reshaped.shape), tuple(reshaped.stride()), _source_version(source))

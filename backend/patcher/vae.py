@@ -45,7 +45,7 @@ def _quantize_fp8_vae_weights(model: torch.nn.Module, storage_dtype: torch.dtype
 
 
 @torch.inference_mode()
-def tiled_scale_multidim(samples, function, tile=(64, 64), overlap=8, upscale_amount=4, out_channels=3, output_device="cpu", downscale=False, index_formulas=None, *, allow_pair=None):
+def tiled_scale_multidim(samples, function, tile=(64, 64), overlap=8, upscale_amount=4, out_channels=3, output_device="cpu", downscale=False, index_formulas=None, *, allow_pair=None, accumulate_into=None):
     """https://github.com/comfyanonymous/ComfyUI/blob/v0.3.64/comfy/utils.py#L901"""
     dims = len(tile)
     from backend.single_gpu_fastpaths import single_gpu_flag
@@ -108,20 +108,35 @@ def tiled_scale_multidim(samples, function, tile=(64, 64), overlap=8, upscale_am
             out.append(round(get_scale(i, a[i])))
         return out
 
-    output = torch.empty([samples.shape[0], out_channels] + mult_list_upscale(samples.shape[2:]), device=output_device)
+    shape = [samples.shape[0], out_channels] + mult_list_upscale(samples.shape[2:])
+    from backend.vae_stripes import StripeAccumulator, stripe_geometry_supported
+    stripes = (compact_blending and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
+               and (not samples.is_cuda or not torch.cuda.is_current_stream_capturing())
+               and stripe_geometry_supported(upscale_amount, index_formulas))
+    if accumulate_into is not None:
+        if not stripes or list(accumulate_into.shape) != shape or accumulate_into.device != torch.device(output_device):
+            raise ValueError("VAE accumulation requires matching 2D stripe geometry")
+        output = accumulate_into
+    else:
+        output = torch.empty(shape, device=output_device)
 
     for b in range(samples.shape[0]):
         s = samples[b : b + 1]
 
         if all(s.shape[d + 2] <= tile[d] for d in range(dims)):
-            output[b : b + 1] = function(s).to(output_device)
+            decoded = function(s).to(output_device)
+            if accumulate_into is not None:
+                output[b : b + 1].add_(decoded.to(output.dtype))
+            else:
+                output[b : b + 1] = decoded
             continue
 
-        # Accumulate directly into the final image slot. Feather weights
-        # are identical across channels; a one-channel divisor is sufficient.
-        out = output[b : b + 1].zero_() if compact_blending else torch.zeros(
-            [s.shape[0], out_channels] + mult_list_upscale(s.shape[2:]), device=output_device)
-        out_div = torch.zeros([s.shape[0], 1 if compact_blending else out_channels] + mult_list_upscale(s.shape[2:]), device=output_device)
+        stripe = StripeAccumulator(output[b:b+1], add=accumulate_into is not None) if stripes else None
+        if stripe is None:
+            # Original full accumulation for 3D and unsupported geometry.
+            out = output[b : b + 1].zero_() if compact_blending else torch.zeros(
+                [s.shape[0], out_channels] + mult_list_upscale(s.shape[2:]), device=output_device)
+            out_div = torch.zeros([s.shape[0], 1 if compact_blending else out_channels] + mult_list_upscale(s.shape[2:]), device=output_device)
 
         positions = [range(0, s.shape[d + 2] - overlap[d], tile[d] - overlap[d]) if s.shape[d + 2] > tile[d] else [0] for d in range(dims)]
 
@@ -175,6 +190,10 @@ def tiled_scale_multidim(samples, function, tile=(64, 64), overlap=8, upscale_am
                             mask.narrow(d, t, 1).mul_(a)
                             mask.narrow(d, mask.shape[d] - 1 - t, 1).mul_(a)
 
+                if stripe is not None:
+                    stripe.blend(ps, mask, upscaled[0], upscaled[1],
+                                 fused=single_gpu_flag("remaining_experiments"))
+                    continue
                 o = out
                 o_d = out_div
                 for d in range(dims):
@@ -185,15 +204,17 @@ def tiled_scale_multidim(samples, function, tile=(64, 64), overlap=8, upscale_am
                 o_d.add_(mask)
             del ps, outputs, decoded
 
-        if compact_blending:
+        if stripe is not None:
+            stripe.finish()
+        elif compact_blending:
             out.div_(out_div)
         else:
             output[b : b + 1] = out / out_div
     return output
 
 
-def tiled_scale(samples, function, tile_x=64, tile_y=64, overlap=8, upscale_amount=4, out_channels=3, output_device="cpu", *, allow_pair=None):
-    return tiled_scale_multidim(samples, function, (tile_y, tile_x), overlap=overlap, upscale_amount=upscale_amount, out_channels=out_channels, output_device=output_device, allow_pair=allow_pair)
+def tiled_scale(samples, function, tile_x=64, tile_y=64, overlap=8, upscale_amount=4, out_channels=3, output_device="cpu", *, allow_pair=None, accumulate_into=None):
+    return tiled_scale_multidim(samples, function, (tile_y, tile_x), overlap=overlap, upscale_amount=upscale_amount, out_channels=out_channels, output_device=output_device, allow_pair=allow_pair, accumulate_into=accumulate_into)
 
 
 class VAE:
@@ -345,6 +366,14 @@ class VAE:
                       output_device=output_device, allow_pair=allow_pair)
         first = tiled_scale(samples, decode_fn, tile_x // 2, tile_y * 2, overlap, **common)
         if single_gpu_flag("memory_safeguards"):
+            from backend.vae_stripes import stripe_geometry_supported
+            if (samples.ndim == 4 and stripe_geometry_supported((self.upscale_ratio,), (self.upscale_ratio,))
+                    and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
+                    and (not samples.is_cuda or not torch.cuda.is_current_stream_capturing())
+                    and first.device == torch.device(output_device)):
+                tiled_scale(samples, decode_fn, tile_x * 2, tile_y // 2, overlap, **common, accumulate_into=first)
+                tiled_scale(samples, decode_fn, tile_x, tile_y, overlap, **common, accumulate_into=first)
+                return self.process_output(first.div_(3.0))
             first.add_(tiled_scale(samples, decode_fn, tile_x * 2, tile_y // 2, overlap, **common))
             first.add_(tiled_scale(samples, decode_fn, tile_x, tile_y, overlap, **common))
             return self.process_output(first.div_(3.0))

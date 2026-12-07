@@ -67,6 +67,7 @@ def run_shared_prefix(layers, prefix, suffixes, prefix_rope, suffix_ropes,
             buffers = tuple(t.new_empty((*t.shape[:2], capacity, t.shape[3])) for t in kv[:2])
             for dst, src in zip(buffers, kv[:2]):
                 dst[:, :, :prefix_length].copy_(src)
+            del dst, src
             kv = (*buffers, prefix_length)
         for j, suffix in enumerate(suffixes):
             suffixes[j], suffix_kv = layer(
