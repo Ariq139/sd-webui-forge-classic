@@ -175,3 +175,12 @@ def test_graph_suppression_is_nested_exception_safe_and_thread_local():
             assert feature_value(a, "fused_flux_residual")
             assert not feature_value(a, "native_krea_gqa")
     assert device_feature_enabled(a, "native_krea_gqa", "cuda:0") and feature_value(a, "weight_prefetch_mib")
+
+
+def test_memory_safeguards_are_not_experimental():
+    a, _ = profile(capability=(8, 9), vram_bytes=6 * GIB, ram_bytes=16 * GIB)
+    assert a.memory_safeguards and not a.remaining_experiments
+    for overrides in (dict(disable_auto_performance=True), dict(deterministic=True),
+                      dict(force_fp32=True), dict(parallel_cfg=1)):
+        a, _ = profile(**overrides)
+        assert not a.memory_safeguards

@@ -82,7 +82,7 @@ def try_mixed_embedding_rows(layer, indices):
                                    awq_w4a16_embedding_lookup, w4a8_embedding_lookup,
                                    nvfp4_embedding_lookup)
     from backend import memory_management
-    if (not single_gpu_flag("remaining_experiments") or torch.is_grad_enabled()
+    if (not (single_gpu_flag("memory_safeguards") or single_gpu_flag("remaining_experiments")) or torch.is_grad_enabled()
             or torch.compiler.is_compiling() or type(indices) is not torch.Tensor
             or not indices.is_cuda or torch.cuda.is_current_stream_capturing()
             or layer.weight.device.type != "cpu" or layer.padding_idx is not None

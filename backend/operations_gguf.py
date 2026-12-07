@@ -279,17 +279,22 @@ _ROW_QUANTS = (quants.Q2_K, quants.Q3_K, quants.Q4_K, quants.Q5_K, quants.Q6_K)
 
 def _packed_k_rows(weight):
     from backend.remaining_performance import packed_row_view
-    if type(weight) is not ParameterGGUF or weight.gguf_cls not in _ROW_QUANTS or len(weight.shape) != 2:
+    # Q8_0 and Q4_0 preserve independent block rows and the packed row
+    # width through baking. Keep the fused kernel allowlist separate.
+    if type(weight) is not ParameterGGUF or weight.gguf_cls not in (*_ROW_QUANTS, quants.Q8_0, quants.Q4_0) or len(weight.shape) != 2:
         return None
     quant = weight.gguf_cls
     block_bytes = 160 if weight.baked and quant is quants.Q4_K else quant.type_size
-    return packed_row_view(weight.data, weight.shape[0], weight.shape[1], quant.block_size, block_bytes)
+    data = weight.data
+    if data.dtype == torch.int8 and weight.baked and quant is quants.Q8_0:
+        data = data.view(torch.uint8)
+    return packed_row_view(data, weight.shape[0], weight.shape[1], quant.block_size, block_bytes)
 
 
 def _row_subset(weight, rows):
     quant = weight.gguf_cls
     block_bytes = 160 if weight.baked and quant is quants.Q4_K else quant.type_size
-    selected = weight.copy_with_data(rows.reshape(-1, block_bytes).contiguous())
+    selected = weight.copy_with_data(rows.reshape(-1, block_bytes).contiguous().view(weight.data.dtype))
     selected.real_shape = torch.Size((rows.shape[0], weight.shape[1]))
     return selected
 
@@ -299,7 +304,7 @@ def try_cpu_gguf_embedding(layer, indices):
     from backend.sampling.invariant_cache import cache_dependencies_safe
     from backend.remaining_performance import gather_packed_rows
     weight = layer.weight
-    if (not single_gpu_flag("remaining_experiments") or torch.is_grad_enabled()
+    if (not (single_gpu_flag("memory_safeguards") or single_gpu_flag("remaining_experiments")) or torch.is_grad_enabled()
             or torch.compiler.is_compiling() or indices.device.type not in ("cpu", "cuda")
             or indices.is_cuda and torch.cuda.is_current_stream_capturing()
             or type(weight) is not ParameterGGUF or weight.device.type != "cpu" or layer.padding_idx is not None
@@ -327,7 +332,7 @@ def try_cpu_gguf_embedding(layer, indices):
 
 def chunked_gguf_linear_candidate(weight, x, bias=None, *, after_oom=False):
     from backend.single_gpu_fastpaths import single_gpu_flag
-    if (not single_gpu_flag("remaining_experiments") or not x.is_cuda
+    if (not (single_gpu_flag("memory_safeguards") or single_gpu_flag("remaining_experiments")) or not x.is_cuda
             or type(x) is not torch.Tensor or x.ndim < 2
             or not x.is_contiguous() or torch.is_grad_enabled() or torch.compiler.is_compiling()
             or torch.is_autocast_enabled(x.device.type) or torch.cuda.is_current_stream_capturing()
@@ -359,7 +364,7 @@ def try_chunked_gguf_linear(weight, x, bias=None, *, after_oom=False):
         return None
     # Reserve the final output and headroom before allocating the first dense tile.
     out_bytes = x.numel() // k * n * x.element_size()
-    if torch.cuda.mem_get_info(x.device)[0] < out_bytes + 128 * 1024**2:
+    if memory_management.get_free_memory(x.device) < out_bytes + tile_bytes * 3 + 128 * 1024**2:
         return None
     out = torch.empty((*x.shape[:-1], n), device=x.device, dtype=x.dtype)
     with record_region("forge::gguf_chunked_linear"):
@@ -412,7 +417,7 @@ def try_fused_gguf_linear(weight, x, bias=None):
 def try_packed_linear_with_recovery(weight, x, bias):
     """Retry only explicit allocation OOMs, never generic CUDA/device errors."""
     from backend.single_gpu_fastpaths import single_gpu_flag
-    recover = (single_gpu_flag("remaining_experiments") and _packed_k_rows(weight) is not None
+    recover = ((single_gpu_flag("memory_safeguards") or single_gpu_flag("remaining_experiments")) and _packed_k_rows(weight) is not None
                and x.is_cuda and not torch.cuda.is_current_stream_capturing())
     oom = False
     for route in (try_llamacpp_cuda_linear, try_fused_gguf_linear):

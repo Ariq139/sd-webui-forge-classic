@@ -15,7 +15,7 @@ _BOOLEAN_FIELDS = (
     "assembled_condition_cache", "conditioning_reconstruction_cache", "pin_quantized_weights",
     "nunchaku_rope_cache", "fused_flux_residual", "fused_flux_attention_assembly",
     "fused_flux_rms_rope_assembly", "pin_shared_memory", "adaptive_prefetch",
-    "krea_hot_residency", "krea_edit_prefetch", "remaining_experiments",
+    "krea_hot_residency", "krea_edit_prefetch", "remaining_experiments", "memory_safeguards",
 )
 _COMMON_EXPERIMENTS = (
     "activation_space_lora", "krea_reference_cache", "flux_reference_cache",
@@ -173,6 +173,8 @@ def configure_performance(args, *, backend, capability, vram_bytes, ram_bytes, g
         # validated across shards/replicas. Only device-local paths are admitted.
         return "experimental-distributed" if experimental else "auto-distributed"
 
+    # Memory safeguards are independent of speculative acceleration.
+    args.memory_safeguards = backend == "cuda" and not fp32
     args.direct_full_area_cfg = args.native_token_assembly = True
     transfer_mode = not any(getattr(args, key, False) for key in ("gpu_only", "highvram", "novram"))
     if transfer_mode and backend in ("cuda", "rocm", "xpu"):

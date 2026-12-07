@@ -143,3 +143,26 @@ class ProfilerRegionTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_block_row_gather_matches_dense_q4_and_q8():
+    from backend.operations_gguf import _packed_k_rows, _row_subset, dequantize_tensor
+
+    for qtype in (GGMLQuantizationType.Q4_0, GGMLQuantizationType.Q8_0, GGMLQuantizationType.Q4_K):
+        quant = operations_gguf.QUANTS_MAPPING[qtype]
+        k = quant.block_size
+        raw = torch.zeros((8, quant.type_size), dtype=torch.uint8)
+        # Finite scales and different block data for independent logical rows.
+        raw[:, :2] = torch.tensor([0, 60], dtype=torch.uint8)
+        raw[:, -1] = torch.arange(8, dtype=torch.uint8)
+        weight = ParameterGGUF(raw, tensor_type=qtype, tensor_shape=(8, k))
+        weight.computation_dtype = torch.float16
+        ids = torch.tensor([5, 1, 5, 7])
+        for baked in (False, True):
+            if baked:
+                quant.bake(weight)
+            rows = _packed_k_rows(weight)
+            assert rows is not None
+            subset = _row_subset(weight, rows.index_select(0, ids))
+            expected = dequantize_tensor(weight.copy_with_data(weight.data.clone())).index_select(0, ids)
+            torch.testing.assert_close(dequantize_tensor(subset), expected, rtol=0, atol=0)

@@ -41,3 +41,30 @@ def test_video_encoder_retains_temporal_scale_formula():
     shape = (1, 3, 17, 128, 256)
     kwargs = dict(output_scale=(lambda t: (t + 3) // 4, 8, 8), output_channels=16, output_on_device=True, downscale=True)
     assert video_tile_memory(shape, 999, 64, 128, estimate, None, **kwargs) == 17 * 64 * 128 + 5 * 16 * 32 * 16 * 4 * 5
+
+
+def test_allocation_retry_shrinks_without_swallowing_other_errors():
+    import pytest
+    from backend.vae_tile_policy import retry_tiles
+
+    class OOM(Exception):
+        pass
+
+    calls, reclaimed = [], []
+    def run(x, y, overlap):
+        calls.append((x, y, overlap))
+        if x > 16:
+            raise OOM("allocation")
+        return x, y, overlap
+
+    assert retry_tiles(run, 64, 64, 16, lambda x, y: x*y, lambda: 1024,
+                       lambda error: isinstance(error, OOM), lambda: reclaimed.append(True)) == (16, 16, 4)
+    assert calls == [(64, 64, 16), (32, 32, 8), (16, 16, 4)]
+    assert len(reclaimed) == 2
+    with pytest.raises(ValueError):
+        retry_tiles(lambda *args: (_ for _ in ()).throw(ValueError("device error")),
+                    64, 64, 16, lambda x, y: x*y, lambda: 1024,
+                    lambda error: isinstance(error, OOM), lambda: None)
+    with pytest.raises(OOM):
+        retry_tiles(run, 64, 64, 16, None, lambda: 1024,
+                    lambda error: isinstance(error, OOM), lambda: None)

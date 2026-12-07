@@ -39,3 +39,25 @@ def video_tile_memory(shape, tile_t, tile_x, tile_y, estimate, dtype, *, output_
         # Full batch result plus the live per-image blend/divisor and temporaries.
         work += output_bytes * (batch + 4)
     return work
+
+
+def retry_tiles(run, x, y, overlap, estimate, available, is_oom, cleanup, *, alignment=1, minimum=16):
+    """Retry an automatic tile allocation with strictly smaller legal tiles.
+
+    The exception's frame is released before cleanup. Never swallow a device
+    error, increase the tile, or silently reduce output resolution.
+    """
+    while True:
+        try:
+            return run(x, y, overlap)
+        except Exception as error:
+            if estimate is None or not is_oom(error):
+                raise
+            nx = (x // 2 // alignment) * alignment
+            ny = (y // 2 // alignment) * alignment
+            no = max(alignment, (overlap // 2 // alignment) * alignment)
+            if min(nx, ny) < minimum or min(nx // 2, ny // 2) <= no:
+                raise
+        cleanup()
+        x, y, overlap = fit_tiles(nx, ny, no, estimate, available(),
+                                   alignment=alignment, minimum=minimum)
