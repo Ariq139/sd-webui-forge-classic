@@ -14,7 +14,8 @@ if os.environ.get("IGNORE_CMD_ARGS_ERRORS", None) is None:
 else:
     cmd_opts, _ = parser.parse_known_args()
 
-from backend.args import configure_multi_gpu
+from backend.args import configure_legacy_performance, configure_multi_gpu
+configure_legacy_performance(cmd_opts)
 configure_multi_gpu(cmd_opts)
 
 cmd_opts.webui_is_non_local = any([cmd_opts.share, cmd_opts.listen, cmd_opts.ngrok, cmd_opts.server_name])

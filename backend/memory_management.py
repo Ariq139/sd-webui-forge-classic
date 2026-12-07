@@ -497,7 +497,7 @@ except Exception:
     logger.warning("Could not determine default device...")
 
 if "rtx" in torch_device_name.lower() and not args.cuda_malloc:
-    logger.warning("Hint: your device supports --cuda-malloc for potential speed improvements")
+    logger.warning("Hint: your device supports --cuda-allocator async for potential speed improvements")
 
 
 def bake_gguf_model(model):

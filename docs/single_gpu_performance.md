@@ -30,6 +30,20 @@ The experimental mode prefers combined FLUX RMSNorm/RoPE/QKV assembly, then per-
 
 The independent advanced controls `--cuda-allocator {native,async,expandable}` and `--residency-plan PATH` select an allocator override and optional trace-derived file, respectively; neither is a performance mode.
 
+### Upgrading old launch scripts
+
+Legacy performance flags are accepted with a deprecation warning, so existing
+`COMMANDLINE_ARGS` do not fail argument parsing. Remove retired per-feature
+switches and budgets (including `--cuda-stream [N]` and `--pin-shared-memory`):
+the hardware policy now owns those settings. Legacy experimental flags do not
+implicitly enable the new, broader experimental mode; opt in explicitly if wanted.
+
+`--cuda-malloc` maps to `--cuda-allocator async` and
+`--expandable-segments` maps to `--cuda-allocator expandable`.
+An explicit `--cuda-allocator` takes precedence regardless of argument order.
+If both legacy allocator flags are present, async takes precedence; remove both
+and select one explicit allocator. Unknown flags still fail strict parsing.
+
 ## Multiple GPUs
 
 Forge does not automatically enlist an unused GPU. Existing `--multi-gpu` (optionally with a secondary CUDA index) requests two-device execution. Its existing memory-based planner selects replicas, sharding, or single-device fallback, and the replica path measures adaptive batch splitting. The existing precision and quantization guards remain authoritative.

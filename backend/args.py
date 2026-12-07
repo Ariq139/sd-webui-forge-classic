@@ -2,6 +2,7 @@
 
 import argparse
 import enum
+import warnings
 
 parser = argparse.ArgumentParser(add_help=False)
 
@@ -83,7 +84,88 @@ parser.add_argument("--reserve-vram", type=float, default=None, metavar="GB", he
 parser.add_argument("--disable-smart-memory", action="store_true", help="Aggressively offload to RAM instead of keeping models in VRAM when possible")
 parser.add_argument("--force-non-blocking", action="store_true", help="Use non-blocking operations for all applicable tensors")
 
-parser.add_argument("--cuda-allocator", choices=("native", "async", "expandable"), default="native", help="Select a CUDA allocator override (default: no override)")
+class _ExplicitAllocator(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        namespace.cuda_allocator = values
+        namespace._explicit_cuda_allocator = True
+
+
+parser.add_argument("--cuda-allocator", choices=("native", "async", "expandable"), default="native", action=_ExplicitAllocator, help="Select a CUDA allocator override (default: no override)")
+
+# Accept old launch scripts during migration without reviving the many
+# unsafe per-feature overrides or enabling unrelated experiments implicitly.
+_LEGACY_SWITCHES = (
+    "activation-space-lora",
+    "shared-activation-quantization",
+    "native-shared-int8-rows",
+    "shared-qkv-output",
+    "pack-int8-gate-up",
+    "pack-int8-qkv",
+    "segmented-int8-linear",
+    "reuse-prefetch-buffers",
+    "fused-denoiser-pointwise",
+    "native-lumina-gqa",
+    "native-krea-gqa",
+    "krea-reference-cache",
+    "direct-full-area-cfg",
+    "vae-direct-pixels",
+    "fast-image-postprocess",
+    "native-token-assembly",
+    "static-sigma-control",
+    "qwen-intermediate-only",
+    "qwen-batched-prompts",
+    "flux-fused-qk-rope",
+    "native-int8-mlp-activation",
+    "flux-reference-cache",
+    "target-only-output-head",
+    "assembled-condition-cache",
+    "conditioning-reconstruction-cache",
+    "pin-quantized-weights",
+    "nunchaku-rope-cache",
+    "fused-flux-residual",
+    "fused-flux-attention-assembly",
+    "fused-flux-rms-rope-assembly",
+    "pin-shared-memory",
+)
+_LEGACY_BUDGETS = (
+    "invariant-cache-mib",
+    "resident-denoiser-graph-mib",
+    "weight-prefetch-mib",
+)
+for _name in _LEGACY_SWITCHES + ("cuda-malloc", "expandable-segments"):
+    parser.add_argument("--" + _name, dest="_legacy_" + _name.replace("-", "_"),
+                        action="store_true", help=argparse.SUPPRESS)
+for _name in _LEGACY_BUDGETS:
+    parser.add_argument("--" + _name, dest="_legacy_" + _name.replace("-", "_"),
+                        type=int, default=None, help=argparse.SUPPRESS)
+parser.add_argument("--cuda-stream", dest="_legacy_cuda_stream", type=int, nargs="?", const=2,
+                    default=None, help=argparse.SUPPRESS)
+
+
+def configure_legacy_performance(parsed):
+    """Translate allocator aliases; hardware policy owns retired feature controls."""
+    malloc = getattr(parsed, "_legacy_cuda_malloc", False)
+    expandable = getattr(parsed, "_legacy_expandable_segments", False)
+    if not getattr(parsed, "_explicit_cuda_allocator", False):
+        if malloc:
+            parsed.cuda_allocator = "async"
+        elif expandable:
+            parsed.cuda_allocator = "expandable"
+    legacy = [name for name in _LEGACY_SWITCHES
+              if getattr(parsed, "_legacy_" + name.replace("-", "_"), False)]
+    legacy += [name for name in _LEGACY_BUDGETS + ("cuda-stream",)
+               if getattr(parsed, "_legacy_" + name.replace("-", "_"), None) is not None]
+    if malloc or expandable:
+        warnings.warn("Deprecated allocator flags: use --cuda-allocator " + parsed.cuda_allocator +
+                      " (explicit --cuda-allocator wins; async wins over expandable if both old flags are present).",
+                      FutureWarning, stacklevel=1)
+    if legacy:
+        warnings.warn("Retired performance flags accepted but ignored: " +
+                      ", ".join("--" + name for name in legacy) +
+                      ". Hardware policy selects compatible paths; use --experimental-performance only if desired.",
+                      FutureWarning, stacklevel=1)
+    return parsed
+
 
 parser.add_argument("--fast-fp8", action="store_true", help="torch._scaled_mm")
 parser.add_argument("--fast-fp16", action="store_true", help="torch.backends.cuda.matmul.allow_fp16_accumulation")
@@ -125,6 +207,7 @@ def configure_multi_gpu(parsed):
 
 
 args, _ = parser.parse_known_args()
+configure_legacy_performance(args)
 configure_multi_gpu(args)
 
 from backend.performance_profile import initialize_performance_fields
