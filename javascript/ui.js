@@ -158,6 +158,16 @@ function showRestoreProgressButton(tabname, show) {
 }
 
 const generationRecovery = {};
+const completedGalleries = {};
+
+function completedGallery(tab) {
+    if (!completedGalleries[tab]) completedGalleries[tab] = new ForgeCompletedGallery(tab, {
+        visible: () => document.visibilityState !== "hidden" && navigator.onLine !== false,
+        enabled: () => getUIOption("forge_show_completed_images", true) && !getUIOption("do_not_show_images", false),
+        anchor: name => gradioApp().getElementById(name + "_gallery_container"),
+    });
+    return completedGalleries[tab];
+}
 
 function recoveryController(tab) {
     if (!generationRecovery[tab]) {
@@ -183,11 +193,15 @@ function recoveryController(tab) {
                 showRestoreProgressButton(name, restore);
             },
             notify(name, record) {
+                completedGallery(name).refresh();
                 document.dispatchEvent(new CustomEvent("forge-generation-complete", {
                     detail: {tab: name, total: record.total || 0}
                 }));
             },
             pager(name, record, restoring) {
+                const gallery = completedGallery(name);
+                gallery.setTask(record?.token || null);
+                gallery.reconcile();
                 renderMobilePager(name, record, restoring);
             },
             hasReceipt(name, token) {
@@ -231,8 +245,14 @@ function recoveryController(tab) {
                     const timer = setTimeout(() => done(null), 0);
                     return () => clearTimeout(timer);
                 }
-                return requestProgress(forgePublicTask(token), container, gallery, done, null, 90,
-                                       {token, tab: name});
+                const completed = completedGallery(name);
+                const observe = response => completed.observe(token, response?.completed_gallery);
+                completed.setTask(token);
+                completed.resume();
+                return requestProgress(forgePublicTask(token), container, gallery, response => {
+                    observe(response);
+                    done(response);
+                }, observe, 90, {token, tab: name});
             },
             restore(name) {
                 const element = gradioApp().getElementById(name + "_restore_progress");
@@ -342,6 +362,7 @@ function observeGenerationReceipts() {
         const controller = generationRecovery[tab];
         controller?.refreshStats();
         if (controller) renderMobilePager(tab, controller.record, controller.restoring);
+        completedGalleries[tab]?.reconcile();
         const gallery = gradioApp().getElementById(tab + "_gallery");
         if (controller?.record?.token.endsWith(".m)")) {
             for (const img of gallery?.querySelectorAll(".thumbnail-item img") || []) {
@@ -355,11 +376,18 @@ function observeGenerationReceipts() {
 function restoreProgressAfterPageResume(reload = false) {
     if (document.visibilityState === "hidden" || navigator.onLine === false) {
         for (const controller of Object.values(generationRecovery)) controller.background();
+        for (const gallery of Object.values(completedGalleries)) gallery.pause();
         return;
     }
     observeGenerationReceipts();
     for (const tab of ["txt2img", "img2img"]) {
-        if (gradioApp().getElementById(tab + "_gallery_container")) recoveryController(tab).resume(reload === true);
+        if (gradioApp().getElementById(tab + "_gallery_container")) {
+            const controller = recoveryController(tab);
+            const gallery = completedGallery(tab);
+            gallery.setTask(controller.record?.token || null);
+            controller.resume(reload === true);
+            gallery.resume();
+        }
     }
 }
 
@@ -371,6 +399,7 @@ window.addEventListener("focus", () => restoreProgressAfterPageResume());
 window.addEventListener("offline", () => restoreProgressAfterPageResume());
 window.addEventListener("pagehide", () => {
     for (const controller of Object.values(generationRecovery)) controller.background();
+    for (const gallery of Object.values(completedGalleries)) gallery.pause();
 });
 
 function syncPresetTabOverflow() {

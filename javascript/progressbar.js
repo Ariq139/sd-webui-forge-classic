@@ -154,6 +154,35 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
 
     divProgress.appendChild(divInner);
     parentProgressbar.insertBefore(divProgress, progressbarContainer);
+    let samplingPanel = null, samplingLabel = null, samplingBar = null;
+    if (recovery && getUIOption("show_progressbar", true) && getUIOption("forge_show_sampling_progress", true)) {
+        samplingPanel = document.createElement("div");
+        samplingPanel.className = "forge-sampling-progress";
+        samplingPanel.hidden = true;
+        samplingLabel = document.createElement("div");
+        samplingBar = document.createElement("progress");
+        samplingBar.max = 1;
+        samplingBar.setAttribute("aria-label", "Current sampling pass");
+        samplingPanel.append(samplingLabel, samplingBar);
+        parentProgressbar.insertBefore(samplingPanel, progressbarContainer);
+    }
+
+    function updateSampling(res) {
+        if (!samplingPanel) return;
+        samplingPanel.hidden = !res.active;
+        if (!res.active) return;
+        const elapsed = Number.isFinite(res.elapsed) ? " · Elapsed " + formatTime(res.elapsed) : "";
+        const completed = res.completed_gallery;
+        const count = completed ? " · " + completed.completed + (completed.expected === null ? "" : "/" + completed.expected) + " images completed" : "";
+        if (res.sampling_active && res.sampling_steps > 0) {
+            const step = Math.max(0, Math.min(res.sampling_steps, res.sampling_step || 0));
+            samplingBar.value = step / res.sampling_steps;
+            samplingLabel.textContent = "Current sampling pass: step " + step + "/" + res.sampling_steps + count + elapsed;
+        } else {
+            samplingBar.removeAttribute("value");
+            samplingLabel.textContent = "Preparing, decoding or postprocessing" + count + elapsed;
+        }
+    }
 
     let livePreview = null;
 
@@ -162,6 +191,7 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
         releaseWakeLock();
         setTitle("");
         divProgress.remove();
+        samplingPanel?.remove();
         if (livePreview) livePreview.remove();
         if (decodingImage) {
             decodingImage.onload = decodingImage.onerror = null;
@@ -212,6 +242,7 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
                 }
 
                 divInner.textContent = progressText;
+                updateSampling(res);
 
                 let elapsedFromStart = (new Date() - dateStart) / 1000;
 

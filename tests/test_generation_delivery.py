@@ -54,6 +54,7 @@ def isolated_queue(monkeypatch):
     forge = ModuleType("modules_forge")
     forge.main_thread = SimpleNamespace(last_exception=None)
     monkeypatch.setitem(sys.modules, "modules_forge", forge)
+    completed = load("completed_gallery")
     progress = load("progress")
     queue = load("call_queue")
     return SimpleNamespace(queue=queue, progress=progress, cache=cache, shared=shared,
@@ -192,3 +193,42 @@ def test_binary_preview_requires_capability_and_frame_identity(isolated_queue):
     request.recovery_tab = "txt2img"
     h.progress.finish_task(recovery.public_task(key))
     assert h.progress.mobile_preview(request).status_code == 204
+
+
+def test_completed_gallery_queue_and_sampling_progress(isolated_queue):
+    h = isolated_queue
+    key = token(15)
+    completed = h.progress.completed_gallery
+    h.shared.opts.live_previews_enable = False
+
+    def generate(task):
+        completed.begin_attempt(task)
+        assert completed.enable(task, 50)
+        for i in range(25):
+            completed.publish(task, Image.new("RGB", (8, 8)), i, f"Seed: {i}")
+        state = h.shared.state
+        state.job_count = 50
+        state.job_no = 25
+        state.sampling_steps = 20
+        state.sampling_step = 11
+        state.preview_step = 12
+        state.sampling_active = True
+        state.infinite_generation = False
+        state.textinfo = None
+        state.time_start = 0
+        response = status(h, key)
+        assert response.active and response.sampling_active
+        assert response.sampling_step == 12 and response.sampling_steps == 20
+        assert response.completed_gallery["completed"] == 25
+        page = h.progress.completed_gallery_page(h.progress.CompletedPageRequest(recovery_token=key, recovery_tab="txt2img", page=1))
+        assert page["entries"][0]["seed"] == "12"
+        wrong = h.progress.CompletedMediaRequest(recovery_token=key, recovery_tab="img2img", image_id=1)
+        assert h.progress.completed_gallery_media(wrong).status_code == 404
+        right = h.progress.CompletedMediaRequest(recovery_token=key, recovery_tab="txt2img", image_id=1)
+        assert h.progress.completed_gallery_media(right).status_code == 200
+        return ([], None, "{}", "info", "log")
+
+    wrapped = h.queue.wrap_gradio_gpu_call(generate, result_tab="txt2img")
+    result = wrapped(key)
+    assert "Time taken:" in result[-1]
+    assert status(h, key).completed_gallery["finished"]
