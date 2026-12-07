@@ -1176,7 +1176,7 @@ def sampling_prepare(unet: "UnetPatcher", x: torch.Tensor, cfg_scale=None, cfg1_
 
         unet_inference_memory = unet.memory_required(mem_shape)
         from backend.krea_batch_policy import limited_krea_batch, estimate_extra, activation_reserve, batch_guard
-        krea_guarded = limited_krea_batch(unet.model.diffusion_model, mem_shape, unet.load_device)
+        krea_guarded = limited_krea_batch(getattr(unet.model, "diffusion_model", None), mem_shape, unet.load_device)
         if krea_guarded:
             extra = estimate_extra(unet.model.diffusion_model, mem_shape,
                                    memory_management.dtype_size(unet.model.computation_dtype))

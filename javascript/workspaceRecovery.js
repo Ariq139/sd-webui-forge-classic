@@ -386,6 +386,20 @@ class ForgePresetStartup {
         this.finished = false;
         this.failed = false;
         this.timer = null;
+        this.completed = 0;
+    }
+
+    arm() {
+        if (this.timer !== null) this.env.cancel(this.timer);
+        this.timer = this.env.later(() => {
+            this.timer = null;
+            if (this.env.ready()) {
+                this.ensure();
+                return;
+            }
+            this.failed = true;
+            if (!this.env.reloadOnce()) this.env.status(true);
+        }, 15000);
     }
 
     ensure() {
@@ -394,7 +408,7 @@ class ForgePresetStartup {
                 this.finished = true;
                 if (this.timer !== null) this.env.cancel(this.timer);
                 this.timer = null;
-                this.env.success();
+                this.env.success(this.completed++ > 0);
             }
             return true;
         }
@@ -410,15 +424,15 @@ class ForgePresetStartup {
             return false;
         }
         const button = this.env.button();
+        // Bound the wait for the hidden control as well as the request.
+        if (this.timer === null && !this.requested) {
+            this.env.status(false);
+            this.arm();
+        }
         if (!button || this.requested) return false;
         this.requested = true;
         this.env.status(false);
-        this.timer = this.env.later(() => {
-            this.timer = null;
-            if (this.ensure()) return;
-            this.failed = true;
-            if (!this.env.reloadOnce()) this.env.status(true);
-        }, 15000);
+        this.arm();
         button.click();
         return false;
     }
@@ -449,7 +463,15 @@ function forgeEnsurePresetHydration() {
                 location.replace(target);
                 return true;
             },
-            success() {
+            success(remounted) {
+                if (remounted) {
+                    for (const tab of ["txt2img", "img2img"]) {
+                        const state = forgeDraftState(tab);
+                        if (state.timer !== null) clearTimeout(state.timer);
+                        if (state.waiting !== null) clearTimeout(state.waiting);
+                        Object.assign(state, {ready:false, restoring:false, nonce:"", timer:null, waiting:null});
+                    }
+                }
                 const url = new URL(location.href);
                 if (url.searchParams.has("forge_init_retry")) {
                     url.searchParams.delete("forge_init_retry");
@@ -470,7 +492,11 @@ function forgeEnsurePresetHydration() {
                     retry.type = "button";
                     retry.textContent = "Retry connection";
                     retry.dataset.forgeInitRetry = "1";
-                    retry.addEventListener("click", () => location.replace(forgePresetRetryURL(location.href, true)));
+                    retry.addEventListener("click", () => {
+                        const target = forgePresetRetryURL(location.href, true);
+                        if (target === location.href) location.reload();
+                        else location.replace(target);
+                    });
                     status.append(" ", retry);
                 }
             }

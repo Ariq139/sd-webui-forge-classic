@@ -270,3 +270,32 @@ test("preset startup is single flight and retries only in a fresh document", () 
     assert.equal(forgePresetRetryURL(retry), null);
     assert.equal(forgePresetRetryURL(retry, true), retry);
 });
+
+
+test("missing initialization control also times out, and remounts reinitialize", () => {
+    const {ForgePresetStartup} = require("../javascript/workspaceRecovery.js");
+    let ready = false, clicks = 0, mounted = false, callback, reloads = 0;
+    const successes = [];
+    const startup = new ForgePresetStartup({
+        ready: () => ready,
+        button: () => mounted ? {click: () => clicks++} : null,
+        later: fn => { callback = fn; return 1; },
+        cancel: () => {},
+        status: () => {},
+        success: remounted => successes.push(remounted),
+        reloadOnce: () => { reloads++; return false; },
+    });
+    startup.ensure();
+    callback();
+    assert.equal(reloads, 1);
+    assert.equal(clicks, 0);
+    ready = true;
+    startup.ensure();
+    ready = false;
+    mounted = true;
+    startup.ensure();
+    assert.equal(clicks, 1);
+    ready = true;
+    startup.ensure();
+    assert.deepEqual(successes, [false, true]);
+});

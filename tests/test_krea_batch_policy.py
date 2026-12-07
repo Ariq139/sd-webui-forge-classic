@@ -48,3 +48,27 @@ def test_conditioning_reserve_keeps_conservative_fallback_for_long_or_large_batc
     assert conditioning_reserve(["a"], 2000*MIB) == 2000*MIB
     assert conditioning_reserve(["a"*4097], 800*MIB) is None
     assert conditioning_reserve(["a"]*5, 800*MIB) is None
+
+
+def test_native_first_only_falls_back_on_typed_allocation_failure():
+    from backend.krea_batch_policy import native_first
+    class AllocationError(RuntimeError):
+        pass
+    calls = []
+    def failed():
+        calls.append("native")
+        raise AllocationError("allocation")
+    def fallback():
+        calls.append("bounded")
+        return 42
+    oom = lambda error: isinstance(error, AllocationError)
+    cleanup = lambda: calls.append("cleanup")
+    assert native_first(lambda: 17, fallback, oom, cleanup) == 17
+    assert calls == []
+    assert native_first(failed, fallback, oom, cleanup) == 42
+    assert calls == ["native", "cleanup", "bounded"]
+    calls.clear()
+    with pytest.raises(RuntimeError, match="illegal"):
+        native_first(lambda: (_ for _ in ()).throw(RuntimeError("illegal memory access")),
+                     fallback, oom, cleanup)
+    assert calls == []

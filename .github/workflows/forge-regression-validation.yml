@@ -45,6 +45,7 @@ jobs:
           tests/test_vae_tile_policy.py
           tests/test_prefetch_runtime.py
           tests/test_gguf_remap_tiles.py
+          tests/test_krea_batch_policy.py
   ui-contracts:
     strategy:
       fail-fast: false

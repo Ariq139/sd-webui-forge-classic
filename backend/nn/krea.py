@@ -195,14 +195,32 @@ class Attention(nn.Module):
             if freqs is not None:
                 q, k = ck.apply_rope(q, k, freqs)
         v = v.transpose(1, 2)
-        out = None
         flash_gqa = device_flag("native_krea_gqa", q.device)
-        if (type(self) is Attention and (flash_gqa or single_gpu_flag("memory_safeguards"))
-                and attention_function is attention_pytorch):
-            out = try_compact_gqa(q, k, v, mask, transformer_options, flash=flash_gqa)
-        if out is None:
-            k, v = repeat_kv_for_gqa(k, v, self.heads, 1)
-            out = attention_function(q, k, v, self.heads, mask=mask, skip_reshape=True, transformer_options=transformer_options)
+        def native_attention():
+            out = None
+            if (type(self) is Attention and (flash_gqa or single_gpu_flag("memory_safeguards"))
+                    and attention_function is attention_pytorch):
+                out = try_compact_gqa(q, k, v, mask, transformer_options, flash=flash_gqa)
+            if out is None:
+                keys, values = repeat_kv_for_gqa(k, v, self.heads, 1)
+                out = attention_function(q, keys, values, self.heads, mask=mask, skip_reshape=True, transformer_options=transformer_options)
+            return out
+
+        from backend.krea_batch_policy import batch_guard_active, native_first
+        if batch_guard_active() and type(self) is Attention and attention_function is attention_pytorch:
+            from backend.native_gqa import compatible_gqa, grouped_attention
+            if compatible_gqa(q, k, v, mask, transformer_options):
+                from backend import memory_management
+                def bounded():
+                    with record_region("forge::krea_grouped_gqa_after_oom"):
+                        return grouped_attention(q, k, v)
+                out = native_first(native_attention, bounded,
+                                   lambda error: isinstance(error, torch.OutOfMemoryError),
+                                   lambda: memory_management.soft_empty_cache(force=True))
+            else:
+                out = native_attention()
+        else:
+            out = native_attention()
         return self.wo(out * F.sigmoid(gate))
 
 
@@ -352,9 +370,9 @@ class SingleStreamDiT(nn.Module):
                    and not torch.compiler.is_compiling() and not torch.cuda.is_current_stream_capturing()
                    and limited_krea_batch(self, x.shape, x.device)) if x.is_cuda else False
         with batch_guard(guarded), record_region("forge::krea_native_batch" if guarded else "forge::krea_forward"):
-            return self._forward(x, timesteps, context, attention_mask, transformer_options, **kwargs)
+            return SingleStreamDiT._forge_forward(self, x, timesteps, context, attention_mask, transformer_options, **kwargs)
 
-    def _forward(self, x, timesteps, context, attention_mask=None, transformer_options={}, **kwargs):
+    def _forge_forward(self, x, timesteps, context, attention_mask=None, transformer_options={}, **kwargs):
         x = x.squeeze(2)
         bs, c, H_orig, W_orig = x.shape
         patch = self.patch

@@ -917,7 +917,13 @@ def load_models_gpu(models: list["ModelPatcher"], memory_required: float = 0, fo
             loaded_memory = loaded_model.model_loaded_memory()
             current_free_mem = get_free_memory(torch_dev) + loaded_memory
 
-            lowvram_model_memory = max(0, (current_free_mem - minimum_memory_required), min(current_free_mem * MIN_WEIGHT_MEMORY_RATIO, current_free_mem - minimum_inference_memory()))
+            from backend.krea_batch_policy import batch_guard_active
+            if batch_guard_active():
+                # The legacy minimum resident-weight ratio must not consume
+                # the incremental activation headroom reserved for Krea.
+                lowvram_model_memory = max(0, current_free_mem - minimum_memory_required)
+            else:
+                lowvram_model_memory = max(0, (current_free_mem - minimum_memory_required), min(current_free_mem * MIN_WEIGHT_MEMORY_RATIO, current_free_mem - minimum_inference_memory()))
             lowvram_model_memory = lowvram_model_memory - loaded_memory
 
             if lowvram_model_memory == 0:

@@ -41,13 +41,15 @@ def activation_reserve(base_estimate, minimum, extra):
 def limited_krea_batch(model, shape, device):
     from backend.args import args
     from backend.single_gpu_fastpaths import single_gpu_flag
-    from backend import memory_management
     from backend.nn.krea import SingleStreamDiT
+    import torch
     if (type(model) is not SingleStreamDiT or device.type != "cuda" or len(shape) not in (4, 5)
             or len(shape) == 5 and shape[2] != 1 or shape[0] <= 1
             or not single_gpu_flag("memory_safeguards")):
         return False
-    return constrained_batch(shape[0], memory_management.get_total_memory(device),
+    # Avoid allocator statistics / driver free-memory queries on every
+    # denoiser forward. Device properties are fixed for this process.
+    return constrained_batch(shape[0], torch.cuda.get_device_properties(device).total_memory,
                              enabled=True, explicit_mode=any(getattr(args, name, False)
                              for name in ("gpu_only", "highvram", "novram")))
 
@@ -82,3 +84,15 @@ def conditioning_reserve(prompt, minimum):
     if any(not isinstance(text, str) or len(text) > 4096 for text in prompt):
         return None
     return max(minimum, (1536 + 256 * (len(prompt) - 1)) * MIB)
+
+
+def native_first(run, fallback, is_allocation_oom, cleanup):
+    """Use a slow memory fallback only after a real allocation failure."""
+    try:
+        return run()
+    except RuntimeError as error:
+        if not is_allocation_oom(error):
+            raise
+    # The failed native allocation frame is now unwound.
+    cleanup()
+    return fallback()
