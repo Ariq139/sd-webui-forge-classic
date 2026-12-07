@@ -81,6 +81,7 @@ class PrefetchSession:
         self.stage_key = self.stage_owner = None
         self.stage_pools = {}
         self.stage_headrooms = {}
+        self.ordinary = None
 
     def acquire(self, owner, device, signature, budget, persistent):
         key = (id(owner), device, signature, budget, persistent)
@@ -132,6 +133,8 @@ class PrefetchSession:
 
     def release_idle(self):
         self.release_weight_idle()
+        if self.ordinary is not None:
+            self.ordinary.release_idle()
         for pool in self.stage_pools.values():
             pool.clear()
 
@@ -161,6 +164,9 @@ class PrefetchSession:
             self.key = self.owner = self.pool = self.timing = self.headroom = None
             self.bulk_key = None
             self.reset_stages()
+            if self.ordinary is not None:
+                self.ordinary.close()
+                self.ordinary = None
 
 
 @contextmanager

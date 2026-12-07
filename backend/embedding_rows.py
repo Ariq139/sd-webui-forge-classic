@@ -19,13 +19,13 @@ def gather_nvfp4_block_scales(blocked, unique, scale_cols):
     Invert the index mapping in quant_ops._nvfp4_from_blocked, then
     repack only the selected rows. Never unswizzle the entire CPU table.
     """
-    col = torch.arange(scale_cols, dtype=torch.long)[None, :]
+    col = torch.arange(scale_cols, dtype=torch.long, device=unique.device)[None, :]
     row = unique[:, None]
     tile = row // 128 * (scale_cols // 4) + col // 4
     offset = tile * 512 + (row % 32) * 16 + (row % 128 // 32) * 4 + col % 4
     logical = blocked.view(torch.uint8).reshape(-1).index_select(0, offset.flatten()).reshape(unique.numel(), scale_cols)
     padded_rows = (unique.numel() + 127) // 128 * 128
-    padded = torch.zeros((padded_rows, scale_cols), dtype=torch.uint8)
+    padded = torch.zeros((padded_rows, scale_cols), dtype=torch.uint8, device=unique.device)
     padded[:unique.numel()] = logical
     packed = padded.reshape(-1, 128, scale_cols // 4, 4).permute(0, 2, 1, 3)
     packed = packed.reshape(-1, 4, 32, 4).transpose(1, 2).contiguous()

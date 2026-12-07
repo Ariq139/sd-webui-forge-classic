@@ -408,6 +408,12 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                             return _convrot_linear(input, weight, bias)
                         return torch.nn.functional.linear(input, weight.to(dtype=input.dtype), bias)
 
+                if full_precision and isinstance(self.weight, QuantizedTensor):
+                    from backend.bounded_mixed_linear import try_bounded_mixed_linear
+                    bounded = try_bounded_mixed_linear(self, input)
+                    if bounded is not None:
+                        return bounded
+
                 if weight_only_quant:
                     weight, bias, signal = weights_manual_cast(self, x=None, dtype=self.weight.dtype, device=input.device, bias_dtype=input.dtype, skip_weight_functions=activation_loras is not None)
                     weight = weight.to(dtype=input.dtype)

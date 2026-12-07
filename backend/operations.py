@@ -314,6 +314,11 @@ class ForgeOperations:
             return None
 
         def forward(self, x):
+            if self.parameters_manual_cast and getattr(args, "remaining_experiments", False):
+                from backend.ordinary_transfer import try_pooled_dense_linear
+                pooled = try_pooled_dense_linear(self, x)
+                if pooled is not None:
+                    return pooled
             activation_loras = activation_space_lora_patches(self.weight_function, self.bias_function, self.in_features, self.out_features) if args.activation_space_lora else None
             if self.parameters_manual_cast:
                 weight, bias, signal = weights_manual_cast(self, x, skip_weight_functions=activation_loras is not None)
