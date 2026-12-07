@@ -1067,12 +1067,15 @@ def _bulk_plain_txt2img(p, attribute, *, require_bulk=True):
 def _bulk_microbatch(p):
     from backend.single_gpu_fastpaths import single_gpu_flag
     from modules.batch_resources import current_bulk
+    from modules.memory_admission import script_callbacks_safe, sampling_callbacks_safe
+    from modules.paths_internal import extensions_builtin_dir
     explicit = current_bulk() is not None and getattr(opts, "forge_bulk_microbatch", False)
     automatic = single_gpu_flag("memory_safeguards") and getattr(p, "_forge_native_ui_request", False) and not p.is_api
     if (not (explicit or automatic) or p.batch_size <= 1
             or not _bulk_plain_txt2img(p, "requires_original_batch", require_bulk=not automatic) or p.restore_faces
-            or any(script_callbacks.callback_map.get(name) for name in
-                   ("callbacks_cfg_denoiser", "callbacks_cfg_denoised", "callbacks_cfg_after_cfg", "callbacks_extra_noise"))):
+            or not sampling_callbacks_safe(script_callbacks.callback_map,
+                   ("callbacks_cfg_denoiser", "callbacks_cfg_denoised", "callbacks_cfg_after_cfg", "callbacks_extra_noise"),
+                   extensions_builtin_dir)):
         return
     from backend import memory_management
     from backend.modules.k_model import KModel
@@ -1084,9 +1087,10 @@ def _bulk_microbatch(p):
         if memory_management.get_total_memory(unet.load_device) > 8.5 * 1024**3:
             return
         # Never silently split a batch observed by an extension.
-        if p.scripts is not None and any(p.scripts.ordered_scripts(name) for name in
+        if not script_callbacks_safe(p.scripts, p.script_args,
                 ("before_process_batch", "process_batch", "postprocess_batch", "postprocess_batch_list",
-                 "post_sample", "process_before_every_sampling", "after_extra_networks_activate")):
+                 "post_sample", "process_before_every_sampling", "after_extra_networks_activate"),
+                extensions_builtin_dir):
             return
     vae = p.sd_model.forge_objects.vae
     ratio = vae.downscale_ratio
@@ -1276,6 +1280,8 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
     from backend.single_gpu_fastpaths import single_gpu_flag
     from backend import memory_management
     from modules.gallery_storage import compact_saved_samples, materialize_saved_samples
+    from modules.memory_admission import script_callbacks_safe
+    from modules.paths_internal import extensions_builtin_dir
     file_gallery = (
         single_gpu_flag("memory_safeguards") and getattr(p, "_forge_native_ui_request", False)
         and not p.is_api and progress.current_recovery_owner is not None
@@ -1284,10 +1290,10 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
         and p.save_samples() and not opts.return_mask and not opts.return_mask_composite
         and not getattr(opts, "forge_bulk_gallery_mib", 0)
         and str(opts.samples_format).lower() == "png"
-        and getattr(opts, "save_images_replace_action", "Override") != "Override"
+        and (opts.save_images_add_number or getattr(opts, "save_images_replace_action", "Override") != "Override")
         and not any(script_callbacks.callback_map.get(name) for name in
                     ("callbacks_before_image_saved", "callbacks_image_saved", "callbacks_image_grid"))
-        and (p.scripts is None or not p.scripts.ordered_scripts("postprocess"))
+        and script_callbacks_safe(p.scripts, p.script_args, ("postprocess",), extensions_builtin_dir)
         and (grid_requested_images >= 8 or memory_management.host_pressure_level() > 0)
         and (p.do_not_save_grid or not (opts.return_grid or opts.grid_save)
              or skip_automatic_grid(getattr(opts, "forge_skip_grid_at_image_count", DEFAULT_THRESHOLD),
@@ -1302,7 +1308,8 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
         gallery_budget = max(0, int(getattr(opts, "forge_bulk_gallery_mib", 0))) * 1024**2
     if plain_bulk and not p.is_api and not script_callbacks.callback_map.get("callbacks_image_grid"):
         grid_budget = max(0, int(getattr(opts, "forge_bulk_grid_mib", 0))) * 1024**2
-    async_save = (plain_bulk and getattr(opts, "forge_bulk_async_save", False)
+    # File-backed retention requires a confirmed synchronous, unique save.
+    async_save = (not file_gallery and plain_bulk and getattr(opts, "forge_bulk_async_save", False)
                   and (p.scripts is None or not scripts_require_latents(p.scripts, p.script_args, "requires_sync_image_saves")))
     last_completed = None
     output_order_records = []
@@ -1632,7 +1639,8 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
                     if async_save:
                         images.save_image(image, p.outpath_samples, "", p.seeds[sample_index], image_prompt, opts.samples_format, info=infotext(sample_index), p=p, allow_async=True)
                     else:
-                        images.save_image(image, p.outpath_samples, "", p.seeds[sample_index], image_prompt, opts.samples_format, info=infotext(sample_index), p=p)
+                        images.save_image(image, p.outpath_samples, "", p.seeds[sample_index], image_prompt, opts.samples_format, info=infotext(sample_index), p=p,
+                                          retained_gallery=output_images if file_gallery else None)
 
                 text = infotext(sample_index)
                 infotexts.append(text)
@@ -1841,7 +1849,7 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
     if file_gallery and gallery_compacted:
         logger.info("Retained %s completed saved samples as file references", gallery_compacted)
     if p.scripts is not None:
-        if file_gallery and p.scripts.ordered_scripts("postprocess"):
+        if file_gallery and not script_callbacks_safe(p.scripts, p.script_args, ("postprocess",), extensions_builtin_dir):
             res.images = materialize_saved_samples(res.images)
             res.extra_images = materialize_saved_samples(res.extra_images)
         p.scripts.postprocess(p, res)

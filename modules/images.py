@@ -673,7 +673,7 @@ def save_image_with_geninfo(image, geninfo, filename, extension=None, existing_p
         image.save(filename, format=image_format, quality=opts.jpeg_quality)
 
 
-def save_image(image, path, basename, seed=None, prompt=None, extension="png", info=None, short_filename=False, no_prompt=False, grid=False, pnginfo_section_name="parameters", p=None, existing_info=None, forced_filename=None, suffix="", save_to_dirs=None, *, allow_async=False):
+def save_image(image, path, basename, seed=None, prompt=None, extension="png", info=None, short_filename=False, no_prompt=False, grid=False, pnginfo_section_name="parameters", p=None, existing_info=None, forced_filename=None, suffix="", save_to_dirs=None, *, allow_async=False, retained_gallery=None):
     """Save an image.
 
     Args:
@@ -733,6 +733,7 @@ def save_image(image, path, basename, seed=None, prompt=None, extension="png", i
         bulk.saver.flush()
         bulk.saver.sequence.clear()
 
+    add_number = False
     if forced_filename is None:
         if short_filename or seed is None:
             file_decoration = ""
@@ -796,7 +797,7 @@ def save_image(image, path, basename, seed=None, prompt=None, extension="png", i
     fullfn = params.filename
     info = params.pnginfo.get(pnginfo_section_name, None)
 
-    def _atomically_save_image(image_to_save, filename_without_extension, extension):
+    def _atomically_save_image(image_to_save, filename_without_extension, extension, *, retain=False):
         """
         save image with .tmp extension to avoid race condition when another process detects new image in the directory
         """
@@ -812,8 +813,16 @@ def save_image(image, path, basename, seed=None, prompt=None, extension="png", i
                 n += 1
                 without_extension = f"{filename_without_extension}-{n}"
                 filename = without_extension + extension
+        if retain:
+            from modules.gallery_storage import publish_unique_png, preserve_before_overwrite
+            reference = publish_unique_png(temp_file_path, filename, image_to_save)
+            if reference is not None:
+                return without_extension, reference
+            # Preserve earlier in-memory pixels before honoring an existing
+            # filename's normal overwrite behavior.
+            preserve_before_overwrite(retained_gallery, filename)
         os.replace(temp_file_path, filename)
-        return without_extension
+        return without_extension, None
 
     fullfn_without_extension, extension = os.path.splitext(params.filename)
     if hasattr(os, "statvfs"):
@@ -822,9 +831,16 @@ def save_image(image, path, basename, seed=None, prompt=None, extension="png", i
         params.filename = fullfn_without_extension + extension
         fullfn = params.filename
 
-    fullfn_without_extension = _atomically_save_image(image, fullfn_without_extension, extension)
+    retain = (retained_gallery is not None and image.mode == "RGB" and extension.lower() == ".png"
+              and not grid and forced_filename is None
+              and (add_number or opts.save_images_replace_action != "Override")
+              and not script_callbacks.callback_map.get("callbacks_before_image_saved")
+              and not script_callbacks.callback_map.get("callbacks_image_saved"))
+    fullfn_without_extension, reference = _atomically_save_image(image, fullfn_without_extension, extension, retain=retain)
     fullfn = fullfn_without_extension + extension
     image.already_saved_as = fullfn
+    if reference is not None:
+        image._forge_saved_reference = reference
 
     oversize = image.width > opts.target_side_length or image.height > opts.target_side_length
     if opts.export_for_4chan and (oversize or os.stat(fullfn).st_size > opts.img_downscale_threshold * 1024 * 1024):

@@ -42,11 +42,15 @@ class SavedImage:
     mtime_ns: int
     width: int = 0
     height: int = 0
+    device: int | None = None
+    inode: int | None = None
 
     def unchanged(self):
         try:
             stat = os.stat(self.path)
-            return (stat.st_size, stat.st_mtime_ns) == (self.size, self.mtime_ns)
+            return ((stat.st_size, stat.st_mtime_ns) == (self.size, self.mtime_ns)
+                    and (self.device is None or stat.st_dev == self.device)
+                    and (self.inode is None or stat.st_ino == self.inode))
         except OSError:
             return False
 
@@ -60,7 +64,10 @@ def compact_gallery(value):
                 path = os.path.abspath(path)
                 if os.path.isfile(path):
                     stat = os.stat(path)
-                    return SavedImage(path, stat.st_size, stat.st_mtime_ns, value.width, value.height)
+                    reference = getattr(value, "_forge_saved_reference", None)
+                    if isinstance(reference, SavedImage):
+                        return reference if reference.unchanged() else value
+                    return SavedImage(path, stat.st_size, stat.st_mtime_ns, value.width, value.height, stat.st_dev, stat.st_ino)
             except OSError:
                 pass
         return value
