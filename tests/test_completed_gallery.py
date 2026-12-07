@@ -114,3 +114,17 @@ def test_previous_jobs_bounded_and_single_image_not_admitted():
     assert not cache.enable(public_task(token(9)), 1)
     cache.finish(token(9))
     assert cache.summary(token(9), "txt2img") is None
+
+
+def test_configured_expiry_applies_only_after_completion():
+    now = [0]
+    cache = CompletedGallery(ttl=10, clock=lambda: now[0])
+    key = token()
+    task = start(cache, key)
+    now[0] = 20000
+    assert cache.summary(key, "txt2img") is not None
+    cache.finish(key, ttl=10800)
+    now[0] += 1801
+    assert cache.summary(key, "txt2img")["finished"]
+    now[0] += 10800
+    assert cache.summary(key, "txt2img") is None

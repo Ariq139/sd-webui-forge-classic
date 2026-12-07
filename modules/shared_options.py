@@ -439,6 +439,8 @@ options_templates.update(
             "do_not_show_images": OptionInfo(False, "Do not show any image in gallery"),
             "gallery_height": OptionInfo("", "Gallery Height", gr.Textbox).info("in CSS value; <b>e.g.</b> 768px or 20em").needs_reload_ui(),
             "return_grid": OptionInfo(True, "Show Grids in gallery").info("<b>e.g.</b> for <b>X/Y/Z Plot</b>"),
+            "forge_recovery_minutes": OptionInfo(180, "Generation result recovery lifetime (minutes)", gr.Number, {"precision": 0, "minimum": 5, "maximum": 1440}).info("Completed results and statistics expire after this interval, subject to existing memory and entry-count limits. Running jobs do not expire. Server restart clears recovery data."),
+            "forge_persist_workspace": OptionInfo(True, "Remember generation workspace on this browser").info("Store private task recovery tokens, native generation fields and view position locally, not in shared UI defaults. Reloading does not submit generation. Clear browser site data to remove saved workspaces."),
             "forge_show_completed_images": OptionInfo(True, "Show completed images while batches are running").info("Ordinary WebUI image jobs only. Separate paged gallery of completed batches; saved files are referenced directly. Unsaved images use a bounded temporary PNG buffer. Request-wide script changes may differ from the final gallery."),
             "js_modal_lightbox": OptionInfo(True, 'Enable "Lightbox"').info("Full Page Image Viewer"),
             "js_modal_lightbox_initially_zoomed": OptionInfo(True, "[Lightbox]: show images zoomed in by default"),

@@ -13,6 +13,15 @@ from PIL import Image
 
 _TOKEN = re.compile(r"task\(([0-9a-f]{32})\.([0-9a-f]{32})(?:\.m)?\)")
 _TABS = {"txt2img", "img2img"}
+DEFAULT_RECOVERY_MINUTES = 180
+NO_SUBMIT = "forge-workspace-no-submit"
+
+
+def recovery_ttl(minutes):
+    # Keep malformed settings from invalidating a completed job.
+    if type(minutes) not in (int, float) or not 5 <= minutes <= 1440:
+        minutes = DEFAULT_RECOVERY_MINUTES
+    return int(minutes * 60)
 
 
 def public_task(token):
@@ -166,6 +175,9 @@ class ResultCache:
         self.pending = {}
         self.entries = OrderedDict()
         self.statistics = OrderedDict()
+        # Lightweight tombstones outlive media eviction. A late duplicate
+        # submit is never a new generation while its ID is remembered.
+        self.seen = OrderedDict()
         self.used = 0
 
     def _remove(self, token):
@@ -185,12 +197,12 @@ class ResultCache:
             return False
         with self.lock:
             self._prune()
-            if token in self.pending or token in self.entries or token in self.statistics or len(self.pending) >= 64:
+            if token in self.pending or token in self.entries or token in self.statistics or token in self.seen or len(self.pending) >= 64:
                 return False
             self.pending[token] = tab
             return True
 
-    def finish(self, token, tab, result):
+    def finish(self, token, tab, result, *, ttl=None):
         stats = stats_text(result)
         partial = False
         if isinstance(result, (list, tuple)) and len(result) == 5:
@@ -210,13 +222,16 @@ class ResultCache:
             if self.pending.get(token) != tab:
                 return
             self.pending.pop(token)
+            self.seen[token] = None
+            while len(self.seen) > 1024:
+                self.seen.popitem(last=False)
             self._prune()
             # Do not pin a huge gallery or an unknown extension-owned object.
             if size is None:
                 result, size = None, 0
             while self.entries and (len(self.entries) >= self.limit or self.used + size > self.budget):
                 self._remove(next(iter(self.entries)))
-            expiry = self.clock() + self.ttl
+            expiry = self.clock() + (self.ttl if ttl is None else ttl)
             self.entries[token] = (tab, expiry, result, size, partial)
             self.used += size
             self.statistics[token] = (tab, expiry, stats)

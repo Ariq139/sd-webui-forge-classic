@@ -245,3 +245,12 @@ def test_completed_gallery_queue_and_sampling_progress(isolated_queue):
     assert result[0] == [] and "class='error'" not in result[-1]
     assert "Time taken:" in result[-1]
     assert status(h, key).completed_gallery["finished"]
+
+
+def test_blocked_workspace_submit_is_not_a_gpu_job(isolated_queue):
+    h = isolated_queue
+    def generate(task):
+        raise AssertionError("blocked submission reached generation")
+    wrapped = h.queue.wrap_gradio_gpu_call(generate, result_tab="txt2img")
+    assert wrapped("forge-workspace-no-submit") == ({"__type__": "update"},) * 5
+    assert h.progress.current_task is None

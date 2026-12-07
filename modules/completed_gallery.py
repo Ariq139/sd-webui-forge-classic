@@ -148,11 +148,11 @@ class CompletedGallery:
             self.jobs[token] = Job(tab, task)
             self.prune()
 
-    def finish(self, token):
+    def finish(self, token, *, ttl=None):
         with self.lock:
             job = self.jobs.get(token)
             if job is not None:
-                job.expiry = self.clock() + self.ttl
+                job.expiry = self.clock() + (self.ttl if ttl is None else ttl)
                 job.revision += 1
                 if not job.enabled:
                     del self.jobs[token]

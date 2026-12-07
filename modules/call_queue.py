@@ -46,7 +46,7 @@ def wrap_gradio_gpu_call(func, extra_outputs=None, *, result_tab=None):
 
     @wraps(func)
     def wrapped(*args, **kwargs):
-        from modules.ui_result_recovery import public_task
+        from modules.ui_result_recovery import public_task, recovery_ttl, DEFAULT_RECOVERY_MINUTES
         token = args[0] if result_tab is not None and args else None
         recovered_id = public_task(token)
         if recovered_id is not None:
@@ -69,15 +69,18 @@ def wrap_gradio_gpu_call(func, extra_outputs=None, *, result_tab=None):
                 return result
             finally:
                 if recovered_id is not None:
-                    completed_gallery.finish(token)
+                    completed_gallery.finish(token, ttl=recovery_ttl(getattr(shared.opts, "forge_recovery_minutes", DEFAULT_RECOVERY_MINUTES)))
 
     if result_tab is None:
         return wrapped
 
     @wraps(func)
     def deliver(*args, **kwargs):
-        from modules.ui_result_recovery import public_task, receipt, results
+        from modules.ui_result_recovery import public_task, receipt, results, recovery_ttl, DEFAULT_RECOVERY_MINUTES, NO_SUBMIT
         token = args[0] if args else None
+        if token == NO_SUBMIT:
+            import gradio as gr
+            return (gr.skip(),) * 5
         if public_task(token) is None:
             return wrapped(*args, **kwargs)
         if not results.begin(token, result_tab):
@@ -88,11 +91,11 @@ def wrap_gradio_gpu_call(func, extra_outputs=None, *, result_tab=None):
             result = wrapped(*args, **kwargs)
         finally:
             try:
-                results.finish(token, result_tab, result)
+                results.finish(token, result_tab, result, ttl=recovery_ttl(getattr(shared.opts, "forge_recovery_minutes", DEFAULT_RECOVERY_MINUTES)))
             except Exception:
                 # Recovery bookkeeping must not invalidate an ordinary result.
                 logging.getLogger(__name__).exception("Failed to retain generation result")
-                results.finish(token, result_tab, None)
+                results.finish(token, result_tab, None, ttl=recovery_ttl(getattr(shared.opts, "forge_recovery_minutes", DEFAULT_RECOVERY_MINUTES)))
         from modules.mobile_gallery import mobile_token, page_result
         if mobile_token(token):
             result, page = page_result(result, retained=results.status(token, result_tab) == "ready")

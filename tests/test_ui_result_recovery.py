@@ -41,6 +41,25 @@ class RecoveryTests(unittest.TestCase):
         self.assertIsNone(cache.get(token(2), "txt2img"))
         self.assertEqual(cache.used, 0)
 
+    def test_custom_retention_and_duplicate_after_expiry(self):
+        from modules.ui_result_recovery import recovery_ttl
+        now = [0]
+        cache = ResultCache(ttl=30, clock=lambda: now[0])
+        key = token(90)
+        self.assertTrue(cache.begin(key, "txt2img"))
+        now[0] = 100000
+        self.assertEqual(cache.status(key, "txt2img"), "pending")
+        cache.finish(key, "txt2img", ([], None, "", "", "log"), ttl=recovery_ttl(180))
+        now[0] += 1801
+        self.assertEqual(cache.status(key, "txt2img"), "ready")
+        now[0] += 10800
+        self.assertEqual(cache.status(key, "txt2img"), "unknown")
+        self.assertFalse(cache.begin(key, "txt2img"))
+        self.assertEqual(cache.used, 0)
+        self.assertEqual(recovery_ttl(float("nan")), 10800)
+        self.assertEqual(recovery_ttl(0), 10800)
+        self.assertEqual(recovery_ttl(1440), 86400)
+
     def test_byte_limit_rejects_large_or_unknown_payload(self):
         cache = ResultCache(budget=4096)
         for i, value in enumerate((Image.new("RGB", (64, 64)), object())):
