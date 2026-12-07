@@ -137,9 +137,10 @@ function create_submit_args(args) {
 }
 
 function setSubmitButtonsVisibility(tabname, showInterrupt, showSkip, showInterrupting) {
-    gradioApp().getElementById(tabname + "_interrupt").style.display = showInterrupt ? "block" : "none";
-    gradioApp().getElementById(tabname + "_skip").style.display = showSkip ? "block" : "none";
-    gradioApp().getElementById(tabname + "_interrupting").style.display = showInterrupting ? "block" : "none";
+    for (const [suffix, show] of [["interrupt", showInterrupt], ["skip", showSkip], ["interrupting", showInterrupting]]) {
+        const element = gradioApp().getElementById(tabname + "_" + suffix);
+        if (element) element.style.display = show ? "block" : "none";
+    }
 }
 
 function showSubmitButtons(tabname, show) {
@@ -180,11 +181,21 @@ function recoveryController(tab) {
                 showSubmitButtons(name, !busy);
                 showRestoreProgressButton(name, restore);
             },
-            stats(name, stats, warning) {
+            readStats(name, token) {
+                const log = gradioApp().getElementById("html_log_" + name);
+                const marker = log?.querySelector("[data-forge-result]");
+                if (!marker || !marker.getAttribute("data-forge-result")?.includes(":" + token + ":")) return "";
+                return log.querySelector(".performance")?.textContent?.trim() || "";
+            },
+            stats(name, stats, warning, token) {
                 const log = gradioApp().getElementById("html_log_" + name);
                 if (!log) return;
                 let fallback = log.parentElement?.querySelector(".forge-recovery-stats[data-tab='" + name + "']");
-                if (!stats && !warning) {
+                const marker = log.querySelector("[data-forge-result]");
+                const current = marker?.getAttribute("data-forge-result")?.includes(":" + token + ":");
+                const hasStats = current && log.querySelector(".performance .time");
+                const message = [hasStats ? "" : stats, warning].filter(Boolean).join(" ");
+                if (!message) {
                     if (fallback) fallback.remove();
                     return;
                 }
@@ -195,14 +206,17 @@ function recoveryController(tab) {
                     log.after(fallback);
                 }
                 // Never inject HTML supplied by a status response.
-                fallback.textContent = [stats, warning].filter(Boolean).join(" ");
+                if (fallback.textContent !== message) fallback.textContent = message;
             },
             later: (fn, ms) => setTimeout(fn, ms),
             cancelTimer: id => clearTimeout(id),
             watch(name, token, done) {
                 const container = gradioApp().getElementById(name + "_gallery_container");
                 const gallery = gradioApp().getElementById(name + "_gallery");
-                if (!container) return () => {};
+                if (!container) {
+                    const timer = setTimeout(() => done(null), 0);
+                    return () => clearTimeout(timer);
+                }
                 return requestProgress(forgePublicTask(token), container, gallery, done, null, 90,
                                        {token, tab: name});
             },
@@ -227,9 +241,19 @@ function submitGeneration(tab, args, upscale = false) {
 
 // Retain the legacy JS entry points for extensions. Native events pass an
 // explicit input count instead of guessing how many output values follow.
-function submit() { return submitGeneration("txt2img", create_submit_args(arguments)); }
-function submit_txt2img_upscale() { return submitGeneration("txt2img", create_submit_args(arguments), true); }
-function submit_img2img() { return submitGeneration("img2img", create_submit_args(arguments)); }
+function legacyGenerationSubmit(tab, args, upscale = false) {
+    showSubmitButtons(tab, false);
+    const id = randomId();
+    const container = gradioApp().getElementById(tab + "_gallery_container");
+    if (container) requestProgress(id, container, gradioApp().getElementById(tab + "_gallery"), () => showSubmitButtons(tab, true));
+    const res = create_submit_args(args);
+    res[0] = id;
+    if (upscale) res[2] = selected_gallery_index();
+    return res;
+}
+function submit() { return legacyGenerationSubmit("txt2img", arguments); }
+function submit_txt2img_upscale() { return legacyGenerationSubmit("txt2img", arguments, true); }
+function submit_img2img() { return legacyGenerationSubmit("img2img", arguments); }
 
 function submit_extras() {
     showSubmitButtons("extras", false);
@@ -258,6 +282,7 @@ function observeGenerationReceipts() {
         const log = gradioApp().getElementById("html_log_" + tab);
         const marker = log?.querySelector("[data-forge-result]");
         if (marker) recoveryController(tab).receive(marker.getAttribute("data-forge-result"));
+        generationRecovery[tab]?.refreshStats();
     }
 }
 

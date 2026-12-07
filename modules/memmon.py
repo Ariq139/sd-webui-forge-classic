@@ -62,8 +62,10 @@ class MemUsageMonitor(threading.Thread):
                     time.sleep(1 / rate)
                 except Exception:
                     memory_management.logger.warning("Memory monitor sampling failed", exc_info=True)
-                    self.run_flag.clear()
-                    self.disabled = True
+                    with self.data_lock:
+                        self.run_flag.clear()
+                        self.disabled = True
+                        self.data.clear()
                     return
 
     def dump_debug(self):
@@ -92,19 +94,20 @@ class MemUsageMonitor(threading.Thread):
             self.run_flag.set()
 
     def read(self):
-        if not self.disabled:
-            free, total = self.cuda_mem_get_info()
-            self.data["free"] = free
-            self.data["total"] = total
-
-            torch_stats = self._backend.memory_stats(self.device)
-            self.data["active"] = torch_stats.get("active_bytes.all.current") or torch_stats.get("active.all.current") or 0
-            self.data["active_peak"] = torch_stats.get("active_bytes.all.peak") or torch_stats.get("active.all.peak") or 0
-            self.data["reserved"] = torch_stats.get("reserved_bytes.all.current", 0)
-            self.data["reserved_peak"] = torch_stats.get("reserved_bytes.all.peak", 0)
-            self.data["system_peak"] = total - min(free, self.data.get("min_free", free))
-
-        return self.data
+        with self.data_lock:
+            if self.disabled:
+                return {}
+            if not self.disabled:
+                free, total = self.cuda_mem_get_info()
+                self.data["free"] = free
+                self.data["total"] = total
+                torch_stats = self._backend.memory_stats(self.device)
+                self.data["active"] = torch_stats.get("active_bytes.all.current") or torch_stats.get("active.all.current") or 0
+                self.data["active_peak"] = torch_stats.get("active_bytes.all.peak") or torch_stats.get("active.all.peak") or 0
+                self.data["reserved"] = torch_stats.get("reserved_bytes.all.current", 0)
+                self.data["reserved_peak"] = torch_stats.get("reserved_bytes.all.peak", 0)
+                self.data["system_peak"] = total - min(free, self.data.get("min_free", free))
+            return dict(self.data)
 
     def stop(self):
         with self.data_lock:

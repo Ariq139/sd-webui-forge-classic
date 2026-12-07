@@ -119,8 +119,9 @@ def wrap_gradio_call(func, extra_outputs=None, add_stats=False):
 def wrap_gradio_call_no_job(func, extra_outputs=None, add_stats=False):
     @wraps(func)
     def f(*args, extra_outputs_array=extra_outputs, **kwargs):
-        run_memmon = shared.opts.memmon_poll_rate > 0 and not shared.mem_mon.disabled and add_stats
-        monitor_warning = ""
+        monitor_requested = add_stats and shared.opts.memmon_poll_rate > 0
+        run_memmon = monitor_requested and not shared.mem_mon.disabled
+        monitor_warning = "<p class='vram'>VRAM statistics unavailable.</p>" if monitor_requested and not run_memmon else ""
         if run_memmon:
             try:
                 shared.mem_mon.monitor()

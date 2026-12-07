@@ -96,7 +96,7 @@ def get_pending_tasks():
 
 
 def progressapi(req: ProgressRequest):
-    active = req.id_task == current_task
+    active = req.id_task is not None and req.id_task == current_task
     pending = pending_tasks.copy()
     queued = req.id_task in pending
     completed = req.id_task in finished_tasks

@@ -24,6 +24,10 @@ class ForgeGenerationRecovery {
 
     persist() { this.env.write(this.tab, this.record); }
 
+    refreshStats() {
+        if (this.record) this.env.stats(this.tab, this.record.stats || "", this.record.warning || "", this.record.token);
+    }
+
     stop() {
         this.epoch++;
         if (this.stopPoll) this.stopPoll();
@@ -44,9 +48,9 @@ class ForgeGenerationRecovery {
         this.stop();
         this.restoring = false;
         this.attempts = 0;
-        this.record = {token: this.env.token(), delivered: false, recover: false, terminal: false};
+        this.record = {token: this.env.token(), delivered: false, recover: false, terminal: false, stats: "", warning: ""};
         this.persist();
-        this.env.stats(this.tab, "", "");
+        this.refreshStats();
         this.setBusy(true);
         this.watch();
         return this.record.token;
@@ -63,7 +67,11 @@ class ForgeGenerationRecovery {
             this.stopPoll = null;
             const status = response && response.result_status;
             const stats = response && response.result_stats || "";
-            if (stats) this.env.stats(this.tab, stats, "");
+            if (stats) {
+                this.record.stats = stats.slice(0, 2048);
+                this.persist();
+                this.refreshStats();
+            }
             if (status === "ready") {
                 // Normal delivery may still be serializing the gallery.
                 // Do not mark it delivered just because sampling finished.
@@ -75,15 +83,17 @@ class ForgeGenerationRecovery {
                     }
                     this.restoring = false;
                     this.setBusy(false);
-                }, 1500);
+                }, this.record.recover ? 1500 : 15000);
             } else if (status === "partial" || status === "unavailable") {
                 // Avoid overwriting an intact gallery with a partial recovery.
                 // Independent stats are still available even for huge results.
                 this.record.terminal = true;
-                this.persist();
                 if (!this.record.delivered || this.record.recover) {
-                    this.env.stats(this.tab, stats, "Generation finished, but the full gallery is unavailable for recovery. Check saved output files.");
+                    this.record.warning = "Generation finished, but the full gallery is unavailable for recovery. Displayed images may be from the previous job; check saved output files.";
                 }
+                this.record.recover = false;
+                this.persist();
+                this.refreshStats();
                 this.restoring = false;
                 this.setBusy(false);
             } else {
@@ -96,7 +106,7 @@ class ForgeGenerationRecovery {
     }
 
     requestRestore() {
-        if (!this.record) return "";
+        if (!this.record || this.restoring) return "";
         this.stop();
         this.record.recover = true;
         this.persist();
@@ -135,10 +145,12 @@ class ForgeGenerationRecovery {
         this.record.delivered = kind === "normal" || kind === "restore";
         this.record.terminal = !this.record.delivered;
         this.record.recover = !this.env.visible() && this.record.delivered;
+        const receivedStats = this.env.readStats?.(this.tab, token);
+        if (receivedStats) this.record.stats = receivedStats.slice(0, 2048);
+        this.record.warning = this.record.delivered ? "" : "Full result recovery is unavailable. Check saved output files.";
         this.persist();
         this.attempts = 0;
-        // The original log or recovery log now contains the performance data.
-        this.env.stats(this.tab, "", "");
+        this.refreshStats();
         this.setBusy(false);
     }
 
@@ -153,6 +165,7 @@ class ForgeGenerationRecovery {
 
     resume(reload = false) {
         if (!this.record || !this.env.visible()) return;
+        this.refreshStats();
         if (reload) {
             this.record.recover = true;
             this.record.terminal = false;

@@ -122,9 +122,10 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
 
     let releaseWakeLock = async function () {
         if (!wakeLock) return;
+        const lock = wakeLock;
+        wakeLock = null;
         try {
-            await wakeLock.release();
-            wakeLock = null;
+            await lock.release();
         } catch (err) {
             console.error("Wake Lock release failed", err);
         }

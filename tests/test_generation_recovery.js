@@ -99,3 +99,23 @@ test("network failure retains token and permits retry", () => {
     h.controller.resume();
     assert.equal(h.watches.at(-1).token, a);
 });
+
+
+test("stats survive a later missing log and a page resume", () => {
+    const h = harness();
+    const token = h.controller.begin();
+    h.watches.at(-1).done({result_status:"ready", result_stats:"Time taken: 20 min."});
+    h.result("normal", token);
+    assert.equal(h.record.stats, "Time taken: 20 min.");
+    h.controller.refreshStats();
+    assert.equal(h.stats[0], "Time taken: 20 min.");
+    h.controller.resume();
+    assert.equal(h.busy, false);
+});
+
+test("duplicate restore does not start another gallery transfer", () => {
+    const h = harness();
+    const token = h.controller.begin();
+    assert.equal(h.controller.requestRestore(), token);
+    assert.equal(h.controller.requestRestore(), "");
+});

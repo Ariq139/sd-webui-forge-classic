@@ -187,10 +187,16 @@ class ResultCache:
 
     def finish(self, token, tab, result):
         stats = stats_text(result)
-        if isinstance(result, (list, tuple)) and len(result) == 5:
-            result = (compact_gallery(result[0]), *result[1:])
-        size = result_size(result, self.budget) if result is not None else None
         partial = False
+        if isinstance(result, (list, tuple)) and len(result) == 5:
+            try:
+                result = (compact_gallery(result[0]), *result[1:])
+            except Exception:
+                # An extension-owned gallery must not defeat the separate
+                # performance report or ordinary response.
+                result = stats_only(result)
+                partial = result is not None
+        size = result_size(result, self.budget) if result is not None else None
         if size is None and result is not None:
             result = stats_only(result)
             size = result_size(result, self.budget) if result is not None else None
