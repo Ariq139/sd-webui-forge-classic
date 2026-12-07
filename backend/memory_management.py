@@ -500,14 +500,31 @@ if "rtx" in torch_device_name.lower() and not args.cuda_malloc:
     logger.warning("Hint: your device supports --cuda-allocator async for potential speed improvements")
 
 
-def bake_gguf_model(model):
-    if getattr(model, "gguf_baked", False):
+def bake_gguf_model(model, *, defer_cpu=False):
+    if getattr(model, "gguf_baked", False) and not getattr(model, "_forge_deferred_gguf_bake", False):
         return
 
+    deferred = False
+    if defer_cpu:
+        from backend.operations import ForgeOperationsGGUF
+        # These forward paths dequantize/bake a temporary transferred copy
+        # or use native kernels on original packed bytes. Other parameters
+        # retain their existing eager-bake behavior.
+        lazy = {id(module.weight) for module in model.modules()
+                if type(module) in (ForgeOperationsGGUF.Linear, ForgeOperationsGGUF.Embedding)
+                and getattr(module, "weight", None) is not None
+                and not getattr(module, "weight_function", None)
+                and not getattr(module, "bias_function", None)}
+    else:
+        lazy = set()
     for p in model.parameters():
         gguf_cls = getattr(p, "gguf_cls", None)
         if gguf_cls is not None:
+            if id(p) in lazy and p.device.type == "cpu" and not p.baked:
+                deferred = True
+                continue
             gguf_cls.bake(p)
+    model._forge_deferred_gguf_bake = deferred
 
     global signal_empty_cache
     signal_empty_cache = True
@@ -602,7 +619,15 @@ class LoadedModel:
 
             real_model = self.model.model
 
-            bake_gguf_model(real_model)
+            from backend.single_gpu_fastpaths import single_gpu_flag
+            defer_bake = (single_gpu_flag("memory_safeguards") and not model.patches
+                          and not model.weight_wrapper_patches and not model.backup
+                          and not model.object_patches
+                          and (total_ram < 24 * 1024 or host_pressure_level() > 0))
+            if defer_bake or getattr(real_model, "_forge_deferred_gguf_bake", False):
+                bake_gguf_model(real_model, defer_cpu=defer_bake)
+            else:
+                bake_gguf_model(real_model)
 
         self.real_model = weakref.ref(real_model)
         if self.model_finalizer is not None:

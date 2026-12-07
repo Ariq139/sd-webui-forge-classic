@@ -221,7 +221,7 @@ def _load_detected_vae(state_dict: dict[str, torch.Tensor], vae_format: str):
             with using_forge_operations(device=memory_management.cpu, dtype=memory_management.vae_dtype(), extra_dtype="vae"):
                 model = WanVAE(**config)
 
-        load_state_dict(model, state_dict, log_name="Wan/Qwen VAE")
+        load_state_dict(model, state_dict, log_name="Wan/Qwen VAE", consume=True)
         model._forge_vae_is_wan = True
         model._forge_vae_is_flux2 = False
         return model
@@ -253,7 +253,7 @@ def _load_detected_vae(state_dict: dict[str, torch.Tensor], vae_format: str):
             with using_forge_operations(device=memory_management.cpu, dtype=memory_management.vae_dtype(), extra_dtype="vae"):
                 model = Qwen2DVAE(**config)
 
-        load_state_dict(model, state_dict, log_name="Qwen 2D VAE")
+        load_state_dict(model, state_dict, log_name="Qwen 2D VAE", consume=True)
         model._forge_vae_is_wan = False
         model._forge_vae_is_flux2 = False
         return model
@@ -348,7 +348,7 @@ def load_huggingface_component(guess, component_name, lib_name, cls_name, repo_p
                 with using_forge_operations(device=memory_management.cpu, dtype=memory_management.vae_dtype(), extra_dtype="vae"):
                     model = IntegratedAutoencoderKL.from_config(config)
 
-            load_state_dict(model, state_dict, ignore_start="loss.")
+            load_state_dict(model, state_dict, ignore_start="loss.", consume=True)
             model._forge_vae_is_wan = False
             model._forge_vae_is_flux2 = False
             return model
@@ -365,7 +365,7 @@ def load_huggingface_component(guess, component_name, lib_name, cls_name, repo_p
                 with using_forge_operations(device=memory_management.cpu, dtype=memory_management.vae_dtype(), extra_dtype="vae"):
                     model = AutoencoderKLFlux2.from_config(config)
 
-            load_state_dict(model, state_dict, ignore_start="loss.")
+            load_state_dict(model, state_dict, ignore_start="loss.", consume=True)
             model._forge_vae_is_wan = False
             model._forge_vae_is_flux2 = True
             return model
@@ -383,7 +383,7 @@ def load_huggingface_component(guess, component_name, lib_name, cls_name, repo_p
                 with using_forge_operations(device=memory_management.cpu, dtype=dtype, extra_dtype="vae"):
                     model = Wan22VAE.from_config(config)
 
-            load_state_dict(model, state_dict, ignore_start="loss.")
+            load_state_dict(model, state_dict, ignore_start="loss.", consume=True)
             return model
         if cls_name in ["AutoencoderKLWan", "AutoencoderKLQwenImage"]:
             assert isinstance(state_dict, dict) and len(state_dict) > 16, "You do not have VAE state dict!"
@@ -408,7 +408,7 @@ def load_huggingface_component(guess, component_name, lib_name, cls_name, repo_p
                 with using_forge_operations(device=memory_management.cpu, dtype=dtype, extra_dtype="vae"):
                     model = WanVAE.from_config(config)
 
-            load_state_dict(model, state_dict)
+            load_state_dict(model, state_dict, consume=True)
             # AutoencoderKLQwenImage is a 2D VAE.  It shares some naming with
             # the Wan family, but its post-quant path must not be interpreted
             # as a temporal VAE by the Krea/Qwen image engine.
@@ -431,7 +431,7 @@ def load_huggingface_component(guess, component_name, lib_name, cls_name, repo_p
                 with using_forge_operations(device=memory_management.cpu, dtype=memory_management.text_encoder_dtype(), manual_cast_enabled=True, sd_dtype=state_dict_dtype):
                     model = IntegratedCLIP(CLIPTextModel, config, add_text_projection=True)
 
-            load_state_dict(model, state_dict, ignore_errors=["transformer.text_projection.weight", "transformer.text_model.embeddings.position_ids", "logit_scale"], log_name=cls_name)
+            load_state_dict(model, state_dict, ignore_errors=["transformer.text_projection.weight", "transformer.text_model.embeddings.position_ids", "logit_scale"], log_name=cls_name, consume=True)
             return model
         if cls_name == "Qwen2_5_VLForConditionalGeneration":
             assert isinstance(state_dict, dict) and len(state_dict) > 16, "You do not have Qwen 2.5 state dict!"
@@ -452,7 +452,7 @@ def load_huggingface_component(guess, component_name, lib_name, cls_name, repo_p
                     with using_forge_operations(device=memory_management.cpu, dtype=storage_dtype, manual_cast_enabled=True, sd_dtype=state_dict_dtype, extra_dtype=quant_config):
                         model = Qwen25_7BVLI(config)
 
-            load_state_dict(model, state_dict, log_name=cls_name, ignore_start="lm_head.")
+            load_state_dict(model, state_dict, log_name=cls_name, ignore_start="lm_head.", consume=True)
             return model
         if cls_name == "Gemma2Model":
             assert isinstance(state_dict, dict) and len(state_dict) > 16, "You do not have Gemma2 state dict!"
@@ -473,7 +473,7 @@ def load_huggingface_component(guess, component_name, lib_name, cls_name, repo_p
                     with using_forge_operations(device=memory_management.cpu, dtype=storage_dtype, manual_cast_enabled=True, sd_dtype=state_dict_dtype, extra_dtype=quant_config):
                         model = Gemma2_2B(config)
 
-            load_state_dict(model, state_dict, log_name=cls_name, ignore_start="lm_head.")
+            load_state_dict(model, state_dict, log_name=cls_name, ignore_start="lm_head.", consume=True)
             return model
         if cls_name in ["Qwen3Model", "Qwen3ForCausalLM", "Qwen3VLModel", "Qwen3VLForConditionalGeneration"]:
             assert isinstance(state_dict, dict) and len(state_dict) > 16, "You do not have Qwen3 state dict!"
@@ -517,7 +517,7 @@ def load_huggingface_component(guess, component_name, lib_name, cls_name, repo_p
                     },
                 )
 
-            load_state_dict(model, state_dict, log_name=cls_name, ignore_start="lm_head.")
+            load_state_dict(model, state_dict, log_name=cls_name, ignore_start="lm_head.", consume=True)
             return model
         if cls_name == "Qwen3_5Model":
             assert isinstance(state_dict, dict) and len(state_dict) > 16, "You do not have Qwen3.5 state dict!"
@@ -547,7 +547,7 @@ def load_huggingface_component(guess, component_name, lib_name, cls_name, repo_p
                 },
             )
 
-            load_state_dict(model, state_dict, log_name=cls_name, ignore_start=["mtp", "model.lm_head"])
+            load_state_dict(model, state_dict, log_name=cls_name, ignore_start=["mtp", "model.lm_head"], consume=True)
             return model
         if cls_name in ["T5EncoderModel", "UMT5EncoderModel"]:
             assert isinstance(state_dict, dict) and len(state_dict) > 16, "You do not have T5 state dict!"
@@ -578,7 +578,7 @@ def load_huggingface_component(guess, component_name, lib_name, cls_name, repo_p
                     with using_forge_operations(device=memory_management.cpu, dtype=storage_dtype, manual_cast_enabled=True, sd_dtype=state_dict_dtype, extra_dtype=quant_config):
                         model = IntegratedT5(config)
 
-            load_state_dict(model, state_dict, log_name=cls_name, ignore_errors=["transformer.encoder.embed_tokens.weight", "logit_scale"])
+            load_state_dict(model, state_dict, log_name=cls_name, ignore_errors=["transformer.encoder.embed_tokens.weight", "logit_scale"], consume=True)
             return model
 
         # region UNet / DiT
@@ -782,7 +782,7 @@ def load_huggingface_component(guess, component_name, lib_name, cls_name, repo_p
             if auto_mode is not None:
                 model._forge_auto_multi_gpu_mode = auto_mode
             model.storage_dtype = storage_dtype
-            load_state_dict(model, state_dict)
+            load_state_dict(model, state_dict, consume=True)
             # model = post_func(model)
 
             model.config = unet_config
