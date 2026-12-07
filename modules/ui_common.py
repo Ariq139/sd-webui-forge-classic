@@ -4,6 +4,8 @@ import html
 import json
 import os
 from contextlib import nullcontext
+from threading import RLock
+from functools import partial
 
 import gradio as gr
 
@@ -60,7 +62,15 @@ def update_logfile(logfile_path, fields):
         writer.writerows(rows)
 
 
+_gallery_save_lock = RLock()
+
+
 def save_files(js_data, images, do_make_zip, index):
+    with _gallery_save_lock:
+        return _save_files(js_data, images, do_make_zip, index)
+
+
+def _save_files(js_data, images, do_make_zip, index):
     filenames = []
     fullfns = []
     records = []
@@ -324,6 +334,49 @@ def create_output_panel(tabname, outdir, toprow=None):
                         paste_field_names=paste_field_names,
                     )
                 )
+
+            if tabname in ("txt2img", "img2img"):
+                request = gr.Textbox(value="", visible=False)
+                with gr.Group(elem_id=f"{tabname}_completed_actions"):
+                    saved_files = gr.File(None, file_count="multiple", interactive=False,
+                                          visible=False, show_label=False)
+                    saved_status = gr.HTML()
+                for destination in ("img2img", "inpaint", "extras"):
+                    button = gr.Button("Send completed image", elem_id=f"{tabname}_completed_{destination}",
+                                       elem_classes=["forge-workspace-hidden"])
+                    parameters_copypaste.register_completed_params_button(
+                        button, request, tabname, destination, paste_field_names)
+
+                def save_completed(raw, make_zip=False):
+                    from modules.completed_gallery import selected_entry, decode_selected, thumbnail_slots
+                    from PIL import Image
+                    entry = selected_entry(raw, tabname)
+                    if not thumbnail_slots.acquire(blocking=False):
+                        raise gr.Error("Completed-image decoder is busy; try again.")
+                    image = None
+                    try:
+                        try:
+                            image = decode_selected(entry)
+                        except (OSError, ValueError, Image.DecompressionBombError):
+                            raise gr.Error("This completed image is no longer available.")
+                        data = json.dumps({"infotexts": [entry.infotext], "gallery_kinds": ["image"],
+                                           "index_of_first_image": 0, "batch_size": 1,
+                                           "all_seeds": [entry.seed]})
+                        return save_files(data, [(image, None)], make_zip, 0)
+                    finally:
+                        if image is not None:
+                            image.close()
+                        thumbnail_slots.release()
+
+                # No GPU job or generation queue dependency: this also works
+                # during an infinite batch. Save/ZIP acts on the selected image.
+                for action in ("save", "zip"):
+                    button = gr.Button("Save completed image", elem_id=f"{tabname}_completed_{action}",
+                                       elem_classes=["forge-workspace-hidden"])
+                    button.click(fn=partial(save_completed, make_zip=action == "zip"), inputs=[request],
+                                 outputs=[saved_files, saved_status],
+                                 js=f"() => forgeCompletedActionRequest({json.dumps(tabname)}, {json.dumps(action)})",
+                                 queue=False, show_progress=False, api_name=False, trigger_mode="once")
 
     return res
 

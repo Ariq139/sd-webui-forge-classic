@@ -199,11 +199,40 @@ function renderGalleryMode(tab) {
     if (select.parentNode !== toolbar) toolbar.appendChild(select);
 }
 
+const forgeCompletedActions = new Map();
+function forgeCompletedActionRequest(tab, action) {
+    const key = tab + ":" + action;
+    const pending = forgeCompletedActions.get(key);
+    if (!pending) return [""];
+    clearTimeout(pending.timer);
+    forgeCompletedActions.delete(key);
+    return [pending.raw];
+}
+
+function forgeDispatchCompletedAction(tab, action, token, imageId) {
+    if (!["txt2img", "img2img"].includes(tab) ||
+        !["img2img", "inpaint", "extras", "save", "zip"].includes(action) ||
+        !forgePublicTask(token) || !Number.isInteger(imageId) || imageId <= 0) return false;
+    const key = tab + ":" + action;
+    if (forgeCompletedActions.has(key)) return false;
+    const element = gradioApp().getElementById(tab + "_completed_" + action);
+    const button = element?.matches("button") ? element : element?.querySelector("button");
+    if (!button?.isConnected || button.disabled) return false;
+    const pending = {raw: JSON.stringify({token, image_id: imageId}), timer: null};
+    forgeCompletedActions.set(key, pending);
+    pending.timer = setTimeout(() => {
+        if (forgeCompletedActions.get(key) === pending) forgeCompletedActions.delete(key);
+    }, 10000);
+    button.click();
+    return true;
+}
+
 function completedGallery(tab) {
     if (!completedGalleries[tab]) completedGalleries[tab] = new ForgeCompletedGallery(tab, {
         visible: () => document.visibilityState !== "hidden" && navigator.onLine !== false,
         enabled: () => getUIOption("forge_show_completed_images", true) && !getUIOption("do_not_show_images", false),
         anchor: name => gradioApp().getElementById(name + "_gallery_container"),
+        action: forgeDispatchCompletedAction,
         readPage: (name, token) => {
             const saved = forgeWorkspaceStore().read("completed-page:" + name);
             return saved?.token === token && Number.isInteger(saved.page) ? saved.page : -1;

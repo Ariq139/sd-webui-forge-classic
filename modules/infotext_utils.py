@@ -47,11 +47,13 @@ class PasteField(tuple):
 
 paste_fields: dict[str, dict] = {}
 registered_param_bindings: list[ParamBinding] = []
+registered_completed_bindings = []
 
 
 def reset():
     paste_fields.clear()
     registered_param_bindings.clear()
+    registered_completed_bindings.clear()
 
 
 def quote(text: str) -> str:
@@ -238,9 +240,61 @@ def _connect_paste_params_buttons(binding: ParamBinding):
         binding.paste_button.click(fn=None, _js=f"switch_to_{binding.tabname}")
 
 
+def register_completed_params_button(button, request, source_tab, destination, paste_field_names):
+    registered_completed_bindings.append((button, request, source_tab, destination, list(paste_field_names)))
+
+
+def _connect_completed_params_button(button, request, source_tab, destination, paste_field_names):
+    target = paste_fields.get(destination)
+    if not target or target["init_img"] is None:
+        return
+    dest_image = target["init_img"]
+    fields = target["fields"] or []
+    width = next((field for field, name in fields if name == "Size-1"), None)
+    height = next((field for field, name in fields if name == "Size-2"), None)
+    dimensions = destination != "inpaint" and width is not None and height is not None
+    # Selected-image metadata is authoritative, not the live source UI.
+    names = {"Prompt", "Negative prompt", "Steps", "Face restoration", *paste_field_names}
+    if shared.opts.send_seed:
+        names.add("Seed")
+    if shared.opts.send_cfg:
+        names.add("CFG scale")
+    allow_info = source_tab == "txt2img" or shared.opts.allow_i2i_send_info
+    selected = [(field, name) for field, name in fields
+                if allow_info and isinstance(name, str) and name in names
+                and field is not dest_image and field is not width and field is not height]
+    outputs = [dest_image, *([width, height] if dimensions else []), *(field for field, _ in selected)]
+
+    def send_completed(raw):
+        from modules.completed_gallery import selected_entry, decode_selected, thumbnail_slots
+        entry = selected_entry(raw, source_tab)
+        if not thumbnail_slots.acquire(blocking=False):
+            raise gr.Error("Completed-image decoder is busy; try again.")
+        try:
+            image = decode_selected(entry)
+        except (OSError, ValueError, Image.DecompressionBombError):
+            raise gr.Error("This completed image is no longer available.")
+        finally:
+            thumbnail_slots.release()
+        result = list(send_image_and_dimensions(image)) if dimensions else [image]
+        if selected:
+            params = parse_generation_parameters(entry.infotext) if entry.infotext else {}
+            if entry.infotext:
+                script_callbacks.infotext_pasted_callback(entry.infotext, params)
+            result.extend(_parse_info(field, name, params) if params else gr.skip() for field, name in selected)
+        return result[0] if len(outputs) == 1 else result
+
+    button.click(fn=send_completed, inputs=[request], outputs=outputs,
+                 js=f"() => forgeCompletedActionRequest({json.dumps(source_tab)}, {json.dumps(destination)})",
+                 queue=False, show_progress=False, api_name=False, trigger_mode="once").success(
+                     fn=None, js=f"() => switch_to_{destination}()", queue=False, show_progress=False)
+
+
 def connect_paste_params_buttons():
     for binding in registered_param_bindings:
         _connect_paste_params_buttons(binding)
+    for binding in registered_completed_bindings:
+        _connect_completed_params_button(*binding)
 
 
 def send_image_and_dimensions(x) -> tuple[Image.Image, int, int]:
