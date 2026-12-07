@@ -172,6 +172,8 @@ def txt2img_upscale_function(id_task: str, request: gr.Request, gallery, gallery
 
 
 def txt2img_function(id_task: str, request: gr.Request, *args, _native_seed=None):
+    from modules.completed_gallery import gallery
+    gallery.begin_attempt(id_task)
     capabilities = get_capabilities(
         opts.forge_preset,
         getattr(opts, f"forge_checkpoint_{opts.forge_preset}", getattr(opts, "sd_model_checkpoint", "")),

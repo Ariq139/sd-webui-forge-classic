@@ -47,7 +47,8 @@ def wrap_gradio_gpu_call(func, extra_outputs=None, *, result_tab=None):
     @wraps(func)
     def wrapped(*args, **kwargs):
         from modules.ui_result_recovery import public_task
-        recovered_id = public_task(args[0]) if result_tab is not None and args else None
+        token = args[0] if result_tab is not None and args else None
+        recovered_id = public_task(token)
         if recovered_id is not None:
             args = (recovered_id, *args[1:])
         id_task = args[0] if args and isinstance(args[0], str) and args[0].startswith("task(") and args[0].endswith(")") else None
@@ -56,11 +57,19 @@ def wrap_gradio_gpu_call(func, extra_outputs=None, *, result_tab=None):
         # The shared memory monitor, last_exception and GPU state are owned
         # by the serialized request, including the final performance report.
         with queue_lock:
+            from modules.completed_gallery import gallery as completed_gallery
             main_thread.last_exception = None
-            result = measured(*args, **kwargs)
-            if recovered_id is None:
-                progress.record_results(id_task, result)
-            return result
+            # Only a capability-bearing built-in UI request owns this ledger.
+            if recovered_id is not None:
+                completed_gallery.start(token, result_tab)
+            try:
+                result = measured(*args, **kwargs)
+                if recovered_id is None:
+                    progress.record_results(id_task, result)
+                return result
+            finally:
+                if recovered_id is not None:
+                    completed_gallery.finish(token)
 
     if result_tab is None:
         return wrapped

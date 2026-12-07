@@ -1233,6 +1233,17 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
     original_batch_size = getattr(p, "_extra_network_original_batch_size", p.batch_size)
     original_n_iter = getattr(p, "_extra_network_original_n_iter", p.n_iter)
     grid_requested_images = requested_images(original_batch_size, original_n_iter, batch_plan)
+    from modules import progress
+    from modules.completed_gallery import gallery as completed_gallery
+    selected_script = p.script_args.get(0, 0) if isinstance(p.script_args, dict) else (p.script_args[0] if p.script_args else 0)
+    stream_completed = (
+        getattr(opts, "forge_show_completed_images", True) and not opts.do_not_show_images
+        and not p.is_api and not selected_script and not _is_video
+        and not getattr(p, "txt2img_upscale", False)
+        and not p._retain_all_pixels
+        and (p.scripts is None or not scripts_require_latents(p.scripts, p.script_args, "requires_all_results"))
+        and completed_gallery.enable(progress.current_task, grid_requested_images, p.infinite_generation)
+    )
     grouped_img2img = isinstance(p, StableDiffusionProcessingImg2Img) and (batch_plan is not None or p.infinite_generation)
     if grouped_img2img:
         if _is_video or args.dynamic_args.pid or getattr(p, "init_latent", None) is not None:
@@ -1499,6 +1510,7 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
                 return create_infotext(p, p.prompts, p.seeds, p.subseeds, use_main_prompt=use_main_prompt, index=index, all_negative_prompts=p.negative_prompts)
 
             save_samples = p.save_samples(is_video=_is_video)
+            completed_batch = [] if stream_completed else None
             if _is_video:
                 frames = []
 
@@ -1593,6 +1605,8 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
                 if opts.enable_pnginfo:
                     image.info["parameters"] = text
                 output_images.append(image)
+                if completed_batch is not None:
+                    completed_batch.append((image, p.seeds[sample_index], text))
 
                 if mask_for_overlay is not None:
                     if opts.return_mask or opts.save_mask:
@@ -1621,6 +1635,20 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
                     output_order_records.append((original_index, len(output_order_records), output_start, len(output_images)))
 
             p._current_output_index = None
+
+            if completed_batch is not None:
+                # Publish only after all per-image postprocessing and saving.
+                # Drain the last async PNG at this boundary so the ledger
+                # can retain its disk reference rather than a duplicate image.
+                if completed_batch and not state.interrupted and not state.skipped:
+                    if async_save:
+                        flush_saves()
+                    for completed_image, completed_seed, completed_text in completed_batch:
+                        try:
+                            completed_gallery.publish(progress.current_task, completed_image, completed_seed, completed_text)
+                        except Exception:
+                            logger.warning("Unable to publish completed image", exc_info=True)
+                completed_batch.clear()
 
             if not save_samples or state.interrupted or state.skipped:
                 if gallery_omitted:

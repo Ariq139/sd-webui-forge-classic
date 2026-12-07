@@ -552,6 +552,7 @@ class Sampler:
         from backend.resident_denoiser_graph import sampling_graph_scope
         from backend.prefetch_runtime import sampling_prefetch_scope
         from backend.runtime_residency import sampling_residency_scope
+        state.sampling_active = True
         try:
             with sampling_graph_scope(), sampling_prefetch_scope(), sampling_residency_scope():
                 return func()
@@ -561,6 +562,7 @@ class Sampler:
         except InterruptedException:
             return state.current_latent
         finally:
+            state.sampling_active = False
             self.model_wrap_cfg.clear_conditioning_cache()
             # A sampler can be interrupted between model calls, before the
             # ordinary sampling_cleanup path is reached.

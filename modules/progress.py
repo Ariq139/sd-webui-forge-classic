@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import base64
-from fastapi.responses import Response
+from fastapi.responses import Response, StreamingResponse
+from starlette.background import BackgroundTask
 import random
 import string
 import time
@@ -10,12 +11,14 @@ from typing import List
 
 import gradio as gr
 from pydantic import BaseModel, Field
+from PIL import Image
 
 import modules.shared as shared
 from modules.shared import opts
 from modules.infinite_generation import progress_text
 from modules.ui_result_recovery import public_task, receipt, results as recoverable_results
 from modules.preview_delivery import previews
+from modules.completed_gallery import gallery as completed_gallery, thumbnail, thumbnail_slots
 
 current_task = None
 pending_tasks = OrderedDict()
@@ -85,11 +88,21 @@ class ProgressResponse(BaseModel):
     textinfo: str | None = Field(default=None, title="Info text", description="Info text used by WebUI.")
     result_status: str | None = None
     result_stats: str | None = None
+    completed_gallery: dict | None = None
+    sampling_active: bool = False
+    sampling_step: int | None = None
+    sampling_steps: int | None = None
+    job_no: int | None = None
+    job_count: int | None = None
+    elapsed: float | None = None
+    infinite: bool = False
 
 
 def setup_progress_api(app):
     app.add_api_route("/internal/pending-tasks", get_pending_tasks, methods=["GET"])
     app.add_api_route("/internal/mobile-preview", mobile_preview, methods=["POST"])
+    app.add_api_route("/internal/completed-gallery", completed_gallery_page, methods=["POST"])
+    app.add_api_route("/internal/completed-image", completed_gallery_media, methods=["POST"])
     return app.add_api_route("/internal/progress", progressapi, methods=["POST"], response_model=ProgressResponse)
 
 
@@ -109,6 +122,8 @@ def progressapi(req: ProgressRequest):
 
     result_stats = (recoverable_results.get_stats(req.recovery_token, req.recovery_tab)
                     if result_status in ("ready", "partial", "unavailable") else None)
+    gallery_summary = (completed_gallery.summary(req.recovery_token, req.recovery_tab)
+                       if req.recovery_token and public_task(req.recovery_token) == req.id_task else None)
 
     if not active:
         textinfo = "Waiting..."
@@ -116,12 +131,16 @@ def progressapi(req: ProgressRequest):
             sorted_queued = sorted(pending, key=pending.get)
             queue_index = sorted_queued.index(req.id_task)
             textinfo = "In queue: {}/{}".format(queue_index + 1, len(sorted_queued))
-        return ProgressResponse(active=active, queued=queued, completed=completed, id_live_preview=-1, textinfo=textinfo, result_status=result_status, result_stats=result_stats)
+        return ProgressResponse(active=active, queued=queued, completed=completed, id_live_preview=-1, textinfo=textinfo, result_status=result_status, result_stats=result_stats, completed_gallery=gallery_summary)
 
     progress = 0
 
     job_count, job_no = shared.state.job_count, shared.state.job_no
     sampling_steps, sampling_step = shared.state.sampling_steps, shared.state.sampling_step
+    sampling_active = bool(getattr(shared.state, "sampling_active", False) and sampling_steps > 0)
+    current_step = max(0, min(sampling_steps, getattr(shared.state, "preview_step", sampling_step))) if sampling_active else None
+    elapsed = max(0, time.time() - shared.state.time_start) if shared.state.time_start is not None else None
+    infinite = shared.state.infinite_generation
 
     if job_count > 0:
         progress += job_no / job_count
@@ -156,8 +175,11 @@ def progressapi(req: ProgressRequest):
         # A slow preview encode may outlive its generation. Never associate
         # another job's image/progress with the previous request.
         return ProgressResponse(active=False, queued=False, completed=req.id_task in finished_tasks,
-                                id_live_preview=-1, result_status=result_status, result_stats=result_stats)
-    return ProgressResponse(active=active, queued=queued, completed=completed, progress=progress, eta=eta, live_preview=live_preview, id_live_preview=id_live_preview, textinfo=textinfo, result_status=result_status, result_stats=result_stats)
+                                id_live_preview=-1, result_status=result_status, result_stats=result_stats, completed_gallery=gallery_summary)
+    return ProgressResponse(active=active, queued=queued, completed=completed, progress=progress, eta=eta, live_preview=live_preview, id_live_preview=id_live_preview, textinfo=textinfo, result_status=result_status, result_stats=result_stats, completed_gallery=gallery_summary,
+                            sampling_active=sampling_active, sampling_step=current_step,
+                            sampling_steps=sampling_steps if sampling_active else None,
+                            job_no=job_no, job_count=job_count, elapsed=elapsed, infinite=infinite)
 
 
 class MobilePreviewRequest(BaseModel):
@@ -182,6 +204,54 @@ def mobile_preview(req: MobilePreviewRequest):
         return Response(status_code=204, headers=headers)
     fmt, payload = encoded
     return Response(payload, media_type=f"image/{fmt}", headers={**headers, "X-Forge-Preview-Id": str(frame)})
+
+
+class CompletedPageRequest(BaseModel):
+    recovery_token: str
+    recovery_tab: str
+    page: int = Field(default=-1, ge=-1, le=1000000)
+
+
+class CompletedMediaRequest(BaseModel):
+    recovery_token: str
+    recovery_tab: str
+    image_id: int = Field(ge=1)
+    download: bool = False
+
+
+def completed_gallery_page(req: CompletedPageRequest):
+    return completed_gallery.page(req.recovery_token, req.recovery_tab, req.page)
+
+
+def completed_gallery_media(req: CompletedMediaRequest):
+    headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+    entry = completed_gallery.get(req.recovery_token, req.recovery_tab, req.image_id)
+    if entry is None:
+        return Response(status_code=404, headers=headers)
+    if not req.download:
+        if not thumbnail_slots.acquire(blocking=False):
+            return Response(status_code=503, headers=headers)
+        try:
+            return Response(thumbnail(entry), media_type="image/jpeg", headers=headers)
+        except (OSError, ValueError, Image.DecompressionBombError):
+            return Response(status_code=404, headers=headers)
+        finally:
+            thumbnail_slots.release()
+    try:
+        source = entry.open()
+    except OSError:
+        return Response(status_code=404, headers=headers)
+
+    def chunks():
+        try:
+            while data := source.read(256 * 1024):
+                yield data
+        finally:
+            source.close()
+
+    return StreamingResponse(chunks(), media_type="application/octet-stream",
+                             headers={**headers, "Content-Disposition": f'attachment; filename="image-{entry.ordinal}{entry.extension}"'},
+                             background=BackgroundTask(source.close))
 
 
 def restore_progress(id_task):

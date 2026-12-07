@@ -28,6 +28,7 @@ class State:
     preview_step: int = 0
     sampling_step: int = 0
     sampling_steps: int = 0
+    sampling_active: bool = False
     current_latent = None
     current_image = None
     current_image_sampling_step = 0
@@ -125,6 +126,8 @@ class State:
 
     def begin(self, job: str = "(unknown)"):
         self.sampling_step = 0
+        self.sampling_steps = 0
+        self.sampling_active = False
         self.preview_step = 0
         self.time_start = time.time()
         self.job_count = -1
@@ -147,6 +150,7 @@ class State:
         log.info("Starting job %s", job)
 
     def end(self):
+        self.sampling_active = False
         duration = time.time() - self.time_start
         log.info("Ending job %s (%.2f seconds)", self.job, duration)
         self.job = ""

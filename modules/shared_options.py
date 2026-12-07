@@ -439,6 +439,7 @@ options_templates.update(
             "do_not_show_images": OptionInfo(False, "Do not show any image in gallery"),
             "gallery_height": OptionInfo("", "Gallery Height", gr.Textbox).info("in CSS value; <b>e.g.</b> 768px or 20em").needs_reload_ui(),
             "return_grid": OptionInfo(True, "Show Grids in gallery").info("<b>e.g.</b> for <b>X/Y/Z Plot</b>"),
+            "forge_show_completed_images": OptionInfo(True, "Show completed images while batches are running").info("Ordinary WebUI image jobs only. Separate paged gallery of completed batches; saved files are referenced directly. Unsaved images use a bounded temporary PNG buffer. Request-wide script changes may differ from the final gallery."),
             "js_modal_lightbox": OptionInfo(True, 'Enable "Lightbox"').info("Full Page Image Viewer"),
             "js_modal_lightbox_initially_zoomed": OptionInfo(True, "[Lightbox]: show images zoomed in by default"),
             "js_modal_lightbox_gamepad": OptionInfo(False, "[Lightbox]: navigate with gamepad"),
@@ -539,6 +540,7 @@ options_templates.update(
         ("preview", "Live Previews", "ui"),
         {
             "show_progressbar": OptionInfo(True, "Show Progress Bar"),
+            "forge_show_sampling_progress": OptionInfo(True, "Show current sampling-step progress bar").info("Separate current sampler pass from overall progress; hires fix passes are shown separately."),
             "live_previews_enable": OptionInfo(True, "Show live previews of images during sampling"),
             "live_previews_image_format": OptionInfo("jpeg", "Live Preview Format", gr.Radio, {"choices": ("jpeg", "png", "webp")}),
             "show_progress_grid": OptionInfo(True, "Show previews of all images in a batch as a grid"),
