@@ -165,6 +165,11 @@ function completedGallery(tab) {
         visible: () => document.visibilityState !== "hidden" && navigator.onLine !== false,
         enabled: () => getUIOption("forge_show_completed_images", true) && !getUIOption("do_not_show_images", false),
         anchor: name => gradioApp().getElementById(name + "_gallery_container"),
+        readPage: (name, token) => {
+            const saved = forgeWorkspaceStore().read("completed-page:" + name);
+            return saved?.token === token && Number.isInteger(saved.page) ? saved.page : -1;
+        },
+        writePage: (name, token, page) => forgeWorkspaceStore().write("completed-page:" + name, {token, page}),
     });
     return completedGalleries[tab];
 }
@@ -172,14 +177,8 @@ function completedGallery(tab) {
 function recoveryController(tab) {
     if (!generationRecovery[tab]) {
         generationRecovery[tab] = new ForgeGenerationRecovery(tab, {
-            read(name) {
-                try { return JSON.parse(sessionStorage.getItem("forge_result_" + name)); }
-                catch (_) { return null; }
-            },
-            write(name, record) {
-                try { sessionStorage.setItem("forge_result_" + name, JSON.stringify(record)); }
-                catch (_) { /* Current-page recovery still works. */ }
-            },
+            read(name) { return forgeWorkspaceStore().read("result:" + name); },
+            write(name, record) { forgeWorkspaceStore().write("result:" + name, record); },
             token() {
                 const bytes = new Uint8Array(32);
                 window.crypto.getRandomValues(bytes);
@@ -187,7 +186,7 @@ function recoveryController(tab) {
                 const mobile = window.matchMedia("(max-width: 700px), (pointer: coarse)").matches;
                 return "task(" + hex.slice(0, 32) + "." + hex.slice(32) + (mobile ? ".m)" : ")");
             },
-            visible: () => document.visibilityState !== "hidden",
+            visible: () => document.visibilityState !== "hidden" && navigator.onLine !== false,
             buttons(name, busy, restore) {
                 showSubmitButtons(name, !busy);
                 showRestoreProgressButton(name, restore);
@@ -222,7 +221,8 @@ function recoveryController(tab) {
                 const marker = log.querySelector("[data-forge-result]");
                 const current = marker?.getAttribute("data-forge-result")?.includes(":" + token + ":");
                 const hasStats = current && log.querySelector(".performance .time");
-                const message = [hasStats ? "" : stats, warning].filter(Boolean).join(" ");
+                const message = [hasStats ? "" : stats, warning,
+                    forgeWorkspaceStorageWarning ? "Browser storage is full or unavailable; recovery may not survive a full reload." : ""].filter(Boolean).join(" ");
                 if (!message) {
                     if (fallback) fallback.remove();
                     return;
@@ -268,7 +268,8 @@ function recoveryController(tab) {
 
 function submitGeneration(tab, args, upscale = false) {
     const res = Array.from(args);
-    res[0] = recoveryController(tab).begin();
+    const controller = recoveryController(tab);
+    res[0] = controller.tryBegin();
     if (upscale) res[2] = selected_gallery_index();
     return res;
 }
@@ -373,25 +374,55 @@ function observeGenerationReceipts() {
     }
 }
 
+// Gradio may mount a generation tab after onUiLoaded has fired, or
+// replace the gallery during hydration. Reconnect once per mounted node.
+const recoveryMounts = {};
+let recoveryMountTimer = null;
+let recoveryOptionsReady = false;
+
 function restoreProgressAfterPageResume(reload = false) {
     if (document.visibilityState === "hidden" || navigator.onLine === false) {
         for (const controller of Object.values(generationRecovery)) controller.background();
         for (const gallery of Object.values(completedGalleries)) gallery.pause();
         return;
     }
+    if (!recoveryOptionsReady) return;
     observeGenerationReceipts();
     for (const tab of ["txt2img", "img2img"]) {
-        if (gradioApp().getElementById(tab + "_gallery_container")) {
-            const controller = recoveryController(tab);
-            const gallery = completedGallery(tab);
-            gallery.setTask(controller.record?.token || null);
-            controller.resume(reload === true);
-            gallery.resume();
-        }
+        const root = gradioApp();
+        const container = root.getElementById(tab + "_gallery_container");
+        const button = root.getElementById(tab + "_generate");
+        const restore = root.getElementById(tab + "_restore_progress");
+        if (!container?.isConnected || !button?.isConnected || !restore?.isConnected) continue;
+        const first = !recoveryMounts[tab], replaced = recoveryMounts[tab] !== container;
+        recoveryMounts[tab] = container;
+        const controller = recoveryController(tab);
+        const gallery = completedGallery(tab);
+        gallery.setTask(controller.record?.token || null);
+        if (replaced && !first) controller.background();
+        controller.resume(first || reload || replaced);
+        gallery.resume();
+        showRestoreProgressButton(tab, !!controller.record);
     }
+    forgeRestoreView();
 }
 
+function reconcileRecoveryMounts() {
+    if (!recoveryOptionsReady || recoveryMountTimer !== null) return;
+    const root = gradioApp();
+    if (["txt2img", "img2img"].every(tab => recoveryMounts[tab] && recoveryMounts[tab] === root.getElementById(tab + "_gallery_container"))) return;
+    recoveryMountTimer = setTimeout(() => {
+        recoveryMountTimer = null;
+        restoreProgressAfterPageResume();
+    }, 80);
+}
+
+onUiUpdate(reconcileRecoveryMounts);
 onAfterUiUpdate(observeGenerationReceipts);
+onOptionsAvailable(() => {
+    recoveryOptionsReady = true;
+    restoreProgressAfterPageResume();
+});
 document.addEventListener("visibilitychange", () => restoreProgressAfterPageResume());
 window.addEventListener("pageshow", event => restoreProgressAfterPageResume(event.persisted));
 window.addEventListener("online", () => restoreProgressAfterPageResume());
@@ -511,10 +542,7 @@ function restoreStyleDeselection(tabname) {
 }
 
 onUiLoaded(function () {
-    for (const tab of ["txt2img", "img2img"]) {
-        showRestoreProgressButton(tab, !!recoveryController(tab).record);
-    }
-    setTimeout(() => restoreProgressAfterPageResume(true), 0);
+    setTimeout(() => restoreProgressAfterPageResume(), 0);
     setupResolutionPasting("txt2img");
     setupResolutionPasting("img2img");
     restoreStyleDeselection("txt2img");

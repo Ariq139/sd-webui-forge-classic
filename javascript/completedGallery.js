@@ -71,6 +71,11 @@ class ForgeCompletedGallery {
         this.panel?.remove();
         this.panel = null;
         this.state.reset(token);
+        if (token) this.state.wanted = this.env.readPage?.(this.tab, token) ?? -1;
+    }
+
+    rememberPage() {
+        if (this.state.token) this.env.writePage?.(this.tab, this.state.token, this.state.wanted);
     }
 
     cancel() {
@@ -121,6 +126,7 @@ class ForgeCompletedGallery {
             if (prior && prior.attempt !== this.state.summary.attempt) {
                 this.cancel();
                 this.clearCards();
+                this.rememberPage();
             }
             this.reconcile();
             this.refresh();
@@ -143,9 +149,9 @@ class ForgeCompletedGallery {
         prev.textContent = "Previous";
         next.textContent = "Next";
         latest.textContent = "Latest";
-        prev.addEventListener("click", () => { if (this.state.move(-1)) this.refresh(true); });
-        next.addEventListener("click", () => { if (this.state.move(1)) this.refresh(true); });
-        latest.addEventListener("click", () => { this.state.wanted = -1; this.refresh(true); });
+        prev.addEventListener("click", () => { if (this.state.move(-1)) { this.rememberPage(); this.refresh(true); } });
+        next.addEventListener("click", () => { if (this.state.move(1)) { this.rememberPage(); this.refresh(true); } });
+        latest.addEventListener("click", () => { this.state.wanted = -1; this.rememberPage(); this.refresh(true); });
         nav.append(prev, latest, next);
         const grid = document.createElement("div");
         grid.className = "forge-completed-grid";

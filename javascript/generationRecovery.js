@@ -13,7 +13,7 @@ class ForgeGenerationRecovery {
         this.env = env;
         this.record = env.read(tab);
         if (!this.record || !forgePublicTask(this.record.token)) this.record = null;
-        this.busy = false;
+        this.busy = !!this.record && !this.record.serverDone && !this.record.terminal;
         this.stopPoll = null;
         this.timer = null;
         this.epoch = 0;
@@ -49,6 +49,26 @@ class ForgeGenerationRecovery {
         this.env.pager?.(this.tab, this.record, this.restoring);
     }
 
+    tryBegin() {
+        // A cold reload or a second tab with the same workspace URL must
+        // reconnect, not submit the remembered task as a new job.
+        const saved = this.env.read(this.tab);
+        if (saved && forgePublicTask(saved.token) && saved.token !== this.record?.token
+                && !saved.serverDone && !saved.terminal) {
+            this.stop();
+            this.record = saved;
+            this.restoring = false;
+            this.setBusy(true);
+            this.resume(true);
+            return "forge-workspace-no-submit";
+        }
+        if (this.record && !this.record.serverDone && !this.record.terminal) {
+            if (!this.stopPoll && !this.restoring && this.timer === null) this.resume();
+            return "forge-workspace-no-submit";
+        }
+        return this.begin();
+    }
+
     begin() {
         // Duplicate click/keyboard events reuse the same capability only
         // while the current request still owns the generation controls.
@@ -82,7 +102,9 @@ class ForgeGenerationRecovery {
             }
             if (status === "ready") {
                 this.record.serverDone = true;
+                this.record.warning = "";
                 this.persist();
+                this.refreshStats();
                 this.notifyComplete();
                 this.setBusy(false);
                 // Normal delivery may still be serializing the gallery.
@@ -110,10 +132,28 @@ class ForgeGenerationRecovery {
                 this.refreshStats();
                 this.restoring = false;
                 this.setBusy(false);
-            } else {
-                // Unknown and failed requests are not proof of completion.
-                // Keep the capability for a reconnect or the restore button.
+            } else if (!response || response.result_status === "pending") {
+                // Network interruption does not prove that a job ended.
                 this.restoring = false;
+                this.record.recover = true;
+                this.record.warning = "Connection interrupted; reconnecting to the existing generation.";
+                this.persist();
+                this.refreshStats();
+                this.setBusy(!this.record.serverDone);
+                this.timer = this.env.later(() => {
+                    this.timer = null;
+                    if (this.env.visible() && this.record?.token === token) this.watch();
+                }, 5000);
+            } else {
+                // The authoritative poll has exhausted its unknown-task grace
+                // period. A restarted server/expired result is not rerun.
+                this.restoring = false;
+                this.record.serverDone = true;
+                this.record.terminal = true;
+                this.record.recover = false;
+                this.record.warning = "The saved generation is no longer available on the server. Check saved output files. It was not restarted.";
+                this.persist();
+                this.refreshStats();
                 this.setBusy(false);
             }
         });
@@ -209,7 +249,7 @@ class ForgeGenerationRecovery {
     resume(reload = false) {
         if (!this.record || !this.env.visible()) return;
         this.refreshStats();
-        if ((this.restoring || this.stopPoll) && !reload) return;
+        if ((this.restoring || this.stopPoll || this.timer !== null) && !reload) return;
         if (reload || (this.record.delivered && !this.record.terminal && this.env.hasReceipt && !this.env.hasReceipt(this.tab, this.record.token))) {
             this.record.recover = true;
             this.record.terminal = false;

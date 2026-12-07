@@ -98,8 +98,8 @@ test("network failure retains token and permits retry", () => {
     const a = h.controller.begin();
     h.watches.at(-1).done(null);
     assert.equal(h.record.token, a);
-    assert.equal(h.busy, false);
-    h.controller.resume();
+    assert.equal(h.busy, true);
+    h.fire();
     assert.equal(h.watches.at(-1).token, a);
 });
 
@@ -199,4 +199,24 @@ test("only one completion notification per generation", () => {
     const b = h.controller.begin();
     h.result("normal", b);
     assert.equal(h.notifications, 2);
+});
+
+
+test("cold reload reconnects without generating a new token", () => {
+    const token = "task(" + "b".repeat(32) + "." + "c".repeat(32) + ".m)";
+    const h = harness({token, delivered:false, serverDone:false, terminal:false});
+    assert.equal(h.controller.tryBegin(), "forge-workspace-no-submit");
+    assert.equal(h.watches.at(-1).token, token);
+    h.watches.at(-1).done({result_status:"ready", result_stats:"Time taken: 5 min."});
+    assert.notEqual(h.controller.tryBegin(), token);
+});
+
+test("unknown after grace period permits a fresh manual submission only", () => {
+    const h = harness();
+    const token = h.controller.begin();
+    h.watches.at(-1).done({result_status:"unknown", active:false, queued:false});
+    assert.equal(h.record.serverDone, true);
+    assert.equal(h.record.terminal, true);
+    assert.match(h.stats[1], /not restarted/);
+    assert.notEqual(h.controller.tryBegin(), token);
 });
