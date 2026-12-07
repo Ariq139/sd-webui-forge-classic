@@ -183,7 +183,7 @@ def weight_dtype(sd: dict[str, torch.Tensor], prefix: str = "") -> torch.dtype |
         return None
 
     dtypes = {_d: dtypes[_d] for _d in dtypes if _d.is_floating_point}
-    return max(dtypes, key=dtypes.get)
+    return max(dtypes, key=dtypes.get) if dtypes else None
 
 
 def tensor2parameter(x):

@@ -158,3 +158,82 @@ def dense_component_streaming_supported(state):
 
 def materialize_entry(value):
     return value.materialize() if type(value) is DeferredTensor else value
+
+
+# Canonical formats consumed by the existing mixed-precision leaf loaders.
+# Do not infer formats from guessed dimensions or change quantization data.
+_MARKED_FORMATS = {
+    "int8_tensorwise": (torch.int8, ("weight_scale",), ()),
+    "float8_e4m3fn": (torch.float8_e4m3fn, (), ("weight_scale", "input_scale")),
+    "float8_e5m2": (torch.float8_e5m2, (), ("weight_scale", "input_scale")),
+    "nvfp4": (torch.uint8, ("weight_scale", "weight_scale_2"), ("input_scale", "pre_quant_scale")),
+    "awq_w4a16": (torch.int8, ("weight_scale",), ("weight_zero", "weight_zeros")),
+    "asym_w4a8_int8": (torch.int8, ("weight_s_rel", "weight_s_channel"), ("weight_correction", "weight_codebook")),
+}
+_QUANT_FIELDS = {"comfy_quant", "weight_scale", "weight_scale_2", "input_scale",
+                 "pre_quant_scale", "weight_zero", "weight_zeros", "weight_s_rel",
+                 "weight_s_channel", "weight_correction", "weight_codebook"}
+
+
+def marked_component_streaming_supported(state, *, marker_budget=8 * 1024**2):
+    """Keep explicit, recognized mixed-precision leaf weights deferred.
+
+    The existing mixed loader still owns layout construction, device copies,
+    dtype conversion and validation. Unknown markers, implicit formats and
+    ambiguous companion keys retain eager behavior. Only small real marker
+    payloads are read before module construction.
+    """
+    import json
+    if (type(state) is not dict or not any(type(v) is DeferredTensor for v in state.values())
+            or not all(type(v) in (DeferredTensor, torch.Tensor, torch.nn.Parameter)
+                       and not hasattr(v, "gguf_cls") for v in state.values())):
+        return False
+    markers = {}
+    owners = {}
+    charged = 0
+    for name, value in state.items():
+        if not name.endswith(".comfy_quant"):
+            continue
+        if value.dtype != torch.uint8 or not 0 < value.numel() <= _SMALL_BYTES:
+            return False
+        charged += value.numel()
+        if charged > marker_budget:
+            return False
+        marker = materialize_entry(value)
+        try:
+            conf = json.loads(marker.detach().cpu().reshape(-1).numpy().tobytes())
+        except (UnicodeError, ValueError, TypeError):
+            return False
+        if not isinstance(conf, dict) or not isinstance(conf.get("format"), str):
+            return False
+        fmt = conf["format"]
+        spec = _MARKED_FORMATS.get(fmt)
+        if spec is None:
+            return False
+        prefix = name[:-len("comfy_quant")]
+        storage_dtype, required, optional = spec
+        weight = state.get(prefix + "weight")
+        if weight is None or weight.ndim != 2 or weight.dtype != storage_dtype:
+            return False
+        if not all(prefix + field in state for field in required):
+            return False
+        if fmt == "awq_w4a16" and not any(prefix + z in state for z in ("weight_zero", "weight_zeros")):
+            return False
+        owners[prefix] = set(required) | set(optional) | {"weight", "comfy_quant"}
+        markers[name] = marker
+    if not markers:
+        return False
+    floats = (torch.float16, torch.bfloat16, torch.float32)
+    ordinary = (*floats, torch.float64, torch.int64, torch.int32, torch.bool)
+    # All non-dense weights must have explicit audited metadata, and every
+    # quantization companion must belong to one of those marked modules.
+    for name, value in state.items():
+        prefix, sep, field = name.rpartition(".")
+        prefix += sep
+        if prefix in owners and field in owners[prefix]:
+            continue
+        if (field in _QUANT_FIELDS or value.dtype not in ordinary
+                or field == "weight" and value.dtype not in floats):
+            return False
+    state.update(markers)
+    return True

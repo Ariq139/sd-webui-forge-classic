@@ -1210,17 +1210,22 @@ def _forge_loader_from_components(state_dicts, estimated_config, sd: os.PathLike
             lib_name, cls_name = v
             component_sd = state_dicts.pop(component_name, None)
             if metadata_plan:
-                from backend.metadata_checkpoint import dense_component_streaming_supported, materialize_component
+                from backend.metadata_checkpoint import (dense_component_streaming_supported,
+                                                         marked_component_streaming_supported, materialize_component)
+                from backend.single_gpu_fastpaths import single_gpu_flag
                 # These native paths inspect key names, counts and dtypes
-                # before their consuming loader. VAE normalization and
-                # quantized/exporter-specific components remain eager.
+                # before their consuming loader. VAE and unrecognized
+                # exporter-specific transformations remain eager.
                 dense_classes = ("Qwen3Model", "Qwen3ForCausalLM", "Qwen3VLModel",
                                  "Qwen3VLForConditionalGeneration", "Qwen3_5Model",
                                  "FluxTransformer2DModel", "Flux2Transformer2DModel",
                                  "ZImageTransformer2DModel", "Lumina2Transformer2DModel",
                                  "CosmosTransformer3DModel", "Krea2Transformer2DModel")
-                if (cls_name not in dense_classes
-                        or not dense_component_streaming_supported(component_sd)):
+                streaming = cls_name in dense_classes and (
+                    dense_component_streaming_supported(component_sd)
+                    or single_gpu_flag("remaining_experiments")
+                    and marked_component_streaming_supported(component_sd))
+                if not streaming:
                     materialize_component(component_sd)
             component = load_huggingface_component(estimated_config, component_name, lib_name, cls_name, local_path, component_sd)
             if component_sd is not None:

@@ -68,3 +68,57 @@ def test_dense_rows_reject_invalid_or_large_selection():
     assert dense_embedding_rows(weight, torch.arange(32)) is None
     assert dense_embedding_rows(weight, torch.tensor([], dtype=torch.long)) is None
     assert dense_embedding_rows(weight.t(), torch.tensor([1])) is None
+
+
+def test_marked_quantized_component_reads_only_marker_before_leaf_loading():
+    import json
+    from backend.metadata_checkpoint import marked_component_streaming_supported
+    values = {"layer.weight": torch.zeros(8, 16, dtype=torch.int8),
+              "layer.weight_scale": torch.ones(8, 1),
+              "layer.comfy_quant": torch.tensor(list(json.dumps({"format": "int8_tensorwise"}).encode()), dtype=torch.uint8),
+              "norm.weight": torch.ones(16)}
+    source = Source(values)
+    state = descriptors(source)
+    assert marked_component_streaming_supported(state)
+    assert source.reads == ["layer.comfy_quant"]
+    assert type(state["layer.weight"]) is DeferredTensor
+    assert type(state["layer.weight_scale"]) is DeferredTensor
+    assert type(state["layer.comfy_quant"]) is torch.Tensor
+
+
+def test_marked_streaming_rejects_implicit_or_conflicting_layouts():
+    import json
+    from backend.metadata_checkpoint import marked_component_streaming_supported
+    values = {"layer.weight": torch.zeros(8, 16, dtype=torch.int8),
+              "layer.weight_scale": torch.ones(8, 1),
+              "layer.comfy_quant": torch.tensor(list(json.dumps({"format": "int8_tensorwise"}).encode()), dtype=torch.uint8)}
+    assert not marked_component_streaming_supported(descriptors(Source(values)), marker_budget=1)
+    assert not marked_component_streaming_supported(descriptors(Source({k: v for k, v in values.items() if not k.endswith("comfy_quant")})))
+    assert not marked_component_streaming_supported(descriptors(Source({**values, "other.weight": torch.zeros(8,16,dtype=torch.int8)})))
+    assert not marked_component_streaming_supported(descriptors(Source({**values, "layer.weight_scale_2": torch.ones(1)})))
+    assert not marked_component_streaming_supported(descriptors(Source({**values, "layer.weight": torch.ones(8,16)})))
+
+
+def test_marked_streaming_preserves_custom_leaf_companion_values():
+    import json
+    from backend.metadata_checkpoint import marked_component_streaming_supported
+
+    class Leaf(torch.nn.Module):
+        def _load_from_state_dict(self, state, prefix, *args):
+            self.loaded = tuple(state.pop(prefix + key) for key in ("weight", "weight_scale", "comfy_quant"))
+
+    model = torch.nn.Sequential(Leaf(), Leaf())
+    values = {}
+    for index in (0, 1):
+        values.update({f"{index}.weight": torch.full((8,16), index, dtype=torch.int8),
+                       f"{index}.weight_scale": torch.ones(8,1),
+                       f"{index}.comfy_quant": torch.tensor(list(json.dumps({"format": "int8_tensorwise"}).encode()), dtype=torch.uint8)})
+    source = Source(values)
+    state = descriptors(source)
+    assert marked_component_streaming_supported(state)
+    missing, unexpected = consume_state_dict(model, state, materialize=materialize_entry)
+    assert not missing and not unexpected and not state
+    assert source.reads == ["0.comfy_quant", "1.comfy_quant", "0.weight", "0.weight_scale", "1.weight", "1.weight_scale"]
+    for index, leaf in enumerate(model):
+        for key, loaded in zip(("weight", "weight_scale", "comfy_quant"), leaf.loaded):
+            torch.testing.assert_close(loaded, values[f"{index}.{key}"], rtol=0, atol=0)

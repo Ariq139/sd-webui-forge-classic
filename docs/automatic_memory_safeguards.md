@@ -62,3 +62,6 @@ Experimental residency now records repeated actual dense CPU-to-device placement
 - Two-dimensional VAE blending uses circular stripe storage. Stripe-aware estimates reserve output, overlap, tile work and mask storage; compatible encode/decode passes accumulate directly into the first output. Video/unsupported geometry retains the previous estimate and path.
 
 The public progress API constructor no longer passes an undeclared task identifier. The regression workflow tests both the older Hub range and the actual pinned Hub version. These checks are focused CPU/UI contracts, not end-to-end generation or CUDA benchmarking.
+
+
+Experimental metadata planning also admits audited canonical INT8, FP8, NVFP4, AWQ and W4A8 leaf markers. Only small marker payloads are loaded for dispatch before the destination module consumes its weight and companions. Unknown or implicit formats, mismatched storage dtypes, unexpected quantization companions and custom non-leaf loaders keep eager loading. The mixed-precision decoder and layout constructors remain unchanged.
