@@ -1,0 +1,61 @@
+import pytest
+import torch
+import torch.nn.functional as F
+
+from backend.bounded_execution import delta_triangular_inverse, bounded_delta_rule, resident_mlp, lora_residual_tiles
+from backend.native_gqa import grouped_masked_attention
+
+
+def test_triangular_solve_matches_original_row_recurrence():
+    lower = torch.randn(2, 3, 8, 8).tril(-1) * 0.1
+    reference = lower.clone()
+    for i in range(1, 8):
+        row = reference[..., i, :i].clone()
+        sub = reference[..., :i, :i].clone()
+        reference[..., i, :i] = row + (row.unsqueeze(-1) * sub).sum(-2)
+    reference += torch.eye(8)
+    torch.testing.assert_close(delta_triangular_inverse(lower), reference, rtol=1e-5, atol=1e-6)
+
+
+def test_bounded_delta_passes_state_and_preserves_final_partial_chunk():
+    q = torch.ones(1, 19, 2, 3)
+    v = torch.arange(19.).reshape(1, 19, 1, 1).expand(1, 19, 2, 4)
+    g = torch.zeros(1, 19, 2)
+    lengths = []
+    def rule(q, k, v, g, beta, *, chunk_size, initial_state, output_final_state, triangular):
+        lengths.append(q.shape[1])
+        out = v.cumsum(1)
+        if initial_state is not None:
+            out = out + initial_state
+        return out, out[:, -1:]
+    out, state = bounded_delta_rule(rule, q, q, v, g, g, chunk_size=4, chunks_per_group=2, output_final_state=True)
+    assert lengths == [8, 8, 3]
+    torch.testing.assert_close(out, v.cumsum(1))
+    torch.testing.assert_close(state, out[:, -1:])
+
+
+@pytest.mark.parametrize("head_mask", [False, True])
+@pytest.mark.parametrize("boolean", [False, True])
+def test_masked_grouped_attention(head_mask, boolean):
+    q = torch.randn(2, 4, 7, 8)
+    k = torch.randn(2, 2, 11, 8)
+    v = torch.randn_like(k)
+    mask = torch.rand(2, 4 if head_mask else 1, 7, 11) > .3
+    if not boolean:
+        mask = torch.zeros_like(mask, dtype=q.dtype).masked_fill(~mask, -100.)
+    expected = F.scaled_dot_product_attention(q, k.repeat_interleave(2, 1), v.repeat_interleave(2, 1), attn_mask=mask)
+    torch.testing.assert_close(grouped_masked_attention(q, k, v, mask), expected)
+
+
+def test_resident_mlp_and_lora_preserve_inputs():
+    x = torch.randn(2, 9, 8)
+    original = x.clone()
+    gate, up, down = torch.randn(16, 8), torch.randn(16, 8), torch.randn(8, 16)
+    expected = F.linear(F.silu(F.linear(x, gate)) * F.linear(x, up), down)
+    actual = resident_mlp(x, gate, up, down, F.silu, 5)
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(x, original, rtol=0, atol=0)
+    hidden = F.linear(x, gate)
+    output = lora_residual_tiles(x, hidden, down, 0.25, 5)
+    torch.testing.assert_close(output, x + F.linear(hidden, down) * 0.25)
+    torch.testing.assert_close(x, original, rtol=0, atol=0)

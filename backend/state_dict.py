@@ -13,6 +13,11 @@ def load_state_dict(model: torch.nn.Module, sd: dict[str, torch.Tensor], ignore_
                # descendants before they run; keep those on the native path.
                and all(not m._modules or type(m)._load_from_state_dict is torch.nn.Module._load_from_state_dict
                        for m in model.modules()))
+    from backend.metadata_checkpoint import DeferredTensor, materialize_component, materialize_entry
+    deferred = any(type(value) is DeferredTensor for value in sd.values())
+    if deferred and not consume:
+        # Hooks and custom non-leaf loaders keep their original eager contract.
+        materialize_component(sd)
     target_dtypes = {name: value.dtype for name, value in model.named_parameters()}
     target_dtypes.update((name, value.dtype) for name, value in model.named_buffers())
     gguf_keys = {name for name, tensor in sd.items()
@@ -33,7 +38,8 @@ def load_state_dict(model: torch.nn.Module, sd: dict[str, torch.Tensor], ignore_
         return entry
 
     if consume:
-        missing, unexpected = consume_state_dict(model, sd, assign=is_meta, normalize=normalize)
+        missing, unexpected = consume_state_dict(model, sd, assign=is_meta, normalize=normalize,
+                                                 materialize=materialize_entry if deferred else None)
     else:
         for name in target_dtypes:
             if name in sd:

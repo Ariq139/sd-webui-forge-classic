@@ -1210,8 +1210,18 @@ def _forge_loader_from_components(state_dicts, estimated_config, sd: os.PathLike
             lib_name, cls_name = v
             component_sd = state_dicts.pop(component_name, None)
             if metadata_plan:
-                from backend.metadata_checkpoint import materialize_component
-                materialize_component(component_sd)
+                from backend.metadata_checkpoint import dense_component_streaming_supported, materialize_component
+                # These native paths inspect key names, counts and dtypes
+                # before their consuming loader. VAE normalization and
+                # quantized/exporter-specific components remain eager.
+                dense_classes = ("Qwen3Model", "Qwen3ForCausalLM", "Qwen3VLModel",
+                                 "Qwen3VLForConditionalGeneration", "Qwen3_5Model",
+                                 "FluxTransformer2DModel", "Flux2Transformer2DModel",
+                                 "ZImageTransformer2DModel", "Lumina2Transformer2DModel",
+                                 "CosmosTransformer3DModel", "Krea2Transformer2DModel")
+                if (cls_name not in dense_classes
+                        or not dense_component_streaming_supported(component_sd)):
+                    materialize_component(component_sd)
             component = load_huggingface_component(estimated_config, component_name, lib_name, cls_name, local_path, component_sd)
             if component_sd is not None:
                 del component_sd
@@ -1261,7 +1271,10 @@ def forge_loader(sd: os.PathLike, additional_state_dicts: list[os.PathLike] = No
     from backend.single_gpu_fastpaths import single_gpu_flag
     from backend.metadata_checkpoint import MetadataCheckpoint, MetadataPlanUnsupported, component_metadata_supported
     files = [sd, *(additional_state_dicts if isinstance(additional_state_dicts, list) else [])]
-    if (single_gpu_flag("memory_safeguards") and all(str(path).lower().endswith((".safetensors", ".sft")) for path in files)):
+    suffixes = [os.path.splitext(str(path).lower())[1] for path in files]
+    safe_suffixes = (".safetensors", ".sft")
+    if (single_gpu_flag("memory_safeguards") and any(s in safe_suffixes for s in suffixes)
+            and all(s in (*safe_suffixes, ".gguf") for s in suffixes)):
         # Admit only the audited native shape/key detection paths. Data
         # transformations and unrecognized models retain the eager loader.
         from huggingface_guess import model_list
@@ -1269,8 +1282,14 @@ def forge_loader(sd: os.PathLike, additional_state_dicts: list[os.PathLike] = No
                      model_list.Flux2K9B, model_list.ZImage, model_list.Anima, model_list.Krea2)
         with MetadataCheckpoint(disable_mmap=utils.DISABLE_MMAP) as plan:
             try:
+                def mixed_source(path, **kwargs):
+                    # GGUF remapping may require actual values. Keep the
+                    # existing GGUF reader; defer only safetensors sources.
+                    if str(path).lower().endswith(".gguf"):
+                        return load_torch_file(path, **kwargs)
+                    return plan.load_file(path, **kwargs)
                 state_dicts, estimated_config = split_state_dict(sd, additional_state_dicts=additional_state_dicts,
-                                                                 load_file=plan.load_file)
+                                                                 load_file=mixed_source)
                 if (type(estimated_config) not in supported or getattr(estimated_config, "nunchaku", False)
                         or not component_metadata_supported(state_dicts)):
                     raise MetadataPlanUnsupported("Unaudited component routing")

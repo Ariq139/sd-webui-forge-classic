@@ -139,3 +139,22 @@ def materialize_component(state):
         if type(value) is DeferredTensor:
             state[key] = value.materialize()
     return state
+
+
+def dense_component_streaming_supported(state):
+    """Only plain dense sources; quantization detection must not need values."""
+    if type(state) is not dict or not any(type(v) is DeferredTensor for v in state.values()):
+        return False
+    floats = (torch.float16, torch.bfloat16, torch.float32)
+    return all(type(v) in (DeferredTensor, torch.Tensor, torch.nn.Parameter)
+               and not hasattr(v, "gguf_cls")
+               and v.dtype in (*floats, torch.float64, torch.int64, torch.int32, torch.bool)
+               and (not k.endswith(".weight") or v.dtype in floats)
+               and not k.endswith((".comfy_quant", ".weight_scale", ".weight_scale_2",
+                                   ".weight_zero", ".weight_zeros", ".weight_s_rel",
+                                   ".weight_s_channel", ".input_scale"))
+               for k, v in state.items())
+
+
+def materialize_entry(value):
+    return value.materialize() if type(value) is DeferredTensor else value

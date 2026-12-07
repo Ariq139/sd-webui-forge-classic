@@ -62,6 +62,11 @@ def apply_activation_space_lora(output, inputs, patches):
         down = cached_adapter_cast(down, inputs, memory_management.cast_to_device)
         up = cached_adapter_cast(up, inputs, memory_management.cast_to_device)
         hidden = functional.linear(inputs, down)
+        from backend.bounded_execution import try_bounded_lora
+        bounded = try_bounded_lora(output, hidden, up, scale)
+        if bounded is not None:
+            output = bounded
+            continue
         from backend.remaining_performance import try_lora_addmm
         fused = try_lora_addmm(output, hidden, up, scale)
         if fused is not None:

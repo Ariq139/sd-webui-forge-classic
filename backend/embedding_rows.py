@@ -137,3 +137,42 @@ def try_mixed_embedding_rows(layer, indices):
     if layout == "TensorCoreNVFP4Layout":
         return nvfp4_embedding_lookup(raw, params, inverse)
     return w4a8_embedding_lookup(raw, params, inverse)
+
+
+def dense_embedding_rows(weight, indices):
+    """Gather the requested dense CPU rows without modifying their values."""
+    if (type(weight) not in (torch.Tensor, torch.nn.Parameter)
+            or weight.device.type != "cpu" or weight.ndim != 2
+            or not weight.is_contiguous()
+            or weight.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+            or type(indices) is not torch.Tensor
+            or indices.dtype not in (torch.int32, torch.int64)
+            or not 0 < indices.numel() <= 2048
+            or indices.numel() * 4 >= weight.shape[0]):
+        return None
+    ids = indices.detach().to(device="cpu", dtype=torch.long).flatten()
+    if ids.min().item() < 0 or ids.max().item() >= weight.shape[0]:
+        return None
+    return weight.index_select(0, ids).reshape(*indices.shape, weight.shape[1])
+
+
+def try_dense_embedding_rows(layer, indices):
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    from backend.sampling.invariant_cache import cache_dependencies_safe
+    if (not single_gpu_flag("memory_safeguards")
+            or torch.is_grad_enabled() or torch.compiler.is_compiling()
+            or type(indices) is not torch.Tensor or not indices.is_cuda
+            or layer.weight is None or layer.weight.device.type != "cpu"
+            or type(layer.weight) not in (torch.Tensor, torch.nn.Parameter)
+            or layer.max_norm is not None or layer.scale_grad_by_freq or layer.sparse
+            or layer.weight_function or layer.bias_function
+            or getattr(layer, "weight_scale", None) is not None
+            or torch.is_autocast_enabled(indices.device.type)
+            or getattr(layer, "forge_force_cast_weights", False)
+            or not cache_dependencies_safe(layer)):
+        return None
+    with torch.cuda.device(indices.device):
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        selected = dense_embedding_rows(layer.weight, indices)
+        return None if selected is None else selected.to(indices.device)

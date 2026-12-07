@@ -36,3 +36,10 @@ These are guarded optimizations, not an OOM-free guarantee. Test cold model load
 - CPU pixel conversion writes directly to uint8. Native 2D VAE legacy decoding can assemble signed FP16/BF16 output per chunk instead of retaining an entire float32 host batch before casting. Full-float callback contracts and the experimental direct pixel route remain unchanged.
 
 These changes do not establish measured CUDA or Windows memory savings or speedups. Validate the native loader with the pinned safetensors version on Windows, GPU numerical equivalence, warm denoising time, allocated/reserved VRAM, host commit, and repeated model swaps before merging. The baseline opt-out remains available.
+
+
+## Follow-up: bounded native workspaces
+
+Audited dense safetensors components can now consume deferred entries at the destination module rather than materializing the whole component. Mixed checkpoint plans can retain safetensors descriptors while using the existing GGUF reader for GGUF sources; quantized or unsupported components keep eager materialization. GGUF itself is not a deferred tensor reader. Native dense offloaded embeddings gather only requested CPU rows. Native Qwen3.5 hidden-state assembly preserves its unconditional final-state append.
+
+Experimental mode additionally admits resident dense MLP token tiles, bounded Qwen3.5 gated-delta groups with triangular solve, shared-prefix KV workspace reuse, pressure-gated masked GQA grouping and bounded activation-space LoRA residuals. These paths change GEMM/solve shapes and require CUDA numerical and throughput validation; no new automatic numerical kernel is enabled.

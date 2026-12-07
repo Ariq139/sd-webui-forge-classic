@@ -47,15 +47,23 @@ class ToyBlock(torch.nn.Module):
         q, k, v = (t.unsqueeze(1) for t in (q, k, v))
         if past_key_value:
             old_k, old_v, index = past_key_value
-            assert old_k.shape[2] == index
-            k = torch.cat((old_k, k), dim=2)
-            v = torch.cat((old_v, v), dim=2)
+            end = index + k.shape[2]
+            if old_k.shape[2] >= end:
+                old_k[:, :, index:end].copy_(k)
+                old_v[:, :, index:end].copy_(v)
+                k, v = old_k[:, :, :end], old_v[:, :, :end]
+            else:
+                assert old_k.shape[2] == index
+                k = torch.cat((old_k, k), dim=2)
+                v = torch.cat((old_v, v), dim=2)
         y = x + self.out(optimized_attention(q, k, v, attn_mask=attention_mask).squeeze(1))
         return y + self.ff(y).tanh(), (k, v, k.shape[2])
 
 
 @pytest.mark.parametrize("requested", [None, 1, (0, 2)])
-def test_divergent_prefix_layer_outputs(requested):
+@pytest.mark.parametrize("reuse_workspace", [False, True])
+@torch.no_grad()
+def test_divergent_prefix_layer_outputs(requested, reuse_workspace):
     torch.manual_seed(13)
     layers = torch.nn.ModuleList([ToyBlock() for _ in range(3)])
     norm = torch.nn.LayerNorm(8)
@@ -80,7 +88,7 @@ def test_divergent_prefix_layer_outputs(requested):
         layer.calls.clear()
     actual = run_shared_prefix(layers, prefix, suffixes, position[:, :5],
                                [position[:, 5:5 + s.shape[1]] for s in suffixes],
-                               F.scaled_dot_product_attention, requested, norm)
+                               F.scaled_dot_product_attention, requested, norm, reuse_workspace=reuse_workspace)
     for a, e in zip(actual, expected):
         torch.testing.assert_close(a, e, rtol=1e-5, atol=1e-6)
     assert layers[0].calls == [5, 3, 2]

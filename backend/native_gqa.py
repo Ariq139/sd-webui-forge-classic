@@ -89,3 +89,47 @@ def try_compact_gqa(q, k, v, mask, options, *, flash=True):
     if extra >= 32 * 1024**2 and memory_management.get_free_memory(q.device) < extra + 512 * 1024**2:
         return grouped_attention(q, k, v)
     return None
+
+
+def grouped_masked_attention(q, k, v, mask, *, scale=None):
+    """Use one KV head group at a time, including head-specific masks."""
+    b, heads, length, _ = q.shape
+    groups = k.shape[1]
+    repeat = heads // groups
+    out = torch.empty((b, heads, length, v.shape[-1]), device=q.device, dtype=q.dtype)
+    for index in range(groups):
+        first, last = index * repeat, (index + 1) * repeat
+        local_mask = mask
+        if mask.ndim >= 3 and mask.shape[-3] == heads:
+            local_mask = mask[..., first:last, :, :]
+        keys = k[:, index:index+1].expand(-1, repeat, -1, -1)
+        values = v[:, index:index+1].expand(-1, repeat, -1, -1)
+        out[:, first:last].copy_(torch.nn.functional.scaled_dot_product_attention(
+            q[:, first:last], keys, values, attn_mask=local_mask, dropout_p=0.0, scale=scale))
+    return out
+
+
+def try_masked_gqa(q, k, v, mask, args, kwargs):
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    from backend import memory_management
+    if (not single_gpu_flag("remaining_experiments") or args
+            or not kwargs.keys() <= {"attn_mask", "dropout_p", "is_causal", "scale", "enable_gqa"}
+            or kwargs.get("dropout_p", 0.0) != 0.0 or kwargs.get("is_causal", False)
+            or not kwargs.get("enable_gqa", False)
+            or not all(type(t) is torch.Tensor and t.ndim == 4 for t in (q, k, v))
+            or not q.is_cuda or not q.dtype == k.dtype == v.dtype
+            or not q.device == k.device == v.device or k.shape != v.shape
+            or q.shape[0] != k.shape[0] or q.shape[-1] != k.shape[-1]
+            or not 0 < k.shape[1] < q.shape[1] or q.shape[1] % k.shape[1]
+            or type(mask) is not torch.Tensor or mask.ndim not in (2, 3, 4)
+            or mask.device != q.device or mask.dtype not in (torch.bool, q.dtype, torch.float32)
+            or mask.ndim >= 3 and mask.shape[-3] not in (1, q.shape[1])
+            or mask.ndim == 4 and mask.shape[0] not in (1, q.shape[0])
+            or mask.shape[-2] not in (1, q.shape[-2]) or mask.shape[-1] not in (1, k.shape[-2])
+            or torch.is_grad_enabled() or torch.compiler.is_compiling()
+            or torch.cuda.is_current_stream_capturing() or torch.is_autocast_enabled(q.device.type)):
+        return None
+    extra = (q.shape[1] // k.shape[1] - 1) * (k.numel() + v.numel()) * k.element_size()
+    if extra < 16 * 1024**2 or memory_management.get_free_memory(q.device) >= extra + 512 * 1024**2:
+        return None
+    return grouped_masked_attention(q, k, v, mask, scale=kwargs.get("scale"))

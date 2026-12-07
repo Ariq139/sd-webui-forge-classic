@@ -16,13 +16,22 @@ def can_consume(model, state):
                     for m in model.modules()))
 
 
-def consume_state_dict(model, state, *, assign=False, normalize=None):
+def consume_state_dict(model, state, *, assign=False, normalize=None, materialize=None):
     if not can_consume(model, state):
         raise ValueError("Checkpoint is not eligible for destructive loading")
     missing, unexpected, errors = [], [], []
 
     def load(module, local, prefix):
         metadata = {"assign_to_params_buffers": True} if assign else {}
+        if materialize is not None:
+            # The standard non-leaf loader reads only its own entries, not
+            # child weights. An audited custom leaf can also inspect aliases
+            # such as 'scale' and quantization companions.
+            standard = type(module)._load_from_state_dict is torch.nn.Module._load_from_state_dict
+            own_names = (*module._parameters, *module._buffers, "_extra_state")
+            for key in list(local):
+                if not standard or key[len(prefix):] in own_names:
+                    local[key] = materialize(local[key])
         if normalize is not None:
             for name in (*module._parameters, *module._buffers):
                 key = prefix + name

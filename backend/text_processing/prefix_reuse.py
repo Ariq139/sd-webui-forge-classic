@@ -32,7 +32,7 @@ def offset_causal_mask(length, prefix_length, *, dtype, device):
 
 
 def run_shared_prefix(layers, prefix, suffixes, prefix_rope, suffix_ropes,
-                      attention, requested, norm):
+                      attention, requested, norm, *, reuse_workspace=False):
     """Run native decoder blocks with one prefix KV per layer.
 
     requested=None returns normalized last states; an int selects an
@@ -59,14 +59,23 @@ def run_shared_prefix(layers, prefix, suffixes, prefix_rope, suffix_ropes,
         if (kv is None or kv[2] != prefix_length or kv[0].shape[2] != prefix_length
                 or kv[1].shape[2] != prefix_length):
             raise RuntimeError("Shared prefix requires exact-length immutable KV")
-        # The native Attention concatenates rather than modifying a cache with
-        # no spare capacity. Each suffix sees only the same prefix and itself.
+        # Native Attention supports an exact prefix index in a larger
+        # workspace. Every suffix overwrites only its own tail; no previous
+        # suffix tokens become visible. Unknown callers retain concatenation.
+        if reuse_workspace:
+            capacity = prefix_length + max(s.shape[1] for s in suffixes)
+            buffers = tuple(t.new_empty((*t.shape[:2], capacity, t.shape[3])) for t in kv[:2])
+            for dst, src in zip(buffers, kv[:2]):
+                dst[:, :, :prefix_length].copy_(src)
+            kv = (*buffers, prefix_length)
         for j, suffix in enumerate(suffixes):
             suffixes[j], suffix_kv = layer(
                 x=suffix, attention_mask=masks[j], freqs_cis=suffix_ropes[j],
                 optimized_attention=attention, past_key_value=kv)
             del suffix_kv
         del kv
+        if reuse_workspace:
+            del buffers
         if type(requested) is int and i == requested:
             return joined()
     if requested is not None:
@@ -187,7 +196,7 @@ def try_shared_prefix_pair(encoder, left, right, prefix_length, device):
             suffixes = [embed(row[prefix_length:]) for row in (left, right)]
             return run_shared_prefix(model.layers, prefix, suffixes, rope(0, prefix_length),
                                      [rope(prefix_length, len(row)) for row in (left, right)],
-                                     attention_pytorch, requested, model.norm)
+                                     attention_pytorch, requested, model.norm, reuse_workspace=True)
 
     try:
         results = run()

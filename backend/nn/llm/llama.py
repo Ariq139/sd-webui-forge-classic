@@ -322,6 +322,10 @@ class MLP(nn.Module):
 
     def forward(self, x):
         if type(self) is MLP and single_gpu_flag("remaining_experiments"):
+            from backend.bounded_execution import try_resident_mlp
+            bounded = try_resident_mlp(self, x)
+            if bounded is not None:
+                return bounded
             with shared_activation_scope(x, (self.gate_proj, self.up_proj)):
                 pair = try_packed_gate_up(x, self.gate_proj, self.up_proj)
                 if pair is None:
@@ -824,7 +828,7 @@ class Qwen35_9BConfig:
     rope_scale = None
 
 
-def torch_chunk_gated_delta_rule(query, key, value, g, beta, chunk_size=64, initial_state=None, output_final_state=False):
+def torch_chunk_gated_delta_rule(query, key, value, g, beta, chunk_size=64, initial_state=None, output_final_state=False, *, triangular=False):
     initial_dtype = query.dtype
     query = F.normalize(query, dim=-1)
     key = F.normalize(key, dim=-1)
@@ -851,11 +855,15 @@ def torch_chunk_gated_delta_rule(query, key, value, g, beta, chunk_size=64, init
     g = g.cumsum(dim=-1)
     decay_mask = ((g.unsqueeze(-1) - g.unsqueeze(-2)).tril().exp().float()).tril()
     attn = -((k_beta @ key.transpose(-1, -2)) * decay_mask).masked_fill(mask, 0)
-    for i in range(1, chunk_size):
-        row = attn[..., i, :i].clone()
-        sub = attn[..., :i, :i].clone()
-        attn[..., i, :i] = row + (row.unsqueeze(-1) * sub).sum(-2)
-    attn = attn + torch.eye(chunk_size, dtype=attn.dtype, device=attn.device)
+    if triangular:
+        from backend.bounded_execution import delta_triangular_inverse
+        attn = delta_triangular_inverse(attn)
+    else:
+        for i in range(1, chunk_size):
+            row = attn[..., i, :i].clone()
+            sub = attn[..., :i, :i].clone()
+            attn[..., i, :i] = row + (row.unsqueeze(-1) * sub).sum(-2)
+        attn = attn + torch.eye(chunk_size, dtype=attn.dtype, device=attn.device)
     value = attn @ v_beta
     k_cumdecay = attn @ (k_beta * g.exp().unsqueeze(-1))
     last_recurrent_state = torch.zeros(batch_size, num_heads, k_head_dim, v_head_dim).to(value) if initial_state is None else initial_state.to(value)
@@ -934,7 +942,11 @@ class GatedDeltaNet(nn.Module):
             query = query.repeat_interleave(rep, dim=2)
             key = key.repeat_interleave(rep, dim=2)
 
-        core_attn_out, _ = torch_chunk_gated_delta_rule(query, key, value, g=g, beta=beta, initial_state=None, output_final_state=False)
+        from backend.bounded_execution import bounded_delta_rule, delta_admitted
+        if delta_admitted(self, query):
+            core_attn_out, _ = bounded_delta_rule(torch_chunk_gated_delta_rule, query, key, value, g, beta)
+        else:
+            core_attn_out, _ = torch_chunk_gated_delta_rule(query, key, value, g=g, beta=beta, initial_state=None, output_final_state=False)
 
         core_attn_out = self.norm(core_attn_out.reshape(-1, self.value_head_dim)) * F.silu(z.reshape(-1, self.value_head_dim))
         output = self.out_proj(core_attn_out.reshape(batch_size, seq_len, -1))
@@ -1066,12 +1078,29 @@ class Qwen35Transformer(nn.Module):
         intermediate = None
         all_intermediate = None
         only_layers = None
+        # Qwen3.5's native contract always appends the final normalized
+        # state, even for a list that does not request the final layer.
+        count = (len(self.layers) + 1 if intermediate_output == "all" else
+                 1 + len(set(intermediate_output).intersection(range(len(self.layers))))
+                 if type(intermediate_output) is list and all(type(i) is int for i in intermediate_output) else 0)
+        direct = (count > 1 and type(self) is Qwen35Transformer
+                  and single_gpu_flag("memory_safeguards")
+                  and type(x) is torch.Tensor and x.is_cuda and not self.training
+                  and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
+                  and not torch.cuda.is_current_stream_capturing()
+                  and not torch.is_autocast_enabled(x.device.type)
+                  and cache_dependencies_safe(self))
+        def collect(value):
+            if direct:
+                all_intermediate.append(value)
+            else:
+                all_intermediate.append(value.unsqueeze(1).clone())
         if intermediate_output is not None:
             if isinstance(intermediate_output, list):
-                all_intermediate = []
+                all_intermediate = HiddenStateAssembly(count) if direct else []
                 only_layers = set(intermediate_output)
             elif intermediate_output == "all":
-                all_intermediate = []
+                all_intermediate = HiddenStateAssembly(count) if direct else []
                 intermediate_output = None
             elif intermediate_output < 0:
                 intermediate_output = len(self.layers) + intermediate_output
@@ -1079,7 +1108,7 @@ class Qwen35Transformer(nn.Module):
         for i, layer in enumerate(self.layers):
             if all_intermediate is not None:
                 if only_layers is None or (i in only_layers):
-                    all_intermediate.append(x.unsqueeze(1).clone())
+                    collect(x)
 
             x, _ = layer(x=x, attention_mask=mask, freqs_cis=freqs_cis, optimized_attention=attention_function)
 
@@ -1090,8 +1119,8 @@ class Qwen35Transformer(nn.Module):
             x = self.norm(x)
 
         if all_intermediate is not None:
-            all_intermediate.append(x.unsqueeze(1).clone())
-            intermediate = torch.cat(all_intermediate, dim=1)
+            collect(x)
+            intermediate = all_intermediate.finish() if direct else torch.cat(all_intermediate, dim=1)
 
         if intermediate is not None and final_layer_norm_intermediate and self.norm is not None:
             intermediate = self.norm(intermediate)

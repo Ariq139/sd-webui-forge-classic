@@ -63,6 +63,10 @@ def scaled_dot_product_attention(q, k, v, *args, **kwargs):
     q, k, v = match_attention_dtypes(q, k, v)
     attn_mask = args[0] if len(args) > 0 else kwargs.get("attn_mask")
     if kwargs.get("enable_gqa", False) and attn_mask is not None:
+        from backend.native_gqa import try_masked_gqa
+        grouped = try_masked_gqa(q, k, v, attn_mask, args, kwargs)
+        if grouped is not None:
+            return grouped
         k, v = repeat_kv_for_gqa(k, v, q.shape[-3], -3)
         kwargs["enable_gqa"] = False
     try:
@@ -105,6 +109,10 @@ try:
                         params = torch.backends.cuda.SDPAParams(q, k, v, attn_mask, dropout_p, is_causal, True)
                         supports_native_gqa = torch.backends.cuda.can_use_flash_attention(params) or torch.backends.cuda.can_use_cudnn_attention(params) or torch.backends.cuda.can_use_efficient_attention(params)
                         if not supports_native_gqa:
+                            from backend.native_gqa import try_masked_gqa
+                            grouped = try_masked_gqa(q, k, v, attn_mask, args, kwargs)
+                            if grouped is not None:
+                                return grouped
                             k, v = repeat_kv_for_gqa(k, v, q.shape[-3], -3)
                             kwargs["enable_gqa"] = False
                     try:
@@ -493,6 +501,10 @@ class ForgeOperations:
 
         def forward(self, x):
             if self.parameters_manual_cast:
+                from backend.embedding_rows import try_dense_embedding_rows
+                selected = try_dense_embedding_rows(self, x)
+                if selected is not None:
+                    return selected
                 weight, bias, signal = weights_manual_cast(self, x, skip_weight_dtype=True, skip_bias_dtype=True)
                 with main_stream_worker(weight, bias, signal):
                     return torch.nn.functional.embedding(x, weight, self.padding_idx, self.max_norm, self.norm_type, self.scale_grad_by_freq, self.sparse)
@@ -738,6 +750,10 @@ class ForgeOperationsGGUF(ForgeOperations):
                     dense = dequantize_tensor(weight)
                     o = torch.nn.functional.embedding(x, dense, self.padding_idx, self.max_norm, self.norm_type, self.scale_grad_by_freq, self.sparse)
                     return o.to(dtype=self._dtype)
+            from backend.embedding_rows import try_dense_embedding_rows
+            selected = try_dense_embedding_rows(self, x)
+            if selected is not None:
+                return selected.to(dtype=self._dtype)
             weight, bias, signal = weights_manual_cast(self, x, weight_fn=dequantize_tensor, skip_weight_dtype=True, skip_bias_dtype=True)
             with main_stream_worker(weight, bias, signal):
                 o = torch.nn.functional.embedding(x, weight, self.padding_idx, self.max_norm, self.norm_type, self.scale_grad_by_freq, self.sparse)
