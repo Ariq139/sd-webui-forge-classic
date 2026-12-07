@@ -115,9 +115,16 @@ def fixed_schedule(model, sigmas, ones, *, enabled=True):
             and not torch.cuda.is_current_stream_capturing()
             and tensor_stamp(sigmas) is not None):
         from modules.sd_samplers_kdiffusion import CFGDenoiserKDiffusion
-        from backend.sampling.invariant_cache import cache_dependencies_safe
+        from modules.sd_samplers_cfg_denoiser import CFGDenoiser
+        # The sampler wrapper itself is normally constructed with training=True;
+        # only the actual inference model must be in eval mode.
         if (type(model) is CFGDenoiserKDiffusion and not model.classic_ddim_eps_estimation
-                and model.mask is None and cache_dependencies_safe(model)):
+                and model.mask is None
+                and getattr(model.forward, "__func__", None) is CFGDenoiser.forward
+                and not any(name in vars(model) for name in ("forward", "_forward", "_call_impl"))
+                and not model._forward_hooks and not model._forward_pre_hooks
+                and not torch.nn.modules.module._global_forward_hooks
+                and not torch.nn.modules.module._global_forward_pre_hooks):
             state = FixedSchedule(sigmas, ones)
     try:
         yield state
@@ -155,11 +162,15 @@ def native_schedule_model(model, sigma, x, *, admitted):
         from backend.sampling.invariant_cache import current_invariant_revision
         state, index, _ = current
         revision = current_invariant_revision()
-        if (revision is not None and type(model) is KModel and type(model.diffusion_model) is Anima
+        if (revision is not None and state.valid() and 0 <= index < state.sigmas.numel() - 1
+                and type(model) is KModel and type(model.diffusion_model) is Anima
                 and type(model.predictor) in (PredictionFlux, PredictionDiscreteFlow)
                 and sigma.shape == (1,) and x.ndim == 5 and x.shape[0] == x.shape[2] == 1
                 and x.is_cuda and x.device == sigma.device
-                and not model.diffusion_model.training and not torch.is_autocast_enabled(x.device.type)):
+                and not model.diffusion_model.training and not torch.is_autocast_enabled(x.device.type)
+                and not torch.cuda.is_current_stream_capturing()
+                and not any(name in vars(model.predictor) for name in ("timestep", "forward"))
+                and not model._forward_hooks and not model._forward_pre_hooks):
             owner = (id(model), revision, id(model.predictor), type(model.predictor),
                      getattr(model.predictor, "multiplier", None), x.device,
                      tuple(x.shape), model.computation_dtype, sigma.dtype)
@@ -191,7 +202,10 @@ def _dense_stamp(dependencies, custom=()):
                     or getattr(child, "forge_force_cast_weights", False)):
                 return None
             stamp.append((id(child), id(type(child).forward),
-                          getattr(child, "inplace", None), getattr(child, "eps", None)))
+                          getattr(child, "inplace", None), getattr(child, "eps", None),
+                          getattr(child, "normalized_shape", None),
+                          getattr(child, "add", None), getattr(child, "num_channels", None),
+                          getattr(child, "parameters_manual_cast", None)))
             for parameter in child.parameters(recurse=False):
                 if type(parameter) is not torch.nn.Parameter or parameter.dtype not in (
                         torch.float16, torch.bfloat16, torch.float32):
@@ -216,6 +230,7 @@ def scheduled_embedding(model, timesteps, dtype):
     stamp = _dense_stamp((model.t_embedder, model.t_embedding_norm),
                          custom=(Timesteps, TimestepEmbedding))
     if stamp is None:
+        active.state.lookup(("embedding", dtype), None)
         return None
 
     def compute():
@@ -245,11 +260,12 @@ def scheduled_modulations(block, embedding):
     if type(block) is not Block:
         return None
     branches = _branches(block)
-    stamp = _dense_stamp(branches)
-    if stamp is None:
-        return None
     full_embedding = active.inputs[0]
     key = ("block", id(block), full_embedding.dtype)
+    stamp = _dense_stamp(branches)
+    if stamp is None:
+        active.state.lookup(key, None)
+        return None
     values = active.state.compute(key, stamp, active.index,
                                   full_embedding.shape[0] * block.x_dim * 9 * full_embedding.element_size(),
                                   full_embedding.device,
@@ -269,6 +285,6 @@ def cached_modulation_modules(block):
     branches = _branches(block)
     stamp = _dense_stamp(branches)
     key = ("block", id(block), active.inputs[0].dtype)
-    if stamp is None or active.state.lookup(key, stamp) is None:
+    if active.state.lookup(key, stamp) is None:
         return ()
     return frozenset(child for branch in branches for child in branch.modules())

@@ -49,3 +49,20 @@ def test_inference_schedule_without_version_is_rejected():
     with torch.inference_mode():
         state = FixedSchedule(torch.tensor([1., .5, 0.]), torch.ones(1))
     assert not state.valid()
+
+
+def test_failed_dependency_invalidates_cached_modulations():
+    state = FixedSchedule(torch.tensor([1., .5, 0.]), torch.ones(1))
+    assert state.remember("mod", (1,), (torch.ones(2, 2),))
+    assert state.lookup("mod", None) is None
+    assert state.disabled and state.used == 0
+
+
+def test_schedule_context_unwinds_on_exception():
+    state = FixedSchedule(torch.tensor([1., .5, 0.]), torch.ones(1))
+    try:
+        with schedule_evaluation(state, 0, torch.ones(1)):
+            raise RuntimeError("interrupt")
+    except RuntimeError:
+        pass
+    assert _EVALUATION.get() is None

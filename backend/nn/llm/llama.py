@@ -487,6 +487,7 @@ class Llama2_(nn.Module):
                   and attention_function is attention_pytorch and x.is_cuda
                   and not torch.version.hip and torch.cuda.get_device_capability(x.device) >= (8, 0)
                   and not torch.is_grad_enabled() and not torch.cuda.is_current_stream_capturing()
+                  and not torch.compiler.is_compiling() and not torch.is_autocast_enabled(x.device.type)
                   and not embeds_info and deepstack_embeds is None and visual_pos_masks is None
                   and cache_dependencies_safe(self)
                   and (attention_mask is None or kwargs.get("_forge_unpadded_causal", False)

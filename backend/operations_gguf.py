@@ -302,7 +302,7 @@ def try_cpu_gguf_embedding(layer, indices):
     if (not single_gpu_flag("remaining_experiments") or torch.is_grad_enabled()
             or torch.compiler.is_compiling() or indices.device.type not in ("cpu", "cuda")
             or indices.is_cuda and torch.cuda.is_current_stream_capturing()
-            or weight is None or weight.device.type != "cpu" or layer.padding_idx is not None
+            or type(weight) is not ParameterGGUF or weight.device.type != "cpu" or layer.padding_idx is not None
             or layer.max_norm is not None or layer.scale_grad_by_freq or layer.sparse
             or layer.weight_function or layer.bias_function or not cache_dependencies_safe(layer)
             or getattr(layer, "forge_force_cast_weights", False)
@@ -341,7 +341,11 @@ def chunked_gguf_linear_candidate(weight, x, bias=None):
         return False
     # A bounded fallback, not a substitute for a working native quantized GEMM.
     dense_bytes = weight.shape[0] * weight.shape[1] * x.element_size()
-    return dense_bytes >= 64 * 1024**2
+    if dense_bytes < 64 * 1024**2:
+        return False
+    output_bytes = x.numel() // weight.shape[1] * weight.shape[0] * x.element_size()
+    # Preserve the original one-GEMM fallback when memory is plentiful.
+    return torch.cuda.mem_get_info(x.device)[0] < 512 * 1024**2 + dense_bytes + output_bytes
 
 
 def try_chunked_gguf_linear(weight, x, bias=None):
