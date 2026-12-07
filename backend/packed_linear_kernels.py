@@ -81,7 +81,7 @@ if triton is not None:
             group = local // 16
             d = tl.load((base + 108).to(tl.pointer_type(tl.float16))).to(DTYPE).to(tl.float32)
             lo = (tl.load(base + 96 + group % 8) >> (group // 8 * 4)) & 15
-            hi = (tl.load(base + 104 + group % 4) >> (group % 4 * 2)) & 3
+            hi = (tl.load(base + 104 + group % 4) >> (group // 4 * 2)) & 3
             scale = (lo.to(tl.int32) | (hi.to(tl.int32) << 4)) - 32
             scaled = (d * scale.to(tl.float32)).to(DTYPE).to(tl.float32)
             qs = tl.load(base + 32 + local // 128 * 32 + local % 32)
