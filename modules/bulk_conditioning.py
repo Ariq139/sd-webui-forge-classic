@@ -45,7 +45,9 @@ def condition_key(p, function, prompts, params, extra_network_data):
     from modules import prompt_parser
     if current_bulk() is None or extra_network_data or getattr(p, "enable_hr", False):
         return None
-    if type(prompts) is not prompt_parser.SdConditioning or any(type(s) is not str for s in prompts):
+    if (type(prompts) is not prompt_parser.SdConditioning or any(type(s) is not str for s in prompts)
+            or len(prompts) > 4096 or sum(len(s) for s in prompts) > 256 * 1024
+            or function not in (prompt_parser.get_learned_conditioning, prompt_parser.get_multicond_learned_conditioning)):
         return None
     from backend.nn.llm.llama import Qwen3_06B, Qwen3_4B, Qwen3_8B
     from backend.nn.t5 import IntegratedT5
@@ -91,7 +93,14 @@ def remember_condition(key, condition, metadata):
     bulk = current_bulk()
     if bulk is None or key is None:
         return
+    if (type(metadata) is not dict or len(metadata) > 128
+            or any(type(k) is not str or type(v) not in (str, int, float, bool, type(None))
+                   for k, v in metadata.items())):
+        return
+    metadata_size = sum(len(k.encode("utf-8")) + len(str(v).encode("utf-8")) for k, v in metadata.items())
+    if metadata_size > 256 * 1024:
+        return
     snapshot = snapshot_condition(condition)
     if snapshot is not None:
         value, size = snapshot
-        bulk.conditions.put(key, (value, dict(metadata)), size)
+        bulk.conditions.put(key, (value, dict(metadata)), size + metadata_size)

@@ -35,6 +35,10 @@ def test_cpu_row_selection_int8():
     torch.testing.assert_close(selected[inverse], raw[ids])
     torch.testing.assert_close(metadata.scale[inverse], params.scale[ids])
     assert metadata.orig_shape == (2, 8)
+    params.scale = params.scale.reshape(20, 1)
+    _, metadata = select_fields("TensorWiseINT8Layout", raw, params, unique)
+    assert metadata.scale.shape == (2, 1)
+    torch.testing.assert_close(metadata.scale[inverse], params.scale[ids])
     params.convrot = True
     assert select_fields("TensorWiseINT8Layout", raw, params, unique) is None
 

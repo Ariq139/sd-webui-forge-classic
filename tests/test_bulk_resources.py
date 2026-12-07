@@ -82,3 +82,24 @@ def test_numbered_saves_sequence_cache():
         assert state.saver.next_sequence("out", "", lambda: 99) == 18
         state.saver.note_sequence("out", "", 21)
         assert state.saver.next_sequence("out", "", lambda: 99) == 22
+
+
+def test_dormant_graph_eviction_is_owner_specific():
+    from modules.batch_resources import evict_bulk_graph
+
+    class Slot:
+        def __init__(self, owner):
+            self.key = (id(owner),)
+            self.cleared = False
+
+        def clear(self):
+            self.cleared = True
+
+    owner, other = object(), object()
+    with bulk_scope(True) as state:
+        slot = Slot(owner)
+        state.graph = slot
+        evict_bulk_graph(other)
+        assert state.graph is slot and not slot.cleared
+        evict_bulk_graph(owner)
+        assert state.graph is None and slot.cleared

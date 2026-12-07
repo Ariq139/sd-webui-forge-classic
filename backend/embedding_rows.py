@@ -51,7 +51,12 @@ def select_fields(layout, raw, params, unique):
         if (not params.is_weight or params.convrot or raw.dtype != torch.int8
                 or tuple(raw.shape) != (n, k) or params.scale.numel() not in (1, n)):
             return None
-        scale = params.scale if params.scale.numel() == 1 else params.scale.reshape(n).index_select(0, unique)
+        if params.scale.numel() == 1:
+            scale = params.scale
+        elif params.scale.ndim and params.scale.shape[0] == n:
+            scale = params.scale.index_select(0, unique).contiguous()
+        else:
+            return None
         fields = {"scale": scale}
     elif layout == "TensorCoreAWQW4A16Layout":
         fields = {"scale": params.scale.index_select(1, unique).contiguous(),

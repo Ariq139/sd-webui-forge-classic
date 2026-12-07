@@ -1041,7 +1041,8 @@ def process_images_inner(p: StableDiffusionProcessing) -> Processed:
     inf.require_bounded_retention(p.infinite_generation, retain_all, p._retain_all_pixels)
     from modules.batch_resources import bulk_scope
     from backend.single_gpu_fastpaths import single_gpu_flag
-    bulk = (single_gpu_flag("remaining_experiments") and type(p) is StableDiffusionProcessingTxt2Img
+    selected = p.script_args.get(0, 0) if isinstance(p.script_args, dict) else (p.script_args[0] if p.script_args else 0)
+    bulk = (not selected and single_gpu_flag("remaining_experiments") and type(p) is StableDiffusionProcessingTxt2Img
             and (p.n_iter > 1 or p.batch_size > 1 or p.infinite_generation)
             and not getattr(p, "enable_hr", False)
             and p.refiner_checkpoint in (None, "", "None", "none")
@@ -1252,10 +1253,6 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
         gallery_budget = max(0, int(getattr(opts, "forge_bulk_gallery_mib", 0))) * 1024**2
     if plain_bulk and not p.is_api and not script_callbacks.callback_map.get("callbacks_image_grid"):
         grid_budget = max(0, int(getattr(opts, "forge_bulk_grid_mib", 0))) * 1024**2
-    discard_api = (plain_bulk and p.is_api and getattr(p, "_forge_no_send_images", False)
-                   and batch_plan is None and p.save_samples()
-                   and (p.do_not_save_grid or not (opts.grid_save or opts.return_grid))
-                   and not opts.return_mask and not opts.return_mask_composite)
     async_save = (plain_bulk and getattr(opts, "forge_bulk_async_save", False)
                   and (p.scripts is None or not scripts_require_latents(p.scripts, p.script_args, "requires_sync_image_saves")))
     last_completed = None
@@ -1632,7 +1629,6 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
                 else:
                     # Never trim a prefix that could contain unsaved results.
                     gallery_budget = 0
-                discard_api = False
             if save_samples and not state.interrupted and not state.skipped:
                 if gallery_budget:
                     if gallery_omitted:
@@ -1642,9 +1638,6 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
                     else:
                         gallery_omitted += trim_saved_prefix(output_images, infotexts, gallery_budget)
                         gallery_kept = len(output_images)
-                elif discard_api:
-                    output_images.clear()
-                    infotexts.clear()
 
             if _is_video:
                 video_path = images.save_video(p, frames, info=infotext(use_main_prompt=True))
