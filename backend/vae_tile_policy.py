@@ -41,7 +41,7 @@ def video_tile_memory(shape, tile_t, tile_x, tile_y, estimate, dtype, *, output_
     return work
 
 
-def retry_tiles(run, x, y, overlap, estimate, available, is_oom, cleanup, *, alignment=1, minimum=16):
+def retry_tiles(run, x, y, overlap, estimate, available, is_oom, cleanup, *, alignment=1, minimum=16, prepare=None):
     """Retry an automatic tile allocation with strictly smaller legal tiles.
 
     The exception's frame is released before cleanup. Never swallow a device
@@ -49,6 +49,10 @@ def retry_tiles(run, x, y, overlap, estimate, available, is_oom, cleanup, *, ali
     """
     while True:
         try:
+            if prepare is not None:
+                # Record the geometry after model placement and fitting,
+                # so a retry always shrinks the tile that actually failed.
+                x, y, overlap = prepare(x, y, overlap)
             return run(x, y, overlap)
         except Exception as error:
             if estimate is None or not is_oom(error):

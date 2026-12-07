@@ -166,3 +166,23 @@ def test_block_row_gather_matches_dense_q4_and_q8():
             subset = _row_subset(weight, rows.index_select(0, ids))
             expected = dequantize_tensor(weight.copy_with_data(weight.data.clone())).index_select(0, ids)
             torch.testing.assert_close(dequantize_tensor(subset), expected, rtol=0, atol=0)
+
+
+def test_q8_signed_payload_matches_independent_reference():
+    from backend.operations_gguf import _packed_k_rows, _row_subset, dequantize_tensor
+
+    codes = torch.tensor([-128, -127, -17, -1, 0, 1, 31, 127], dtype=torch.int8).repeat(4)
+    for dtype in (torch.float16, torch.bfloat16):
+        raw = torch.cat((torch.tensor([0.5], dtype=torch.float16).view(torch.uint8),
+                         codes.view(torch.uint8))).repeat(3, 1)
+        weight = ParameterGGUF(raw.clone(), tensor_type=GGMLQuantizationType.Q8_0, tensor_shape=(3, 32))
+        weight.computation_dtype = dtype
+        reference = (codes.to(dtype) * 0.5).repeat(3, 1)
+        for baked in (False, True):
+            if baked:
+                weight.gguf_cls.bake(weight)
+            rows = _packed_k_rows(weight)
+            selected = _row_subset(weight, rows.index_select(0, torch.tensor([2, 0])))
+            torch.testing.assert_close(dequantize_tensor(selected), reference[[2, 0]], rtol=0, atol=0)
+            torch.testing.assert_close(dequantize_tensor(weight.copy_with_data(weight.data.clone())),
+                                       reference, rtol=0, atol=0)

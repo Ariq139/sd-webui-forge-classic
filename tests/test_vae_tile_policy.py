@@ -68,3 +68,30 @@ def test_allocation_retry_shrinks_without_swallowing_other_errors():
     with pytest.raises(OOM):
         retry_tiles(run, 64, 64, 16, None, lambda: 1024,
                     lambda error: isinstance(error, OOM), lambda: None)
+
+
+def test_retry_uses_actual_fitted_geometry_not_original_request():
+    import pytest
+    from backend.vae_tile_policy import retry_tiles
+
+    class OOM(Exception):
+        pass
+
+    attempted = []
+    def run(x, y, overlap):
+        attempted.append((x, y, overlap))
+        raise OOM("forced allocation failure")
+
+    estimate = lambda x, y: x*y
+    with pytest.raises(OOM):
+        retry_tiles(run, 64, 64, 16, estimate, lambda: 256,
+                    lambda error: isinstance(error, OOM), lambda: None,
+                    prepare=lambda x, y, o: fit_tiles(x, y, o, estimate, 256))
+    assert attempted == [(16, 16, 4)]
+
+    attempted.clear()
+    with pytest.raises(OOM):
+        retry_tiles(run, 128, 128, 32, estimate, lambda: 1024,
+                    lambda error: isinstance(error, OOM), lambda: None,
+                    prepare=lambda x, y, o: fit_tiles(x, y, o, estimate, 1024))
+    assert attempted == [(32, 32, 8), (16, 16, 4)]

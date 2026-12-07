@@ -374,7 +374,7 @@ class VAE:
     def decode(self, samples_in: torch.Tensor, output_device=None):
         output_device = self.output_device if output_device is None else output_device
         if memory_management.VAE_ALWAYS_TILED:
-            return self.decode_tiled(samples_in, output_device=output_device)
+            return self.decode_tiled(samples_in, output_device=output_device, _adaptive=self._adaptive_tile_retry())
 
         pixel_samples = None
         _tile = False
@@ -417,23 +417,25 @@ class VAE:
         output_device = self.output_device if output_device is None else output_device
         estimate = self._tile_estimate(samples, output_device, encode=False, tile_t=999 if self.is_wan else None)
         available = lambda: int(memory_management.get_free_memory(self.device) * 0.85)
-        def run(x, y, o):
+        def prepare(x, y, o):
             memory_used = estimate(x, y) if estimate is not None else self.memory_used_decode(samples.shape, self.vae_dtype)
             memory_management.load_models_gpu([self.patcher], memory_required=memory_used)
-            if _adaptive and estimate is not None:
-                x, y, o = fit_tiles(x, y, o, estimate, available())
+            return fit_tiles(x, y, o, estimate, available()) if _adaptive and estimate is not None else (x, y, o)
+
+        def run(x, y, o):
             if not self.is_wan:
                 return self.decode_tiled_(samples, tile_x=x, tile_y=y, overlap=o, output_device=output_device)
             return self.decode_tiled_3d(samples, tile_x=x, tile_y=y, overlap=(1, o, o), output_device=output_device)
 
         output = retry_tiles(run, tile_x, tile_y, overlap, estimate if _adaptive else None,
-                             available, memory_management.is_oom, memory_management.soft_empty_cache)
+                             available, memory_management.is_oom,
+                             lambda: memory_management.soft_empty_cache(force=True), prepare=prepare)
         return output.movedim(1, -1)
 
     def encode(self, pixel_samples: torch.Tensor, output_device=None):
         output_device = self.output_device if output_device is None else output_device
         if memory_management.VAE_ALWAYS_TILED:
-            return self.encode_tiled(pixel_samples, output_device=output_device)
+            return self.encode_tiled(pixel_samples, output_device=output_device, _adaptive=self._adaptive_tile_retry())
 
         _samples = pixel_samples.movedim(-1, 1)
         if self.is_wan and _samples.ndim < 5:
@@ -488,18 +490,21 @@ class VAE:
         available = lambda: int(memory_management.get_free_memory(self.device) * 0.85)
         alignment = (max(1, int(self.downscale_ratio[-1] if self.is_wan else self.downscale_ratio))
                      if _adaptive and estimate is not None else 1)
-        def run(x, y, o):
+        def prepare(x, y, o):
             memory_used = estimate(x, y) if estimate is not None else self.memory_used_encode(pixel_samples.shape, self.vae_dtype)
             memory_management.load_models_gpu([self.patcher], memory_required=memory_used)
-            if _adaptive and estimate is not None:
-                x, y, o = fit_tiles(x, y, o, estimate, available(), alignment=alignment, minimum=64)
+            return (fit_tiles(x, y, o, estimate, available(), alignment=alignment, minimum=64)
+                    if _adaptive and estimate is not None else (x, y, o))
+
+        def run(x, y, o):
             if not self.is_wan:
                 return self.encode_tiled_(pixel_samples, tile_x=x, tile_y=y, overlap=o, output_device=output_device)
             return self.encode_tiled_3d(pixel_samples, tile_t=tile_t, tile_x=x, tile_y=y, overlap=(1, o, o), output_device=output_device)
 
         return retry_tiles(run, tile_x, tile_y, overlap, estimate if _adaptive else None,
-                           available, memory_management.is_oom, memory_management.soft_empty_cache,
-                           alignment=alignment, minimum=64)
+                           available, memory_management.is_oom,
+                           lambda: memory_management.soft_empty_cache(force=True),
+                           alignment=alignment, minimum=64, prepare=prepare)
 
     @staticmethod
     def process_input(image: torch.Tensor):
