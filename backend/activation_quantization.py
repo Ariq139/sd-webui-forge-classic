@@ -39,13 +39,16 @@ def _retained_bytes(cache, *, include_native=True):
     return sum(sizes) if all(size is not None for size in sizes) else MAX_SHARED_BYTES
 
 
+def _destination_bytes(cache):
+    destinations = cache.get(_DESTINATIONS)
+    return 0 if destinations is None or destinations.buffer is None else destinations.buffer.untyped_storage().nbytes()
+
+
 def retained_activation_bytes():
     active = _ACTIVE.get()
     if active is None:
         return 0
-    destinations = active[1].get(_DESTINATIONS)
-    output_bytes = 0 if destinations is None or destinations.buffer is None else destinations.buffer.untyped_storage().nbytes()
-    return _retained_bytes(active[1]) + output_bytes
+    return _retained_bytes(active[1]) + _destination_bytes(active[1])
 
 
 def _activation_budget(source):
@@ -56,7 +59,7 @@ def _activation_budget(source):
 
 
 def _can_retain(cache, source, size):
-    return (size is not None and size > 0 and _retained_bytes(cache) + size <= _activation_budget(source)
+    return (size is not None and size > 0 and _retained_bytes(cache) + _destination_bytes(cache) + size <= _activation_budget(source)
             and (not source.is_cuda or torch.cuda.mem_get_info(source.device)[0] >= _MIN_HEADROOM + size))
 
 
@@ -275,9 +278,14 @@ def try_shared_int8_linear(source, weight, weight_scale, bias, *, convrot=False,
             return None
         with record_region("forge::shared_int8_cuda_linear"):
             destinations = active[1].get(_DESTINATIONS)
+            def destination():
+                if destinations.buffer is None and not _can_retain(active[1], source, destinations.total * source.element_size()):
+                    return None
+                return destinations.take(module)
             output = try_native_cutlass(source, weight, weight_scale, bias, convrot, native_cache, cuda,
-                                        destination_factory=None if destinations is None else lambda: destinations.take(module),
-                                        budget=max(0, _activation_budget(source) - _retained_bytes(active[1], include_native=False)))
+                                        destination_factory=None if destinations is None else destination,
+                                        budget=max(0, _activation_budget(source) - _retained_bytes(active[1], include_native=False)
+                                                   - _destination_bytes(active[1])))
             if output is not None and getattr(args, "reuse_prefetch_buffers", False):
                 from backend.weight_prefetch import mark_native_int8_prefetch_consumed
                 mark_native_int8_prefetch_consumed(module, weight, weight_scale, torch.cuda.current_stream(source.device))

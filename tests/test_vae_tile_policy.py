@@ -95,3 +95,13 @@ def test_retry_uses_actual_fitted_geometry_not_original_request():
                     lambda error: isinstance(error, OOM), lambda: None,
                     prepare=lambda x, y, o: fit_tiles(x, y, o, estimate, 1024))
     assert attempted == [(32, 32, 8), (16, 16, 4)]
+
+
+def test_stripe_estimate_retains_output_and_reduces_large_blend_reserve():
+    estimate = lambda shape, dtype: 0
+    options = dict(output_scale=8, output_channels=3, output_on_device=True)
+    shape = (2, 4, 512, 512)
+    legacy = tile_memory(shape, 32, 32, estimate, None, **options)
+    striped = tile_memory(shape, 32, 32, estimate, None, **options, stripes=True)
+    output = 2 * 4096 * 4096 * 3 * 4
+    assert output < striped < legacy

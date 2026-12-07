@@ -1,16 +1,27 @@
 """Memory estimates for the three 2D tiled VAE passes."""
 
 
-def tile_memory(shape, tile_x, tile_y, estimate, dtype, *, output_scale, output_channels, output_on_device):
+def tile_memory(shape, tile_x, tile_y, estimate, dtype, *, output_scale, output_channels, output_on_device, stripes=False):
     """Estimate peak tile work plus full output/blending buffers on the VAE GPU."""
     batch, channels, height, width = shape
     orientations = ((tile_y, tile_x), (tile_y * 2, tile_x // 2), (tile_y // 2, tile_x * 2))
     work = max(estimate((1, channels, min(height, y), min(width, x)), dtype) for y, x in orientations)
     if output_on_device:
-        # The first full result may coexist with a second/third pass and its
-        # per-image accumulators. Reserve conservatively for float32 outputs.
-        output_bytes = round(height * output_scale) * round(width * output_scale) * output_channels * 4
-        work += output_bytes * (3 * batch + 4)
+        # Float32 result, live stripe/divisor and feather/product temporaries.
+        output_height, output_width = round(height * output_scale), round(width * output_scale)
+        output_bytes = output_height * output_width * output_channels * 4
+        legacy = output_bytes * (3 * batch + 4)
+        if stripes:
+            stripe_height = max(round(min(height, y) * output_scale) for y, _ in orientations)
+            stripe_bytes = stripe_height * output_width * (output_channels + 1) * 4
+            # Reserve two stripes in case the actual tile geometry grows,
+            # a full tile product/decoded output and the bounded mask cache.
+            tile_bytes = max(round(min(height, y) * output_scale) * round(min(width, x) * output_scale)
+                             for y, x in orientations) * output_channels * 4
+            bounded = batch * output_bytes + 2 * stripe_bytes + 2 * tile_bytes + 8 * 1024**2
+            work += min(legacy, bounded)
+        else:
+            work += legacy
     return work
 
 

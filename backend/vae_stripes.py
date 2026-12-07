@@ -1,4 +1,4 @@
-"""Raster-order VAE blending with only the live output stripe and divisor."""
+"""Raster-order VAE blending using circular live-stripe storage."""
 from math import isfinite
 import torch
 
@@ -7,33 +7,79 @@ def stripe_geometry_supported(scales, positions):
     return all(type(v) in (int, float) and isfinite(v) and v > 0 for v in (*scales, *positions))
 
 
+def same_output_device(actual, requested):
+    requested = torch.device(requested)
+    if actual.type != requested.type:
+        return False
+    if requested.index is not None:
+        return actual.index == requested.index
+    if actual.type in ("cuda", "xpu"):
+        return actual.index == getattr(torch, actual.type).current_device()
+    return True
+
+
+def stripe_execution_supported(samples, scales, positions):
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    return (samples.ndim == 4 and single_gpu_flag("memory_safeguards")
+            and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
+            and (not samples.is_cuda or not torch.cuda.is_current_stream_capturing())
+            and stripe_geometry_supported(scales, positions))
+
+
 class StripeAccumulator:
     def __init__(self, destination, *, add=False):
         self.destination = destination
         self.add = add
         self.start = 0
+        self.head = 0
+        self.live = 0
         self.total = self.divisor = None
+
+    def _spans(self, offset, rows):
+        """Map consecutive logical rows to at most two physical slices."""
+        capacity = self.total.shape[-2]
+        index = (self.head + offset) % capacity
+        first = min(rows, capacity - index)
+        if first:
+            yield slice(index, index + first), slice(0, first)
+        if first < rows:
+            yield slice(0, rows - first), slice(first, rows)
+
+    def _ensure_capacity(self, height):
+        if self.total is not None and self.total.shape[-2] >= height:
+            return
+        b, c, _, w = self.destination.shape
+        total = self.destination.new_zeros((b, c, height, w))
+        divisor = self.destination.new_zeros((b, 1, height, w))
+        if self.total is not None and self.live:
+            for physical, logical in self._spans(0, self.live):
+                total[..., logical, :].copy_(self.total[..., physical, :])
+                divisor[..., logical, :].copy_(self.divisor[..., physical, :])
+        self.total, self.divisor = total, divisor
+        self.head = 0
 
     def _flush(self, end):
         rows = end - self.start
         if rows <= 0:
             return
-        live = min(rows, self.total.shape[-2]) if self.total is not None else 0
+        live = min(rows, self.live)
         if live:
-            normalized = self.total[..., :live, :].div_(self.divisor[..., :live, :])
-            target = self.destination[..., self.start:self.start + live, :]
-            if self.add:
-                target.add_(normalized)
-            else:
-                target.copy_(normalized)
+            for physical, logical in self._spans(0, live):
+                total = self.total[..., physical, :]
+                divisor = self.divisor[..., physical, :]
+                target = self.destination[..., self.start + logical.start:self.start + logical.stop, :]
+                total.div_(divisor)
+                if self.add:
+                    target.add_(total)
+                else:
+                    target.copy_(total)
+                total.zero_()
+                divisor.zero_()
         if live < rows:
-            # Match zero accumulator / zero divisor on uncovered rows.
             self.destination[..., self.start + live:end, :].fill_(float("nan"))
-        if self.total is not None and live < self.total.shape[-2]:
-            self.total = self.total[..., live:, :].clone()
-            self.divisor = self.divisor[..., live:, :].clone()
-        else:
-            self.total = self.divisor = None
+        if self.total is not None:
+            self.head = (self.head + live) % self.total.shape[-2]
+        self.live -= live
         self.start = end
 
     def blend(self, pixels, mask, y, x, *, fused=False):
@@ -42,21 +88,18 @@ class StripeAccumulator:
                 or x + width > self.destination.shape[-1]):
             raise ValueError("VAE tile exceeds raster stripe geometry")
         self._flush(y)
-        if self.total is None or self.total.shape[-2] < height:
-            b, c, _, w = self.destination.shape
-            total = self.destination.new_zeros((b, c, height, w))
-            divisor = self.destination.new_zeros((b, 1, height, w))
-            if self.total is not None:
-                old = self.total.shape[-2]
-                total[..., :old, :].copy_(self.total)
-                divisor[..., :old, :].copy_(self.divisor)
-            self.total, self.divisor = total, divisor
-        target = self.total[..., :height, x:x+width]
-        if fused and pixels.dtype == mask.dtype == target.dtype:
-            target.addcmul_(pixels, mask)
-        else:
-            target.add_(pixels * mask)
-        self.divisor[..., :height, x:x+width].add_(mask)
+        self._ensure_capacity(height)
+        self.live = max(self.live, height)
+        for physical, logical in self._spans(0, height):
+            target = self.total[..., physical, x:x+width]
+            part = pixels[..., logical, :]
+            feather = mask[..., logical, :]
+            if fused and part.dtype == feather.dtype == target.dtype:
+                target.addcmul_(part, feather)
+            else:
+                target.add_(part * feather)
+            self.divisor[..., physical, x:x+width].add_(feather)
 
     def finish(self):
         self._flush(self.destination.shape[-2])
+        self.total = self.divisor = None

@@ -109,12 +109,10 @@ def tiled_scale_multidim(samples, function, tile=(64, 64), overlap=8, upscale_am
         return out
 
     shape = [samples.shape[0], out_channels] + mult_list_upscale(samples.shape[2:])
-    from backend.vae_stripes import StripeAccumulator, stripe_geometry_supported
-    stripes = (compact_blending and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
-               and (not samples.is_cuda or not torch.cuda.is_current_stream_capturing())
-               and stripe_geometry_supported(upscale_amount, index_formulas))
+    from backend.vae_stripes import StripeAccumulator, stripe_execution_supported, same_output_device
+    stripes = compact_blending and stripe_execution_supported(samples, upscale_amount, index_formulas)
     if accumulate_into is not None:
-        if not stripes or list(accumulate_into.shape) != shape or accumulate_into.device != torch.device(output_device):
+        if not stripes or list(accumulate_into.shape) != shape or not same_output_device(accumulate_into.device, output_device):
             raise ValueError("VAE accumulation requires matching 2D stripe geometry")
         output = accumulate_into
     else:
@@ -334,11 +332,14 @@ class VAE:
                 output_on_device=same_device, downscale=encode)
         if samples.ndim != 4 or not isinstance(ratio, (int, float)) or ratio <= 0:
             return None
+        from backend.vae_stripes import stripe_execution_supported
+        scale = 1 / ratio if encode else ratio
+        stripes = stripe_execution_supported(samples, (scale,), (scale,))
         return lambda x, y: tile_memory(
             samples.shape, x, y, estimate, self.vae_dtype,
-            output_scale=1 / ratio if encode else ratio,
+            output_scale=scale,
             output_channels=self.latent_channels if encode else self.output_channels,
-            output_on_device=same_device)
+            output_on_device=same_device, stripes=stripes)
 
     def _adaptive_tile_retry(self):
         from backend.single_gpu_fastpaths import single_gpu_flag
@@ -366,11 +367,9 @@ class VAE:
                       output_device=output_device, allow_pair=allow_pair)
         first = tiled_scale(samples, decode_fn, tile_x // 2, tile_y * 2, overlap, **common)
         if single_gpu_flag("memory_safeguards"):
-            from backend.vae_stripes import stripe_geometry_supported
-            if (samples.ndim == 4 and stripe_geometry_supported((self.upscale_ratio,), (self.upscale_ratio,))
-                    and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
-                    and (not samples.is_cuda or not torch.cuda.is_current_stream_capturing())
-                    and first.device == torch.device(output_device)):
+            from backend.vae_stripes import stripe_execution_supported, same_output_device
+            if (stripe_execution_supported(samples, (self.upscale_ratio,), (self.upscale_ratio,))
+                    and same_output_device(first.device, output_device)):
                 tiled_scale(samples, decode_fn, tile_x * 2, tile_y // 2, overlap, **common, accumulate_into=first)
                 tiled_scale(samples, decode_fn, tile_x, tile_y, overlap, **common, accumulate_into=first)
                 return self.process_output(first.div_(3.0))
@@ -389,11 +388,18 @@ class VAE:
     def encode_tiled_(self, pixel_samples, tile_x=512, tile_y=512, overlap=64, output_device=None):
         output_device = self.output_device if output_device is None else output_device
         encode_fn = lambda a: self.first_stage_model.encode((self.process_input(a)).to(self.vae_dtype).to(self.device)).float()
-        samples = tiled_scale(pixel_samples, encode_fn, tile_x, tile_y, overlap, upscale_amount=(1 / self.downscale_ratio), out_channels=self.latent_channels, output_device=output_device)
-        samples += tiled_scale(pixel_samples, encode_fn, tile_x * 2, tile_y // 2, overlap, upscale_amount=(1 / self.downscale_ratio), out_channels=self.latent_channels, output_device=output_device)
-        samples += tiled_scale(pixel_samples, encode_fn, tile_x // 2, tile_y * 2, overlap, upscale_amount=(1 / self.downscale_ratio), out_channels=self.latent_channels, output_device=output_device)
-        samples /= 3.0
-        return samples
+        scale = 1 / self.downscale_ratio
+        common = dict(upscale_amount=scale, out_channels=self.latent_channels, output_device=output_device)
+        samples = tiled_scale(pixel_samples, encode_fn, tile_x, tile_y, overlap, **common)
+        from backend.vae_stripes import stripe_execution_supported, same_output_device
+        if (stripe_execution_supported(pixel_samples, (scale,), (scale,))
+                and same_output_device(samples.device, output_device)):
+            tiled_scale(pixel_samples, encode_fn, tile_x * 2, tile_y // 2, overlap, **common, accumulate_into=samples)
+            tiled_scale(pixel_samples, encode_fn, tile_x // 2, tile_y * 2, overlap, **common, accumulate_into=samples)
+        else:
+            samples += tiled_scale(pixel_samples, encode_fn, tile_x * 2, tile_y // 2, overlap, **common)
+            samples += tiled_scale(pixel_samples, encode_fn, tile_x // 2, tile_y * 2, overlap, **common)
+        return samples.div_(3.0)
 
     def encode_tiled_3d(self, samples, tile_t=9999, tile_x=512, tile_y=512, overlap=(1, 64, 64), output_device=None):
         output_device = self.output_device if output_device is None else output_device
