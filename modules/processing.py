@@ -1029,8 +1029,57 @@ def process_images_inner(p: StableDiffusionProcessing) -> Processed:
     if p.scripts is not None:
         p._retain_all_pixels |= scripts_require_latents(p.scripts, p.script_args, "requires_all_pixels")
     inf.require_bounded_retention(p.infinite_generation, retain_all, p._retain_all_pixels)
-    with inf.generation_state(state, p.infinite_generation), retain_latents(p, retain_all), batch_planning.restore_grouped_batch_settings(p):
+    from modules.batch_resources import bulk_scope
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    bulk = (single_gpu_flag("remaining_experiments") and type(p) is StableDiffusionProcessingTxt2Img
+            and (p.n_iter > 1 or p.batch_size > 1 or p.infinite_generation)
+            and not getattr(p, "enable_hr", False) and not p.refiner_checkpoint_info)
+    with (inf.generation_state(state, p.infinite_generation), retain_latents(p, retain_all),
+          batch_planning.restore_grouped_batch_settings(p), bulk_scope(bulk)):
         return _process_images_inner(p)
+
+
+def _bulk_plain_txt2img(p, attribute):
+    from modules.batch_resources import current_bulk
+    selected = p.script_args.get(0, 0) if isinstance(p.script_args, dict) else (p.script_args[0] if p.script_args else 0)
+    return (current_bulk() is not None and type(p) is StableDiffusionProcessingTxt2Img
+            and not p.infinite_generation and not p.refiner_checkpoint_info
+            and not getattr(p, "enable_hr", False) and not getattr(p, "txt2img_upscale", False)
+            and not shared.sd_model.is_wan and not args.dynamic_args.pid
+            and not p._retain_all_latents and not p._retain_all_pixels and not selected
+            and (p.scripts is None or not scripts_require_latents(p.scripts, p.script_args, attribute)))
+
+
+def _bulk_microbatch(p):
+    if (not getattr(opts, "forge_bulk_microbatch", False) or p.batch_size <= 1
+            or not _bulk_plain_txt2img(p, "requires_original_batch") or p.restore_faces
+            or any(script_callbacks.callback_map.get(name) for name in
+                   ("callbacks_cfg_denoiser", "callbacks_cfg_denoised", "callbacks_cfg_after_cfg", "callbacks_extra_noise"))):
+        return
+    from backend import memory_management
+    from backend.modules.k_model import KModel
+    from modules.batch_resources import choose_microbatch, split_microbatches
+    unet = p.sd_model.forge_objects.unet
+    if type(unet.model) is not KModel or unet.load_device.type != "cuda":
+        return
+    vae = p.sd_model.forge_objects.vae
+    ratio = vae.downscale_ratio
+    if not isinstance(ratio, int) or ratio <= 0:
+        return
+    cfg = 1 if p.cfg_scale == 1.0 else 2
+    shape = (vae.latent_channels, p.height // ratio, p.width // ratio)
+    free = memory_management.get_free_memory(unet.load_device)
+    available = max(0, free - memory_management.minimum_inference_memory())
+    maximum = choose_microbatch(p.batch_size, lambda count: unet.memory_required([count * cfg, *shape]), available)
+    if maximum >= p.batch_size:
+        return
+    groups = p._extra_network_batch_plan or [list(range(start, min(start + p.batch_size, len(p.all_prompts))))
+                                              for start in range(0, len(p.all_prompts), p.batch_size)]
+    p._extra_network_batch_plan = split_microbatches(groups, maximum)
+    p.n_iter = len(p._extra_network_batch_plan)
+    if state.job_count != -1:
+        state.job_count = p.n_iter
+    logger.info("Bulk microbatch limit %d (requested %d); %d batches", maximum, p.batch_size, p.n_iter)
 
 
 def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
@@ -1122,6 +1171,7 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
         p._infinite_pending_groups = []
         p._infinite_cycle = 0
     _split_batches_for_extra_networks(p)
+    _bulk_microbatch(p)
     batch_plan = getattr(p, "_extra_network_batch_plan", None)
     original_batch_size = getattr(p, "_extra_network_original_batch_size", p.batch_size)
     original_n_iter = getattr(p, "_extra_network_original_n_iter", p.n_iter)
@@ -1136,6 +1186,21 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
             raise ValueError("Grouped inpainting source images must have identical sizes.")
     infotexts = []
     output_images = []
+    from modules.batch_resources import trim_saved_prefix, grid_pages, image_bytes
+    gallery_budget = 0
+    grid_budget = 0
+    gallery_omitted = 0
+    gallery_kept = 0
+    plain_bulk = _bulk_plain_txt2img(p, "requires_all_results")
+    if (plain_bulk and batch_plan is None and not p.is_api and p.save_samples()
+            and not opts.return_mask and not opts.return_mask_composite):
+        gallery_budget = max(0, int(getattr(opts, "forge_bulk_gallery_mib", 0))) * 1024**2
+    if plain_bulk and not script_callbacks.callback_map.get("callbacks_image_grid"):
+        grid_budget = max(0, int(getattr(opts, "forge_bulk_grid_mib", 0))) * 1024**2
+    discard_api = (plain_bulk and p.is_api and getattr(p, "_forge_no_send_images", False)
+                   and batch_plan is None and p.save_samples()
+                   and (p.do_not_save_grid or not (opts.grid_save or opts.return_grid))
+                   and not opts.return_mask and not opts.return_mask_composite)
     last_completed = None
     output_order_records = []
     infotext_order_records = []
@@ -1496,6 +1561,24 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
 
             p._current_output_index = None
 
+            if gallery_omitted and (not save_samples or state.interrupted or state.skipped):
+                # Preserve incomplete results without changing the gallery prefix.
+                p.extra_result_images.extend(output_images[gallery_kept:])
+                del output_images[gallery_kept:]
+                del infotexts[gallery_kept:]
+            if save_samples and not state.interrupted and not state.skipped:
+                if gallery_budget:
+                    if gallery_omitted:
+                        gallery_omitted += len(output_images) - gallery_kept
+                        del output_images[gallery_kept:]
+                        del infotexts[gallery_kept:]
+                    else:
+                        gallery_omitted += trim_saved_prefix(output_images, infotexts, gallery_budget)
+                        gallery_kept = len(output_images)
+                elif discard_api:
+                    output_images.clear()
+                    infotexts.clear()
+
             if _is_video:
                 video_path = images.save_video(p, frames, info=infotext(use_main_prompt=True))
                 del frames
@@ -1552,21 +1635,34 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
 
         p.color_corrections = None
 
+        if gallery_omitted:
+            p.comment(f"Bulk gallery limit omitted {gallery_omitted} saved images; files remain on disk.")
         index_of_first_image = 0
         unwanted_grid_because_of_img_count = len(output_images) < 2 and opts.grid_only_if_multiple
         if output_images and (opts.return_grid or opts.grid_save) and not p.do_not_save_grid and not unwanted_grid_because_of_img_count:
-            grid = images.image_grid(output_images, original_batch_size)
-
-            if opts.return_grid:
-                text = infotexts[0]
-                infotexts.insert(0, text)
-                if opts.enable_pnginfo:
-                    grid.info["parameters"] = text
-                output_images.insert(0, grid)
-                index_of_first_image = 1
-            if opts.grid_save:
-                grid_info = infotexts[0] if p.infinite_generation else infotext(use_main_prompt=True)
-                images.save_image(grid, p.outpath_grids, "grid", p.all_seeds[0], p.all_prompts[0], opts.grid_format, info=grid_info, short_filename=not opts.grid_extended_filename, p=p, grid=True)
+            pages = grid_pages(output_images, grid_budget) if grid_budget else (output_images,)
+            grids = []
+            returned_bytes = 0
+            text = infotexts[0]
+            for page_index, page in enumerate(pages):
+                if len(page) < 2 and opts.grid_only_if_multiple:
+                    continue
+                grid = images.image_grid(page, original_batch_size, max_bytes=grid_budget or None)
+                if grid is None:
+                    logger.warning("Skipping grid page exceeding configured memory budget")
+                    continue
+                if opts.return_grid and (not grid_budget or returned_bytes + image_bytes(grid) <= grid_budget):
+                    if opts.enable_pnginfo:
+                        grid.info["parameters"] = text
+                    grids.append(grid)
+                    returned_bytes += image_bytes(grid)
+                if opts.grid_save:
+                    grid_info = text if p.infinite_generation else infotext(use_main_prompt=True)
+                    images.save_image(grid, p.outpath_grids, "grid", p.all_seeds[0], p.all_prompts[0], opts.grid_format, info=grid_info, short_filename=not opts.grid_extended_filename, p=p, grid=True, suffix=f"-page-{page_index + 1:04d}" if grid_budget else "")
+            if grids:
+                output_images[:0] = grids
+                infotexts[:0] = [text] * len(grids)
+                index_of_first_image = len(grids)
 
     if not p.disable_extra_networks and p.extra_network_data:
         extra_networks.deactivate(p, p.extra_network_data)

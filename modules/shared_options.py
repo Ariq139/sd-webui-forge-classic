@@ -210,6 +210,9 @@ options_templates.update(
         {
             "forge_oom_retry_enabled": OptionInfo(True, "Retry once after out-of-memory").info("clears model allocations before retrying"),
             "forge_retain_all_latents": OptionInfo(False, "Keep all batch latents for extensions").info("compatibility option for extensions that need earlier batches; increases memory use"),
+            "forge_bulk_gallery_mib": OptionInfo(0, "Bulk saved-image gallery memory limit (MiB)", gr.Number).info("0 retains all results. Positive limit keeps a prefix of saved images in ordinary finite txt2img jobs; all samples are still saved. Grids cover retained results. Experimental performance only."),
+            "forge_bulk_grid_mib": OptionInfo(128, "Bulk grid memory limit (MiB)", gr.Number).info("0 disables pagination. Experimental ordinary finite jobs save bounded grid pages and return only pages fitting the same total grid budget."),
+            "forge_bulk_microbatch": OptionInfo(False, "Memory-aware bulk txt2img microbatching").info("Experimental; may change floating-point rounding and batch callback frequency. Never increases batch size."),
             "forge_attention_dtype_alignment_enabled": OptionInfo(False, "Enable mixed-dtype attention alignment").info("converts mismatched Q/K/V dtypes to prevent attention dtype mismatch errors"),
             "forge_nvfp4_embedding_rowwise_enabled": OptionInfo(False, "Use row-wise NVFP4 embedding lookup").info("experimental; dequantizes only the token rows used by each prompt instead of the entire embedding table"),
             "forge_w4a8_embedding_rowwise_enabled": OptionInfo(False, "Use row-wise W4A8 embedding lookup").info("experimental; dequantizes only the token rows used by each prompt instead of the entire embedding table"),

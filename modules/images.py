@@ -34,7 +34,7 @@ def get_font(fontsize: int):
     return ImageFont.truetype(roboto_ttf_file, fontsize)
 
 
-def image_grid(imgs, batch_size=1, rows=None):
+def image_grid(imgs, batch_size=1, rows=None, *, max_bytes=None):
     if rows is None:
         if opts.n_rows > 0:
             rows = opts.n_rows
@@ -57,7 +57,10 @@ def image_grid(imgs, batch_size=1, rows=None):
 
     w, h = map(max, zip(*(img.size for img in imgs)))
     grid_background_color = ImageColor.getcolor(opts.grid_background_color, "RGBA")
-    grid = Image.new("RGBA", size=(params.cols * w, params.rows * h), color=grid_background_color)
+    width, height = params.cols * w, params.rows * h
+    if max_bytes is not None and (width * height * 4 > max_bytes or max(width, height) > 16383):
+        return None
+    grid = Image.new("RGBA", size=(width, height), color=grid_background_color)
 
     for i, img in enumerate(params.imgs):
         img_w, img_h = img.size

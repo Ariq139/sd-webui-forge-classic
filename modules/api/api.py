@@ -497,6 +497,7 @@ class Api:
         with self.queue_lock, api_generation_task(task_id, "scripts_txt2img"):
             with closing(StableDiffusionProcessingTxt2Img(sd_model=shared.sd_model, **args)) as p:
                 p.is_api = True
+                p._forge_no_send_images = not send_images and selectable_scripts is None
                 p.scripts = script_runner
                 p.outpath_grids = opts.outdir_txt2img_grids
                 p.outpath_samples = opts.outdir_txt2img_samples
@@ -564,6 +565,7 @@ class Api:
             with closing(StableDiffusionProcessingImg2Img(sd_model=shared.sd_model, **args)) as p:
                 p.init_images = [decode_base64_to_image(x) for x in init_images]
                 p.is_api = True
+                p._forge_no_send_images = not send_images and selectable_scripts is None
                 p.scripts = script_runner
                 p.outpath_grids = opts.outdir_img2img_grids
                 p.outpath_samples = opts.outdir_img2img_samples

@@ -71,6 +71,10 @@ class Script:
     """Opt in to request-wide p.latents_after_sampling, including final postprocess.
     Otherwise only the current batch is retained through per-batch/image callbacks.
     """
+    requires_all_results = False
+    """Disable the opt-in bulk gallery limit for this script."""
+    requires_original_batch = False
+    """Disable opt-in microbatching when the requested simultaneous batch is required."""
 
     is_txt2img = False
     is_img2img = False
