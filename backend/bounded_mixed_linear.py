@@ -28,7 +28,8 @@ def transfer_fields(raw, params, device):
     parts = (raw, *(getattr(params, name) for name in names))
     pool = ordinary_pool(device) if raw.device.type == "cpu" else None
     if pool is not None:
-        budget = memory_management.runtime_prefetch_budget(pool.pool.budget)
+        from backend.prefetch_runtime import transfer_budget_with_activations
+        budget = transfer_budget_with_activations(pool.pool.budget)
         with pool.borrow(parts, device, budget, memory_management.get_free_memory(device)) as values:
             if values is not None:
                 yield values[0], replace(params, **dict(zip(names, values[1:])))
@@ -88,10 +89,67 @@ def try_bounded_mixed_linear(layer, x):
     if rows >= n or free < output_bytes + rows * per_row + 128 * 1024**2:
         return None
     decode = lambda start, stop: dequantize_packed_rows(w, start, stop, x.device)
-    try:
-        return linear_row_tiles(x, n, rows, decode, b)
-    except torch.OutOfMemoryError:
-        if rows <= 1:
-            raise
-    memory_management.soft_empty_cache(force=True)
-    return linear_row_tiles(x, n, max(1, rows // 2), decode, b)
+    return retry_row_tiles(lambda count: linear_row_tiles(x, n, count, decode, b), rows,
+                           lambda: memory_management.soft_empty_cache(force=True))
+
+
+def retry_row_tiles(run, rows, cleanup, *, minimum=1):
+    """Retry typed allocation failures with strictly smaller positive tiles."""
+    if rows < minimum or minimum < 1:
+        raise ValueError("Invalid tile bounds")
+    while True:
+        try:
+            return run(rows)
+        except torch.OutOfMemoryError:
+            if rows <= minimum:
+                raise
+        # Unwind the failed allocation scope before clearing caches.
+        cleanup()
+        rows = max(minimum, rows // 2)
+
+
+def convrot_row_tiles(x, qdata, scale, bias, rows):
+    """The original ConvRot epilogue, applied to independent output row tiles."""
+    out = x.new_empty((*x.shape[:-1], qdata.shape[0]))
+    for start in range(0, qdata.shape[0], rows):
+        stop = min(start + rows, qdata.shape[0])
+        local_scale = scale if scale.numel() == 1 else scale[start:stop]
+        local_bias = None if bias is None else bias[start:stop]
+        dense = qdata[start:stop].to(dtype=x.dtype)
+        if x.dtype == torch.float16:
+            dense.mul_(local_scale.reshape(-1, 1))
+            part = F.linear(x, dense, local_bias)
+        else:
+            part = F.linear(x, dense) * local_scale
+            if local_bias is not None:
+                part = part + local_bias
+        out[..., start:stop].copy_(part)
+        del dense, part
+    return out
+
+
+def try_convrot_row_tiles(x, qdata, scale, bias):
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    from backend import memory_management
+    if (not single_gpu_flag("remaining_experiments") or not x.is_cuda
+            or type(x) is not torch.Tensor or type(qdata) is not torch.Tensor
+            or x.ndim < 2 or qdata.ndim != 2 or not qdata.is_contiguous()
+            or qdata.dtype != torch.int8 or qdata.device != x.device
+            or qdata.shape[1] != x.shape[-1] or scale.device != x.device
+            or scale.numel() not in (1, qdata.shape[0])
+            or bias is not None and (bias.shape != (qdata.shape[0],) or bias.dtype != x.dtype)
+            or x.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+            or torch.is_grad_enabled() or torch.compiler.is_compiling()
+            or torch.cuda.is_current_stream_capturing() or torch.is_autocast_enabled(x.device.type)):
+        return None
+    n, k = qdata.shape
+    dense = n * k * x.element_size()
+    out = x.numel() // k * n * x.element_size()
+    free = memory_management.get_free_memory(x.device)
+    if dense < 64 * 1024**2 or free >= dense * 2 + out + 512 * 1024**2:
+        return None
+    rows = min(n, max(1, 16 * 1024**2 // max(1, 2 * k * x.element_size() + out // n)))
+    if rows == n:
+        return None
+    return retry_row_tiles(lambda count: convrot_row_tiles(x, qdata, scale, bias, count), rows,
+                           lambda: memory_management.soft_empty_cache(force=True))

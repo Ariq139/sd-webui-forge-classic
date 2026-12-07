@@ -13,7 +13,7 @@ from backend.args import args
 from backend.packed_weight_identity import TransferSource
 from backend.performance import record_region, record_module_region
 from backend.staging_buffer_pool import StagingBufferPool
-from backend.prefetch_runtime import current_prefetch_session
+from backend.prefetch_runtime import current_prefetch_session, transfer_budget_with_activations
 from backend.runtime_residency import begin_transfer
 
 _ACTIVE = ContextVar("forge_weight_prefetch", default=None)
@@ -25,6 +25,11 @@ _MIN_HEADROOM = 384 * 1024 * 1024
 
 def prefetch_active():
     return _ACTIVE.get() is not None
+
+
+def current_prefetch_charge():
+    state = _ACTIVE.get()
+    return (0, None) if state is None else (state.bytes, state.pool)
 
 
 def _gguf_metadata(source):
@@ -90,7 +95,7 @@ class WeightPrefetch:
                     self._reusable.discard(id(entry))
                     values = entry[2] if entry[4] == "quantized" else (entry[2],)
                     from backend import memory_management
-                    self.pool.offer(values, memory_management.runtime_prefetch_budget(self.budget) - self.bytes)
+                    self.pool.offer(values, transfer_budget_with_activations(self.budget) - self.bytes)
             else:
                 remaining.append((entry, event))
         self.retired = remaining
@@ -131,7 +136,7 @@ class WeightPrefetch:
         # Permit a single large packed matrix to occupy the remaining budget;
         # in-flight and retired buffers are still charged until completion.
         from backend import memory_management
-        allowance = memory_management.runtime_prefetch_budget(self.budget) - self.bytes
+        allowance = transfer_budget_with_activations(self.budget) - self.bytes
         if self.pool is not None:
             self.pool.trim(allowance)
         if allowance <= 0:
@@ -204,7 +209,7 @@ class WeightPrefetch:
                     values = self.pool.take(parts, self.device) if self.pool is not None else None
                     if values is None:
                         if self.pool is not None:
-                            self.pool.trim(memory_management.runtime_prefetch_budget(self.budget) - self.bytes - size)
+                            self.pool.trim(transfer_budget_with_activations(self.budget) - self.bytes - size)
                         values = tuple(torch.empty_like(part, device=self.device) for part in parts)
                     else:
                         with record_region("forge::weight_prefetch_buffer_reuse"):
@@ -343,6 +348,8 @@ def weight_prefetch_scope(device, options, enabled=True, *, owner=None, signatur
     timing = pool = None
     reuse = feature_value(args, "reuse_prefetch_buffers")
     shared = enabled and owner is not None and session is not None and _ACTIVE.get() is None
+    if enabled and session is not None:
+        session.close_ordinary()
     if shared:
         timing, pool = session.acquire(owner, device, signature, budget,
                                        bool(reuse and (feature_value(args, "memory_safeguards")

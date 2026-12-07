@@ -27,7 +27,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install torch==2.10.0 --index-url https://download.pytorch.org/whl/cpu
-      - run: python -m pip install pytest safetensors==0.8.0
+      - run: python -m pip install pytest safetensors==0.8.0 numpy==2.3.5
       - run: python -m compileall -q backend modules modules_forge tests
       - run: >-
           python -m pytest -q
@@ -43,7 +43,13 @@ jobs:
           tests/test_embedding_admission.py
           tests/test_fast_memory_assembly.py
           tests/test_staging_buffer_pool.py
+          tests/test_vae_tile_policy.py
+          tests/test_prefetch_runtime.py
   ui-contracts:
+    strategy:
+      fail-fast: false
+      matrix:
+        hub: ["<1", "==1.27.0"]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -56,7 +62,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - run: python -m pip install pytest gradio==5.29.0 pillow "huggingface-hub<1"
+      - run: python -m pip install pytest gradio==5.29.0 pillow "huggingface-hub${{ matrix.hub }}"
       - run: python -c "import gradio; assert gradio.__version__ == '5.29.0'"
       - run: python -m pytest -q tests/test_ui_workspace.py tests/test_generation_gradio_serialization.py
       - run: node --test tests/test_generation_recovery.js tests/test_completed_gallery.js tests/test_workspace_recovery.js

@@ -1666,6 +1666,8 @@ def soft_empty_cache(force=True):
         torch.xpu.empty_cache()
     elif torch.cuda.is_available():
         torch.cuda.synchronize()
+        # Transfers still pending at the first trim are complete now.
+        release_idle_prefetch()
         torch.cuda.empty_cache()
         torch.cuda.ipc_collect()
 

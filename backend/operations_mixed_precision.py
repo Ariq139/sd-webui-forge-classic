@@ -44,6 +44,10 @@ def _convrot_linear(x: torch.Tensor, weight: QuantizedTensor, bias: torch.Tensor
     group_size = weight._params.convrot_groupsize
     x = ck.tensor.int8_utils._rotate_activation(x, ck.tensor.int8_utils._build_hadamard(group_size, device=x.device, dtype=x.dtype), group_size)
     scale = scale.to(dtype=x.dtype).reshape(-1)
+    from backend.bounded_mixed_linear import try_convrot_row_tiles
+    bounded = try_convrot_row_tiles(x, qdata, scale, bias)
+    if bounded is not None:
+        return bounded
     if x.dtype == torch.float16:
         return torch.nn.functional.linear(x, qdata.to(dtype=x.dtype) * scale.reshape(-1, 1), bias)
     out = torch.nn.functional.linear(x, qdata.to(dtype=x.dtype)) * scale

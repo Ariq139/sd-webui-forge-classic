@@ -39,8 +39,24 @@ def _retained_bytes(cache, *, include_native=True):
     return sum(sizes) if all(size is not None for size in sizes) else MAX_SHARED_BYTES
 
 
+def retained_activation_bytes():
+    active = _ACTIVE.get()
+    if active is None:
+        return 0
+    destinations = active[1].get(_DESTINATIONS)
+    output_bytes = 0 if destinations is None or destinations.buffer is None else destinations.buffer.untyped_storage().nbytes()
+    return _retained_bytes(active[1]) + output_bytes
+
+
+def _activation_budget(source):
+    if source.is_cuda and feature_value(args, "remaining_experiments"):
+        from backend.prefetch_runtime import request_workspace_cap, retained_transfer_bytes, remaining_workspace_budget
+        return min(MAX_SHARED_BYTES, remaining_workspace_budget(request_workspace_cap(), retained_transfer_bytes()))
+    return MAX_SHARED_BYTES
+
+
 def _can_retain(cache, source, size):
-    return (size is not None and size > 0 and _retained_bytes(cache) + size <= MAX_SHARED_BYTES
+    return (size is not None and size > 0 and _retained_bytes(cache) + size <= _activation_budget(source)
             and (not source.is_cuda or torch.cuda.mem_get_info(source.device)[0] >= _MIN_HEADROOM + size))
 
 
@@ -78,7 +94,8 @@ def shared_activation_scope(source, modules=()):
         if (getattr(args, "shared_qkv_output", False) and len(modules) >= 3
                 and source.ndim >= 2 and source.shape[-1] and source.is_contiguous()):
             from backend.projection_packing import ProjectionDestinations
-            cache[_DESTINATIONS] = ProjectionDestinations(source, [(m, m.out_features) for m in modules])
+            cache[_DESTINATIONS] = ProjectionDestinations(source, [(m, m.out_features) for m in modules],
+                                                          budget=_activation_budget(source))
     if enabled and modules and feature_value(args, "remaining_experiments"):
         from backend.operations_mixed_precision import is_native_mixed_linear
         if all(is_native_mixed_linear(m) and getattr(m, "layout_type", None) in _FP8_LAYOUTS
@@ -260,7 +277,7 @@ def try_shared_int8_linear(source, weight, weight_scale, bias, *, convrot=False,
             destinations = active[1].get(_DESTINATIONS)
             output = try_native_cutlass(source, weight, weight_scale, bias, convrot, native_cache, cuda,
                                         destination_factory=None if destinations is None else lambda: destinations.take(module),
-                                        budget=max(0, MAX_SHARED_BYTES - _retained_bytes(active[1], include_native=False)))
+                                        budget=max(0, _activation_budget(source) - _retained_bytes(active[1], include_native=False)))
             if output is not None and getattr(args, "reuse_prefetch_buffers", False):
                 from backend.weight_prefetch import mark_native_int8_prefetch_consumed
                 mark_native_int8_prefetch_consumed(module, weight, weight_scale, torch.cuda.current_stream(source.device))

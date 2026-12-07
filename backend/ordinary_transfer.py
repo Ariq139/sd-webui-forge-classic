@@ -97,6 +97,8 @@ def ordinary_pool(device):
     session = current_prefetch_session()
     if session is None or session.stage_pools:
         return None
+    # Avoid charging an idle prefetch pool and a second transfer pool.
+    session.release_weight_idle()
     if session.ordinary is None:
         session.ordinary = OrdinaryTransferPool()
     return session.ordinary
@@ -126,7 +128,8 @@ def try_pooled_dense_linear(layer, x):
         return None
     offloaded_bias = b is not None and b.device.type == "cpu"
     parts = (w.detach(), b.detach()) if offloaded_bias else (w.detach(),)
-    budget = memory_management.runtime_prefetch_budget(pool.pool.budget)
+    from backend.prefetch_runtime import transfer_budget_with_activations
+    budget = transfer_budget_with_activations(pool.pool.budget)
     with pool.borrow(parts, x.device, budget, memory_management.get_free_memory(x.device)) as values:
         if values is None:
             return None

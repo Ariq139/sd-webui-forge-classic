@@ -83,7 +83,13 @@ class PrefetchSession:
         self.stage_headrooms = {}
         self.ordinary = None
 
+    def close_ordinary(self):
+        if self.ordinary is not None:
+            self.ordinary.close()
+            self.ordinary = None
+
     def acquire(self, owner, device, signature, budget, persistent):
+        self.close_ordinary()
         key = (id(owner), device, signature, budget, persistent)
         if self.key != key or self.owner is not owner:
             self.release_weight_idle()
@@ -114,6 +120,7 @@ class PrefetchSession:
             self.pool.trim(min(_MAX_IDLE, self.pool.budget // 2))
 
     def acquire_stage_pools(self, owner, signature, budgets):
+        self.close_ordinary()
         key = (id(owner), signature, tuple(sorted((str(device), budget) for device, budget in budgets.items())))
         if self.stage_key != key or self.stage_owner is not owner:
             self.reset_stages()
@@ -164,9 +171,7 @@ class PrefetchSession:
             self.key = self.owner = self.pool = self.timing = self.headroom = None
             self.bulk_key = None
             self.reset_stages()
-            if self.ordinary is not None:
-                self.ordinary.close()
-                self.ordinary = None
+            self.close_ordinary()
 
 
 @contextmanager
@@ -198,3 +203,44 @@ def reset_sampling_prefetch():
     session = _SESSION.get()
     if session is not None:
         session.reset()
+
+
+def remaining_workspace_budget(capacity, *charges):
+    return max(0, int(capacity) - sum(max(0, int(value)) for value in charges))
+
+
+def retained_transfer_bytes():
+    """Charge all request-owned transfer storage, without double-counting pools."""
+    from backend.weight_prefetch import current_prefetch_charge
+    session = current_prefetch_session()
+    pools = []
+    pending = 0
+    if session is not None:
+        if session.pool is not None:
+            pools.append(session.pool)
+        pools.extend(session.stage_pools.values())
+        if session.ordinary is not None:
+            pools.append(session.ordinary.pool)
+            pending += session.ordinary.charged
+    active_bytes, active_pool = current_prefetch_charge()
+    if active_pool is not None and not any(p is active_pool for p in pools):
+        pools.append(active_pool)
+    return pending + active_bytes + sum(p.bytes for p in pools)
+
+
+def request_workspace_cap():
+    from backend import memory_management
+    from backend.args import args
+    from backend.performance_profile import feature_value
+    capacity = max(32 * _MIB, feature_value(args, "weight_prefetch_mib", 0) * _MIB)
+    return memory_management.runtime_prefetch_budget(capacity)
+
+
+def transfer_budget_with_activations(budget):
+    from backend import memory_management
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    allowed = memory_management.runtime_prefetch_budget(budget)
+    if not single_gpu_flag("remaining_experiments"):
+        return allowed
+    from backend.activation_quantization import retained_activation_bytes
+    return min(allowed, remaining_workspace_budget(request_workspace_cap(), retained_activation_bytes()))
