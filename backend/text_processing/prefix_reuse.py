@@ -103,16 +103,21 @@ def try_shared_prefix_pair(encoder, left, right, prefix_length, device):
             or encoder.zero_out_masked or encoder.layer_norm_hidden_state):
         return None
     from backend.nn.llm.llama import (Qwen3_06B, Qwen3_4B, Qwen3_8B, Llama2_,
-                                      TransformerBlock, Attention, MLP, precompute_freqs_cis,
-                                      attention_function)
+                                      Qwen3_06BConfig, Qwen3_4BConfig, Qwen3_8BConfig,
+                                      BaseLlama, TransformerBlock, Attention, MLP,
+                                      precompute_freqs_cis, attention_function)
     from backend.attention import attention_pytorch
     wrapper = encoder.transformer
     if (type(wrapper) not in (Qwen3_06B, Qwen3_4B, Qwen3_8B)
-            or type(wrapper.model) is not Llama2_ or attention_function is not attention_pytorch):
+            or type(wrapper.model) is not Llama2_ or attention_function is not attention_pytorch
+            or getattr(wrapper.forward, "__func__", None) is not BaseLlama.forward
+            or getattr(wrapper.get_input_embeddings, "__func__", None) is not BaseLlama.get_input_embeddings
+            or "get_input_embeddings" in vars(wrapper)):
         return None
     model = wrapper.model
     cfg = model.config
-    if (model.normalize_in or cfg.rope_dims is not None or isinstance(cfg.rope_theta, list)
+    if (type(cfg) not in (Qwen3_06BConfig, Qwen3_4BConfig, Qwen3_8BConfig)
+            or model.normalize_in or cfg.rope_dims is not None or isinstance(cfg.rope_theta, list)
             or not all(type(layer) is TransformerBlock and type(layer.self_attn) is Attention
                        and type(layer.mlp) is MLP for layer in model.layers)
             or not all(p.device == device for p in wrapper.parameters())
@@ -158,14 +163,19 @@ def try_shared_prefix_pair(encoder, left, right, prefix_length, device):
                                    cfg.rope_dims, device=device)
 
     from backend.performance import record_region
-    try:
+
+    def run():
         with record_region("forge::qwen_layerwise_prefix"):
             prefix = embed(left[:prefix_length])
             suffixes = [embed(row[prefix_length:]) for row in (left, right)]
-            results = run_shared_prefix(model.layers, prefix, suffixes, rope(0, prefix_length),
-                                        [rope(prefix_length, len(row)) for row in (left, right)],
-                                        attention_pytorch, requested, model.norm)
+            return run_shared_prefix(model.layers, prefix, suffixes, rope(0, prefix_length),
+                                     [rope(prefix_length, len(row)) for row in (left, right)],
+                                     attention_pytorch, requested, model.norm)
+
+    try:
+        results = run()
     except torch.OutOfMemoryError:
+        # The failed run owns all partial tensors; unwind it before fallback.
         results = None
     if results is None:
         from backend import memory_management

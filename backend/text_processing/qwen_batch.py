@@ -74,14 +74,16 @@ def encode_prompt_pairs(encoder, tokenizer, formatted_lines, format_condition, *
                     cache[line] = format_condition(result[..., :len(tokens[line]), :].clone())
             cache[source] = format_condition(result)
     if single_gpu_flag("remaining_experiments") and len(unique) <= 8:
-        from backend.text_processing.prefix_reuse import common_prefix_pairs, try_shared_prefix_pair
-        candidates = {name: row for name, row in tokens.items() if name not in cache}
-        forbidden = tuple(v for k, v in encoder.special_tokens.items() if k in ("pad", "end"))
-        for a, b, prefix in common_prefix_pairs(candidates, forbidden=forbidden):
-            result = try_shared_prefix_pair(encoder, tokens[a], tokens[b], prefix, device)
-            if result is not None:
-                for line, row in zip((a, b), result):
-                    cache[line] = format_condition(row.float().to(device=memory_management.intermediate_device()))
+        from backend.text_processing.prefix_reuse import common_prefix_pairs, try_shared_prefix_pair, clip_wrapper_safe
+        if clip_wrapper_safe(encoder):
+            candidates = {name: row for name, row in tokens.items() if name not in cache}
+            forbidden = tuple(v for k, v in encoder.special_tokens.items() if k in ("pad", "end"))
+            for a, b, prefix in common_prefix_pairs(candidates, forbidden=forbidden):
+                result = try_shared_prefix_pair(encoder, tokens[a], tokens[b], prefix, device)
+                if result is not None:
+                    for line, row in zip((a, b), result):
+                        cache[line] = format_condition(row.float().to(device=memory_management.intermediate_device()))
+                del result
     for length, group in groups.items():
         group = [line for line in group if line not in cache]
         for i in range(0, len(group) - 1, 2):

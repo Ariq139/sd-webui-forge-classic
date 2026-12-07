@@ -377,6 +377,7 @@ def try_chunked_gguf_linear(weight, x, bias=None):
 def fused_gguf_linear_candidate(weight, x, bias=None):
     from backend.single_gpu_fastpaths import single_gpu_flag
     if (not single_gpu_flag("remaining_experiments") or type(weight) is not ParameterGGUF
+            or type(x) is not torch.Tensor or not x.is_cuda
             or weight.gguf_cls not in _ROW_QUANTS or len(weight.shape) != 2
             or x.dtype != weight.computation_dtype or x.ndim < 2):
         return False
@@ -391,7 +392,7 @@ def fused_gguf_linear_candidate(weight, x, bias=None):
         return False
     m = x.numel() // k
     dense_bytes = n * k * x.element_size()
-    if not 0 < m <= 8192 or dense_bytes < 16 * 1024**2:
+    if not 0 < m <= 8192 or m * n >= 2**31 or dense_bytes < 16 * 1024**2:
         return False
     # Decode work repeats per activation tile; prefer cuBLAS for large
     # batches with ample memory. Never displace successful llama.cpp kernels.
