@@ -186,3 +186,20 @@ def test_q8_signed_payload_matches_independent_reference():
             torch.testing.assert_close(dequantize_tensor(selected), reference[[2, 0]], rtol=0, atol=0)
             torch.testing.assert_close(dequantize_tensor(weight.copy_with_data(weight.data.clone())),
                                        reference, rtol=0, atol=0)
+
+
+def test_chunk_retry_reduces_actual_rows_after_allocation_failure():
+    from backend import operations_gguf as gg
+    weight = mock.Mock()
+    weight.shape = (4096, 4096)
+    rows = mock.Mock(shape=(4096, 2176))
+    x = torch.ones((2, 4096), dtype=torch.float16)
+    with (mock.patch.object(gg, "chunked_gguf_linear_candidate", return_value=True),
+          mock.patch.object(gg, "_packed_k_rows", return_value=rows),
+          mock.patch.object(gg.memory_management, "get_free_memory", return_value=2**30),
+          mock.patch.object(gg.memory_management, "soft_empty_cache") as cleanup,
+          mock.patch.object(gg, "_chunked_linear_once",
+                            side_effect=[torch.OutOfMemoryError("forced"), "ok"]) as run):
+        assert gg.try_chunked_gguf_linear(weight, x) == "ok"
+        assert run.call_args_list[1].args[-1] < run.call_args_list[0].args[-1]
+        cleanup.assert_called_once_with(force=True)

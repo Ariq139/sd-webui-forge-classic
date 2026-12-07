@@ -330,7 +330,7 @@ def try_cpu_gguf_embedding(layer, indices):
     return result
 
 
-def chunked_gguf_linear_candidate(weight, x, bias=None, *, after_oom=False):
+def chunked_gguf_linear_eligible(weight, x, bias=None):
     from backend.single_gpu_fastpaths import single_gpu_flag
     if (not (single_gpu_flag("memory_safeguards") or single_gpu_flag("remaining_experiments")) or not x.is_cuda
             or type(x) is not torch.Tensor or x.ndim < 2
@@ -339,10 +339,17 @@ def chunked_gguf_linear_candidate(weight, x, bias=None, *, after_oom=False):
             or x.dtype not in (torch.float16, torch.bfloat16)
             or getattr(weight, "computation_dtype", None) != x.dtype
             or len(weight.shape) != 2 or weight.shape[1] != x.shape[-1]
-            or bias is not None and (bias.dtype != x.dtype or tuple(bias.shape) != (weight.shape[0],))):
+            or weight.device.type not in ("cpu", "cuda")
+            or weight.device.type == "cuda" and weight.device != x.device
+            or bias is not None and (type(bias) not in (torch.Tensor, torch.nn.Parameter)
+                                      or bias.dtype != x.dtype or tuple(bias.shape) != (weight.shape[0],)
+                                      or bias.device.type != "cpu" and bias.device != x.device)):
         return False
-    rows = _packed_k_rows(weight)
-    if rows is None:
+    return _packed_k_rows(weight) is not None
+
+
+def chunked_gguf_linear_candidate(weight, x, bias=None, *, after_oom=False):
+    if not chunked_gguf_linear_eligible(weight, x, bias):
         return False
     # A bounded fallback, not a substitute for a working native quantized GEMM.
     dense_bytes = weight.shape[0] * weight.shape[1] * x.element_size()
@@ -350,34 +357,60 @@ def chunked_gguf_linear_candidate(weight, x, bias=None, *, after_oom=False):
         return False
     output_bytes = x.numel() // weight.shape[1] * weight.shape[0] * x.element_size()
     # A real allocation failure overrides the speculative pressure estimate.
-    return after_oom or torch.cuda.mem_get_info(x.device)[0] < 512 * 1024**2 + dense_bytes + output_bytes
+    packed_bytes = weight.data.numel() * weight.data.element_size() if weight.device != x.device else 0
+    return after_oom or memory_management.get_free_memory(x.device) < 512 * 1024**2 + packed_bytes + dense_bytes + output_bytes
 
 
-def try_chunked_gguf_linear(weight, x, bias=None, *, after_oom=False):
-    if not chunked_gguf_linear_candidate(weight, x, bias, after_oom=after_oom) or weight.device != x.device:
-        return None
-    rows = _packed_k_rows(weight)
+def packed_transfer_pressure(weight, x):
+    """Test whether copying all packed bytes would crowd out the output."""
+    if weight.device == x.device:
+        return False
+    packed_bytes = weight.data.numel() * weight.data.element_size()
+    output_bytes = x.numel() // weight.shape[1] * weight.shape[0] * x.element_size()
+    return memory_management.get_free_memory(x.device) < packed_bytes + output_bytes + 128 * 1024**2
+
+
+def _chunked_linear_once(weight, x, bias, rows, tile_rows):
     n, k = weight.shape
-    tile_bytes = (4 if after_oom else 16) * 1024**2
-    tile_rows = max(32, (tile_bytes // (k * x.element_size())) // 32 * 32)
-    if tile_rows >= n:
-        return None
-    # Reserve the final output and headroom before allocating the first dense tile.
-    out_bytes = x.numel() // k * n * x.element_size()
-    if memory_management.get_free_memory(x.device) < out_bytes + tile_bytes * 3 + 128 * 1024**2:
-        return None
     out = torch.empty((*x.shape[:-1], n), device=x.device, dtype=x.dtype)
     with record_region("forge::gguf_chunked_linear"):
         for start in range(0, n, tile_rows):
             end = min(start + tile_rows, n)
-            # Baking may rewrite a view; clone the packed slice, never mutate the
-            # original or the shared prefetch storage.
-            selected = _row_subset(weight, rows[start:end].clone())
+            # Transfer only active packed rows, and retain no full GPU copy.
+            packed = rows[start:end].to(device=x.device, copy=True, non_blocking=False)
+            selected = _row_subset(weight, packed)
             dense = dequantize_tensor(selected)
-            part = torch.nn.functional.linear(x, dense, None if bias is None else bias[start:end])
+            tile_bias = None if bias is None else bias[start:end].to(device=x.device)
+            part = torch.nn.functional.linear(x, dense, tile_bias)
             out[..., start:end].copy_(part)
-            del part, dense, selected
+            del part, dense, selected, packed, tile_bias
     return out
+
+
+def try_chunked_gguf_linear(weight, x, bias=None, *, after_oom=False):
+    if not chunked_gguf_linear_candidate(weight, x, bias, after_oom=after_oom):
+        return None
+    rows = _packed_k_rows(weight)
+    n, k = weight.shape
+    # Include packed/baked data, dense intermediates and tile output, not
+    # just dense matrix bytes. Actual kernel workspace is still dynamic.
+    out_bytes = x.numel() // k * n * x.element_size()
+    per_row = max(1, 3 * rows.shape[1] + 3 * k * x.element_size() + out_bytes // n)
+    budget = (4 if after_oom else 16) * 1024**2
+    tile_rows = min(n, max(1, budget // per_row))
+    if after_oom and tile_rows == n and n > 1:
+        tile_rows = max(1, n // 2)
+    if memory_management.get_free_memory(x.device) < out_bytes + tile_rows * per_row + 128 * 1024**2:
+        return None
+    try:
+        return _chunked_linear_once(weight, x, bias, rows, tile_rows)
+    except torch.OutOfMemoryError:
+        if tile_rows <= 1 or after_oom:
+            raise
+    # Unwind the failed output/tile frame before reclaiming memory.
+    memory_management.soft_empty_cache(force=True)
+    smaller = min(max(1, tile_rows // 2), max(1, 4 * 1024**2 // per_row))
+    return _chunked_linear_once(weight, x, bias, rows, smaller)
 
 
 def fused_gguf_linear_candidate(weight, x, bias=None):
@@ -414,7 +447,7 @@ def try_fused_gguf_linear(weight, x, bias=None):
         return try_gguf_gemm(x, weight.data, weight.shape, weight.gguf_cls.qtype.name, weight.baked, bias)
 
 
-def try_packed_linear_with_recovery(weight, x, bias):
+def try_packed_linear_with_recovery(weight, x, bias, *, allow_chunked=True):
     """Retry only explicit allocation OOMs, never generic CUDA/device errors."""
     from backend.single_gpu_fastpaths import single_gpu_flag
     recover = ((single_gpu_flag("memory_safeguards") or single_gpu_flag("remaining_experiments")) and _packed_k_rows(weight) is not None
@@ -433,7 +466,9 @@ def try_packed_linear_with_recovery(weight, x, bias):
         if oom:
             # The exception frame has unwound; retained weight is immutable.
             memory_management.soft_empty_cache(force=True)
-    value = try_chunked_gguf_linear(weight, x, bias, after_oom=oom)
+    # The caller can retry directly from the original source after the
+    # complete transferred matrix and its failed temporaries are released.
+    value = try_chunked_gguf_linear(weight, x, bias, after_oom=oom) if allow_chunked else None
     if value is None and oom:
         raise torch.OutOfMemoryError("Packed GGUF allocation failed and bounded retry could not be admitted")
     return value

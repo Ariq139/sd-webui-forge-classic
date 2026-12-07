@@ -498,7 +498,7 @@ class ForgeOperations:
 
 from backend.operations_gguf import (can_use_llamacpp_cuda_linear, dequantize_tensor,
     try_llamacpp_cuda_embedding, try_llamacpp_cuda_linear, try_cpu_gguf_embedding,
-    chunked_gguf_linear_candidate, try_chunked_gguf_linear,
+    chunked_gguf_linear_candidate, chunked_gguf_linear_eligible, packed_transfer_pressure, try_chunked_gguf_linear,
     fused_gguf_linear_candidate, try_fused_gguf_linear, try_packed_linear_with_recovery)
 
 
@@ -592,44 +592,61 @@ class ForgeOperationsGGUF(ForgeOperations):
                     output = output.reshape((*input_shape[:-1], self.weight.shape[0]))
                 return apply_activation_space_lora(output, x, activation_loras)
 
-            if (
-                getattr(self.weight, "gguf_cls", None) is not None
-                and base_only
-                and not self.bias_function
-                and (can_use_llamacpp_cuda_linear(self.weight, x, self.bias)
-                     or fused_gguf_linear_candidate(self.weight, x, self.bias)
-                     or chunked_gguf_linear_candidate(self.weight, x, self.bias, after_oom=True))
-            ):
-                # Keep the transferred copy packed and byte-exact. The copy is
-                # temporary, so a failed kernel can bake/dequantize it in place.
-                weight, bias, signal = weights_manual_cast(
-                    self, x, weight_fn=lambda value: value, skip_weight_dtype=True, skip_bias_dtype=True,
-                    skip_weight_functions=activation_loras is not None
-                )
-                with main_stream_worker(weight, bias, signal):
-                    fast_output = try_packed_linear_with_recovery(weight, x, bias)
-                    if fast_output is not None:
-                        return apply_activation_space_lora(fast_output, x, activation_loras)
-                    # Preserve the packed input across a failed dense allocation.
-                    # Retry only explicit OOM, with the failed frame unwound.
-                    dense_oom = False
-                    dense = None
-                    try:
+            # Unknown wrappers and patched weights keep the legacy cast.
+            bounded = False
+            native_packed = False
+            if getattr(self.weight, "gguf_cls", None) is not None and base_only and not self.bias_function:
+                from backend.sampling.invariant_cache import cache_dependencies_safe
+                bounded = (weights_manual_cast is _NATIVE_WEIGHTS_MANUAL_CAST
+                           and torch.nn.functional.linear is _NATIVE_TORCH_LINEAR
+                           and not getattr(self, "forge_force_cast_weights", False)
+                           and cache_dependencies_safe(self)
+                           and chunked_gguf_linear_eligible(self.weight, x, self.bias))
+                native_packed = (can_use_llamacpp_cuda_linear(self.weight, x, self.bias)
+                                 or fused_gguf_linear_candidate(self.weight, x, self.bias))
+            if bounded:
+                transfer_pressure = packed_transfer_pressure(self.weight, x)
+                if transfer_pressure or not native_packed and chunked_gguf_linear_candidate(self.weight, x, self.bias):
+                    output = try_chunked_gguf_linear(self.weight, x, self.bias, after_oom=transfer_pressure)
+                    if output is not None:
+                        return apply_activation_space_lora(output, x, activation_loras)
+
+            if native_packed or bounded:
+                def run_prepared():
+                    # Read-only packed kernels need no extra resident copy.
+                    weight, bias, signal = weights_manual_cast(
+                        self, x, weight_fn=None if bounded else lambda value: value,
+                        skip_weight_dtype=True, skip_bias_dtype=True,
+                        skip_weight_functions=activation_loras is not None
+                    )
+                    with main_stream_worker(weight, bias, signal):
+                        fast_output = try_packed_linear_with_recovery(weight, x, bias, allow_chunked=not bounded)
+                        if fast_output is not None:
+                            return fast_output
+                        # Baking may mutate packed bytes. Clone only an
+                        # unbaked resident source at the actual dense fallback.
+                        if bounded and weight is self.weight and not weight.baked:
+                            weight = weight.copy_with_data(weight.data.clone())
                         with record_region("forge::gguf_dequantize_fallback"):
                             dense = dequantize_tensor(weight, input=x) if args.enable_triton_backend else dequantize_tensor(weight)
-                        output = torch.nn.functional.linear(x, dense, bias)
-                    except torch.OutOfMemoryError:
-                        if not chunked_gguf_linear_candidate(weight, x, bias, after_oom=True):
-                            raise
-                        dense_oom = True
-                    if dense_oom:
-                        del dense
-                        memory_management.soft_empty_cache(force=True)
-                        from backend.operations_gguf import try_chunked_gguf_linear
-                        output = try_chunked_gguf_linear(weight, x, bias, after_oom=True)
-                        if output is None:
-                            raise torch.OutOfMemoryError("GGUF dense allocation failed and bounded retry could not fit")
+                        return torch.nn.functional.linear(x, dense, bias)
+
+                try:
+                    output = run_prepared()
+                except torch.OutOfMemoryError:
+                    if not bounded:
+                        raise
+                else:
                     return apply_activation_space_lora(output, x, activation_loras)
+
+                # Cover transfer, native GEMM, baking and dense GEMM with
+                # one recovery boundary. Failed temporaries are no longer
+                # live; the original CPU source can be staged rowwise.
+                memory_management.soft_empty_cache(force=True)
+                output = try_chunked_gguf_linear(self.weight, x, self.bias, after_oom=True)
+                if output is None:
+                    raise torch.OutOfMemoryError("GGUF allocation failed and bounded source-row retry could not fit")
+                return apply_activation_space_lora(output, x, activation_loras)
 
             weight_fn = (lambda weight: dequantize_tensor(weight, input=x)) if args.enable_triton_backend else dequantize_tensor
             weight, bias, signal = weights_manual_cast(self, x, weight_fn=weight_fn, skip_bias_dtype=True,
