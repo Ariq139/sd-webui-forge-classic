@@ -97,3 +97,25 @@ test("late full-resolution response cannot change a replacement viewer", async (
     gallery.cancelViewer();
     assert.equal(gallery.viewURL,null);
 });
+
+
+test("closing viewer aborts in-flight full-resolution request and ignores late results", async () => {
+    const {ForgeCompletedGallery} = require("../javascript/completedGallery.js");
+    const gallery = new ForgeCompletedGallery("img2img",{});
+    gallery.state.reset("task-a");
+    const card = {entry:{id:1,available:true}};
+    gallery.cards.set(1,card);
+    let finish, signal, shown = 0;
+    gallery.post = (_, data, abortSignal) => {
+        assert.equal(data.view,true);
+        signal = abortSignal;
+        return new Promise(resolve => finish = resolve);
+    };
+    const loading = gallery.loadViewer(card,()=>shown++);
+    gallery.cancelViewer();
+    assert.equal(signal.aborted,true);
+    finish({ok:true,blob:async()=>new Blob(["late"],{type:"image/png"})});
+    await loading;
+    assert.equal(shown,0);
+    assert.equal(gallery.viewURL,null);
+});

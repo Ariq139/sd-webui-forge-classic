@@ -72,6 +72,7 @@ function openCompletedModal(owner, card, navigate = false) {
     const save = root.getElementById("modal_save");
     save.style.display = "inline";
     save.title = "Save selected completed image";
+    save.setAttribute("aria-label", save.title);
     modal.style.display = "flex";
     modal.focus({preventScroll:true});
     owner.loadViewer(card, (url, message) => {
@@ -89,9 +90,15 @@ function openCompletedModal(owner, card, navigate = false) {
     return true;
 }
 
+function updateCompletedModalThumbnail(owner, card) {
+    if (modalCompleted?.owner !== owner || modalCompleted.card !== card || !card.url || owner.viewURL) return;
+    const image = gradioApp().getElementById("modalImage");
+    if (image && !image.getAttribute("src")) modalSource(card.url);
+}
+
 function modalGalleryButtons() {
-    if (modalCompleted) return [];
-    if (modalGallery?.isConnected) {
+    if (modalCompleted || modalGallery && !modalGallery.isConnected) return [];
+    if (modalGallery) {
         return Array.from(modalGallery.querySelectorAll(".thumbnails > .thumbnail-item.thumbnail-small"));
     }
     return all_gallery_buttons();
@@ -110,7 +117,8 @@ function isModalLivePreviewEnabled() {
 function showModal(event) {
     const source = event.target || event.srcElement;
     if (modalCompleted) closeModal(false);
-    modalGallery = source.closest(".gradio-gallery") || active_gallery();
+    modalGallery = source.closest("[id$='_gallery'].gradio-gallery") ||
+        source.closest(".gradio-gallery") || active_gallery();
     modalTrigger = source.closest("button") || source;
     gradioApp().getElementById("modal_completed_actions").hidden = true;
     gradioApp().getElementById("modal_completed_status").hidden = true;
@@ -118,7 +126,9 @@ function showModal(event) {
     const modalToggleLivePreviewBtn = gradioApp().getElementById("modal_toggle_live_preview");
     modalToggleLivePreviewBtn.style.display = "";
     modalToggleLivePreviewBtn.innerHTML = isModalLivePreviewEnabled() ? "&#x1F5C7;" : "&#x1F5C6;";
-    gradioApp().getElementById("modal_save").title = "Save Image(s)";
+    const save = gradioApp().getElementById("modal_save");
+    save.title = "Save Image(s)";
+    save.setAttribute("aria-label", save.title);
     const lb = gradioApp().getElementById("lightboxModal");
     modalImage.src = source.src;
     if (modalImage.style.display === "none") {
@@ -146,6 +156,10 @@ function updateOnBackgroundChange() {
     const modalImage = gradioApp().getElementById("modalImage");
     if (modalCompleted) return;
     if (modalImage && modalImage.offsetParent) {
+        if (modalGallery && !modalGallery.isConnected) {
+            closeModal(false);
+            return;
+        }
         let currentButton = modalGalleryButtons().find(button => button.classList.contains("selected"));
         let preview = modalGallery?.querySelectorAll(".livePreview > img") || [];
         if (isModalLivePreviewEnabled() && preview.length > 0) {
@@ -197,8 +211,9 @@ function saveImage() {
         return;
     }
     if (modalGallery) {
-        if (modalGallery.isConnected && ["txt2img_gallery", "img2img_gallery"].includes(modalGallery.id)) {
-            gradioApp().getElementById("save_" + modalGallery.id.replace("_gallery", ""))?.click();
+        const container = modalGallery.closest("#txt2img_gallery_container, #img2img_gallery_container");
+        if (modalGallery.isConnected && container) {
+            gradioApp().getElementById("save_" + container.id.replace("_gallery_container", ""))?.click();
         }
         return;
     }

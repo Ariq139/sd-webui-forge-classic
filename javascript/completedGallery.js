@@ -346,7 +346,11 @@ class ForgeCompletedGallery {
                 button.addEventListener("click", () => this.action(card, action));
                 actions.append(button);
             }
-            node.append(preview, caption, details, download, actions);
+            const actionMenu = document.createElement("details");
+            const actionLabel = document.createElement("summary");
+            actionLabel.textContent = "Image actions";
+            actionMenu.append(actionLabel, actions);
+            node.append(preview, caption, details, download, actionMenu);
             this.cards.set(entry.id, card);
             this.nodes.grid.append(node);
         }
@@ -380,6 +384,7 @@ class ForgeCompletedGallery {
             if (controller.signal.aborted || this.state.token !== token || this.cards.get(card.entry.id) !== card) return;
             card.url = URL.createObjectURL(blob);
             card.image.src = card.url;
+            if (typeof updateCompletedModalThumbnail === "function") updateCompletedModalThumbnail(this, card);
         } catch (_) {
             if (!controller.signal.aborted || this.mediaRequest === controller) card.failed = true;
         } finally {

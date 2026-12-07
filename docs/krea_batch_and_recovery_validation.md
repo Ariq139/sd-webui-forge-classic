@@ -20,3 +20,12 @@ Mobile recovery stores the server instance for authorized task responses, releas
 6. Only merge after batch throughput and output quality are verified on actual hardware and mobile/desktop Gradio 5.29.0 integration passes.
 
 Focused CPU policy and JS state-machine tests are included; they are not GPU or browser integration benchmarks.
+
+
+## Completed-gallery viewer and actions
+
+The completed-images panel now uses the primary lightbox, including zoom, tile, keyboard arrows and touch swipe. The viewer navigates the selected retained page (as the native paginated gallery does); the page controls navigate other pages. It retrieves one original on demand through the capability-scoped endpoint and revokes the object URL/aborts the request on closure, job replacement, eviction or browser backgrounding. Full view is limited to 64 MiB and 32 megapixels of original data; non-native browser formats use a bounded lossless PNG conversion or retain thumbnail/download fallback. Original download is unchanged. Live-preview replacement is intentionally disabled for an already completed image.
+
+Save and ZIP apply to the explicitly selected completed image; the independent native handlers reuse save_files, the configured save directory and the selected image's infotext. Send-to img2img, inpaint and Extras use the selected original and native destination components; seed/CFG/size and img2img metadata permissions follow native options. They never replace the primary gallery or generation_info. The selected-image actions are deliberately independent of GPU generation; there is no high-resolution re-generation or whole-job ZIP action in this panel.
+
+Manual mobile/desktop checks: during a long batch open the first completed image, compare actual full resolution, navigate within a page using arrows and swipe, test zoom/tiling, tap blank bars above/below a landscape and beside a portrait; touch on actual image must not close and swipe/pinch must not produce a dismissal. Check Escape/close and desktop click. Download, save/ZIP and send each selected image while the primary gallery shows a different image; confirm destination pixels, parameters, seed and dimensions without changing primary metadata. Navigate pages, replace tasks, pause/resume, expire results and retry while the viewer is open. Check the correct selected ID is used and stale data cannot replace a newer selection. Browser integration and these native UI actions still require manual testing.
