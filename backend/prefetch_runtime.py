@@ -91,10 +91,12 @@ class PrefetchSession:
             self.pool = None
             self.headroom = TransferHeadroom()
             from modules.batch_resources import current_bulk
-            from backend.sampling.invariant_cache import current_invariant_revision
             bulk = current_bulk()
-            revision = current_invariant_revision()
-            self.bulk_key = (key, revision) if revision is not None else None
+            self.bulk_key = None
+            if bulk is not None:
+                from backend.sampling.invariant_cache import current_invariant_revision
+                revision = current_invariant_revision()
+                self.bulk_key = (key, revision) if revision is not None else None
             if bulk is not None and self.bulk_key is not None:
                 saved = bulk.timing.get(self.bulk_key)
                 if saved is not None and saved[0]() is owner:

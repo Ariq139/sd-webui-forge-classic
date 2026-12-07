@@ -673,7 +673,7 @@ def save_image_with_geninfo(image, geninfo, filename, extension=None, existing_p
         image.save(filename, format=image_format, quality=opts.jpeg_quality)
 
 
-def save_image(image, path, basename, seed=None, prompt=None, extension="png", info=None, short_filename=False, no_prompt=False, grid=False, pnginfo_section_name="parameters", p=None, existing_info=None, forced_filename=None, suffix="", save_to_dirs=None):
+def save_image(image, path, basename, seed=None, prompt=None, extension="png", info=None, short_filename=False, no_prompt=False, grid=False, pnginfo_section_name="parameters", p=None, existing_info=None, forced_filename=None, suffix="", save_to_dirs=None, *, allow_async=False):
     """Save an image.
 
     Args:
@@ -721,6 +721,17 @@ def save_image(image, path, basename, seed=None, prompt=None, extension="png", i
         path = os.path.join(path, dirname)
 
     os.makedirs(path, exist_ok=True)
+    from modules.batch_resources import current_bulk, image_bytes
+    bulk = current_bulk()
+    deferred = (allow_async and bulk is not None and image.mode == "RGB"
+                and extension.lower() == "png" and not grid and forced_filename is None
+                and opts.save_images_add_number and opts.save_images_replace_action == "Override"
+                and not opts.export_for_4chan and not opts.save_txt and image_bytes(image) <= 32 * 1024**2
+                and not script_callbacks.callback_map.get("callbacks_before_image_saved")
+                and not script_callbacks.callback_map.get("callbacks_image_saved"))
+    if bulk is not None and not deferred:
+        bulk.saver.flush()
+        bulk.saver.sequence.clear()
 
     if forced_filename is None:
         if short_filename or seed is None:
@@ -741,13 +752,16 @@ def save_image(image, path, basename, seed=None, prompt=None, extension="png", i
             file_decoration = f"-{file_decoration}"
 
         if add_number:
-            basecount = get_next_sequence_number(path, basename)
+            basecount = (bulk.saver.next_sequence(path, basename, lambda: get_next_sequence_number(path, basename))
+                         if deferred else get_next_sequence_number(path, basename))
             fullfn = None
             for i in range(500):
                 fn = f"{basecount + i:05}" if basename == "" else f"{basename}-{basecount + i:04}"
                 fullfn = os.path.join(path, f"{fn}{file_decoration}.{extension}")
                 if not os.path.exists(fullfn):
                     break
+            if deferred:
+                bulk.saver.note_sequence(path, basename, basecount + i)
         else:
             fullfn = os.path.join(path, f"{file_decoration}.{extension}")
     else:
@@ -756,6 +770,24 @@ def save_image(image, path, basename, seed=None, prompt=None, extension="png", i
     pnginfo = existing_info or {}
     if info is not None:
         pnginfo[pnginfo_section_name] = info
+
+    if deferred:
+        if hasattr(os, "statvfs"):
+            stem, ext = os.path.splitext(fullfn)
+            stem = stem[:os.statvfs(path).f_namemax - max(4, len(ext))]
+            fullfn = stem + ext
+        if bulk.saver.pending is not None and bulk.saver.pending[2] == fullfn:
+            bulk.saver.flush()
+        elif not os.path.exists(fullfn):
+            if opts.enable_pnginfo:
+                pnginfo[pnginfo_section_name] = info
+                data = tuple((str(k), str(v)) for k, v in pnginfo.items())
+            else:
+                data = None
+            bulk.saver.submit_png(image, fullfn, data, opts.jpeg_quality)
+            return fullfn, None
+    if bulk is not None:
+        bulk.saver.flush()
 
     params = script_callbacks.ImageSaveParams(image, p, fullfn, pnginfo)
     script_callbacks.before_image_saved_callback(params)

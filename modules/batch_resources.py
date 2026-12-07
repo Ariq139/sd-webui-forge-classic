@@ -104,6 +104,8 @@ def keep_idle_allocator(free_driver, requested, cached):
 
 class BulkState:
     def __init__(self):
+        from modules.bulk_saving import BulkSaver
+        self.saver = BulkSaver()
         self.timing = OrderedDict()
         self.conditions = ByteLRU(64 * 1024**2, 8)
         self.modulations = ByteLRU(32 * 1024**2, 128)
@@ -111,13 +113,16 @@ class BulkState:
 
     def close(self):
         try:
-            if self.graph is not None:
-                self.graph.clear()
-                self.graph = None
+            self.saver.close()
         finally:
-            self.conditions.clear()
-            self.modulations.clear()
-            self.timing.clear()
+            try:
+                if self.graph is not None:
+                    self.graph.clear()
+                    self.graph = None
+            finally:
+                self.conditions.clear()
+                self.modulations.clear()
+                self.timing.clear()
 
 
 @contextmanager
@@ -148,3 +153,9 @@ def evict_bulk_graph(model=None):
     if model is None or slot.key is not None and slot.key[0] == id(owner):
         state.graph = None
         slot.clear()
+
+
+def flush_saves():
+    state = current_bulk()
+    if state is not None:
+        state.saver.flush()

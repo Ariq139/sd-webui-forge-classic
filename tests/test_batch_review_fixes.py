@@ -49,3 +49,16 @@ def test_cpu_row_selection_awq_column_metadata():
     assert metadata.orig_shape == (2, 8)
     assert row_indices(torch.tensor([-1]), 40) is None
     assert row_indices(torch.arange(10), 40) is None
+
+
+def test_nvfp4_gather_matches_reference_unblock():
+    from backend.embedding_rows import gather_nvfp4_block_scales
+    rows, cols = 384, 12
+    blocked = torch.arange(rows * cols, dtype=torch.int32).to(torch.uint8).reshape(rows, cols)
+    def unblock(value, n):
+        step = value.reshape(-1, 32, 4, 4).transpose(1, 2)
+        step = step.reshape(n // 128, cols // 4, 128, 4).permute(0, 2, 1, 3)
+        return step.reshape(n, cols)
+    unique = torch.tensor([0, 31, 32, 127, 128, 255, 383])
+    selected = gather_nvfp4_block_scales(blocked, unique, cols)
+    torch.testing.assert_close(unblock(selected, 128)[:unique.numel()], unblock(blocked, rows)[unique])

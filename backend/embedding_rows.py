@@ -13,13 +13,41 @@ def row_indices(indices, rows):
     return unique, inverse.reshape(indices.shape)
 
 
+def gather_nvfp4_block_scales(blocked, unique, scale_cols):
+    """Gather selected logical rows of Forge's audited 128x4 swizzle.
+
+    Invert the index mapping in quant_ops._nvfp4_from_blocked, then
+    repack only the selected rows. Never unswizzle the entire CPU table.
+    """
+    col = torch.arange(scale_cols, dtype=torch.long)[None, :]
+    row = unique[:, None]
+    tile = row // 128 * (scale_cols // 4) + col // 4
+    offset = tile * 512 + (row % 32) * 16 + (row % 128 // 32) * 4 + col % 4
+    logical = blocked.view(torch.uint8).reshape(-1).index_select(0, offset.flatten()).reshape(unique.numel(), scale_cols)
+    padded_rows = (unique.numel() + 127) // 128 * 128
+    padded = torch.zeros((padded_rows, scale_cols), dtype=torch.uint8)
+    padded[:unique.numel()] = logical
+    packed = padded.reshape(-1, 128, scale_cols // 4, 4).permute(0, 2, 1, 3)
+    packed = packed.reshape(-1, 4, 32, 4).transpose(1, 2).contiguous()
+    return packed.reshape(padded_rows, scale_cols).view(blocked.dtype)
+
+
 def select_fields(layout, raw, params, unique):
-    """Select only layouts with explicit unblocked row/column metadata."""
+    """Select only explicitly audited row, column, or block-scale layouts."""
     from dataclasses import replace
     n, k = params.orig_shape
-    if getattr(params, "transposed", False) or raw.shape[0] != n:
+    if getattr(params, "transposed", False) or raw.shape[0] < n:
         return None
-    if layout == "TensorWiseINT8Layout":
+    if layout == "TensorCoreNVFP4Layout":
+        scale_cols = ((raw.shape[1] * 2 + 63) // 64) * 4
+        if (raw.dtype != torch.uint8 or scale_cols <= 0
+                or params.block_scale.numel() % (128 * scale_cols)
+                or params.block_scale.numel() // scale_cols < n):
+            return None
+        fields = {"block_scale": gather_nvfp4_block_scales(params.block_scale, unique, scale_cols)}
+    elif raw.shape[0] != n:
+        return None
+    elif layout == "TensorWiseINT8Layout":
         if (not params.is_weight or params.convrot or raw.dtype != torch.int8
                 or tuple(raw.shape) != (n, k) or params.scale.numel() not in (1, n)):
             return None
@@ -46,7 +74,8 @@ def try_mixed_embedding_rows(layer, indices):
     from backend.sampling.invariant_cache import cache_dependencies_safe
     from backend.quantized_storage import packed_storage
     from backend.quant_ops import (QuantizedTensor, get_layout_class,
-                                   awq_w4a16_embedding_lookup, w4a8_embedding_lookup)
+                                   awq_w4a16_embedding_lookup, w4a8_embedding_lookup,
+                                   nvfp4_embedding_lookup)
     from backend import memory_management
     if (not single_gpu_flag("remaining_experiments") or torch.is_grad_enabled()
             or torch.compiler.is_compiling() or type(indices) is not torch.Tensor
@@ -59,12 +88,13 @@ def try_mixed_embedding_rows(layer, indices):
         return None
     weight = layer.weight
     layout = weight._layout_cls
-    if (layout not in ("TensorWiseINT8Layout", "TensorCoreAWQW4A16Layout", "AsymW4A8Int8Layout")
+    if (layout not in ("TensorWiseINT8Layout", "TensorCoreAWQW4A16Layout", "AsymW4A8Int8Layout", "TensorCoreNVFP4Layout")
+            or layout == "TensorCoreNVFP4Layout" and not memory_management.nvfp4_embedding_rowwise_enabled()
             or layout == "TensorCoreAWQW4A16Layout" and not memory_management.w4a16_embedding_rowwise_enabled()
             or layout == "AsymW4A8Int8Layout" and not memory_management.w4a8_embedding_rowwise_enabled()):
         return None
-    # Reuse the version-pinned metadata and geometry validator. Block-swizzled
-    # NVFP4/MXFP8 is deliberately excluded until its row mapping is audited.
+    # Reuse the version-pinned metadata and geometry validator. The NVFP4
+    # scale swizzle matches the repository's existing rowwise decoder.
     if packed_storage(weight) is None:
         return None
     selected = row_indices(indices, weight._params.orig_shape[0])
@@ -85,4 +115,6 @@ def try_mixed_embedding_rows(layer, indices):
         return get_layout_class(layout).dequantize_embedding(q, params, inverse)
     if layout == "TensorCoreAWQW4A16Layout":
         return awq_w4a16_embedding_lookup(raw, params, inverse)
+    if layout == "TensorCoreNVFP4Layout":
+        return nvfp4_embedding_lookup(raw, params, inverse)
     return w4a8_embedding_lookup(raw, params, inverse)

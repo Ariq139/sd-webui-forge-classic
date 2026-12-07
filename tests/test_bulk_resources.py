@@ -38,3 +38,47 @@ def test_scope_cleanup():
             assert current_bulk() is state
             raise RuntimeError("test")
     assert current_bulk() is None
+
+
+def test_byte_lru_evicts_and_accounts_replacement():
+    from modules.batch_resources import ByteLRU, keep_idle_allocator
+    cache = ByteLRU(12, 3)
+    assert cache.put("a", 1, 5) and cache.put("b", 2, 5)
+    assert cache.get("a") == 1
+    assert cache.put("c", 3, 5)
+    assert cache.get("b") is None and cache.used == 10
+    assert cache.put("a", 4, 2) and cache.used == 7
+    assert not cache.put("huge", 1, 20)
+    cache.clear()
+    assert cache.used == 0
+    assert keep_idle_allocator(2 * 1024**3, 1024**3, 64 * 1024**2)
+    assert not keep_idle_allocator(1024**3, 1024**3, 64 * 1024**2)
+
+
+def test_save_worker_drains_and_preserves_png_metadata(tmp_path):
+    image = Image.new("RGB", (16, 16), "red")
+    filename = str(tmp_path / "test.png")
+    with bulk_scope(True) as state:
+        state.saver.submit_png(image, filename, (("parameters", "seed: 42"),), 85)
+        image.putpixel((0, 0), (0, 0, 0))
+        assert state.saver.pending is not None
+    assert current_bulk() is None
+    with Image.open(filename) as loaded:
+        assert loaded.info["parameters"] == "seed: 42"
+        assert loaded.getpixel((0, 0)) == (255, 0, 0)
+    assert image.already_saved_as == filename
+
+
+def test_scope_cleanup_on_save_failure(tmp_path):
+    with pytest.raises(OSError):
+        with bulk_scope(True) as state:
+            state.saver.submit_png(Image.new("RGB", (1, 1)), str(tmp_path / "missing" / "x.png"), None, 85)
+    assert current_bulk() is None
+
+
+def test_numbered_saves_sequence_cache():
+    with bulk_scope(True) as state:
+        assert state.saver.next_sequence("out", "", lambda: 17) == 17
+        assert state.saver.next_sequence("out", "", lambda: 99) == 18
+        state.saver.note_sequence("out", "", 21)
+        assert state.saver.next_sequence("out", "", lambda: 99) == 22

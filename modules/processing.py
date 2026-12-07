@@ -450,6 +450,8 @@ class StableDiffusionProcessing:
         """
 
         cached_params = self.cached_params(required_prompts, steps, extra_network_data, hires_steps)
+        from modules.bulk_conditioning import condition_key, recall_condition, remember_condition
+        bulk_key = condition_key(self, function, required_prompts, cached_params, extra_network_data)
 
         for cache in caches:
             if cache[0] is not None and cached_params == cache[0]:
@@ -458,6 +460,13 @@ class StableDiffusionProcessing:
                 return cache[1]
 
         cache = caches[0]
+        hit = recall_condition(bulk_key)
+        if hit is not None:
+            cache[0], cache[1] = cached_params, hit[0]
+            shared.sd_model.extra_generation_params.update(hit[1])
+            if len(cache) > 2:
+                cache[2] = hit[1]
+            return cache[1]
 
         shared.sd_model.set_clip_skip(int(opts.CLIP_stop_at_last_layers))
 
@@ -470,6 +479,7 @@ class StableDiffusionProcessing:
         if len(cache) > 2:
             cache[2] = last_extra_generation_params.copy()
 
+        remember_condition(bulk_key, cache[1], last_extra_generation_params)
         args.dynamic_args.last_extra_generation_params.clear()
 
         cache[0] = cached_params
@@ -1084,6 +1094,49 @@ def _bulk_microbatch(p):
     logger.info("Bulk microbatch limit %d (requested %d); %d batches", maximum, p.batch_size, p.n_iter)
 
 
+def _bulk_keep_models(p, shape):
+    """Co-reside native denoiser and VAE only if both weights and scratch fit.
+
+    Do not reorder per-batch sampling, callbacks or output decoding.
+    """
+    if (not getattr(opts, "forge_bulk_co_residency", False)
+            or not _bulk_plain_txt2img(p, "requires_original_batch")
+            or p.extra_network_data or p.refiner_checkpoint_info or p.restore_faces):
+        return
+    from backend.modules.k_model import KModel
+    from backend.patcher.vae import VAE
+    from backend.nn.vae import IntegratedAutoencoderKL, AutoencoderKLFlux2
+    unet, vae = p.sd_model.forge_objects.unet, p.sd_model.forge_objects.vae
+    if (type(unet.model) is not KModel or type(vae) is not VAE
+            or type(vae.first_stage_model) not in (IntegratedAutoencoderKL, AutoencoderKLFlux2)
+            or unet.load_device.type != "cuda" or vae.device != unet.load_device
+            or len(shape) != 3 or memory_management.VAE_ALWAYS_TILED
+            or unet.patches or unet.object_patches or unet.weight_wrapper_patches
+            or unet.extra_model_patchers_during_sampling):
+        return
+    device = unet.load_device
+    patchers = (unet, vae.patcher)
+    scratch = max(unet.memory_required([p.batch_size * (1 if p.cfg_scale == 1 else 2), *shape]),
+                  p.batch_size * vae.memory_used_decode((1, *shape), vae.vae_dtype))
+    resident = sum(model.loaded_size() for model in patchers if model.current_device == device)
+    weights = sum(model.model_size() for model in patchers)
+    if resident >= weights:
+        return
+    available = memory_management.get_free_memory(device) + resident
+    required = weights + scratch + memory_management.minimum_inference_memory() + 512 * 1024**2
+    if available < required:
+        return
+    failed = False
+    try:
+        memory_management.load_models_gpu(list(patchers), memory_required=scratch)
+    except torch.OutOfMemoryError:
+        failed = True
+    if failed:
+        memory_management.soft_empty_cache(force=True)
+    else:
+        logger.info("Bulk native denoiser/VAE co-residency admitted by memory estimate")
+
+
 def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
     """this is the main loop that both txt2img and img2img use; it calls func_init once inside all the scopes and func_sample once per batch"""
 
@@ -1188,7 +1241,7 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
             raise ValueError("Grouped inpainting source images must have identical sizes.")
     infotexts = []
     output_images = []
-    from modules.batch_resources import trim_saved_prefix, grid_pages, image_bytes
+    from modules.batch_resources import trim_saved_prefix, grid_pages, image_bytes, flush_saves
     gallery_budget = 0
     grid_budget = 0
     gallery_omitted = 0
@@ -1203,6 +1256,8 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
                    and batch_plan is None and p.save_samples()
                    and (p.do_not_save_grid or not (opts.grid_save or opts.return_grid))
                    and not opts.return_mask and not opts.return_mask_composite)
+    async_save = (plain_bulk and getattr(opts, "forge_bulk_async_save", False)
+                  and (p.scripts is None or not scripts_require_latents(p.scripts, p.script_args, "requires_sync_image_saves")))
     last_completed = None
     output_order_records = []
     infotext_order_records = []
@@ -1316,6 +1371,8 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
                 p.scripts.process_batch(p, batch_number=n, prompts=p.prompts, seeds=p.seeds, subseeds=p.subseeds)
 
             p.setup_conds()
+            if n == 0:
+                _bulk_keep_models(p, _shape)
             p.extra_generation_params.update(p.sd_model.extra_generation_params)
 
             for comment in p.sd_model.comments:
@@ -1525,7 +1582,10 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
                     image = pp.image
 
                 if save_samples:
-                    images.save_image(image, p.outpath_samples, "", p.seeds[sample_index], image_prompt, opts.samples_format, info=infotext(sample_index), p=p)
+                    if async_save:
+                        images.save_image(image, p.outpath_samples, "", p.seeds[sample_index], image_prompt, opts.samples_format, info=infotext(sample_index), p=p, allow_async=True)
+                    else:
+                        images.save_image(image, p.outpath_samples, "", p.seeds[sample_index], image_prompt, opts.samples_format, info=infotext(sample_index), p=p)
 
                 text = infotext(sample_index)
                 infotexts.append(text)
@@ -1642,6 +1702,7 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
 
         p.color_corrections = None
 
+        flush_saves()
         if gallery_omitted:
             p.comment(f"Bulk gallery limit omitted {gallery_omitted} saved images; files remain on disk.")
         index_of_first_image = 0
