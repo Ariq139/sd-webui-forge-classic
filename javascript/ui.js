@@ -266,10 +266,15 @@ function recoveryController(tab) {
     return generationRecovery[tab];
 }
 
-function submitGeneration(tab, args, upscale = false) {
+function submitGeneration(tab, args, upscale = false, workspaceFields = []) {
     const res = Array.from(args);
     const controller = recoveryController(tab);
+    if (!forgeWorkspaceDraftReady(tab)) {
+        res[0] = "forge-workspace-no-submit";
+        return res;
+    }
     res[0] = controller.tryBegin();
+    if (res[0] !== "forge-workspace-no-submit") forgeWorkspaceSubmitted(tab, workspaceFields, res);
     if (upscale) res[2] = selected_gallery_index();
     return res;
 }
@@ -396,6 +401,7 @@ function restoreProgressAfterPageResume(reload = false) {
         if (!container?.isConnected || !button?.isConnected || !restore?.isConnected) continue;
         const first = !recoveryMounts[tab], replaced = recoveryMounts[tab] !== container;
         recoveryMounts[tab] = container;
+        forgeRestoreDraft(tab);
         const controller = recoveryController(tab);
         const gallery = completedGallery(tab);
         gallery.setTask(controller.record?.token || null);
@@ -410,7 +416,7 @@ function restoreProgressAfterPageResume(reload = false) {
 function reconcileRecoveryMounts() {
     if (!recoveryOptionsReady || recoveryMountTimer !== null) return;
     const root = gradioApp();
-    if (["txt2img", "img2img"].every(tab => recoveryMounts[tab] && recoveryMounts[tab] === root.getElementById(tab + "_gallery_container"))) return;
+    if (["txt2img", "img2img"].every(tab => recoveryMounts[tab] && recoveryMounts[tab] === root.getElementById(tab + "_gallery_container") && forgeWorkspaceDraftReady(tab))) return;
     recoveryMountTimer = setTimeout(() => {
         recoveryMountTimer = null;
         restoreProgressAfterPageResume();

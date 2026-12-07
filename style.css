@@ -2575,3 +2575,6 @@ div.xyz_entries button.secondary {
 .forge-completed-grid img { width: 100%; aspect-ratio: 1; object-fit: contain; }
 .forge-completed-grid pre { white-space: pre-wrap; max-height: 12rem; overflow: auto; font-size: .75rem; }
 .forge-completed-grid button { width: 100%; margin-top: .3rem; }
+
+/* Render real Gradio event targets without occupying the mobile layout. */
+.forge-workspace-hidden { display: none !important; }

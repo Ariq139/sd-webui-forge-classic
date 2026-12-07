@@ -8,7 +8,7 @@ class ForgeWorkspaceStore {
         const valid = typeof existing === "string" && /^[0-9a-f]{32}$/.test(existing);
         this.id = valid ? existing : env.id();
         this.prefix = "forge.workspace.v1:" + encodeURIComponent(url.pathname) + ":" + this.id + ":";
-        if (!valid && env.enabled()) {
+        if (!valid) {
             url.searchParams.set("forge_workspace", this.id);
             try { env.replace(url.href); } catch (_) { /* session fallback */ }
         }
@@ -165,3 +165,92 @@ if (typeof document !== "undefined") {
 }
 
 if (typeof module !== "undefined" && module.exports) module.exports = {ForgeWorkspaceStore};
+
+
+// Native Gradio values are captured, including dropdown values and checkbox
+// states, not rendered labels or transient dropdown search text.
+const forgeDrafts = {};
+function forgeDraftState(tab) {
+    if (!forgeDrafts[tab]) forgeDrafts[tab] = {ready: false, restoring: false, nonce: "", timer: null};
+    return forgeDrafts[tab];
+}
+
+function forgeDraftValue(value) {
+    if (typeof value === "string") return value.length <= 65536;
+    if (typeof value === "number") return Number.isFinite(value);
+    if (typeof value === "boolean") return true;
+    return Array.isArray(value) && value.length <= 128 &&
+        value.every(item => typeof item === "string" && item.length <= 4096 || typeof item === "number" && Number.isFinite(item) || typeof item === "boolean");
+}
+
+function forgeWorkspaceDraftReady(tab) {
+    return !forgeWorkspaceEnabled() || forgeDraftState(tab).ready;
+}
+
+function forgeWorkspaceField(tab, key, value) {
+    if (!forgeWorkspaceEnabled() || !forgeDraftState(tab).ready || !forgeDraftValue(value)) return [];
+    const store = forgeWorkspaceStore();
+    const fields = store.read("draft:" + tab) || {};
+    if (JSON.stringify(fields[key]) === JSON.stringify(value)) return [];
+    fields[key] = value;
+    store.write("draft:" + tab, fields);
+    return [];
+}
+
+function forgeWorkspaceSubmitted(tab, positions, args) {
+    if (!forgeWorkspaceEnabled()) return;
+    const fields = {};
+    for (const [index, key] of positions) if (forgeDraftValue(args[index])) fields[key] = args[index];
+    forgeWorkspaceStore().write("draft:" + tab, fields);
+}
+
+function forgeWorkspaceDraftRequest(tab) {
+    const state = forgeDraftState(tab);
+    return JSON.stringify({nonce: state.nonce, fields: forgeWorkspaceStore().read("draft:" + tab) || {}});
+}
+
+function forgeWorkspaceDraftDone(tab, nonce) {
+    const state = forgeDraftState(tab);
+    if (!state.restoring || state.nonce !== nonce) return [];
+    if (state.timer !== null) clearTimeout(state.timer);
+    state.timer = null;
+    state.restoring = false;
+    state.ready = true;
+    return [];
+}
+
+function forgeRestoreDraft(tab) {
+    const state = forgeDraftState(tab);
+    if (state.ready || state.restoring) return;
+    if (!forgeWorkspaceEnabled()) { state.ready = true; return; }
+    const root = gradioApp();
+    const element = root.getElementById(tab + "_workspace_restore");
+    const button = element?.matches("button") ? element : element?.querySelector("button");
+    if (!button?.isConnected) return;
+    const fields = forgeWorkspaceStore().read("draft:" + tab);
+    if (!fields || !Object.keys(fields).length) { state.ready = true; return; }
+    state.restoring = true;
+    state.nonce = forgeRandomWorkspaceId();
+    state.timer = setTimeout(() => {
+        // Don't block generation forever if Gradio's restore event failed.
+        // Leave the saved draft intact rather than treating defaults as saved.
+        state.restoring = false;
+        state.ready = true;
+        state.timer = null;
+        forgeWorkspaceStorageWarning = true;
+    }, 15000);
+    button.click();
+}
+
+if (typeof document !== "undefined") {
+    // Persist direct prompt input synchronously in case the OS discards the
+    // page before Gradio's debounced change event runs.
+    document.addEventListener("input", event => {
+        const target = event.target;
+        if (!(target instanceof HTMLTextAreaElement)) return;
+        const field = target.closest("#txt2img_prompt, #txt2img_neg_prompt, #img2img_prompt, #img2img_neg_prompt, #hires_prompt, #hires_neg_prompt");
+        if (!field) return;
+        const tab = field.id.startsWith("img2img_") ? "img2img" : "txt2img";
+        forgeWorkspaceField(tab, field.id, target.value);
+    }, true);
+}
