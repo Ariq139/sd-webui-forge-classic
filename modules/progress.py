@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 import modules.shared as shared
 from modules.shared import opts
 from modules.infinite_generation import progress_text
+from modules.ui_result_recovery import public_task, receipt, results as recoverable_results
 
 current_task = None
 pending_tasks = OrderedDict()
@@ -66,6 +67,8 @@ class ProgressRequest(BaseModel):
     id_task: str = Field(default=None, title="Task ID", description="id of the task to get progress for")
     id_live_preview: int = Field(default=-1, title="Live preview image ID", description="id of last received last preview image")
     live_preview: bool = Field(default=True, title="Include live preview", description="boolean flag indicating whether to include the live preview image")
+    recovery_token: str | None = None
+    recovery_tab: str | None = None
 
 
 class ProgressResponse(BaseModel):
@@ -77,6 +80,7 @@ class ProgressResponse(BaseModel):
     live_preview: str | None = Field(default=None, title="Live preview image", description="Current live preview; a data: uri")
     id_live_preview: int | None = Field(default=None, title="Live preview image ID", description="Send this together with next request to prevent receiving same image")
     textinfo: str | None = Field(default=None, title="Info text", description="Info text used by WebUI.")
+    result_status: str | None = None
 
 
 def setup_progress_api(app):
@@ -94,6 +98,8 @@ def progressapi(req: ProgressRequest):
     active = req.id_task == current_task
     queued = req.id_task in pending_tasks
     completed = req.id_task in finished_tasks
+    result_status = (recoverable_results.status(req.recovery_token, req.recovery_tab)
+                     if req.recovery_token and public_task(req.recovery_token) == req.id_task else None)
 
     if not active:
         textinfo = "Waiting..."
@@ -101,7 +107,7 @@ def progressapi(req: ProgressRequest):
             sorted_queued = sorted(pending_tasks.keys(), key=lambda x: pending_tasks[x])
             queue_index = sorted_queued.index(req.id_task)
             textinfo = "In queue: {}/{}".format(queue_index + 1, len(sorted_queued))
-        return ProgressResponse(active=active, queued=queued, completed=completed, id_live_preview=-1, textinfo=textinfo)
+        return ProgressResponse(active=active, queued=queued, completed=completed, id_live_preview=-1, textinfo=textinfo, result_status=result_status)
 
     progress = 0
 
@@ -154,7 +160,7 @@ def progressapi(req: ProgressRequest):
                 live_preview = f"data:image/{_format};base64,{base64_image}"
                 id_live_preview = shared.state.id_live_preview
 
-    return ProgressResponse(active=active, queued=queued, completed=completed, progress=progress, eta=eta, live_preview=live_preview, id_live_preview=id_live_preview, textinfo=textinfo)
+    return ProgressResponse(active=active, queued=queued, completed=completed, progress=progress, eta=eta, live_preview=live_preview, id_live_preview=id_live_preview, textinfo=textinfo, result_status=result_status)
 
 
 def restore_progress(id_task):
@@ -166,3 +172,17 @@ def restore_progress(id_task):
         return res
 
     return gr.skip(), gr.skip(), gr.skip(), gr.skip(), f"Couldn't restore progress for {id_task}: results either have been discarded or never were obtained"
+
+
+def restore_ui_result(token, tab):
+    """Replay exact completed UI outputs without acquiring the GPU queue."""
+    if public_task(token) is None:
+        return (gr.skip(),) * 5
+    res = recoverable_results.get(token, tab)
+    if res is not None:
+        return receipt(res, token, "restore")
+    if recoverable_results.status(token, tab) == "pending":
+        return (gr.skip(),) * 5
+    return receipt((*((gr.skip(),) * 4),
+                    "The generation result is no longer available for recovery. Check saved output files."),
+                   token, "unavailable")

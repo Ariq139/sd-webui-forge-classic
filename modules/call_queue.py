@@ -20,12 +20,18 @@ def wrap_queued_call(func):
     return f
 
 
-def wrap_gradio_gpu_call(func, extra_outputs=None):
+def wrap_gradio_gpu_call(func, extra_outputs=None, *, result_tab=None):
     @wraps(func)
     def f(*args, **kwargs):
 
         # if the first argument is a string that says "task(...)", it is treated as a job id
-        if args and type(args[0]) == str and args[0].startswith("task(") and args[0].endswith(")"):
+        from modules.ui_result_recovery import public_task
+        recovered_id = public_task(args[0]) if result_tab is not None and args else None
+        if recovered_id is not None:
+            id_task = recovered_id
+            args = (id_task, *args[1:])
+            progress.add_task_to_queue(id_task)
+        elif args and type(args[0]) == str and args[0].startswith("task(") and args[0].endswith(")"):
             id_task = args[0]
             progress.add_task_to_queue(id_task)
         else:
@@ -36,7 +42,8 @@ def wrap_gradio_gpu_call(func, extra_outputs=None):
                 shared.state.begin(job=id_task)
                 progress.start_task(id_task)
                 res = func(*args, **kwargs)
-                progress.record_results(id_task, res)
+                if recovered_id is None:
+                    progress.record_results(id_task, res)
             finally:
                 try:
                     shared.state.end()
@@ -46,7 +53,27 @@ def wrap_gradio_gpu_call(func, extra_outputs=None):
 
         return res
 
-    return wrap_gradio_call_no_job(f, extra_outputs=extra_outputs, add_stats=True)
+    wrapped = wrap_gradio_call_no_job(f, extra_outputs=extra_outputs, add_stats=True)
+    if result_tab is None:
+        return wrapped
+
+    @wraps(func)
+    def deliver(*args, **kwargs):
+        from modules.ui_result_recovery import public_task, receipt, results
+        token = args[0] if args else None
+        if public_task(token) is None:
+            return wrapped(*args, **kwargs)
+        if not results.begin(token, result_tab):
+            # Duplicate submissions are result requests, not generation jobs.
+            return progress.restore_ui_result(token, result_tab)
+        result = None
+        try:
+            result = wrapped(*args, **kwargs)
+            return receipt(result, token, "normal")
+        finally:
+            results.finish(token, result_tab, result)
+
+    return deliver
 
 
 def _reset_job_state():

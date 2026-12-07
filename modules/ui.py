@@ -394,8 +394,9 @@ def create_ui():
             ]
 
             txt2img_args = dict(
-                fn=wrap_gradio_gpu_call(modules.txt2img.txt2img, extra_outputs=[None, None, "", ""]),
-                _js="submit",
+                fn=wrap_gradio_gpu_call(modules.txt2img.txt2img, extra_outputs=[None, None, "", ""], result_tab="txt2img"),
+                _js=f"(...args) => submitGeneration('txt2img', args.slice(0, {len(txt2img_inputs)}))",
+                trigger_mode="multiple",
                 inputs=txt2img_inputs,
                 outputs=txt2img_outputs,
                 show_progress=False,
@@ -406,8 +407,9 @@ def create_ui():
 
             txt2img_upscale_inputs = txt2img_inputs[0:1] + [output_panel.gallery, dummy_component_number, output_panel.generation_info] + txt2img_inputs[1:]
             output_panel.button_upscale.click(
-                fn=wrap_gradio_gpu_call(modules.txt2img.txt2img_upscale_ui, extra_outputs=[gr.skip(), gr.skip(), gr.skip(), gr.skip()]),
-                _js="submit_txt2img_upscale",
+                fn=wrap_gradio_gpu_call(modules.txt2img.txt2img_upscale_ui, extra_outputs=[gr.skip(), gr.skip(), gr.skip(), gr.skip()], result_tab="txt2img"),
+                _js=f"(...args) => submitGeneration('txt2img', args.slice(0, {len(txt2img_upscale_inputs)}), true)",
+                trigger_mode="multiple",
                 inputs=txt2img_upscale_inputs,
                 outputs=txt2img_outputs,
                 show_progress=False,
@@ -416,8 +418,11 @@ def create_ui():
             res_switch_btn.click(lambda w, h: (h, w), inputs=[width, height], outputs=[width, height], show_progress=False)
 
             toprow.restore_progress_button.click(
-                fn=progress.restore_progress,
+                fn=lambda token: progress.restore_ui_result(token, "txt2img"),
                 _js="restoreProgressTxt2img",
+                queue=False,
+                trigger_mode="multiple",
+                api_name=False,
                 inputs=[dummy_component],
                 outputs=[
                     output_panel.gallery,
@@ -751,8 +756,9 @@ def create_ui():
             ] + custom_inputs
 
             img2img_args = dict(
-                fn=wrap_gradio_gpu_call(modules.img2img.img2img, extra_outputs=[None, None, "", ""]),
-                _js="submit_img2img",
+                fn=wrap_gradio_gpu_call(modules.img2img.img2img, extra_outputs=[None, None, "", ""], result_tab="img2img"),
+                _js=f"(...args) => submitGeneration('img2img', args.slice(0, {len(submit_img2img_inputs)}))",
+                trigger_mode="multiple",
                 inputs=submit_img2img_inputs,
                 outputs=[
                     output_panel.gallery,
@@ -778,8 +784,11 @@ def create_ui():
             )
 
             toprow.restore_progress_button.click(
-                fn=progress.restore_progress,
+                fn=lambda token: progress.restore_ui_result(token, "img2img"),
                 _js="restoreProgressImg2img",
+                queue=False,
+                trigger_mode="multiple",
+                api_name=False,
                 inputs=[dummy_component],
                 outputs=[
                     output_panel.gallery,
