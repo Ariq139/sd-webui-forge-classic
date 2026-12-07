@@ -171,8 +171,8 @@ class CompletedGallery:
             if job is not None:
                 job.entries.clear()
                 job.used = job.total = 0
-                job.expected = None
-                job.enabled = False
+                # Keep a previously admitted ledger visible as an empty new
+                # attempt immediately; do not show old results during retry.
                 job.attempt += 1
                 job.revision += 1
                 # IDs never restart; delayed media requests cannot read a
@@ -230,7 +230,8 @@ class CompletedGallery:
                 return None
             pages = max(1, (len(job.entries) + PAGE_SIZE - 1) // PAGE_SIZE)
             page = pages - 1 if page < 0 else min(page, pages - 1)
-            entries = list(job.entries.values())[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]
+            from itertools import islice
+            entries = list(islice(job.entries.values(), page * PAGE_SIZE, (page + 1) * PAGE_SIZE))
             return {**job.summary(), "page": page, "pages": pages, "entries": [entry.metadata() for entry in entries]}
 
     def get(self, token, tab, image_id):

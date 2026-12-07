@@ -221,14 +221,27 @@ def test_completed_gallery_queue_and_sampling_progress(isolated_queue):
         assert response.sampling_step == 12 and response.sampling_steps == 20
         assert response.completed_gallery["completed"] == 25
         page = h.progress.completed_gallery_page(h.progress.CompletedPageRequest(recovery_token=key, recovery_tab="txt2img", page=1))
-        assert page["entries"][0]["seed"] == "12"
+        import json
+        assert json.loads(page.body)["entries"][0]["seed"] == "12"
         wrong = h.progress.CompletedMediaRequest(recovery_token=key, recovery_tab="img2img", image_id=1)
         assert h.progress.completed_gallery_media(wrong).status_code == 404
         right = h.progress.CompletedMediaRequest(recovery_token=key, recovery_tab="txt2img", image_id=1)
         assert h.progress.completed_gallery_media(right).status_code == 200
+        import asyncio
+        import io
+        right.download = True
+        download = h.progress.completed_gallery_media(right)
+        async def read_original():
+            return b"".join([part async for part in download.body_iterator])
+        with Image.open(io.BytesIO(asyncio.run(read_original()))) as original:
+            assert original.info["parameters"] == "Seed: 0"
+        state.sampling_active = False
+        response = status(h, key)
+        assert not response.sampling_active and response.sampling_step is None and response.sampling_steps is None
         return ([], None, "{}", "info", "log")
 
     wrapped = h.queue.wrap_gradio_gpu_call(generate, result_tab="txt2img")
     result = wrapped(key)
+    assert result[0] == [] and "class='error'" not in result[-1]
     assert "Time taken:" in result[-1]
     assert status(h, key).completed_gallery["finished"]

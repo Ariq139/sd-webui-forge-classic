@@ -29,7 +29,11 @@ class ForgeCompletedPageState {
                 || !Number.isInteger(page.revision) || !Array.isArray(page.entries)
                 || page.entries.length > 12 || page.revision < this.revision
                 || (this.summary && page.revision < this.summary.revision)) return false;
+        const retry = this.summary && this.summary.attempt !== page.attempt;
         this.observe(page);
+        // A retry resets the user's page selection to latest. Fetch that
+        // page instead of accepting a response for the previous selection.
+        if (retry && wanted !== -1) return false;
         this.page = page;
         this.revision = page.revision;
         return true;
@@ -103,13 +107,21 @@ class ForgeCompletedGallery {
         const wasPaused = this.paused;
         this.paused = false;
         this.reconcile();
-        if (wasPaused || !this.state.page) this.refresh();
-        else this.pump();
+        if (wasPaused || !this.state.page || !this.cards.size) this.refresh();
+        else {
+            for (const card of this.cards.values()) if (card.entry.available) card.failed = false;
+            this.pump();
+        }
     }
 
     observe(token, summary) {
         if (token !== this.state.token || !summary) return;
+        const prior = this.state.summary;
         if (this.state.observe(summary) && !this.paused) {
+            if (prior && prior.attempt !== this.state.summary.attempt) {
+                this.cancel();
+                this.clearCards();
+            }
             this.reconcile();
             this.refresh();
         }
@@ -144,7 +156,16 @@ class ForgeCompletedGallery {
     }
 
     reconcile() {
-        if (!this.state.summary || !this.env.enabled()) return;
+        if (!this.env.enabled()) {
+            if (this.panel) {
+                this.cancel();
+                this.clearCards();
+                this.panel.remove();
+                this.panel = null;
+            }
+            return;
+        }
+        if (!this.state.summary) return;
         const anchor = this.env.anchor(this.tab);
         if (!anchor) return;
         if (!this.panel) this.makePanel();
@@ -155,7 +176,7 @@ class ForgeCompletedGallery {
         if (this.nodes.title.textContent !== title) this.nodes.title.textContent = title;
         let message = page ? "Page " + (page.page + 1) + " / " + page.pages : "Loading completed images…";
         if (summary.attempt > 1) message += " · Attempt " + summary.attempt;
-        if (summary.retained < summary.completed) message += " · " + summary.retained + " recent results retained; earlier saved files remain on disk.";
+        if (summary.retained < summary.completed) message += " · " + summary.retained + " recent results retained; check output files for earlier saved images.";
         if (this.nodes.label.textContent !== message) this.nodes.label.textContent = message;
         const disabled = [!page || page.page === 0, !page || page.page + 1 >= page.pages, this.state.wanted === -1];
         for (const [i, button] of [this.nodes.prev, this.nodes.next, this.nodes.latest].entries()) {
@@ -186,7 +207,7 @@ class ForgeCompletedGallery {
             if (this.state.accept(token, wanted, page)) {
                 this.reconcile();
                 this.render(page.entries);
-            } else if (page && wanted === this.state.wanted) {
+            } else if (page) {
                 again = true;
             } else if (!page && this.state.summary) {
                 // Expired recovery must not leave controls showing an old page.
@@ -239,6 +260,12 @@ class ForgeCompletedGallery {
             node.append(image, caption, details, download);
             this.cards.set(entry.id, card);
             this.nodes.grid.append(node);
+        }
+        // Eviction can shift page boundaries; keep displayed order aligned
+        // with the server's completion order without reloading shared cards.
+        for (const [i, entry] of entries.entries()) {
+            const node = this.cards.get(entry.id).node;
+            if (this.nodes.grid.children[i] !== node) this.nodes.grid.insertBefore(node, this.nodes.grid.children[i] || null);
         }
         this.pump();
     }

@@ -43,3 +43,14 @@ test("OOM retry resets the page but not revision ordering", () => {
     assert.equal(state.accept("a", -1, page(27, 0, 1, 2)), true);
     assert.equal(state.page.attempt, 2);
 });
+
+
+test("a retry response for an older manual page returns to latest", () => {
+    const state = new ForgeCompletedPageState();
+    state.reset("a");
+    assert.equal(state.accept("a", -1, page(25, 2, 25)), true);
+    state.move(-1);
+    assert.equal(state.accept("a", 1, page(26, 0, 0, 2)), false);
+    assert.equal(state.wanted, -1);
+    assert.equal(state.accept("a", -1, page(27, 0, 1, 2)), true);
+});

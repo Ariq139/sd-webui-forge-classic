@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import base64
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
 import random
 import string
@@ -220,7 +220,9 @@ class CompletedMediaRequest(BaseModel):
 
 
 def completed_gallery_page(req: CompletedPageRequest):
-    return completed_gallery.page(req.recovery_token, req.recovery_tab, req.page)
+    # POST bodies carry private capabilities; do not cache metadata responses.
+    return JSONResponse(completed_gallery.page(req.recovery_token, req.recovery_tab, req.page),
+                        headers={"Cache-Control": "no-store"})
 
 
 def completed_gallery_media(req: CompletedMediaRequest):

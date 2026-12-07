@@ -54,7 +54,8 @@ def test_private_task_and_retry():
     assert cache.page(key, "img2img", 0) is None
     assert cache.get(token(9), "txt2img", old) is None
     cache.begin_attempt(task)
-    assert cache.summary(key, "txt2img") is None
+    assert cache.summary(key, "txt2img")["completed"] == 0
+    assert cache.summary(key, "txt2img")["attempt"] == 2
     assert cache.enable(task, 50)
     cache.publish(task, Image.new("RGB", (8, 8)), 43, "Seed: 43")
     page = cache.page(key, "txt2img", 0)
