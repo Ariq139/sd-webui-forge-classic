@@ -50,6 +50,45 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual(cache.status(key, "txt2img"), "unavailable")
             self.assertEqual(cache.used, 0)
 
+    def test_oversized_gallery_preserves_stats(self):
+        cache = ResultCache(budget=4096)
+        key = token(4)
+        log = "<div class='performance'><p>Time taken: 120 sec.</p><p>VRAM: 7 GB</p></div>"
+        self.assertTrue(cache.begin(key, "txt2img"))
+        cache.finish(key, "txt2img", ([Image.new("RGB", (128, 128))], None, "{}", "info", log))
+        self.assertEqual(cache.status(key, "txt2img"), "partial")
+        self.assertIn("120 sec.", cache.get_stats(key, "txt2img"))
+        recovered = cache.get(key, "txt2img")
+        self.assertEqual(recovered[0]["value"], [])
+        self.assertIn("7 GB", recovered[-1])
+        self.assertEqual(cache.get_stats(key, "img2img"), "")
+
+    def test_saved_image_recovery_and_overwrite_guard(self):
+        import os
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "image.png")
+            image = Image.new("RGB", (128, 128), "blue")
+            image.save(path)
+            image.already_saved_as = path
+            cache = ResultCache(budget=4096)
+            key = token(5)
+            self.assertTrue(cache.begin(key, "txt2img"))
+            cache.finish(key, "txt2img", ({"value": [image]}, None, "{}", "info", "log"))
+            self.assertEqual(cache.status(key, "txt2img"), "ready")
+            self.assertEqual(cache.get(key, "txt2img")[0]["value"], [path])
+            os.unlink(path)
+            self.assertEqual(cache.replay(key, "txt2img")[0], "partial")
+
+    def test_stats_survive_gallery_eviction(self):
+        cache = ResultCache(limit=1)
+        for i in (1, 2):
+            self.assertTrue(cache.begin(token(i), "txt2img"))
+            cache.finish(token(i), "txt2img", ([], None, "", "", "<div class='performance'>Time taken: 1 sec.</div>"))
+        self.assertEqual(cache.status(token(1), "txt2img"), "partial")
+        self.assertIn("1 sec.", cache.get_stats(token(1), "txt2img"))
+        self.assertFalse(cache.begin(token(1), "txt2img"))
+
     def test_receipt_preserves_gallery_and_log(self):
         value = ([1, 2], None, "{}", "info", "timing")
         tagged = receipt(value, token(1), "normal")

@@ -1,4 +1,5 @@
 import html
+import logging
 import os.path
 import time
 import traceback
@@ -22,38 +23,39 @@ def wrap_queued_call(func):
 
 def wrap_gradio_gpu_call(func, extra_outputs=None, *, result_tab=None):
     @wraps(func)
-    def f(*args, **kwargs):
+    def run_job(*args, **kwargs):
+        id_task = args[0] if args and isinstance(args[0], str) and args[0].startswith("task(") and args[0].endswith(")") else None
+        try:
+            shared.state.begin(job=id_task)
+            progress.start_task(id_task)
+            return func(*args, **kwargs)
+        finally:
+            try:
+                shared.state.end()
+            finally:
+                _reset_job_state()
+                progress.finish_task(id_task)
 
-        # if the first argument is a string that says "task(...)", it is treated as a job id
+    measured = wrap_gradio_call_no_job(run_job, extra_outputs=extra_outputs, add_stats=True)
+
+    @wraps(func)
+    def wrapped(*args, **kwargs):
         from modules.ui_result_recovery import public_task
         recovered_id = public_task(args[0]) if result_tab is not None and args else None
         if recovered_id is not None:
-            id_task = recovered_id
-            args = (id_task, *args[1:])
+            args = (recovered_id, *args[1:])
+        id_task = args[0] if args and isinstance(args[0], str) and args[0].startswith("task(") and args[0].endswith(")") else None
+        if id_task is not None:
             progress.add_task_to_queue(id_task)
-        elif args and type(args[0]) == str and args[0].startswith("task(") and args[0].endswith(")"):
-            id_task = args[0]
-            progress.add_task_to_queue(id_task)
-        else:
-            id_task = None
-
+        # The shared memory monitor, last_exception and GPU state are owned
+        # by the serialized request, including the final performance report.
         with queue_lock:
-            try:
-                shared.state.begin(job=id_task)
-                progress.start_task(id_task)
-                res = func(*args, **kwargs)
-                if recovered_id is None:
-                    progress.record_results(id_task, res)
-            finally:
-                try:
-                    shared.state.end()
-                finally:
-                    _reset_job_state()
-                    progress.finish_task(id_task)
+            main_thread.last_exception = None
+            result = measured(*args, **kwargs)
+            if recovered_id is None:
+                progress.record_results(id_task, result)
+            return result
 
-        return res
-
-    wrapped = wrap_gradio_call_no_job(f, extra_outputs=extra_outputs, add_stats=True)
     if result_tab is None:
         return wrapped
 
@@ -107,8 +109,14 @@ def wrap_gradio_call_no_job(func, extra_outputs=None, add_stats=False):
     @wraps(func)
     def f(*args, extra_outputs_array=extra_outputs, **kwargs):
         run_memmon = shared.opts.memmon_poll_rate > 0 and not shared.mem_mon.disabled and add_stats
+        monitor_warning = ""
         if run_memmon:
-            shared.mem_mon.monitor()
+            try:
+                shared.mem_mon.monitor()
+            except Exception:
+                logging.getLogger(__name__).warning("Memory monitor start failed", exc_info=True)
+                run_memmon = False
+                monitor_warning = "<p class='vram'>VRAM statistics unavailable.</p>"
         t = time.perf_counter()
 
         try:
@@ -125,7 +133,14 @@ def wrap_gradio_call_no_job(func, extra_outputs=None, add_stats=False):
 
             res = extra_outputs_array + [f"<div class='error'>{html.escape(error_message)}</div>"]
 
-        devices.torch_gc()
+        try:
+            devices.torch_gc()
+        except Exception as e:
+            # Preserve a completed gallery and its timing even when cleanup fails.
+            logging.getLogger(__name__).exception("Post-generation cleanup failed")
+            if not add_stats:
+                raise
+            res[-1] = (res[-1] if isinstance(res[-1], str) else "") + f"<div class='error'>Cleanup failed: {html.escape(str(e))}</div>"
 
         if not add_stats:
             return tuple(res)
@@ -137,8 +152,18 @@ def wrap_gradio_call_no_job(func, extra_outputs=None, add_stats=False):
         if elapsed_m > 0:
             elapsed_text = f"{elapsed_m} min. " + elapsed_text
 
+        mem_stats = None
         if run_memmon:
-            mem_stats = {k: -(v // -(1024 * 1024)) for k, v in shared.mem_mon.stop().items()}
+            try:
+                raw = shared.mem_mon.stop()
+                if all(k in raw for k in ("active_peak", "reserved_peak", "system_peak", "total")):
+                    mem_stats = {k: -(v // -(1024 * 1024)) for k, v in raw.items()}
+                else:
+                    monitor_warning = "<p class='vram'>VRAM statistics unavailable.</p>"
+            except Exception:
+                logging.getLogger(__name__).warning("Memory monitor stop failed", exc_info=True)
+                monitor_warning = "<p class='vram'>VRAM statistics unavailable.</p>"
+        if mem_stats is not None:
             active_peak = mem_stats["active_peak"]
             reserved_peak = mem_stats["reserved_peak"]
             sys_peak = mem_stats["system_peak"]
@@ -155,7 +180,7 @@ def wrap_gradio_call_no_job(func, extra_outputs=None, add_stats=False):
 
             vram_html = f"<p class='vram'>{text_a}, <wbr>{text_r}, <wbr>{text_sys}</p>"
         else:
-            vram_html = ""
+            vram_html = monitor_warning
 
         if shared.opts.profiling_enable and os.path.exists(shared.opts.profiling_filename):
             profiling_html = f"<p class='profile'> [ <a href='{profiling.webpath()}' download>Profile</a> ] </p>"
@@ -163,6 +188,8 @@ def wrap_gradio_call_no_job(func, extra_outputs=None, add_stats=False):
             profiling_html = ""
 
         # last item is always HTML
+        if not isinstance(res[-1], str):
+            res[-1] = ""
         res[-1] += f"<div class='performance'><p class='time'>Time taken: <wbr><span class='measurement'>{elapsed_text}</span></p>{vram_html}{profiling_html}</div>"
 
         return tuple(res)

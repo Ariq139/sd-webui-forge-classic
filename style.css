@@ -2551,3 +2551,7 @@ div.xyz_entries button.secondary {
 #lightboxModal > img.modalImageFullscreen {
     touch-action: pan-y pinch-zoom;
 }
+
+/* Render the actual button for mobile recovery; visibility is controlled by JS. */
+.forge-restore-progress { display: none !important; }
+.forge-recovery-stats { margin-top: .25rem; font-size: .9em; }

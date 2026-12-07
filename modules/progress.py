@@ -81,6 +81,7 @@ class ProgressResponse(BaseModel):
     id_live_preview: int | None = Field(default=None, title="Live preview image ID", description="Send this together with next request to prevent receiving same image")
     textinfo: str | None = Field(default=None, title="Info text", description="Info text used by WebUI.")
     result_status: str | None = None
+    result_stats: str | None = None
 
 
 def setup_progress_api(app):
@@ -101,13 +102,16 @@ def progressapi(req: ProgressRequest):
     result_status = (recoverable_results.status(req.recovery_token, req.recovery_tab)
                      if req.recovery_token and public_task(req.recovery_token) == req.id_task else None)
 
+    result_stats = (recoverable_results.get_stats(req.recovery_token, req.recovery_tab)
+                    if result_status in ("ready", "partial", "unavailable") else None)
+
     if not active:
         textinfo = "Waiting..."
         if queued:
             sorted_queued = sorted(pending_tasks.keys(), key=lambda x: pending_tasks[x])
             queue_index = sorted_queued.index(req.id_task)
             textinfo = "In queue: {}/{}".format(queue_index + 1, len(sorted_queued))
-        return ProgressResponse(active=active, queued=queued, completed=completed, id_live_preview=-1, textinfo=textinfo, result_status=result_status)
+        return ProgressResponse(active=active, queued=queued, completed=completed, id_live_preview=-1, textinfo=textinfo, result_status=result_status, result_stats=result_stats)
 
     progress = 0
 
@@ -160,7 +164,7 @@ def progressapi(req: ProgressRequest):
                 live_preview = f"data:image/{_format};base64,{base64_image}"
                 id_live_preview = shared.state.id_live_preview
 
-    return ProgressResponse(active=active, queued=queued, completed=completed, progress=progress, eta=eta, live_preview=live_preview, id_live_preview=id_live_preview, textinfo=textinfo, result_status=result_status)
+    return ProgressResponse(active=active, queued=queued, completed=completed, progress=progress, eta=eta, live_preview=live_preview, id_live_preview=id_live_preview, textinfo=textinfo, result_status=result_status, result_stats=result_stats)
 
 
 def restore_progress(id_task):
@@ -178,10 +182,10 @@ def restore_ui_result(token, tab):
     """Replay exact completed UI outputs without acquiring the GPU queue."""
     if public_task(token) is None:
         return (gr.skip(),) * 5
-    res = recoverable_results.get(token, tab)
+    status, res = recoverable_results.replay(token, tab)
     if res is not None:
-        return receipt(res, token, "restore")
-    if recoverable_results.status(token, tab) == "pending":
+        return receipt(res, token, "partial" if status == "partial" else "restore")
+    if status == "pending":
         return (gr.skip(),) * 5
     return receipt((*((gr.skip(),) * 4),
                     "The generation result is no longer available for recovery. Check saved output files."),
