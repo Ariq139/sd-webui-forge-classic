@@ -23,6 +23,25 @@ function forgePublicTask(token) {
     return match ? "task(" + match[1] + ")" : null;
 }
 
+function forgeKnownRecoveryServer(response) {
+    return !!response && /^[0-9a-f]{32}$/.test(response.server_instance || "") &&
+        ["pending", "ready", "partial", "unavailable"].includes(response.result_status);
+}
+
+function forgeRestartedTaskMissing(previous, response) {
+    return typeof previous === "string" && /^[0-9a-f]{32}$/.test(previous) &&
+        !!response && /^[0-9a-f]{32}$/.test(response.server_instance || "") &&
+        previous !== response.server_instance && response.result_status === "unknown" &&
+        !response.active && !response.queued;
+}
+
+function forgeRecoveryGrace(record, now = Date.now()) {
+    // Keep the original grace for new submissions, which may not have been
+    // registered yet. Old records from before server IDs need not wait 90s.
+    return record && !record.serverInstance && Number.isFinite(record.startedAt) &&
+        now - record.startedAt > 90000 ? 5 : 90;
+}
+
 class ForgeGenerationRecovery {
     constructor(tab, env) {
         this.tab = tab;
@@ -129,6 +148,13 @@ class ForgeGenerationRecovery {
         this.setBusy(false);
     }
 
+    rememberServer(token, response) {
+        if (!this.record || this.record.token !== token || !forgeKnownRecoveryServer(response)
+                || this.record.serverInstance === response.server_instance) return;
+        this.record.serverInstance = response.server_instance;
+        this.persist();
+    }
+
     watch() {
         this.stop();
         if (!this.record || !this.env.visible()) return;
@@ -139,6 +165,8 @@ class ForgeGenerationRecovery {
             if (epoch !== this.epoch || !this.record || this.record.token !== token) return;
             this.stopPoll = null;
             const status = response && response.result_status;
+            const restarted = forgeRestartedTaskMissing(this.record.serverInstance, response);
+            this.rememberServer(token, response);
             const stats = response && response.result_stats || "";
             if (stats) {
                 this.record.stats = stats.slice(0, 2048);
@@ -196,7 +224,9 @@ class ForgeGenerationRecovery {
                 this.record.serverDone = true;
                 this.record.terminal = true;
                 this.record.recover = false;
-                this.record.warning = "The saved generation is no longer available on the server. Check saved output files. It was not restarted.";
+                this.record.warning = restarted
+                    ? "Forge restarted. The previous generation is no longer available. Check saved output files; it was not restarted."
+                    : "The saved generation is no longer available on the server. Check saved output files. It was not restarted.";
                 this.persist();
                 this.refreshStats();
                 this.setBusy(false);
@@ -294,6 +324,14 @@ class ForgeGenerationRecovery {
     resume(reload = false) {
         if (!this.record || !this.env.visible()) return;
         this.refreshStats();
+        // A terminal record remains terminal across subsequent page reloads.
+        // Only an explicit Restore action may request it again.
+        if (this.record.terminal) {
+            this.stop();
+            this.restoring = false;
+            this.setBusy(false);
+            return;
+        }
         if ((this.restoring || this.stopPoll || this.timer !== null) && !reload) return;
         if (reload || (this.record.delivered && !this.record.terminal && this.env.hasReceipt && !this.env.hasReceipt(this.tab, this.record.token))) {
             this.record.recover = true;
@@ -310,5 +348,6 @@ class ForgeGenerationRecovery {
 }
 
 if (typeof module !== "undefined" && module.exports) {
-    module.exports = {ForgeGenerationRecovery, forgePublicTask, forgeGalleryTokenSuffix, forgePaginatedToken, forgeMobileToken};
+    module.exports = {ForgeGenerationRecovery, forgePublicTask, forgeGalleryTokenSuffix, forgePaginatedToken, forgeMobileToken,
+        forgeKnownRecoveryServer, forgeRestartedTaskMissing, forgeRecoveryGrace};
 }

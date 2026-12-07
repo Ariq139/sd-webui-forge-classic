@@ -199,11 +199,40 @@ function renderGalleryMode(tab) {
     if (select.parentNode !== toolbar) toolbar.appendChild(select);
 }
 
+const forgeCompletedActions = new Map();
+function forgeCompletedActionRequest(tab, action) {
+    const key = tab + ":" + action;
+    const pending = forgeCompletedActions.get(key);
+    if (!pending) return [""];
+    clearTimeout(pending.timer);
+    forgeCompletedActions.delete(key);
+    return [pending.raw];
+}
+
+function forgeDispatchCompletedAction(tab, action, token, imageId) {
+    if (!["txt2img", "img2img"].includes(tab) ||
+        !["img2img", "inpaint", "extras", "save", "zip"].includes(action) ||
+        !forgePublicTask(token) || !Number.isInteger(imageId) || imageId <= 0) return false;
+    const key = tab + ":" + action;
+    if (forgeCompletedActions.has(key)) return false;
+    const element = gradioApp().getElementById(tab + "_completed_" + action);
+    const button = element?.matches("button") ? element : element?.querySelector("button");
+    if (!button?.isConnected || button.disabled) return false;
+    const pending = {raw: JSON.stringify({token, image_id: imageId}), timer: null};
+    forgeCompletedActions.set(key, pending);
+    pending.timer = setTimeout(() => {
+        if (forgeCompletedActions.get(key) === pending) forgeCompletedActions.delete(key);
+    }, 10000);
+    button.click();
+    return true;
+}
+
 function completedGallery(tab) {
     if (!completedGalleries[tab]) completedGalleries[tab] = new ForgeCompletedGallery(tab, {
         visible: () => document.visibilityState !== "hidden" && navigator.onLine !== false,
         enabled: () => getUIOption("forge_show_completed_images", true) && !getUIOption("do_not_show_images", false),
         anchor: name => gradioApp().getElementById(name + "_gallery_container"),
+        action: forgeDispatchCompletedAction,
         readPage: (name, token) => {
             const saved = forgeWorkspaceStore().read("completed-page:" + name);
             return saved?.token === token && Number.isInteger(saved.page) ? saved.page : -1;
@@ -285,13 +314,18 @@ function recoveryController(tab) {
                     return () => clearTimeout(timer);
                 }
                 const completed = completedGallery(name);
-                const observe = response => completed.observe(token, response?.completed_gallery);
+                const controller = generationRecovery[name];
+                const record = controller?.record;
+                const observe = response => {
+                    controller?.rememberServer(token, response);
+                    completed.observe(token, response?.completed_gallery);
+                };
                 completed.setTask(token);
                 completed.resume();
                 return requestProgress(forgePublicTask(token), container, gallery, response => {
                     observe(response);
                     done(response);
-                }, observe, 90, {token, tab: name});
+                }, observe, forgeRecoveryGrace(record), {token, tab: name, serverInstance: record?.serverInstance});
             },
             restore(name) {
                 const element = gradioApp().getElementById(name + "_restore_progress");
@@ -309,7 +343,7 @@ async function submitGeneration(tab, args, upscale = false, workspaceFields = []
     const res = Array.from(args);
     if (typeof forgePresetReady === "function" && !forgePresetReady()) {
         res[0] = "forge-workspace-no-submit";
-        forgeWorkspaceDraftMessage(tab, "Waiting for preset initialization before generating.");
+        forgeEnsurePresetHydration();
         return res;
     }
     if (typeof forgeWorkspaceStore !== "function" || typeof ForgeGenerationRecovery !== "function" || typeof ForgeCompletedGallery !== "function") {
@@ -466,7 +500,11 @@ function restoreProgressAfterPageResume(reload = false) {
         for (const gallery of Object.values(completedGalleries)) gallery.pause();
         return;
     }
-    if (!recoveryScriptsReady || !recoveryOptionsReady || typeof forgeWorkspaceStore !== "function") return;
+    if (!recoveryScriptsReady || typeof forgeWorkspaceStore !== "function") return;
+    // Hydration must not depend on the options or recovery mounts being ready:
+    // the native Gradio session has to initialize its schema first.
+    forgeEnsurePresetHydration();
+    if (!recoveryOptionsReady) return;
     observeGenerationReceipts();
     for (const tab of ["txt2img", "img2img"]) {
         const root = gradioApp();
@@ -490,7 +528,9 @@ function restoreProgressAfterPageResume(reload = false) {
 }
 
 function reconcileRecoveryMounts() {
-    if (!recoveryScriptsReady || !recoveryOptionsReady || typeof forgeWorkspaceStore !== "function" || recoveryMountTimer !== null) return;
+    if (!recoveryScriptsReady || typeof forgeWorkspaceStore !== "function") return;
+    forgeEnsurePresetHydration();
+    if (!recoveryOptionsReady || recoveryMountTimer !== null) return;
     const root = gradioApp();
     if (["txt2img", "img2img"].every(tab => recoveryMounts[tab] && recoveryMounts[tab] === root.getElementById(tab + "_gallery_container") && forgeWorkspaceDraftReady(tab))) return;
     recoveryMountTimer = setTimeout(() => {

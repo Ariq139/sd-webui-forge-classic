@@ -62,6 +62,66 @@ class ForgeCompletedGallery {
         this.downloadTimer = null;
         this.paused = false;
         this.retryTimer = null;
+        this.viewRequest = null;
+        this.viewURL = null;
+    }
+
+    hasCard(card) {
+        return !!card && !this.paused && !!this.state.token && card.entry.available &&
+            this.cards.get(card.entry.id) === card;
+    }
+
+    adjacent(card, offset) {
+        if (!this.hasCard(card)) return null;
+        const ordered = (this.state.page?.entries || []).map(entry => this.cards.get(entry.id)).filter(item => this.hasCard(item));
+        const index = ordered.indexOf(card);
+        return index < 0 || !ordered.length ? null : ordered[((index + offset) % ordered.length + ordered.length) % ordered.length];
+    }
+
+    action(card, action) {
+        if (!this.hasCard(card)) return false;
+        const sent = this.env.action?.(this.tab, action, this.state.token, card.entry.id) === true;
+        if (!sent && this.nodes?.label) this.nodes.label.textContent = "Image action unavailable; try again.";
+        return sent;
+    }
+
+    cancelViewer() {
+        this.viewRequest?.abort();
+        this.viewRequest = null;
+        if (this.viewURL) URL.revokeObjectURL(this.viewURL);
+        this.viewURL = null;
+    }
+
+    async loadViewer(card, display) {
+        this.cancelViewer();
+        if (!this.hasCard(card)) return;
+        const controller = new AbortController(), token = this.state.token;
+        this.viewRequest = controller;
+        const current = () => !controller.signal.aborted && this.viewRequest === controller &&
+            this.state.token === token && this.hasCard(card);
+        const timeout = setTimeout(() => controller.abort(), 45000);
+        try {
+            let response;
+            for (let attempt = 0; attempt < 3; attempt++) {
+                response = await this.post("./internal/completed-image", {image_id:card.entry.id, view:true}, controller.signal);
+                if (!current()) return;
+                if (response.status !== 503 || attempt === 2) break;
+                await new Promise(resolve => setTimeout(resolve, 500));
+                if (!current()) return;
+            }
+            if (!response.ok) throw new Error("Original unavailable");
+            const blob = await response.blob();
+            if (!current()) return;
+            this.viewURL = URL.createObjectURL(blob);
+            display(this.viewURL, "#" + card.entry.ordinal + " · " + card.entry.width + "×" + card.entry.height);
+        } catch (_) {
+            if (this.viewRequest === controller && this.state.token === token && this.hasCard(card)) {
+                display(null, "Full-resolution preview unavailable; try downloading the original.");
+            }
+        } finally {
+            clearTimeout(timeout);
+            if (this.viewRequest === controller) this.viewRequest = null;
+        }
     }
 
     setTask(token) {
@@ -79,6 +139,8 @@ class ForgeCompletedGallery {
     }
 
     cancel() {
+        if (typeof closeCompletedModal === "function") closeCompletedModal(this);
+        this.cancelViewer();
         this.pageRequest?.abort();
         this.mediaRequest?.abort();
         this.downloadRequest?.abort();
@@ -96,6 +158,7 @@ class ForgeCompletedGallery {
     }
 
     releaseCard(card) {
+        if (typeof closeCompletedModal === "function") closeCompletedModal(this, card);
         card.image.removeAttribute("src");
         if (card.url) URL.revokeObjectURL(card.url);
         card.node.remove();
@@ -261,9 +324,33 @@ class ForgeCompletedGallery {
             download.type = "button";
             download.textContent = entry.available ? "Download original" : "Original unavailable";
             download.disabled = !entry.available;
-            const card = {node, image, entry, download, url: null, failed: !entry.available};
+            const preview = document.createElement("button");
+            preview.type = "button";
+            preview.className = "forge-completed-preview";
+            preview.setAttribute("aria-label", "View completed image " + entry.ordinal);
+            preview.disabled = !entry.available;
+            preview.append(image);
+            const card = {node, image, entry, preview, download, url: null, failed: !entry.available};
+            preview.addEventListener("click", () => {
+                if (typeof openCompletedModal === "function") openCompletedModal(this, card);
+            });
             download.addEventListener("click", () => this.download(card));
-            node.append(image, caption, details, download);
+            const actions = document.createElement("div");
+            actions.className = "forge-completed-image-actions";
+            for (const [action, text] of [["save","Save"],["zip","Save ZIP"],["img2img","img2img"],
+                ["inpaint","Inpaint"],["extras","Extras"]]) {
+                const button = document.createElement("button");
+                button.type = "button";
+                button.textContent = text;
+                button.disabled = !entry.available;
+                button.addEventListener("click", () => this.action(card, action));
+                actions.append(button);
+            }
+            const actionMenu = document.createElement("details");
+            const actionLabel = document.createElement("summary");
+            actionLabel.textContent = "Image actions";
+            actionMenu.append(actionLabel, actions);
+            node.append(preview, caption, details, download, actionMenu);
             this.cards.set(entry.id, card);
             this.nodes.grid.append(node);
         }
@@ -297,6 +384,7 @@ class ForgeCompletedGallery {
             if (controller.signal.aborted || this.state.token !== token || this.cards.get(card.entry.id) !== card) return;
             card.url = URL.createObjectURL(blob);
             card.image.src = card.url;
+            if (typeof updateCompletedModalThumbnail === "function") updateCompletedModalThumbnail(this, card);
         } catch (_) {
             if (!controller.signal.aborted || this.mediaRequest === controller) card.failed = true;
         } finally {
@@ -309,7 +397,7 @@ class ForgeCompletedGallery {
     }
 
     async download(card) {
-        if (this.downloadRequest || this.paused) return;
+        if (this.downloadRequest || !this.hasCard(card)) return;
         const controller = new AbortController();
         this.downloadRequest = controller;
         card.download.disabled = true;

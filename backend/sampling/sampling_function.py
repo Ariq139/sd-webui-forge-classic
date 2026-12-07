@@ -1175,6 +1175,16 @@ def sampling_prepare(unet: "UnetPatcher", x: torch.Tensor, cfg_scale=None, cfg1_
         mem_shape = [(2 if shared.batch_cond_uncond and not single_condition else 1) * shape[0]] + shape[1:]
 
         unet_inference_memory = unet.memory_required(mem_shape)
+        from backend.krea_batch_policy import limited_krea_batch, estimate_extra, activation_reserve, batch_guard
+        krea_guarded = limited_krea_batch(getattr(unet.model, "diffusion_model", None), mem_shape, unet.load_device)
+        if krea_guarded:
+            extra = estimate_extra(unet.model.diffusion_model, mem_shape,
+                                   memory_management.dtype_size(unet.model.computation_dtype))
+            base_reserve = max(0, memory_management.minimum_inference_memory() - memory_management.extra_reserved_memory())
+            unet_inference_memory = activation_reserve(unet_inference_memory, base_reserve, extra)
+            memory_management.logger.info("Krea batched native plan: batch %d, activation reserve %.0f MiB (incremental %.0f MiB); speculative staging disabled",
+                                          mem_shape[0], unet_inference_memory / 1024**2, extra / 1024**2)
+        placement_minimum = unet_inference_memory if krea_guarded else unet_inference_memory // 2
         memory_management.logger.debug("Sampling memory plan: CFG=%s, latent batch=%s, estimated batch=%s, inference bytes=%s", cfg_scale, shape[0], mem_shape[0], unet_inference_memory)
         if single_condition and shared.batch_cond_uncond:
             memory_management.logger.info("CFG 1 memory plan uses batch %s (single conditioning branch)", shape[0])
@@ -1191,10 +1201,11 @@ def sampling_prepare(unet: "UnetPatcher", x: torch.Tensor, cfg_scale=None, cfg1_
 
         if fallback is not None:
             _load_auto_sharded_fallback(unet, fallback, unet_inference_memory + additional_inference_memory,
-                                        unet_inference_memory // 2 + additional_inference_memory)
+                                        placement_minimum + additional_inference_memory)
         else:
             try:
-                memory_management.load_models_gpu(models=[single_fallback or unet] + additional_model_patchers, memory_required=unet_inference_memory + additional_inference_memory, minimum_memory_required=unet_inference_memory // 2 + additional_inference_memory)
+                with batch_guard(krea_guarded):
+                    memory_management.load_models_gpu(models=[single_fallback or unet] + additional_model_patchers, memory_required=unet_inference_memory + additional_inference_memory, minimum_memory_required=placement_minimum + additional_inference_memory)
             except Exception as error:
                 if single_fallback is not None or not memory_management.is_oom(error):
                     raise
@@ -1204,7 +1215,7 @@ def sampling_prepare(unet: "UnetPatcher", x: torch.Tensor, cfg_scale=None, cfg1_
                     memory_management.logger.warning("Multi-GPU placement ran out of memory; retrying with CPU-offloaded stages")
                     try:
                         memory_management.soft_empty_cache(force=True)
-                        memory_management.load_models_gpu(models=[unet] + additional_model_patchers, memory_required=unet_inference_memory + additional_inference_memory, minimum_memory_required=unet_inference_memory // 2 + additional_inference_memory)
+                        memory_management.load_models_gpu(models=[unet] + additional_model_patchers, memory_required=unet_inference_memory + additional_inference_memory, minimum_memory_required=placement_minimum + additional_inference_memory)
                         loaded_with_offload = True
                     except Exception as retry_error:
                         if not memory_management.is_oom(retry_error):
@@ -1217,7 +1228,7 @@ def sampling_prepare(unet: "UnetPatcher", x: torch.Tensor, cfg_scale=None, cfg1_
                         raise
                     memory_management.logger.warning("Automatic sharding could not fit; using single-GPU CPU offloading")
                     memory_management.soft_empty_cache(force=True)
-                    memory_management.load_models_gpu(models=[single_fallback] + additional_model_patchers, memory_required=unet_inference_memory + additional_inference_memory, minimum_memory_required=unet_inference_memory // 2 + additional_inference_memory)
+                    memory_management.load_models_gpu(models=[single_fallback] + additional_model_patchers, memory_required=unet_inference_memory + additional_inference_memory, minimum_memory_required=placement_minimum + additional_inference_memory)
 
         real_model = unet.model
         percent_to_timestep_function = lambda p: real_model.predictor.percent_to_sigma(p)

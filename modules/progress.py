@@ -6,6 +6,7 @@ from starlette.background import BackgroundTask
 import random
 import string
 import time
+from uuid import uuid4
 from collections import OrderedDict
 from typing import List
 
@@ -18,7 +19,7 @@ from modules.shared import opts
 from modules.infinite_generation import progress_text
 from modules.ui_result_recovery import public_task, reserved_task_id, receipt, results as recoverable_results
 from modules.preview_delivery import previews
-from modules.completed_gallery import gallery as completed_gallery, thumbnail, thumbnail_slots
+from modules.completed_gallery import gallery as completed_gallery, thumbnail, thumbnail_slots, full_view
 
 current_task = None
 current_recovery_owner = None
@@ -27,6 +28,8 @@ pending_recovery_owners = {}
 # until the next legacy job has initialized its own state.
 private_state = False
 task_epoch = 0
+# Non-secret process identity, independent of private recovery capabilities.
+SERVER_INSTANCE = uuid4().hex
 pending_tasks = OrderedDict()
 finished_tasks = []
 recorded_results = []
@@ -99,6 +102,7 @@ class ProgressRequest(BaseModel):
 
 
 class ProgressResponse(BaseModel):
+    server_instance: str = SERVER_INSTANCE
     active: bool = Field(title="Whether the task is being worked on right now")
     queued: bool = Field(title="Whether the task is in queue")
     completed: bool = Field(title="Whether the task has already finished")
@@ -255,6 +259,7 @@ class CompletedMediaRequest(BaseModel):
     recovery_tab: str
     image_id: int = Field(ge=1)
     download: bool = False
+    view: bool = False
 
 
 def completed_gallery_page(req: CompletedPageRequest):
@@ -268,6 +273,26 @@ def completed_gallery_media(req: CompletedMediaRequest):
     entry = completed_gallery.get(req.recovery_token, req.recovery_tab, req.image_id)
     if entry is None:
         return Response(status_code=404, headers=headers)
+    if req.view and req.download:
+        return Response(status_code=400, headers=headers)
+    if req.view:
+        if not thumbnail_slots.acquire(blocking=False):
+            return Response(status_code=503, headers=headers)
+        try:
+            source, mime, size = full_view(entry)
+        except (OSError, ValueError, Image.DecompressionBombError):
+            return Response(status_code=404, headers=headers)
+        finally:
+            thumbnail_slots.release()
+        def view_chunks():
+            try:
+                while data := source.read(256 * 1024):
+                    yield data
+            finally:
+                source.close()
+        return StreamingResponse(view_chunks(), media_type=mime,
+                                 headers={**headers, "Content-Length": str(size)},
+                                 background=BackgroundTask(source.close))
     if not req.download:
         if not thumbnail_slots.acquire(blocking=False):
             return Response(status_code=503, headers=headers)

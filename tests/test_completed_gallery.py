@@ -128,3 +128,57 @@ def test_configured_expiry_applies_only_after_completion():
     assert cache.summary(key, "txt2img")["finished"]
     now[0] += 10800
     assert cache.summary(key, "txt2img") is None
+
+
+def test_full_view_and_selected_action_use_original_capability_and_metadata(tmp_path):
+    import json
+    from modules.completed_gallery import full_view, selected_entry, decode_selected
+    cache = CompletedGallery()
+    key = token()
+    task = start(cache, key)
+    path = tmp_path / "original.png"
+    image = Image.new("RGB", (768, 512), "blue")
+    image.save(path)
+    image.already_saved_as = str(path)
+    cache.publish(task, image, 123, "Seed: 123")
+    raw = json.dumps({"token": key, "image_id": 1})
+    entry = selected_entry(raw, "txt2img", cache=cache)
+    assert entry is not None
+    assert selected_entry(raw, "img2img", cache=cache) is None
+    assert selected_entry(json.dumps({"token": public_task(key), "image_id": 1}), "txt2img", cache=cache) is None
+    assert selected_entry(json.dumps({"token": key, "image_id": True}), "txt2img", cache=cache) is None
+    assert selected_entry(json.dumps({"token": key, "image_id": 1, "path": str(path)}), "txt2img", cache=cache) is None
+    source, mime, size = full_view(entry)
+    with source:
+        assert mime == "image/png"
+        assert source.read() == path.read_bytes()
+        assert size == path.stat().st_size
+    with decode_selected(entry) as selected:
+        assert selected.size == (768, 512)
+        assert selected.info["parameters"] == "Seed: 123"
+        assert selected.getpixel((0, 0)) == (0, 0, 255)
+    cache.begin_attempt(task)
+    assert selected_entry(raw, "txt2img", cache=cache) is None
+
+
+def test_full_view_non_browser_format_and_pixel_limit(tmp_path, monkeypatch):
+    import pytest
+    import modules.completed_gallery as completed
+    cache = CompletedGallery()
+    key = token()
+    task = start(cache, key)
+    image = Image.new("RGB", (32, 24), "red")
+    path = tmp_path / "original.tiff"
+    image.save(path)
+    image.already_saved_as = str(path)
+    cache.publish(task, image, 1, "")
+    entry = cache.get(key, "txt2img", 1)
+    source, mime, size = completed.full_view(entry)
+    with source, Image.open(source) as view:
+        assert mime == "image/png" and size > 0
+        assert view.size == image.size and view.getpixel((0, 0)) == (255, 0, 0)
+    monkeypatch.setattr(completed, "MAX_PREVIEW_PIXELS", 100)
+    with pytest.raises(ValueError):
+        completed.full_view(entry)
+    with pytest.raises(ValueError):
+        completed.decode_selected(entry)

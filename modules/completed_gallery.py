@@ -253,3 +253,58 @@ def thumbnail(entry):
         with io.BytesIO() as output:
             image.convert("RGB").save(output, format="JPEG", quality=78)
             return output.getvalue()
+
+
+MAX_VIEW_BYTES = 64 * 1024**2
+_BROWSER_FORMATS = {"PNG": "image/png", "JPEG": "image/jpeg", "WEBP": "image/webp",
+                    "AVIF": "image/avif", "GIF": "image/gif", "BMP": "image/bmp"}
+
+
+def _check_pixels(image):
+    if image.width * image.height > MAX_PREVIEW_PIXELS:
+        raise ValueError("Completed image exceeds the interactive decode limit")
+
+
+def full_view(entry):
+    """Return (stream, MIME, size), preserving native browser image bytes."""
+    size = entry.saved.stamp[2] if entry.saved else len(entry.png or b"")
+    if size <= 0 or size > MAX_VIEW_BYTES:
+        raise ValueError("Completed original exceeds interactive view limit")
+    with entry.open() as source, Image.open(source) as image:
+        _check_pixels(image)
+        mime = _BROWSER_FORMATS.get(image.format)
+        if mime is None:
+            # Lossless view for formats such as TIFF; download remains original.
+            with LimitedPNG() as output:
+                image.convert("RGBA" if "A" in image.getbands() else "RGB").save(output, format="PNG", compress_level=1)
+                data = output.getvalue()
+            return io.BytesIO(data), "image/png", len(data)
+    return entry.open(), mime, size
+
+
+def selected_entry(raw, tab, *, cache=None):
+    """Resolve only a private capability, source tab and stable ledger ID."""
+    import json
+    if cache is None:
+        cache = gallery
+    if not isinstance(raw, str) or len(raw) > 512:
+        return None
+    try:
+        request = json.loads(raw)
+    except (ValueError, TypeError):
+        return None
+    if (not isinstance(request, dict) or set(request) != {"token", "image_id"}
+            or not isinstance(request["token"], str) or public_task(request["token"]) is None
+            or type(request["image_id"]) is not int or request["image_id"] <= 0):
+        return None
+    return cache.get(request["token"], tab, request["image_id"])
+
+
+def decode_selected(entry):
+    if entry is None:
+        raise ValueError("Completed image is no longer available")
+    with entry.open() as source, Image.open(source) as image:
+        _check_pixels(image)
+        result = image.copy() if image.mode in ("RGB", "RGBA") else image.convert("RGB")
+        result.info["parameters"] = entry.infotext
+        return result

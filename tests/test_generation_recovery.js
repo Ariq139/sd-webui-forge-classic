@@ -294,3 +294,34 @@ test("failed durable publish abandons an unsubmitted generation", () => {
     assert.match(h.record.warning, /not submitted/);
     assert.equal(h.notifications, 0);
 });
+
+
+test("restart identity expires a missing task without resubmitting", () => {
+    const {forgeRestartedTaskMissing} = require("../javascript/generationRecovery.js");
+    const h = harness();
+    const token = h.controller.begin();
+    const first = "a".repeat(32), second = "b".repeat(32);
+    h.controller.rememberServer(token, {server_instance:first, result_status:"pending"});
+    assert.equal(h.record.serverInstance, first);
+    const missing = {server_instance:second, result_status:"unknown", active:false, queued:false};
+    assert.equal(forgeRestartedTaskMissing(first, missing), true);
+    assert.equal(forgeRestartedTaskMissing(first, {...missing, result_status:"pending"}), false);
+    assert.equal(forgeRestartedTaskMissing(first, {...missing, server_instance:first}), false);
+    assert.equal(forgeRestartedTaskMissing(first, null), false);
+    h.watches.at(-1).done(missing);
+    assert.equal(h.busy, false);
+    assert.equal(h.record.terminal, true);
+    assert.match(h.record.warning, /Forge restarted/);
+    const watches = h.watches.length;
+    h.controller.resume(true);
+    assert.equal(h.watches.length, watches);
+    assert.equal(h.record.token, token);
+    assert.notEqual(h.controller.tryBegin(), token);
+});
+
+test("legacy old tasks use a short grace but new submissions retain registration time", () => {
+    const {forgeRecoveryGrace} = require("../javascript/generationRecovery.js");
+    assert.equal(forgeRecoveryGrace({startedAt: 1000}, 100000), 5);
+    assert.equal(forgeRecoveryGrace({startedAt: 1000}, 2000), 90);
+    assert.equal(forgeRecoveryGrace({startedAt: 1000, serverInstance: "a".repeat(32)}, 100000), 90);
+});

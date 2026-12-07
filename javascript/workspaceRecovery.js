@@ -377,7 +377,135 @@ if (typeof document !== "undefined") {
     });
 }
 
-if (typeof module !== "undefined" && module.exports) module.exports = {ForgeWorkspaceStore, forgeWithWorkspaceSubmitLock};
+// One native preset initialization per document. A fresh document is the
+// retry boundary, so a late Gradio update cannot overwrite an edited draft.
+class ForgePresetStartup {
+    constructor(env) {
+        this.env = env;
+        this.requested = false;
+        this.finished = false;
+        this.failed = false;
+        this.timer = null;
+        this.completed = 0;
+    }
+
+    arm() {
+        if (this.timer !== null) this.env.cancel(this.timer);
+        this.timer = this.env.later(() => {
+            this.timer = null;
+            if (this.env.ready()) {
+                this.ensure();
+                return;
+            }
+            this.failed = true;
+            if (!this.env.reloadOnce()) this.env.status(true);
+        }, 15000);
+    }
+
+    ensure() {
+        if (this.env.ready()) {
+            if (!this.finished) {
+                this.finished = true;
+                if (this.timer !== null) this.env.cancel(this.timer);
+                this.timer = null;
+                this.env.success(this.completed++ > 0);
+            }
+            return true;
+        }
+        if (this.finished) {
+            // The preset marker was destroyed by a full Gradio remount.
+            // Never unlock a replacement session using an earlier marker.
+            this.finished = false;
+            this.requested = false;
+            this.failed = false;
+        }
+        if (this.failed) {
+            this.env.status(true);
+            return false;
+        }
+        const button = this.env.button();
+        // Bound the wait for the hidden control as well as the request.
+        if (this.timer === null && !this.requested) {
+            this.env.status(false);
+            this.arm();
+        }
+        if (!button || this.requested) return false;
+        this.requested = true;
+        this.env.status(false);
+        this.arm();
+        button.click();
+        return false;
+    }
+}
+
+function forgePresetRetryURL(href, manual = false) {
+    const url = new URL(href);
+    if (!manual && url.searchParams.get("forge_init_retry") === "1") return null;
+    url.searchParams.set("forge_init_retry", "1");
+    return url.href;
+}
+
+let forgePresetStartup = null;
+function forgeEnsurePresetHydration() {
+    if (!forgePresetStartup) {
+        forgePresetStartup = new ForgePresetStartup({
+            ready: forgePresetReady,
+            button() {
+                const element = gradioApp().getElementById("forge_preset_initialize");
+                const button = element?.matches("button") ? element : element?.querySelector("button");
+                return button?.isConnected ? button : null;
+            },
+            later: (fn, ms) => setTimeout(fn, ms),
+            cancel: timer => clearTimeout(timer),
+            reloadOnce() {
+                const target = forgePresetRetryURL(location.href);
+                if (!target) return false;
+                location.replace(target);
+                return true;
+            },
+            success(remounted) {
+                if (remounted) {
+                    for (const tab of ["txt2img", "img2img"]) {
+                        const state = forgeDraftState(tab);
+                        if (state.timer !== null) clearTimeout(state.timer);
+                        if (state.waiting !== null) clearTimeout(state.waiting);
+                        Object.assign(state, {ready:false, restoring:false, nonce:"", timer:null, waiting:null});
+                    }
+                }
+                const url = new URL(location.href);
+                if (url.searchParams.has("forge_init_retry")) {
+                    url.searchParams.delete("forge_init_retry");
+                    try { history.replaceState(history.state, "", url.href); } catch (_) {}
+                }
+            },
+            status(failed) {
+                for (const tab of ["txt2img", "img2img"]) {
+                    const root = gradioApp();
+                    if (failed && root.getElementById(tab + "_workspace_status")?.querySelector("[data-forge-init-retry]")) continue;
+                    forgeWorkspaceDraftMessage(tab, failed
+                        ? "Preset initialization failed. Reconnect to Forge to restore this workspace."
+                        : "Waiting for preset initialization.");
+                    if (!failed) continue;
+                    const status = root.getElementById(tab + "_workspace_status");
+                    if (!status) continue;
+                    const retry = document.createElement("button");
+                    retry.type = "button";
+                    retry.textContent = "Retry connection";
+                    retry.dataset.forgeInitRetry = "1";
+                    retry.addEventListener("click", () => {
+                        const target = forgePresetRetryURL(location.href, true);
+                        if (target === location.href) location.reload();
+                        else location.replace(target);
+                    });
+                    status.append(" ", retry);
+                }
+            }
+        });
+    }
+    return forgePresetStartup.ensure();
+}
+
+if (typeof module !== "undefined" && module.exports) module.exports = {ForgeWorkspaceStore, forgeWithWorkspaceSubmitLock, ForgePresetStartup, forgePresetRetryURL};
 
 
 // Native Gradio values are captured, including dropdown values and checkbox
@@ -488,19 +616,7 @@ function forgeRestoreDraft(tab) {
     if (state.ready || state.restoring) return;
     // Native preset hydration updates component ranges and choices in the
     // Gradio session. Never unlock editing or generation before its marker.
-    if (!forgePresetReady()) {
-        if (state.waiting === null) {
-            forgeWorkspaceDraftMessage(tab, "Waiting for preset initialization.");
-            state.waiting = setTimeout(() => {
-                state.waiting = -1;
-                if (!forgePresetReady()) forgeWorkspaceDraftMessage(tab,
-                    "Preset initialization is delayed. Reload the page if it does not complete.");
-            }, 15000);
-        }
-        return;
-    }
-    if (state.waiting !== null && state.waiting !== -1) clearTimeout(state.waiting);
-    state.waiting = null;
+    if (!forgeEnsurePresetHydration()) return;
     if (!forgeWorkspaceEnabled()) { state.ready = true; forgeWorkspaceDraftMessage(tab, ""); return; }
     const root = gradioApp();
     const fields = forgeWorkspaceStore().read("draft:" + tab);

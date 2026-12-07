@@ -102,6 +102,7 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
     const mobile = !!recovery && forgeMobileToken(recovery.token);
     let mobileFrame = -1, previewURL = null, decodingImage = null, previewFailures = 0;
     let mobileActive = false;
+    let recoveryServer = recovery?.serverInstance || null;
 
     function mobilePolicy() {
         const connection = navigator.connection;
@@ -217,6 +218,13 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
             function (res) {
                 if (!divProgress) return;
                 failures = 0;
+                // Only a successful authoritative response can prove that a
+                // remembered task is absent. Network errors never do.
+                if (recovery && forgeRestartedTaskMissing(recoveryServer, res)) {
+                    removeProgressBar(true, res);
+                    return;
+                }
+                if (recovery && forgeKnownRecoveryServer(res)) recoveryServer = res.server_instance;
                 if (recovery ? ["ready", "partial", "unavailable"].includes(res.result_status) : res.completed) {
                     removeProgressBar(true, res);
                     return;

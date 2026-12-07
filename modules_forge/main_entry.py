@@ -631,6 +631,8 @@ def forge_main_entry():
     ui_forge_preset.input(wrap_queued_call(apply_preset), inputs=[ui_forge_preset], outputs=output_targets, queue=False, show_progress=False).then(js="clickLoraRefresh", fn=None, queue=False, show_progress=False)
     ui_checkpoint.input(wrap_queued_call(checkpoint_update), inputs=[ui_forge_preset, ui_checkpoint], outputs=output_targets, queue=False, show_progress=False)
     preset_hydrated = gr.HTML("", elem_id="forge_preset_hydrated", elem_classes=["forge-workspace-hidden"])
+    preset_initialize = gr.Button("Initialize preset", elem_id="forge_preset_initialize",
+                                  elem_classes=["forge-workspace-hidden"])
 
     def hydrate_preset():
         # Fold the independent startup model refresh into the hydration
@@ -639,8 +641,12 @@ def forge_main_entry():
         preset = shared.opts.forge_preset
         return [preset, *on_preset_change(preset, apply_global=False), "<span data-forge-preset-ready='1'></span>"]
 
-    Context.root_block.load(hydrate_preset, outputs=[ui_forge_preset, *output_targets, preset_hydrated],
-                            queue=False, show_progress=False, api_name=False)
+    # Explicitly initialize once the new browser's Gradio controls are mounted.
+    # Keep native backend outputs: they also update server-side session ranges
+    # and choices used by workspace validation. A failed request is retried in
+    # a fresh document, never concurrently with an old hydration response.
+    preset_initialize.click(hydrate_preset, inputs=[], outputs=[ui_forge_preset, *output_targets, preset_hydrated],
+                            queue=False, show_progress=False, api_name=False, trigger_mode="once")
 
     for tab_id in PRESET_TAB_IDS:
         tab = native_tabs.get(tab_id)
