@@ -443,12 +443,12 @@ def try_chunked_gguf_linear(weight, x, bias=None, *, after_oom=False):
 
 def fused_gguf_linear_candidate(weight, x, bias=None, *, tile=False):
     from backend.single_gpu_fastpaths import single_gpu_flag
-    experimental = single_gpu_flag("remaining_experiments")
-    automatic = single_gpu_flag("memory_safeguards")
-    if (not (experimental or automatic) or type(weight) is not ParameterGGUF
+    # CUDA numerical and throughput validation is still pending. Do not
+    # promote an unverified Triton route into the normal allocation policy.
+    if (not single_gpu_flag("remaining_experiments") or type(weight) is not ParameterGGUF
             or type(x) is not torch.Tensor or not x.is_cuda
-            or weight.gguf_cls not in (_ROW_QUANTS + (quants.Q4_0, quants.Q8_0) if experimental else _ROW_QUANTS)
-            or tile and not experimental or len(weight.shape) != 2
+            or weight.gguf_cls not in (*_ROW_QUANTS, quants.Q4_0, quants.Q8_0)
+            or len(weight.shape) != 2
             or x.dtype != weight.computation_dtype or x.ndim < 2):
         return False
     from backend.packed_linear_kernels import launch_allowed, packed_geometry
@@ -469,12 +469,11 @@ def fused_gguf_linear_candidate(weight, x, bias=None, *, tile=False):
     if tile:
         return m <= 128
     # Prefer existing native packed kernels or dense cuBLAS when memory
-    # permits. Automatic mode only admits the existing K-quant kernel as a
-    # memory-pressure alternative, not a blanket change of rounding.
+    # permits. The experimental fused route remains pressure-aware.
     packed_bytes = raw.numel() if weight.device != x.device else 0
     pressure = memory_management.get_free_memory(x.device) < (
         512 * 1024**2 + packed_bytes + dense_bytes + m * n * x.element_size())
-    return pressure or (experimental and m <= 128)
+    return pressure or m <= 128
 
 
 def try_fused_gguf_linear(weight, x, bias=None, *, tile=False):
