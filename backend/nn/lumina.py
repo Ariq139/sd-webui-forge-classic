@@ -18,7 +18,7 @@ from backend.quant_ops import ck
 from backend.sampling.invariant_cache import cached_invariant, invariants_enabled, native_bound_method
 from backend.activation_quantization import shared_activation_scope
 from backend.weight_prefetch import weight_prefetch_scope
-from backend.fused_pointwise import silu_gate, scale_modulation, norm_scale
+from backend.fused_pointwise import silu_gate, scale_modulation, norm_scale, post_norm_gated_residual
 from backend.single_gpu_fastpaths import dense_tokenwise_head, device_flag, single_gpu_flag, uniform_unpatchify
 from backend.sampling.invariant_cache import cache_dependencies_safe
 from backend.operations_mixed_precision import try_native_int8_input_act
@@ -199,23 +199,13 @@ class JointTransformerBlock(nn.Module):
             assert adaln_input is not None
             scale_msa, gate_msa, scale_mlp, gate_mlp = self.adaLN_modulation(adaln_input).chunk(4, dim=1)
 
-            x = x + gate_msa.unsqueeze(1).tanh() * self.attention_norm2(
-                clamp_fp16(
-                    self.attention(
-                        norm_scale(self.attention_norm1, x, scale_msa),
-                        x_mask,
-                        freqs_cis,
-                        transformer_options=transformer_options,
-                    )
-                )
-            )
-            x = x + gate_mlp.unsqueeze(1).tanh() * self.ffn_norm2(
-                clamp_fp16(
-                    self.feed_forward(
-                        norm_scale(self.ffn_norm1, x, scale_mlp),
-                    )
-                )
-            )
+            x = post_norm_gated_residual(
+                x, gate_msa.unsqueeze(1).tanh(), self.attention_norm2,
+                self.attention(norm_scale(self.attention_norm1, x, scale_msa),
+                               x_mask, freqs_cis, transformer_options=transformer_options))
+            x = post_norm_gated_residual(
+                x, gate_mlp.unsqueeze(1).tanh(), self.ffn_norm2,
+                self.feed_forward(norm_scale(self.ffn_norm1, x, scale_mlp)))
         else:
             assert adaln_input is None
             x = x + self.attention_norm2(

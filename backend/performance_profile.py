@@ -15,13 +15,13 @@ _BOOLEAN_FIELDS = (
     "assembled_condition_cache", "conditioning_reconstruction_cache", "pin_quantized_weights",
     "nunchaku_rope_cache", "fused_flux_residual", "fused_flux_attention_assembly",
     "fused_flux_rms_rope_assembly", "pin_shared_memory", "adaptive_prefetch",
-    "krea_hot_residency", "krea_edit_prefetch",
+    "krea_hot_residency", "krea_edit_prefetch", "remaining_experiments",
 )
 _COMMON_EXPERIMENTS = (
     "activation_space_lora", "krea_reference_cache", "flux_reference_cache",
     "assembled_condition_cache", "conditioning_reconstruction_cache",
     "qwen_batched_prompts", "target_only_output_head", "vae_direct_pixels",
-    "fast_image_postprocess",
+    "fast_image_postprocess", "remaining_experiments",
 )
 
 

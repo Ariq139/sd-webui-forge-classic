@@ -1,6 +1,7 @@
 # https://github.com/Comfy-Org/ComfyUI/blob/master/comfy/text_encoders/llama.py
 
 import math
+from functools import partial
 from dataclasses import asdict, dataclass, field
 from typing import Optional
 
@@ -262,9 +263,15 @@ class Attention(nn.Module):
         past_key_value: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
     ):
         batch_size, seq_length, _ = hidden_states.shape
-        xq = self.q_proj(hidden_states)
-        xk = self.k_proj(hidden_states)
-        xv = self.v_proj(hidden_states)
+        if type(self) is Attention and single_gpu_flag("remaining_experiments"):
+            with shared_activation_scope(hidden_states, (self.q_proj, self.k_proj, self.v_proj)):
+                packed = try_packed_projection_group(hidden_states, self.q_proj, self.k_proj, self.v_proj)
+                xq, xk, xv = (self.q_proj(hidden_states), self.k_proj(hidden_states),
+                              self.v_proj(hidden_states)) if packed is None else packed
+        else:
+            xq = self.q_proj(hidden_states)
+            xk = self.k_proj(hidden_states)
+            xv = self.v_proj(hidden_states)
 
         xq = xq.view(batch_size, seq_length, self.num_heads, self.head_dim).transpose(1, 2)
         xk = xk.view(batch_size, seq_length, self.num_kv_heads, self.head_dim).transpose(1, 2)
@@ -314,6 +321,11 @@ class MLP(nn.Module):
             self.activation = lambda a: nn.functional.gelu(a, approximate="tanh")
 
     def forward(self, x):
+        if type(self) is MLP and single_gpu_flag("remaining_experiments"):
+            with shared_activation_scope(x, (self.gate_proj, self.up_proj)):
+                pair = try_packed_gate_up(x, self.gate_proj, self.up_proj)
+                gate, up = (self.gate_proj(x), self.up_proj(x)) if pair is None else pair
+            return self.down_proj(self.activation(gate) * up)
         return self.down_proj(self.activation(self.gate_proj(x)) * self.up_proj(x))
 
 
@@ -416,7 +428,9 @@ class TransformerBlockGemma2(nn.Module):
         return x, present_key_value
 
 
-from backend.single_gpu_fastpaths import requested_layer_stop
+from backend.single_gpu_fastpaths import requested_layer_stop, single_gpu_flag
+from backend.activation_quantization import shared_activation_scope
+from backend.gate_up_packing import try_packed_projection_group, try_packed_gate_up
 from backend.sampling.invariant_cache import cache_dependencies_safe
 
 
@@ -461,12 +475,27 @@ class Llama2_(nn.Module):
 
         freqs_cis = precompute_freqs_cis(self.config.head_dim, position_ids, self.config.rope_theta, self.config.rope_scale, self.config.rope_dims, interleaved_mrope=getattr(self.config, "interleaved_mrope", False), device=x.device)
 
+        from backend.attention import attention_pytorch
+        # Only the audited text-only native encoder may elide padding masks,
+        # based on CPU token counts produced by SDClipModel, not a GPU reduction.
+        causal = (type(self) is Llama2_ and single_gpu_flag("remaining_experiments")
+                  and type(self.config) in (Qwen3_06BConfig, Qwen3_4BConfig, Qwen3_8BConfig)
+                  and attention_function is attention_pytorch and x.is_cuda
+                  and not torch.is_grad_enabled() and not torch.cuda.is_current_stream_capturing()
+                  and not embeds_info and deepstack_embeds is None and visual_pos_masks is None
+                  and cache_dependencies_safe(self)
+                  and (attention_mask is None or kwargs.get("_forge_unpadded_causal", False)
+                       and tuple(attention_mask.shape) == (x.shape[0], seq_len)
+                       and isinstance(num_tokens, (list, tuple))
+                       and len(num_tokens) == x.shape[0]
+                       and all(n == seq_len for n in num_tokens)))
+        attention_impl = partial(attention_pytorch, _forge_causal=True) if causal else attention_function
         mask = None
-        if attention_mask is not None:
+        if attention_mask is not None and not causal:
             mask = 1.0 - attention_mask.to(x.dtype).reshape((attention_mask.shape[0], 1, -1, attention_mask.shape[-1])).expand(attention_mask.shape[0], 1, seq_len, attention_mask.shape[-1])
             mask = mask.masked_fill(mask.to(torch.bool), torch.finfo(x.dtype).min / 4)
 
-        if seq_len > 1:
+        if seq_len > 1 and not causal:
             causal_mask = torch.empty(past_len + seq_len, past_len + seq_len, dtype=x.dtype, device=x.device).fill_(torch.finfo(x.dtype).min / 4).triu_(1)
             if mask is not None:
                 mask += causal_mask
@@ -504,7 +533,7 @@ class Llama2_(nn.Module):
                 x=x,
                 attention_mask=mask,
                 freqs_cis=freqs_cis,
-                optimized_attention=attention_function,
+                optimized_attention=attention_impl,
                 past_key_value=None,
             )
 

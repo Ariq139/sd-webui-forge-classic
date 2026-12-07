@@ -219,7 +219,7 @@ _INCOMPATIBLE_FLAGS = ("invariant_cache_mib", "weight_prefetch_mib", "shared_act
                        "fused_denoiser_pointwise", "native_int8_mlp_activation", "flux_fused_qk_rope",
                        "native_lumina_gqa", "native_krea_gqa", "target_only_output_head",
                        "native_token_assembly", "segmented_int8_linear", "pack_int8_gate_up", "pack_int8_qkv",
-                       "fused_flux_residual", "fused_flux_attention_assembly", "fused_flux_rms_rope_assembly", "nunchaku_rope_cache", "assembled_condition_cache")
+                       "fused_flux_residual", "fused_flux_attention_assembly", "fused_flux_rms_rope_assembly", "nunchaku_rope_cache", "assembled_condition_cache", "remaining_experiments")
 
 
 def try_resident_graph(model, x, t, context, options, extra):

@@ -33,6 +33,7 @@ from backend.gate_up_packing import try_packed_projection_group
 from backend.weight_prefetch import weight_prefetch_scope
 from backend.fused_pointwise import norm_affine, cast_gated_residual
 from backend.utils import pad_to_patch_size
+from backend.single_gpu_fastpaths import single_gpu_flag, dense_tokenwise_head
 
 BLOCK_MAPPINGS: Final[dict[tuple[int, int], list[int]]] = {
     (28, 40): [0, 1, 1, 2, 3, 3, 4, 5, 5, 6, 7, 7, 8, 9, 9, 10, 11, 11, 12, 13, 14, 14, 15, 16, 16, 17, 18, 18, 19, 20, 20, 21, 22, 22, 23, 24, 24, 25, 26, 27],
@@ -349,9 +350,24 @@ class Block(nn.Module):
         if extra_per_block_pos_emb is not None:
             x_B_T_H_W_D = x_B_T_H_W_D + extra_per_block_pos_emb
 
-        shift_self_attn_B_T_D, scale_self_attn_B_T_D, gate_self_attn_B_T_D = (self.adaln_modulation_self_attn(emb_B_T_D) + adaln_lora_B_T_3D).chunk(3, dim=-1)
-        shift_cross_attn_B_T_D, scale_cross_attn_B_T_D, gate_cross_attn_B_T_D = (self.adaln_modulation_cross_attn(emb_B_T_D) + adaln_lora_B_T_3D).chunk(3, dim=-1)
-        shift_mlp_B_T_D, scale_mlp_B_T_D, gate_mlp_B_T_D = (self.adaln_modulation_mlp(emb_B_T_D) + adaln_lora_B_T_3D).chunk(3, dim=-1)
+        branches = (self.adaln_modulation_self_attn, self.adaln_modulation_cross_attn,
+                    self.adaln_modulation_mlp)
+        # The three branches have an identical stateless SiLU. Do not bypass
+        # the Sequential or activation on patched/observable/custom modules.
+        if (type(self) is Block and single_gpu_flag("remaining_experiments")
+                and emb_B_T_D.is_cuda and not torch.is_grad_enabled()
+                and not torch.cuda.is_current_stream_capturing()
+                and all(type(b) is nn.Sequential and len(b) == 3
+                        and type(b[0]) is nn.SiLU and not b[0].inplace
+                        and dense_tokenwise_head(b) for b in branches)):
+            activated = branches[0][0](emb_B_T_D)
+            mods = tuple(b[2](b[1](activated)) for b in branches)
+        else:
+            mods = tuple(b(emb_B_T_D) for b in branches)
+        (shift_self_attn_B_T_D, scale_self_attn_B_T_D, gate_self_attn_B_T_D), (
+            shift_cross_attn_B_T_D, scale_cross_attn_B_T_D, gate_cross_attn_B_T_D), (
+            shift_mlp_B_T_D, scale_mlp_B_T_D, gate_mlp_B_T_D) = (
+                (mod + adaln_lora_B_T_3D).chunk(3, dim=-1) for mod in mods)
 
         shift_self_attn_B_T_1_1_D = rearrange(shift_self_attn_B_T_D, "b t d -> b t 1 1 d")
         scale_self_attn_B_T_1_1_D = rearrange(scale_self_attn_B_T_D, "b t d -> b t 1 1 d")

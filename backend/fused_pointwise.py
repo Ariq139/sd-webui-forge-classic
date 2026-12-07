@@ -148,3 +148,20 @@ def norm_scale(norm, x, scale):
     if _resident_native_norm(norm, x, rms=True):
         return _run(_rms_norm_scale, x, scale, norm.normalized_shape, norm.weight, norm.eps)
     return scale_modulation(norm(x), scale)
+
+
+def _post_norm_gated_residual(residual, gate, update, shape, weight, eps):
+    if update.dtype == torch.float16:
+        update = torch.nan_to_num(update, nan=0.0, posinf=65504, neginf=-65504)
+    normalized = F.rms_norm(update, shape, weight, eps)
+    return residual + gate * normalized
+
+
+def post_norm_gated_residual(residual, gate, norm, update):
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    from backend.utils import fp16_fix
+    if (single_gpu_flag("remaining_experiments") and not norm.training
+            and _resident_native_norm(norm, update, rms=True)):
+        return _run(_post_norm_gated_residual, residual, gate, update,
+                    norm.normalized_shape, norm.weight, norm.eps)
+    return residual + gate * norm(fp16_fix(update))

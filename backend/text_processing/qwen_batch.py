@@ -9,9 +9,9 @@ from backend.sampling.invariant_cache import cache_dependencies_safe
 
 
 def _resident_encoder(encoder):
-    from backend.nn.llm.llama import Qwen3_4B, Qwen3_8B
+    from backend.nn.llm.llama import Qwen3_06B, Qwen3_4B, Qwen3_8B
     model = encoder.transformer
-    if (type(model) not in (Qwen3_4B, Qwen3_8B) or torch.is_grad_enabled()
+    if (type(model) not in (Qwen3_06B, Qwen3_4B, Qwen3_8B) or torch.is_grad_enabled()
             or not cache_dependencies_safe(model)
             or encoder._forward_hooks or encoder._forward_pre_hooks):
         return None
@@ -29,7 +29,7 @@ def _single_unweighted_section(chunks):
     return [int(token) for token, _ in chunks[0]]
 
 
-def encode_prompt_pairs(encoder, tokenizer, formatted_lines, format_condition):
+def encode_prompt_pairs(encoder, tokenizer, formatted_lines, format_condition, *, chunks=None):
     """Return per-prompt outputs; None means retain the ordinary sequential path."""
     if not single_gpu_flag("qwen_batched_prompts"):
         return None
@@ -39,7 +39,8 @@ def encode_prompt_pairs(encoder, tokenizer, formatted_lines, format_condition):
     device = _resident_encoder(encoder)
     if device is None:
         return None
-    chunks = {line: tokenizer.tokenize_with_weights(line, disable_weights=True) for line in unique}
+    if chunks is None:
+        chunks = {line: tokenizer.tokenize_with_weights(line, disable_weights=True) for line in unique}
     tokens = {line: _single_unweighted_section(value) for line, value in chunks.items()}
     groups = {}
     for line, row in tokens.items():

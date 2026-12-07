@@ -228,6 +228,15 @@ class SDClipModel(torch.nn.Module, ClipTokenWeightEncoder):
             intermediate_output = self.layer_idx
 
         extra_options = {}
+        from backend.single_gpu_fastpaths import single_gpu_flag
+        if (type(self) is SDClipModel and single_gpu_flag("remaining_experiments")
+                and not embeds_info and all(isinstance(t, numbers.Integral) for row in tokens for t in row)
+                and len(num_tokens) == embeds.shape[0] and all(n == embeds.shape[1] for n in num_tokens)
+                and getattr(self.process_tokens, "__func__", None) is SDClipModel.process_tokens
+                and not self._forward_hooks and not self._forward_pre_hooks):
+            from backend.nn.llm.llama import Qwen3_06B, Qwen3_4B, Qwen3_8B
+            if type(self.transformer) in (Qwen3_06B, Qwen3_4B, Qwen3_8B):
+                extra_options["_forge_unpadded_causal"] = True
         if (getattr(self, "intermediate_only", False) and self.layer != "last"
                 and not self.layer_norm_hidden_state and device_flag("qwen_intermediate_only", embeds.device)):
             from backend.nn.llm.llama import Qwen3_4B, Qwen3_8B, Qwen3VL
