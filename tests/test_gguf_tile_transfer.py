@@ -32,3 +32,41 @@ def test_overlapped_tiles_copy_before_reuse_and_preserve_source():
                 out[start:end].copy_(packed)
                 packed.zero_()
     assert torch.equal(out.cpu(), source)
+
+
+def test_tile_budget_shrinks_to_available_capacity():
+    from backend.gguf_tile_transfer import bounded_tile_rows
+    assert bounded_tile_rows(64, 10, 100, 250, 1000, reserve=100) == 5
+    assert bounded_tile_rows(64, 10, 100, 209, 1000, reserve=100) == 0
+    assert bounded_tile_rows(64, 10, 100, 1000, 30, reserve=100) == 3
+
+
+def test_packed_allocation_retry_disables_overlap_and_reaches_one_row():
+    from backend.gguf_tile_transfer import retry_packed_tiles
+    attempts, cleaned = [], []
+    def run(rows, *, overlap):
+        attempts.append((rows, overlap))
+        if rows > 1:
+            raise torch.OutOfMemoryError("allocation")
+        return rows
+    assert retry_packed_tiles(run, 9, lambda e: isinstance(e, torch.OutOfMemoryError),
+                              lambda: cleaned.append(True), overlap=True) == 1
+    assert attempts == [(9, True), (4, False), (2, False), (1, False)]
+    assert len(cleaned) == 3
+
+
+def test_packed_retry_never_swallows_device_errors_or_final_oom():
+    from backend.gguf_tile_transfer import retry_packed_tiles
+    cleaned = []
+    def fail(rows, *, overlap):
+        raise RuntimeError("illegal memory access")
+    with pytest.raises(RuntimeError, match="illegal memory access"):
+        retry_packed_tiles(fail, 8, lambda e: isinstance(e, torch.OutOfMemoryError),
+                           lambda: cleaned.append(True))
+    assert not cleaned
+    def exhausted(rows, *, overlap):
+        raise torch.OutOfMemoryError("allocation")
+    with pytest.raises(torch.OutOfMemoryError):
+        retry_packed_tiles(exhausted, 2, lambda e: isinstance(e, torch.OutOfMemoryError),
+                           lambda: cleaned.append(True))
+    assert len(cleaned) == 1

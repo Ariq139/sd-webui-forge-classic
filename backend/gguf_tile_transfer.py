@@ -64,3 +64,26 @@ def packed_tiles(rows, device, tile_rows, *, overlap=False):
         # GPU buffers are allocated on the original consumer stream.
         iterator.close()
         stream.synchronize()
+
+
+def bounded_tile_rows(total, per_row, output_bytes, free_bytes, budget, *, reserve=128 * 1024**2):
+    """Use available capacity to admit smaller tiles instead of full decode."""
+    if total <= 0 or per_row <= 0 or output_bytes < 0 or reserve < 0:
+        raise ValueError("Invalid packed tile geometry")
+    available = min(budget, free_bytes - output_bytes - reserve)
+    return min(total, int(available) // per_row) if available >= per_row else 0
+
+
+def retry_packed_tiles(run, rows, is_allocation_oom, cleanup, *, overlap=False):
+    """Unwind each failed output and copy scope before the next attempt."""
+    if rows < 1:
+        raise ValueError("Invalid packed tile row count")
+    while True:
+        try:
+            return run(rows, overlap=overlap)
+        except RuntimeError as error:
+            if not is_allocation_oom(error) or rows == 1:
+                raise
+        cleanup()
+        overlap = False
+        rows = max(1, rows // 2)

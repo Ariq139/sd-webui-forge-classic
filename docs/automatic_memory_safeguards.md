@@ -68,3 +68,6 @@ Experimental metadata planning also admits audited canonical INT8, FP8, NVFP4, A
 
 
 Experimental GGUF checkpoint paths now include additional independent CPU codecs (Q4_1, Q5_0, Q5_1, IQ4_NL/XS and, for dense remapping only, BF16/NVFP4). Eligible large CPU Q4_0/Q4_1/Q4_K/Q8_0 weights bake block tiles into the final packed allocation instead of allocating full-sized bake intermediates. The dense remapping fallback also decodes row groups, preserving the original decoder dtype. Native GPU kernel eligibility is unchanged; original mapped storage remains immutable. Added codec tests cover packed byte equivalence; runtime and host-peak measurements still require real checkpoints.
+
+
+The bounded GGUF linear fallback now selects smaller tiles from available headroom and retries explicit allocation failures down to one row, dropping transfer overlap after the first failure. Experimental additional row-decodable codecs may use this fallback; native packed kernels remain first choice when the complete transfer fits. Overlapped staging charges known retained transfer and activation storage against the existing workspace cap. Non-allocation CUDA errors remain authoritative.

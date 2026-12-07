@@ -441,6 +441,19 @@ def gguf_allocation_oom(error):
             or message.startswith("cuda error: out of memory"))
 
 
+def _linear_packed_rows(weight):
+    rows = _packed_k_rows(weight)
+    if rows is not None:
+        return rows
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    # These independent codecs decode to the layer's computation dtype.
+    # BF16/NVFP4 decoders may return FP32; keep their original dispatch.
+    if (single_gpu_flag("remaining_experiments") and type(weight) is ParameterGGUF
+            and weight.gguf_cls in (quants.Q4_1, quants.Q5_0, quants.Q5_1, quants.IQ4_NL, quants.IQ4_XS)):
+        return _checkpoint_packed_rows(weight)
+    return None
+
+
 def chunked_gguf_linear_eligible(weight, x, bias=None):
     from backend.single_gpu_fastpaths import single_gpu_flag
     if (not (single_gpu_flag("memory_safeguards") or single_gpu_flag("remaining_experiments")) or not x.is_cuda
@@ -459,7 +472,7 @@ def chunked_gguf_linear_eligible(weight, x, bias=None):
                 or bias.dtype != x.dtype or tuple(bias.shape) != (weight.shape[0],)
                                       or bias.device.type != "cpu" and bias.device != x.device)):
         return False
-    return _packed_k_rows(weight) is not None
+    return _linear_packed_rows(weight) is not None
 
 
 def chunked_gguf_linear_candidate(weight, x, bias=None, *, after_oom=False):
@@ -512,33 +525,37 @@ def _chunked_linear_once(weight, x, bias, rows, tile_rows, *, overlap=False):
 def try_chunked_gguf_linear(weight, x, bias=None, *, after_oom=False):
     if not chunked_gguf_linear_candidate(weight, x, bias, after_oom=after_oom):
         return None
-    rows = _packed_k_rows(weight)
+    rows = _linear_packed_rows(weight)
+    if rows is None:
+        return None
     n, k = weight.shape
-    # Include packed/baked data, dense intermediates and tile output, not
-    # just dense matrix bytes. Actual kernel workspace is still dynamic.
+    # Account for packed/baked data, decoder intermediates and tile output.
+    # The IQ decoders additionally use int32 indices and FP32 grids.
     out_bytes = x.numel() // k * n * x.element_size()
-    per_row = max(1, 3 * rows.shape[1] + 3 * k * x.element_size() + out_bytes // n)
+    decoded_work = 24 * k if weight.gguf_cls in (quants.IQ4_NL, quants.IQ4_XS) else 3 * k * x.element_size()
+    per_row = max(1, 3 * rows.shape[1] + decoded_work + out_bytes // n)
     budget = (4 if after_oom else 16) * 1024**2
-    tile_rows = min(n, max(1, budget // per_row))
+    from backend.gguf_tile_transfer import bounded_tile_rows, retry_packed_tiles
+    tile_rows = bounded_tile_rows(n, per_row, out_bytes, memory_management.get_free_memory(x.device),
+                                  max(per_row, budget))
+    if not tile_rows:
+        return None
     if after_oom and tile_rows == n and n > 1:
         tile_rows = max(1, n // 2)
-    if memory_management.get_free_memory(x.device) < out_bytes + tile_rows * per_row + 128 * 1024**2:
-        return None
     from backend.single_gpu_fastpaths import single_gpu_flag
     overlap = (not after_oom and single_gpu_flag("remaining_experiments")
                and memory_management.host_pressure_level() == 0
                and rows.device.type == "cpu" and rows.is_pinned()
-               and 2 * tile_rows * rows.shape[1] <= memory_management.runtime_prefetch_budget(16 * 1024**2)
                and tile_rows < n)
-    try:
-        return _chunked_linear_once(weight, x, bias, rows, tile_rows, overlap=overlap)
-    except RuntimeError as error:
-        if not gguf_allocation_oom(error) or tile_rows <= 1 or after_oom:
-            raise
-    # Unwind the failed output/tile frame before reclaiming memory.
-    memory_management.soft_empty_cache(force=True)
-    smaller = min(max(1, tile_rows // 2), max(1, 4 * 1024**2 // per_row))
-    return _chunked_linear_once(weight, x, bias, rows, smaller)
+    if overlap:
+        from backend.prefetch_runtime import (remaining_workspace_budget,
+                                               retained_transfer_bytes, transfer_budget_with_activations)
+        spare = remaining_workspace_budget(transfer_budget_with_activations(16 * 1024**2),
+                                           retained_transfer_bytes())
+        overlap = 2 * tile_rows * rows.shape[1] <= spare
+    return retry_packed_tiles(lambda count, *, overlap: _chunked_linear_once(
+        weight, x, bias, rows, count, overlap=overlap), tile_rows, gguf_allocation_oom,
+        lambda: memory_management.soft_empty_cache(force=True), overlap=overlap)
 
 
 def fused_gguf_linear_candidate(weight, x, bias=None, *, tile=False):
@@ -590,7 +607,7 @@ def try_fused_gguf_linear(weight, x, bias=None, *, tile=False):
 def try_packed_linear_with_recovery(weight, x, bias, *, allow_chunked=True):
     """Retry only explicit allocation OOMs, never generic CUDA/device errors."""
     from backend.single_gpu_fastpaths import single_gpu_flag
-    recover = ((single_gpu_flag("memory_safeguards") or single_gpu_flag("remaining_experiments")) and _packed_k_rows(weight) is not None
+    recover = ((single_gpu_flag("memory_safeguards") or single_gpu_flag("remaining_experiments")) and _linear_packed_rows(weight) is not None
                and x.is_cuda and not torch.cuda.is_current_stream_capturing())
     oom = False
     for route in (try_llamacpp_cuda_linear, try_fused_gguf_linear):
