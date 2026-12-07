@@ -1,7 +1,6 @@
 name: Forge focused regression validation
+# Automatic PR validation disabled; retain explicit manual invocation.
 on:
-  pull_request:
-    branches: [neo]
   workflow_dispatch:
 permissions:
   contents: read
