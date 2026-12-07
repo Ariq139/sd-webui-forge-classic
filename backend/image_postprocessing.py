@@ -25,3 +25,8 @@ def chw_to_uint8(image):
     output = np.empty(image.shape, dtype=np.uint8)
     np.multiply(image, 255.0, out=output, casting="unsafe")
     return output
+
+
+def legacy_pixel_storage(pixels, dtype):
+    """Keep exactly the native decode_first_stage signed-output rounding."""
+    return pixels.mul_(2.0).sub_(1.0).to(dtype=dtype)

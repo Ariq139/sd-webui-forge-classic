@@ -34,3 +34,16 @@ def test_pool_charges_idle_buffers_and_rejects_aliases():
     assert pool.offer((a,), 64)
     pool.clear()
     assert not pool.entries and pool.bytes == 0
+
+
+def test_pool_reuses_equal_capacity_different_shape_but_not_partial_storage():
+    pool = StagingBufferPool(64)
+    original = torch.empty((2, 4), dtype=torch.float32)
+    assert pool.offer((original,), 64)
+    assert pool.take((torch.empty(7),), original.device) is None
+    values = pool.take((torch.empty((4, 2)),), original.device)
+    assert values is not None and values[0].shape == (4, 2)
+    assert values[0].data_ptr() == original.data_ptr()
+    assert pool.bytes == 0
+    assert pool.offer(values, 64)
+    assert not pool.offer((values[0][:1],), 64)

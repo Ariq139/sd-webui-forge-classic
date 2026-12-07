@@ -119,6 +119,21 @@ class ForgeDiffusionEngine:
     @torch.inference_mode()
     def decode_first_stage(self, x: torch.Tensor, output_device=None):
         output_device = x.device if output_device is None else output_device
+        from backend.single_gpu_fastpaths import single_gpu_flag
+        if (single_gpu_flag("memory_safeguards") and type(x) is torch.Tensor
+                and x.ndim == 4 and x.dtype in (torch.float16, torch.bfloat16)
+                and getattr(output_device, "type", None) == "cpu"):
+            from backend.patcher.vae import VAE
+            from backend.image_postprocessing import can_decode_direct_pixels
+            if can_decode_direct_pixels(self, x, ForgeDiffusionEngine, VAE):
+                vae = self.forge_objects.vae
+                # Preserve the native signed-output rounding, but assemble
+                # each completed decode chunk in its final host dtype.
+                latent = vae.first_stage_model.process_out(x)
+                sample = vae.decode(latent, output_device=output_device, legacy_dtype=x.dtype)
+                if sample.ndim != 4:
+                    raise RuntimeError(f"Decoded image has unsupported shape {tuple(sample.shape)}")
+                return sample.movedim(-1, 1)
         sample = ForgeDiffusionEngine.decode_first_stage_pixels(self, x, output_device=output_device)
         sample = sample.mul_(2.0).sub_(1.0)
         return sample.to(device=output_device, dtype=x.dtype)

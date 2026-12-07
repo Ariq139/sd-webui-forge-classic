@@ -185,4 +185,25 @@ def post_norm_gated_residual(residual, gate, norm, update):
             and _resident_native_norm(norm, update, rms=True)):
         return _run(_post_norm_gated_residual, residual, gate, update,
                     norm.normalized_shape, norm.weight, norm.eps)
-    return residual + gate * norm(fp16_fix(update))
+    normalized = norm(fp16_fix(update))
+    if single_gpu_flag("memory_safeguards"):
+        from backend.operations import ForgeOperations
+        # Consume only a native fresh norm result. Preserve the original
+        # separate multiply/add rounding and observable hook semantics.
+        if (type(norm) in (torch.nn.RMSNorm, ForgeOperations.RMSNorm)
+                and type(normalized) is type(gate) is type(residual) is type(update) is torch.Tensor
+                and normalized.dtype == gate.dtype == residual.dtype
+                and normalized.device == gate.device == residual.device
+                and normalized.shape == residual.shape
+                and torch.broadcast_shapes(normalized.shape, gate.shape) == normalized.shape
+                and not norm.training and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
+                and not torch.is_autocast_enabled(normalized.device.type)
+                and not norm._forward_hooks and not norm._forward_pre_hooks
+                and not getattr(norm, "weight_function", None) and not getattr(norm, "bias_function", None)
+                and not any(name in vars(norm) for name in ("forward", "_forward", "_call_impl"))
+                and not torch.nn.modules.module._global_forward_hooks
+                and not torch.nn.modules.module._global_forward_pre_hooks
+                and all(normalized.untyped_storage().data_ptr() != value.untyped_storage().data_ptr()
+                        for value in (residual, gate, update))):
+            return residual + normalized.mul_(gate)
+    return residual + gate * normalized

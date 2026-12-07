@@ -371,10 +371,15 @@ class VAE:
         encode_fn = lambda a: self.first_stage_model.encode((self.process_input(a)).to(self.vae_dtype).to(self.device)).float()
         return tiled_scale_multidim(samples, encode_fn, tile=(tile_t, tile_x, tile_y), overlap=overlap, upscale_amount=self.downscale_ratio, out_channels=self.latent_channels, downscale=True, index_formulas=self.downscale_index_formula, output_device=output_device)
 
-    def decode(self, samples_in: torch.Tensor, output_device=None):
+    def decode(self, samples_in: torch.Tensor, output_device=None, *, legacy_dtype=None):
         output_device = self.output_device if output_device is None else output_device
+        from backend.image_postprocessing import legacy_pixel_storage
+
+        def finish(value):
+            return legacy_pixel_storage(value, legacy_dtype) if legacy_dtype is not None else value
+
         if memory_management.VAE_ALWAYS_TILED:
-            return self.decode_tiled(samples_in, output_device=output_device, _adaptive=self._adaptive_tile_retry())
+            return finish(self.decode_tiled(samples_in, output_device=output_device, _adaptive=self._adaptive_tile_retry()))
 
         pixel_samples = None
         _tile = False
@@ -389,6 +394,7 @@ class VAE:
             for x in range(0, samples_in.shape[0], batch_number):
                 samples = samples_in[x : x + batch_number].to(device=self.device, dtype=self.vae_dtype)
                 out = self.process_output(self.first_stage_model.decode(samples).to(device=output_device, dtype=torch.float32))
+                out = finish(out)
                 if pixel_samples is None:
                     if out.shape[0] == samples_in.shape[0]:
                         pixel_samples = out
@@ -407,8 +413,8 @@ class VAE:
             out = None
             memory_management.soft_empty_cache(force=True)
             if self._adaptive_tile_retry():
-                return self.decode_tiled(samples_in, output_device=output_device, _adaptive=True)
-            return self.decode_tiled(samples_in, output_device=output_device)
+                return finish(self.decode_tiled(samples_in, output_device=output_device, _adaptive=True))
+            return finish(self.decode_tiled(samples_in, output_device=output_device))
 
         pixel_samples = pixel_samples.movedim(1, -1)
         return pixel_samples
