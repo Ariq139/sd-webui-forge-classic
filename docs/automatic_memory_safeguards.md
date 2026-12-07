@@ -12,3 +12,16 @@ The automatic single-CUDA profile now includes bounded memory paths independentl
 - Eligible native txt2img batches on small CUDA GPUs may split into smaller batches when the existing memory estimate requires it. Selected scripts, batch-observing hooks, retained latent/pixel requirements and unsupported models keep their original batch contract. Batch shape and tiled arithmetic can alter floating-point rounding.
 
 These are guarded optimizations, not an OOM-free guarantee. Test cold model loading, sustained generation, model changes, VAE retries, host commit pressure, and result recovery on real 6 GiB VRAM / 16 GiB RAM hardware before merging. The full application and Windows/CUDA integration are not established by CPU helper tests.
+
+
+## Re-audit corrections
+
+- Q8_0 fallback decodes signed bytes; the new tests use known negative codes rather than comparing a decoder with itself.
+- GGUF bounded execution can stage CPU packed row slices directly. Transfer and dense/native GEMM failures share an OOM boundary; a failed initial tile attempt retries fewer rows. The packed fast path is preferred where it fits.
+- Automatic CPU embedding gathering includes the validated INT4 metadata layouts without requiring the three resident/experimental switches. The single automatic embedding setting can disable this policy; existing explicit experimental switches retain their previous meaning.
+- VAE retry records the fitted geometry before execution and also adapts forced tiled decode/encode under automatic policy.
+- Inactive audited bundled callbacks (including ControlNet and LoRA scheduling) no longer block ordinary native jobs. Unknown and active extensions remain conservative.
+- Numbered RGB PNG saves can compact on successful atomic no-clobber publication. Unsupported filesystems and collisions keep decoded pixels; earlier retained samples are materialized before an in-job overwrite. A retained-gallery job uses synchronous saving. Recovery still reports missing or externally changed files.
+- Optional pin reclamation continues after recoverable unregister refusals, retaining the original owners and suspending further registrations until all outstanding pins are released. Device errors still propagate.
+
+The eager checkpoint-file materialization limit on Windows is unchanged; the incremental consumer does not solve OOM before loading starts. The above changes do not constitute a measured CUDA or Windows memory guarantee.

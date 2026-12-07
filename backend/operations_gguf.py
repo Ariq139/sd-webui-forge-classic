@@ -330,6 +330,17 @@ def try_cpu_gguf_embedding(layer, indices):
     return result
 
 
+def gguf_allocation_oom(error):
+    """Typed OOM and explicit allocation errors from native CUDA bindings."""
+    if isinstance(error, torch.OutOfMemoryError):
+        return True
+    if type(error) is not RuntimeError:
+        return False
+    message = str(error).strip().lower()
+    return (message == "out of memory" or message.startswith("cuda out of memory")
+            or message.startswith("cuda error: out of memory"))
+
+
 def chunked_gguf_linear_eligible(weight, x, bias=None):
     from backend.single_gpu_fastpaths import single_gpu_flag
     if (not (single_gpu_flag("memory_safeguards") or single_gpu_flag("remaining_experiments")) or not x.is_cuda
@@ -341,8 +352,11 @@ def chunked_gguf_linear_eligible(weight, x, bias=None):
             or len(weight.shape) != 2 or weight.shape[1] != x.shape[-1]
             or weight.device.type not in ("cpu", "cuda")
             or weight.device.type == "cuda" and weight.device != x.device
-            or bias is not None and (type(bias) not in (torch.Tensor, torch.nn.Parameter)
-                                      or bias.dtype != x.dtype or tuple(bias.shape) != (weight.shape[0],)
+            or bias is not None and (
+                not (type(bias) in (torch.Tensor, torch.nn.Parameter)
+                     or type(bias) is ParameterGGUF and bias.gguf_cls is None
+                     and tuple(bias.data.shape) == (weight.shape[0],))
+                or bias.dtype != x.dtype or tuple(bias.shape) != (weight.shape[0],)
                                       or bias.device.type != "cpu" and bias.device != x.device)):
         return False
     return _packed_k_rows(weight) is not None
@@ -372,6 +386,8 @@ def packed_transfer_pressure(weight, x):
 
 def _chunked_linear_once(weight, x, bias, rows, tile_rows):
     n, k = weight.shape
+    if type(bias) is ParameterGGUF:
+        bias = bias.data
     out = torch.empty((*x.shape[:-1], n), device=x.device, dtype=x.dtype)
     with record_region("forge::gguf_chunked_linear"):
         for start in range(0, n, tile_rows):
@@ -404,8 +420,8 @@ def try_chunked_gguf_linear(weight, x, bias=None, *, after_oom=False):
         return None
     try:
         return _chunked_linear_once(weight, x, bias, rows, tile_rows)
-    except torch.OutOfMemoryError:
-        if tile_rows <= 1 or after_oom:
+    except RuntimeError as error:
+        if not gguf_allocation_oom(error) or tile_rows <= 1 or after_oom:
             raise
     # Unwind the failed output/tile frame before reclaiming memory.
     memory_management.soft_empty_cache(force=True)
@@ -456,8 +472,8 @@ def try_packed_linear_with_recovery(weight, x, bias, *, allow_chunked=True):
     for route in (try_llamacpp_cuda_linear, try_fused_gguf_linear):
         try:
             value = route(weight, x, bias)
-        except torch.OutOfMemoryError:
-            if not recover:
+        except RuntimeError as error:
+            if not recover or not gguf_allocation_oom(error):
                 raise
             oom = True
             value = None

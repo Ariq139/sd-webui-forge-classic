@@ -499,6 +499,7 @@ class ForgeOperations:
 from backend.operations_gguf import (can_use_llamacpp_cuda_linear, dequantize_tensor,
     try_llamacpp_cuda_embedding, try_llamacpp_cuda_linear, try_cpu_gguf_embedding,
     chunked_gguf_linear_candidate, chunked_gguf_linear_eligible, packed_transfer_pressure, try_chunked_gguf_linear,
+    gguf_allocation_oom,
     fused_gguf_linear_candidate, try_fused_gguf_linear, try_packed_linear_with_recovery)
 
 
@@ -600,8 +601,8 @@ class ForgeOperationsGGUF(ForgeOperations):
                 bounded = (weights_manual_cast is _NATIVE_WEIGHTS_MANUAL_CAST
                            and torch.nn.functional.linear is _NATIVE_TORCH_LINEAR
                            and not getattr(self, "forge_force_cast_weights", False)
-                           and cache_dependencies_safe(self)
-                           and chunked_gguf_linear_eligible(self.weight, x, self.bias))
+                           and chunked_gguf_linear_eligible(self.weight, x, self.bias)
+                           and cache_dependencies_safe(self))
                 native_packed = (can_use_llamacpp_cuda_linear(self.weight, x, self.bias)
                                  or fused_gguf_linear_candidate(self.weight, x, self.bias))
             if bounded:
@@ -633,8 +634,8 @@ class ForgeOperationsGGUF(ForgeOperations):
 
                 try:
                     output = run_prepared()
-                except torch.OutOfMemoryError:
-                    if not bounded:
+                except RuntimeError as error:
+                    if not bounded or not gguf_allocation_oom(error):
                         raise
                 else:
                     return apply_activation_space_lora(output, x, activation_loras)

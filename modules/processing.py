@@ -1285,6 +1285,7 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
     file_gallery = (
         single_gpu_flag("memory_safeguards") and getattr(p, "_forge_native_ui_request", False)
         and not p.is_api and progress.current_recovery_owner is not None
+        and images.save_image is images._NATIVE_SAVE_IMAGE
         and _bulk_plain_txt2img(p, "requires_all_results", require_bulk=False)
         and not getattr(p, "is_xyz_pass", False)
         and p.save_samples() and not opts.return_mask and not opts.return_mask_composite
@@ -1640,7 +1641,7 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
                         images.save_image(image, p.outpath_samples, "", p.seeds[sample_index], image_prompt, opts.samples_format, info=infotext(sample_index), p=p, allow_async=True)
                     else:
                         images.save_image(image, p.outpath_samples, "", p.seeds[sample_index], image_prompt, opts.samples_format, info=infotext(sample_index), p=p,
-                                          retained_gallery=output_images if file_gallery else None)
+                                          **({"retained_gallery": output_images} if file_gallery else {}))
 
                 text = infotext(sample_index)
                 infotexts.append(text)

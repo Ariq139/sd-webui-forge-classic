@@ -203,3 +203,34 @@ def test_chunk_retry_reduces_actual_rows_after_allocation_failure():
         assert gg.try_chunked_gguf_linear(weight, x) == "ok"
         assert run.call_args_list[1].args[-1] < run.call_args_list[0].args[-1]
         cleanup.assert_called_once_with(force=True)
+
+
+def test_prepared_transfer_oom_retries_original_weight_without_second_full_cast():
+    layer = operations.ForgeOperationsGGUF.Linear().eval()
+    layer.weight = make_gguf_weight()
+    layer.bias = None
+    layer.weight_function = []
+    layer.bias_function = []
+    x = torch.ones((1, 4), dtype=torch.float16)
+    output = torch.ones((1, 2), dtype=torch.float16)
+    cast = mock.Mock(side_effect=torch.OutOfMemoryError("forced transfer failure"))
+    with (mock.patch.object(operations, "weights_manual_cast", cast),
+          mock.patch.object(operations, "_NATIVE_WEIGHTS_MANUAL_CAST", cast),
+          mock.patch.object(operations, "chunked_gguf_linear_eligible", return_value=True),
+          mock.patch.object(operations, "packed_transfer_pressure", return_value=False),
+          mock.patch.object(operations, "can_use_llamacpp_cuda_linear", return_value=True),
+          mock.patch.object(operations.memory_management, "soft_empty_cache") as cleanup,
+          mock.patch.object(operations, "try_chunked_gguf_linear", return_value=output) as bounded):
+        result = layer(x)
+    assert result is output
+    cast.assert_called_once()
+    bounded.assert_called_once_with(layer.weight, x, None, after_oom=True)
+    cleanup.assert_called_once_with(force=True)
+
+
+def test_gguf_oom_classification_does_not_swallow_device_errors():
+    from backend.operations_gguf import gguf_allocation_oom
+    assert gguf_allocation_oom(torch.OutOfMemoryError("forced"))
+    assert gguf_allocation_oom(RuntimeError("CUDA error: out of memory"))
+    assert not gguf_allocation_oom(RuntimeError("CUDA error: illegal memory access"))
+    assert not gguf_allocation_oom(RuntimeError("invalid shape"))

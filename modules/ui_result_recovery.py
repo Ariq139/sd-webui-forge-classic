@@ -58,19 +58,20 @@ class SavedImage:
 def compact_gallery(value):
     """Use the same saved image as Forge's normal Gradio file-cache override."""
     if isinstance(value, Image.Image):
+        reference = getattr(value, "_forge_saved_reference", None)
+        if isinstance(reference, SavedImage):
+            if reference.unchanged():
+                return reference
+            del value._forge_saved_reference
+            if hasattr(value, "already_saved_as"):
+                del value.already_saved_as
+            return value
         path = getattr(value, "already_saved_as", None)
         if isinstance(path, (str, os.PathLike)):
             try:
                 path = os.path.abspath(path)
                 if os.path.isfile(path):
                     stat = os.stat(path)
-                    reference = getattr(value, "_forge_saved_reference", None)
-                    if isinstance(reference, SavedImage):
-                        if reference.unchanged():
-                            return reference
-                        del value._forge_saved_reference
-                        del value.already_saved_as
-                        return value
                     return SavedImage(path, stat.st_size, stat.st_mtime_ns, value.width, value.height, stat.st_dev, stat.st_ino)
             except OSError:
                 pass

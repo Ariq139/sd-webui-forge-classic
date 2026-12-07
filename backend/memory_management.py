@@ -1961,6 +1961,9 @@ from backend.pin_ranges import PinnedRanges, pin_ranges_overlap
 
 _PIN_LOCK = _PinLock()
 PINNED_MEMORY = PinnedRanges()
+# Keep the allocation itself alive even if a failed mandatory unregister
+# outlives its patcher. References are removed only on successful release.
+_PIN_OWNERS = {}
 PINNING_ALLOWED_TYPES = "Parameter"
 
 TOTAL_PINNED_MEMORY = 0
@@ -2066,7 +2069,9 @@ def _pin_raw_memory_locked(tensor):
     if pin_ranges_overlap(PINNED_MEMORY, ptr, size):
         return False
 
+    owner = tensor.detach()
     if torch.cuda.cudart().cudaHostRegister(ptr, size, 1) == 0:
+        _PIN_OWNERS[ptr] = owner
         PINNED_MEMORY[ptr] = size
         TOTAL_PINNED_MEMORY += size
         return True
@@ -2099,6 +2104,7 @@ def _unpin_memory_locked(tensor):
     status = torch.cuda.cudart().cudaHostUnregister(ptr)
     if status == 0:
         TOTAL_PINNED_MEMORY -= PINNED_MEMORY.pop(ptr)
+        _PIN_OWNERS.pop(ptr, None)
         if len(PINNED_MEMORY) == 0:
             TOTAL_PINNED_MEMORY = 0
             PINNING_SUSPENDED = False

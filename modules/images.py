@@ -874,6 +874,9 @@ def save_image(image, path, basename, seed=None, prompt=None, extension="png", i
     return fullfn, txt_fullfn
 
 
+_NATIVE_SAVE_IMAGE = save_image
+
+
 IGNORED_INFO_KEYS = {
     "jfif",
     "jfif_version",
