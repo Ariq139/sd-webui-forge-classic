@@ -90,3 +90,39 @@ test("saved workspace chooser lists only same-path local workspaces", () => {
     b.open("http://host:7860/other/");
     assert.equal(new ForgeWorkspaceStore(b.env).recent().length, 0);
 });
+
+
+test("same-token stale background update cannot roll back completion or gallery page", () => {
+    const b = browser(), a = new ForgeWorkspaceStore(b.env);
+    const record = {token:"private", startedAt:1, serverDone:false, delivered:false, page:0, recover:false};
+    a.writeResult("txt2img", record);
+    const oldSession = b.env.storage("session");
+    b.reload();
+    const other = new ForgeWorkspaceStore({...b.env, storage: kind => kind === "session" ? oldSession : b.env.storage(kind)});
+    const stale = other.read("result:txt2img");
+    a.writeResult("txt2img", {...record, serverDone:true, delivered:true, page:3, stats:"finished"}, record);
+    other.writeResult("txt2img", {...stale, recover:true}, stale);
+    const completed = a.read("result:txt2img");
+    assert.equal(completed.serverDone, true);
+    assert.equal(completed.delivered, true);
+    assert.equal(completed.page, 3);
+    assert.equal(completed.stats, "finished");
+    assert.equal(completed.recover, false);
+    // Even an older caller without a snapshot must not undo completion.
+    other.writeResult("txt2img", {...stale, recover:true});
+    assert.equal(a.read("result:txt2img").page, 3);
+});
+
+test("only an explicit page selection overrides newer view state", () => {
+    const b = browser(), store = new ForgeWorkspaceStore(b.env);
+    const old = {token:"private", startedAt:1, serverDone:true, delivered:true, page:0, recover:false, stats:"done"};
+    store.writeResult("txt2img", old);
+    store.writeResult("txt2img", {...old, page:3, recover:true}, old, true);
+    store.writeResult("txt2img", {...old, recover:true, stats:"late"}, old);
+    assert.equal(store.read("result:txt2img").page, 3);
+    store.writeResult("txt2img", {...old, page:2, recover:true}, old, true);
+    assert.equal(store.read("result:txt2img").page, 2);
+    const before = store.read("result:txt2img");
+    store.writeResult("txt2img", {...before, recover:false}, before);
+    assert.equal(store.read("result:txt2img").recover, false);
+});

@@ -29,6 +29,7 @@ class ForgeGenerationRecovery {
         this.env = env;
         this.record = env.read(tab);
         if (!this.record || !forgePublicTask(this.record.token)) this.record = null;
+        this.persistedRecord = this.record ? {...this.record} : null;
         this.busy = !!this.record && !this.record.serverDone && !this.record.terminal;
         this.stopPoll = null;
         this.timer = null;
@@ -38,7 +39,11 @@ class ForgeGenerationRecovery {
         this.lastReceipt = null;
     }
 
-    persist() { this.env.write(this.tab, this.record); }
+    persist(selectPage = false) {
+        if (this.env.write(this.tab, this.record, this.persistedRecord, selectPage) !== false) {
+            this.persistedRecord = this.record ? {...this.record} : null;
+        }
+    }
 
     refreshStats() {
         if (this.record) this.env.stats(this.tab, this.record.stats || "", this.record.warning || "", this.record.token);
@@ -69,14 +74,23 @@ class ForgeGenerationRecovery {
         // A cold reload or a second tab with the same workspace URL must
         // reconnect, not submit the remembered task as a new job.
         const saved = this.env.read(this.tab);
-        if (saved && forgePublicTask(saved.token) && saved.token !== this.record?.token
-                && !saved.serverDone && !saved.terminal) {
-            this.stop();
-            this.record = saved;
-            this.restoring = false;
-            this.setBusy(true);
-            this.resume(true);
-            return "forge-workspace-no-submit";
+        if (saved && forgePublicTask(saved.token)) {
+            const same = saved.token === this.record?.token;
+            const completedElsewhere = same && !this.record.serverDone &&
+                (saved.serverDone || saved.terminal);
+            const newerPending = !same && !saved.serverDone && !saved.terminal &&
+                (!this.record || (saved.startedAt || 0) >= (this.record.startedAt || 0));
+            if (completedElsewhere || newerPending) {
+                this.stop();
+                this.record = {...saved};
+                this.persistedRecord = {...saved};
+                this.restoring = false;
+                this.setBusy(newerPending);
+                if (newerPending) {
+                    this.resume(true);
+                    return "forge-workspace-no-submit";
+                }
+            }
         }
         if (this.record && !this.record.serverDone && !this.record.terminal) {
             if (!this.stopPoll && !this.restoring && this.timer === null) this.resume();
@@ -88,7 +102,7 @@ class ForgeGenerationRecovery {
     begin() {
         // Duplicate click/keyboard events reuse the same capability only
         // while the current request still owns the generation controls.
-        if (this.busy && this.record && !this.record.serverDone) return this.record.token;
+        if (this.busy && this.record && !this.record.serverDone && !this.record.terminal) return this.record.token;
         this.stop();
         this.restoring = false;
         this.attempts = 0;
@@ -199,7 +213,7 @@ class ForgeGenerationRecovery {
                 || !Number.isInteger(page) || page < 0 || page >= this.record.pages || page === this.record.page) return;
         this.record.page = page;
         this.record.recover = true;
-        this.persist();
+        this.persist(true);
         this.attempts = 0;
         if (!this.env.restore(this.tab)) this.watch();
     }

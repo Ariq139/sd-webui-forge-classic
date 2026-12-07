@@ -30,6 +30,7 @@ function harness(stored = null) {
         get stats() { return stats; }, get notifications() { return notifications; },
         show(v) { visible = v; },
         receiptPresent(v) { hasReceipt = v; },
+        durable(record) { value = {...record}; },
         fire() { const callbacks = [...timers.values()]; timers.clear(); callbacks.forEach(fn => fn()); },
         result(kind, token) { controller.receive(kind + ":" + token + ":12345678"); },
     };
@@ -242,4 +243,30 @@ test("gallery layout modes preserve mobile preview transport and legacy tokens",
         assert.equal(h.record.pages, paged ? 4 : 0);
     }
     assert.equal(forgePublicTask(prefix + ".x)"), null);
+});
+
+
+test("manual generation reconciles same-token completion from another tab", () => {
+    const token = "task(" + "b".repeat(32) + "." + "c".repeat(32) + ")";
+    const h = harness({token, startedAt:1, serverDone:false, delivered:false, terminal:false});
+    h.controller.resume();
+    const oldWatch = h.watches.at(-1);
+    h.durable({...h.record, serverDone:true, delivered:true});
+    const next = h.controller.tryBegin();
+    assert.notEqual(next, "forge-workspace-no-submit");
+    assert.notEqual(next, token);
+    assert.equal(oldWatch.cancelled, true);
+    assert.equal(h.record.token, next);
+    oldWatch.done({result_status:"ready"});
+    assert.equal(h.record.serverDone, false);
+});
+
+test("newer pending workspace task is adopted instead of resubmitted", () => {
+    const token = "task(" + "b".repeat(32) + "." + "c".repeat(32) + ")";
+    const next = "task(" + "d".repeat(32) + "." + "e".repeat(32) + ")";
+    const h = harness({token, startedAt:1, serverDone:true, delivered:true});
+    h.durable({token:next, startedAt:2, serverDone:false, delivered:false});
+    assert.equal(h.controller.tryBegin(), "forge-workspace-no-submit");
+    assert.equal(h.record.token, next);
+    assert.equal(h.watches.at(-1).token, next);
 });

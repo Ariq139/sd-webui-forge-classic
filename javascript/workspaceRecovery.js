@@ -65,13 +65,39 @@ class ForgeWorkspaceStore {
         return saved;
     }
 
-    writeResult(tab, record) {
-        const previous = this.read("result:" + tab);
-        // A delayed update from a different tab sharing this workspace
-        // cannot replace a more recently started task's durable token.
-        if (previous && record && previous.token !== record.token &&
-                (previous.startedAt || 0) > (record.startedAt || 0)) return false;
-        return this.write("result:" + tab, record);
+    writeResult(tab, record, baseline = null, selectPage = false) {
+        const key = "result:" + tab;
+        const previous = this.read(key);
+        if (!previous || !record) return this.write(key, record);
+        if (previous.token !== record.token) {
+            if ((previous.startedAt || 0) > (record.startedAt || 0)) return false;
+            return this.write(key, record);
+        }
+        // Completion, delivery and notification are irreversible for a token.
+        // A controller writes only fields it actually changed since its last
+        // snapshot; conflicting changes from another tab win over stale
+        // callbacks. An explicit user page selection is the only view override.
+        const merged = {...previous};
+        const sameBaseline = baseline?.token === record.token;
+        const stale = (previous.serverDone && !record.serverDone) ||
+                      (previous.delivered && !record.delivered);
+        for (const [field, value] of Object.entries(record)) {
+            if (["token", "startedAt"].includes(field)) continue;
+            if (["serverDone", "delivered", "notified"].includes(field)) {
+                if (value === true || !(field in merged)) merged[field] = value;
+                continue;
+            }
+            if (field === "page" && selectPage) {
+                merged[field] = value;
+                continue;
+            }
+            if (stale) continue;
+            if (sameBaseline) {
+                if (Object.is(value, baseline[field]) || !Object.is(previous[field], baseline[field])) continue;
+            }
+            merged[field] = value;
+        }
+        return this.write(key, merged);
     }
 
     recent() {

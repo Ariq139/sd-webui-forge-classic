@@ -217,7 +217,7 @@ function recoveryController(tab) {
     if (!generationRecovery[tab]) {
         generationRecovery[tab] = new ForgeGenerationRecovery(tab, {
             read(name) { return forgeWorkspaceStore().read("result:" + name); },
-            write(name, record) { forgeWorkspaceStore().writeResult(name, record); },
+            write(name, record, baseline, selectPage) { return forgeWorkspaceStore().writeResult(name, record, baseline, selectPage); },
             token() {
                 const bytes = new Uint8Array(32);
                 window.crypto.getRandomValues(bytes);
