@@ -85,3 +85,46 @@ def test_actual_gated_delta_rule_parity(device, dtype):
     torch.testing.assert_close(actual, expected, rtol=0.02 if dtype != torch.float32 else 2e-4,
                                atol=0.001 if dtype != torch.float32 else 2e-5)
     torch.testing.assert_close(final, state, rtol=2e-4, atol=2e-5)
+
+
+@torch.no_grad()
+def test_stationary_offload_stages_once_per_projection():
+    from backend.bounded_execution import stationary_offloaded_mlp
+    x = torch.randn(2, 17, 8)
+    gate, up, down = torch.randn(16, 8), torch.randn(16, 8), torch.randn(8, 16)
+    calls = []
+    def stage(weight):
+        calls.append(id(weight))
+        return weight.clone()
+    actual = stationary_offloaded_mlp(x, gate, up, down, torch.nn.functional.silu, 5, stage=stage)
+    expected = torch.nn.functional.linear(torch.nn.functional.silu(torch.nn.functional.linear(x, gate))
+        * torch.nn.functional.linear(x, up), down)
+    torch.testing.assert_close(actual, expected)
+    assert calls == [id(gate), id(up), id(down)]
+
+
+@torch.no_grad()
+def test_bounded_gated_delta_repeats_only_group_heads():
+    from backend.bounded_execution import torch_chunk_gated_delta_rule
+    q = torch.randn(1, 129, 2, 8)
+    k = torch.randn_like(q)
+    v = torch.randn(1, 129, 4, 8) * .1
+    g = -torch.rand(1, 129, 4) * .1
+    beta = torch.rand_like(g) * .5
+    expected, state = torch_chunk_gated_delta_rule(q.repeat_interleave(2, dim=2),
+        k.repeat_interleave(2, dim=2), v, g, beta, output_final_state=True)
+    actual, final = bounded_delta_rule(torch_chunk_gated_delta_rule, q, k, v, g, beta, output_final_state=True)
+    torch.testing.assert_close(actual, expected, rtol=2e-4, atol=2e-5)
+    torch.testing.assert_close(final, state, rtol=2e-4, atol=2e-5)
+
+
+@torch.no_grad()
+def test_owned_norm_keeps_storage_and_matches_reference():
+    from backend.bounded_execution import normalize_owned_tiles
+    norm = torch.nn.RMSNorm(8)
+    value = torch.randn(2, 3, 17, 8)
+    expected = norm(value)
+    pointer = value.data_ptr()
+    actual = normalize_owned_tiles(value, norm, 7)
+    assert actual.data_ptr() == pointer
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)

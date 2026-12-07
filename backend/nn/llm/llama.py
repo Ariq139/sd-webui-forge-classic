@@ -586,7 +586,9 @@ class Llama2_(nn.Module):
             intermediate = assembled()
 
         if intermediate is not None and final_layer_norm_intermediate and self.norm is not None:
-            intermediate = self.norm(intermediate)
+            from backend.bounded_execution import try_owned_intermediate_norm
+            normalized = try_owned_intermediate_norm(intermediate, self.norm)
+            intermediate = self.norm(intermediate) if normalized is None else normalized
 
         return x, intermediate
 
@@ -864,11 +866,13 @@ class GatedDeltaNet(nn.Module):
     def forward(self, x, **kwargs):
         batch_size, seq_len, _ = x.shape
 
-        proj = self.in_proj_qkv(x)
-        z = self.in_proj_z(x)
+        projections = (self.in_proj_qkv, self.in_proj_z, self.in_proj_b, self.in_proj_a)
+        if type(self) is GatedDeltaNet and single_gpu_flag("remaining_experiments") and cache_dependencies_safe(self):
+            with shared_activation_scope(x, projections):
+                proj, z, b, a = (layer(x) for layer in projections)
+        else:
+            proj, z, b, a = (layer(x) for layer in projections)
         mixed_qkv = proj.transpose(1, 2)
-        b = self.in_proj_b(x)
-        a = self.in_proj_a(x)
         mixed_qkv = F.silu(self.conv1d(mixed_qkv)[:, :, :seq_len])
 
         mixed_qkv = mixed_qkv.transpose(1, 2)
@@ -881,15 +885,15 @@ class GatedDeltaNet(nn.Module):
         query = query.reshape(batch_size, seq_len, self.num_key_heads, self.key_head_dim)
         key = key.reshape(batch_size, seq_len, self.num_key_heads, self.key_head_dim)
         value = value.reshape(batch_size, seq_len, self.num_value_heads, self.value_head_dim)
-        if self.num_value_heads != self.num_key_heads:
-            rep = self.num_value_heads // self.num_key_heads
-            query = query.repeat_interleave(rep, dim=2)
-            key = key.repeat_interleave(rep, dim=2)
-
         from backend.bounded_execution import bounded_delta_rule, delta_admitted
         if delta_admitted(self, query):
+            # Repeat heads only inside the bounded recurrent groups.
             core_attn_out, _ = bounded_delta_rule(torch_chunk_gated_delta_rule, query, key, value, g, beta)
         else:
+            if self.num_value_heads != self.num_key_heads:
+                rep = self.num_value_heads // self.num_key_heads
+                query = query.repeat_interleave(rep, dim=2)
+                key = key.repeat_interleave(rep, dim=2)
             core_attn_out, _ = torch_chunk_gated_delta_rule(query, key, value, g=g, beta=beta, initial_state=None, output_final_state=False)
 
         core_attn_out = self.norm(core_attn_out.reshape(-1, self.value_head_dim)) * F.silu(z.reshape(-1, self.value_head_dim))
@@ -932,13 +936,14 @@ class GatedAttention(nn.Module):
     def forward(self, x, attention_mask=None, freqs_cis=None, optimized_attention=None, **kwargs):
         batch_size, seq_length, _ = x.shape
 
-        qg = self.q_proj(x)
+        if type(self) is GatedAttention and single_gpu_flag("remaining_experiments") and cache_dependencies_safe(self):
+            with shared_activation_scope(x, (self.q_proj, self.k_proj, self.v_proj)):
+                qg, xk, xv = self.q_proj(x), self.k_proj(x), self.v_proj(x)
+        else:
+            qg, xk, xv = self.q_proj(x), self.k_proj(x), self.v_proj(x)
         qg = qg.view(batch_size, seq_length, self.num_heads, self.head_dim * 2)
         xq, gate = qg[..., : self.head_dim], qg[..., self.head_dim :]
         gate = gate.reshape(batch_size, seq_length, -1)
-
-        xk = self.k_proj(x)
-        xv = self.v_proj(x)
 
         xq = self.q_norm(xq).transpose(1, 2)
         xk = self.k_norm(xk.view(batch_size, seq_length, self.num_kv_heads, self.head_dim)).transpose(1, 2)
@@ -1007,12 +1012,26 @@ class Qwen35Transformer(nn.Module):
         rotary_dim = int(self.config.head_dim * self.config.partial_rotary_factor)
         freqs_cis = precompute_freqs_cis(rotary_dim, position_ids, self.config.rope_theta, self.config.rope_scale, self.config.mrope_section, interleaved_mrope=True, device=x.device)
 
+        # Only elide the native finite causal mask for unpadded text.
+        # Preserve all image/padding paths and unknown attention backends.
+        num_tokens = kwargs.get("num_tokens")
+        causal = (type(self) is Qwen35Transformer and single_gpu_flag("remaining_experiments")
+                  and attention_function is attention_pytorch and x.is_cuda
+                  and not torch.version.hip and torch.cuda.get_device_capability(x.device) >= (8, 0)
+                  and not torch.is_grad_enabled() and not torch.cuda.is_current_stream_capturing()
+                  and not torch.compiler.is_compiling() and not torch.is_autocast_enabled(x.device.type)
+                  and not embeds_info and cache_dependencies_safe(self)
+                  and (attention_mask is None or kwargs.get("_forge_unpadded_causal", False)
+                       and tuple(attention_mask.shape) == (x.shape[0], seq_len)
+                       and isinstance(num_tokens, (list, tuple))
+                       and len(num_tokens) == x.shape[0] and all(n == seq_len for n in num_tokens)))
+        attention_impl = partial(attention_pytorch, _forge_causal=True) if causal else attention_function
         mask = None
-        if attention_mask is not None:
+        if attention_mask is not None and not causal:
             mask = 1.0 - attention_mask.to(x.dtype).reshape((attention_mask.shape[0], 1, -1, attention_mask.shape[-1])).expand(attention_mask.shape[0], 1, seq_len, attention_mask.shape[-1])
             mask = mask.masked_fill(mask.to(torch.bool), torch.finfo(x.dtype).min / 4)
 
-        if seq_len > 1:
+        if seq_len > 1 and not causal:
             causal_mask = torch.empty(seq_len, seq_len, dtype=x.dtype, device=x.device).fill_(torch.finfo(x.dtype).min / 4).triu_(1)
             if mask is not None:
                 mask += causal_mask
@@ -1054,7 +1073,7 @@ class Qwen35Transformer(nn.Module):
                 if only_layers is None or (i in only_layers):
                     collect(x)
 
-            x, _ = layer(x=x, attention_mask=mask, freqs_cis=freqs_cis, optimized_attention=attention_function)
+            x, _ = layer(x=x, attention_mask=mask, freqs_cis=freqs_cis, optimized_attention=attention_impl)
 
             if i == intermediate_output:
                 intermediate = x.clone()
@@ -1067,7 +1086,9 @@ class Qwen35Transformer(nn.Module):
             intermediate = all_intermediate.finish() if direct else torch.cat(all_intermediate, dim=1)
 
         if intermediate is not None and final_layer_norm_intermediate and self.norm is not None:
-            intermediate = self.norm(intermediate)
+            from backend.bounded_execution import try_owned_intermediate_norm
+            normalized = try_owned_intermediate_norm(intermediate, self.norm)
+            intermediate = self.norm(intermediate) if normalized is None else normalized
 
         return x, intermediate
 

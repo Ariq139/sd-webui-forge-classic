@@ -14,14 +14,22 @@ def bounded_delta_rule(rule, query, key, value, g, beta, *, chunk_size=64,
                        chunks_per_group=2, initial_state=None, output_final_state=False):
     """Retain only a fixed number of original chunks and the recurrent state."""
     step = chunk_size * chunks_per_group
-    out = query.new_empty((*query.shape[:-1], value.shape[-1]))
+    if query.shape[2] != key.shape[2] or value.shape[2] % query.shape[2]:
+        raise ValueError("Invalid gated-delta head grouping")
+    repeat = value.shape[2] // query.shape[2]
+    out = query.new_empty((*value.shape[:-1], value.shape[-1]))
     state = initial_state
     for start in range(0, query.shape[1], step):
         stop = min(start + step, query.shape[1])
-        part, state = rule(query[:, start:stop], key[:, start:stop], value[:, start:stop],
+        q, k = query[:, start:stop], key[:, start:stop]
+        if repeat != 1:
+            q = q.repeat_interleave(repeat, dim=2)
+            k = k.repeat_interleave(repeat, dim=2)
+        part, state = rule(q, k, value[:, start:stop],
                            g[:, start:stop], beta[:, start:stop], chunk_size=chunk_size,
                            initial_state=state, output_final_state=True, triangular=True)
         out[:, start:stop].copy_(part)
+        del part, q, k
     return out, state if output_final_state else None
 
 
@@ -50,17 +58,22 @@ def resident_mlp(x, gate, up, down, activation, rows):
 
 
 def try_resident_mlp(module, x):
-    from backend.operations import ForgeOperations
+    from backend.operations import ForgeOperations, _NATIVE_TORCH_LINEAR, _NATIVE_WEIGHTS_MANUAL_CAST, weights_manual_cast
     from backend.sampling.invariant_cache import cache_dependencies_safe
+    from backend.weight_prefetch import prefetch_active
     layers = (module.gate_proj, module.up_proj, module.down_proj)
     if (type(x) is not torch.Tensor or not x.is_cuda or x.ndim < 2 or not x.is_contiguous()
             or x.dtype not in (torch.float16, torch.bfloat16, torch.float32)
             or torch.is_grad_enabled() or torch.compiler.is_compiling()
             or torch.cuda.is_current_stream_capturing() or torch.is_autocast_enabled(x.device.type)
-            or not cache_dependencies_safe(module)
+            or not cache_dependencies_safe(module) or prefetch_active()
+            or F.linear is not _NATIVE_TORCH_LINEAR or weights_manual_cast is not _NATIVE_WEIGHTS_MANUAL_CAST
             or any(type(layer) not in (ForgeOperations.Linear, torch.nn.Linear)
                    or layer.bias is not None or type(layer.weight) is not torch.nn.Parameter
-                   or layer.weight.device != x.device or layer.weight.dtype != x.dtype
+                   or (layer.weight.device != x.device and
+                       (layer.weight.device.type != "cpu" or type(layer) is not ForgeOperations.Linear
+                        or not layer.parameters_manual_cast))
+                   or layer.weight.dtype != x.dtype
                    or not layer.weight.is_contiguous() or getattr(layer, "weight_function", None)
                    or getattr(layer, "bias_function", None) or getattr(layer, "weight_scale", None) is not None
                    or getattr(layer, "forge_force_cast_weights", False)
@@ -71,7 +84,85 @@ def try_resident_mlp(module, x):
     rows = max(1, 16 * 1024**2 // max(1, layers[0].out_features * x.element_size() * 3))
     if count <= rows or count < 64:
         return None
-    return resident_mlp(x, *(layer.weight for layer in layers), module.activation, rows)
+    weights = tuple(layer.weight for layer in layers)
+    if all(w.device == x.device for w in weights):
+        return resident_mlp(x, *weights, module.activation, rows)
+    # One matrix transfer per projection, without requiring all three
+    # matrices to fit simultaneously. One full gate activation is retained
+    # instead of full gate, up, product and down temporaries.
+    from backend import memory_management
+    intermediate_bytes = count * layers[0].out_features * x.element_size()
+    result_bytes = count * layers[-1].out_features * x.element_size()
+    transfer_bytes = max(w.numel() * w.element_size() if w.device != x.device else 0 for w in weights)
+    required = transfer_bytes + intermediate_bytes + result_bytes + 3 * rows * layers[0].out_features * x.element_size()
+    if memory_management.get_free_memory(x.device) < required + 384 * 1024**2:
+        return None
+    try:
+        return stationary_offloaded_mlp(x, *weights, module.activation, rows)
+    except torch.OutOfMemoryError:
+        pass
+    memory_management.soft_empty_cache(force=True)
+    return None
+
+
+def stationary_offloaded_mlp(x, gate, up, down, activation, rows, *, stage=None):
+    """Stage each read-only dense matrix once; tile its token-axis work."""
+    if stage is None:
+        stage = lambda weight: weight.to(device=x.device)
+    flat = x.reshape(-1, x.shape[-1])
+    count = flat.shape[0]
+    hidden = x.new_empty((count, gate.shape[0]))
+    weight = stage(gate)
+    for start in range(0, count, rows):
+        stop = min(start + rows, count)
+        hidden[start:stop].copy_(activation(F.linear(flat[start:stop], weight)))
+    del weight
+    weight = stage(up)
+    for start in range(0, count, rows):
+        stop = min(start + rows, count)
+        hidden[start:stop].mul_(F.linear(flat[start:stop], weight))
+    del weight
+    weight = stage(down)
+    out = x.new_empty((count, down.shape[0]))
+    for start in range(0, count, rows):
+        stop = min(start + rows, count)
+        out[start:stop].copy_(F.linear(hidden[start:stop], weight))
+    return out.reshape(*x.shape[:-1], down.shape[0])
+
+
+def normalize_owned_tiles(value, norm, rows):
+    """Overwrite an exclusively owned intermediate with tokenwise normalization."""
+    flat = value.view(-1, value.shape[-1])
+    for start in range(0, flat.shape[0], rows):
+        piece = flat[start:start + rows]
+        piece.copy_(norm(piece))
+    return value
+
+
+def try_owned_intermediate_norm(value, norm):
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    from backend.operations import ForgeOperations
+    from backend.sampling.invariant_cache import cache_dependencies_safe
+    if (not single_gpu_flag("remaining_experiments")
+            or type(value) is not torch.Tensor or not value.is_cuda or not value.is_contiguous()
+            or torch.is_grad_enabled() or torch.compiler.is_compiling()
+            or torch.cuda.is_current_stream_capturing() or torch.is_autocast_enabled(value.device.type)
+            or type(norm) not in (ForgeOperations.RMSNorm, torch.nn.RMSNorm)
+            or norm.weight is None or type(norm.weight) is not torch.nn.Parameter
+            or tuple(norm.normalized_shape) != (value.shape[-1],)
+            or norm.weight.dtype != value.dtype
+            or norm.weight.device != value.device
+            or getattr(norm, "weight_function", None) or getattr(norm, "bias_function", None)
+            or getattr(norm, "weight_scale", None) is not None
+            or getattr(norm, "forge_force_cast_weights", False)
+            or not cache_dependencies_safe(norm)
+            or (type(norm) is ForgeOperations.RMSNorm
+                and getattr(norm.forward, "__func__", None) is not ForgeOperations.RMSNorm._forge_native_forward)):
+        return None
+    rows = max(1, 8 * 1024**2 // max(1, value.shape[-1] * value.element_size()))
+    if value.numel() // value.shape[-1] <= rows:
+        return None
+    return normalize_owned_tiles(value, norm, rows)
 
 
 def lora_residual_tiles(output, hidden, up, scale, rows):

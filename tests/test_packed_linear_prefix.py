@@ -100,3 +100,19 @@ def test_small_gguf_block_geometry(qtype, size):
     assert packed_geometry(qtype, False, 64, 128, 64 * 4 * size)
     assert not packed_geometry(qtype, False, 64, 96, 64 * 3 * size)
     assert not packed_geometry(qtype, False, 64, 128, 64 * 4 * size - 1)
+
+
+@torch.no_grad()
+def test_direct_prefix_snapshots_and_dtype_fallback():
+    from backend.text_processing.prefix_reuse import PrefixStateAssembly
+    prefix = torch.randn(1, 5, 8)
+    suffix = torch.randn(1, 3, 8)
+    collector = PrefixStateAssembly(3)
+    expected = []
+    for i in range(3):
+        p, s = prefix + i, suffix - i
+        if i == 2:
+            p = p.double()
+        expected.append(torch.cat((p, s), dim=1))
+        collector.append(p, s)
+    torch.testing.assert_close(collector.finish(), torch.stack(expected, dim=1), rtol=0, atol=0)

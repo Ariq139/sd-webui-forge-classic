@@ -32,7 +32,7 @@ def offset_causal_mask(length, prefix_length, *, dtype, device):
 
 
 def run_shared_prefix(layers, prefix, suffixes, prefix_rope, suffix_ropes,
-                      attention, requested, norm, *, reuse_workspace=False):
+                      attention, requested, norm, *, reuse_workspace=False, direct_snapshots=False):
     """Run native decoder blocks with one prefix KV per layer.
 
     requested=None returns normalized last states; an int selects an
@@ -43,17 +43,23 @@ def run_shared_prefix(layers, prefix, suffixes, prefix_rope, suffix_ropes,
     pmask = offset_causal_mask(prefix_length, 0, dtype=prefix.dtype, device=prefix.device)
     masks = [offset_causal_mask(s.shape[1], prefix_length, dtype=s.dtype, device=s.device)
              for s in suffixes]
-    snapshots = [[] for _ in suffixes]
+    snapshots = ([PrefixStateAssembly(len(requested)) for _ in suffixes]
+                 if direct_snapshots and isinstance(requested, tuple) and not torch.is_grad_enabled()
+                 else [[] for _ in suffixes])
 
     def joined():
         return tuple(torch.cat((prefix, suffix), dim=1) for suffix in suffixes)
 
     for i, layer in enumerate(layers):
         if isinstance(requested, tuple) and i in requested:
-            for parts, value in zip(snapshots, joined()):
-                parts.append(value)
+            for parts, suffix in zip(snapshots, suffixes):
+                if isinstance(parts, PrefixStateAssembly):
+                    parts.append(prefix, suffix)
+                else:
+                    parts.append(torch.cat((prefix, suffix), dim=1))
             if i == requested[-1]:
-                return tuple(torch.stack(parts, dim=1) for parts in snapshots)
+                return tuple(parts.finish() if isinstance(parts, PrefixStateAssembly)
+                             else torch.stack(parts, dim=1) for parts in snapshots)
         prefix, kv = layer(x=prefix, attention_mask=pmask, freqs_cis=prefix_rope,
                            optimized_attention=attention, past_key_value=())
         if (kv is None or kv[2] != prefix_length or kv[0].shape[2] != prefix_length
@@ -197,7 +203,7 @@ def try_shared_prefix_pair(encoder, left, right, prefix_length, device):
             suffixes = [embed(row[prefix_length:]) for row in (left, right)]
             return run_shared_prefix(model.layers, prefix, suffixes, rope(0, prefix_length),
                                      [rope(prefix_length, len(row)) for row in (left, right)],
-                                     attention_pytorch, requested, model.norm, reuse_workspace=True)
+                                     attention_pytorch, requested, model.norm, reuse_workspace=True, direct_snapshots=True)
 
     try:
         results = run()
@@ -208,3 +214,38 @@ def try_shared_prefix_pair(encoder, left, right, prefix_length, device):
         from backend import memory_management
         memory_management.soft_empty_cache(force=True)
     return results
+
+
+class PrefixStateAssembly:
+    """Fill each owned layer slot from prefix and suffix without a joined clone."""
+    def __init__(self, count):
+        self.count = count
+        self.buffer = None
+        self.written = 0
+        self.fallback = None
+
+    def append(self, prefix, suffix):
+        same = (prefix.dtype == suffix.dtype and prefix.device == suffix.device
+                and prefix.shape[:1] == suffix.shape[:1] and prefix.shape[2:] == suffix.shape[2:])
+        shape = (prefix.shape[0], prefix.shape[1] + suffix.shape[1], *prefix.shape[2:])
+        if self.buffer is None and self.fallback is None and same:
+            self.buffer = prefix.new_empty((shape[0], self.count, *shape[1:]))
+        if (self.fallback is not None or not same or self.buffer is None
+                or self.written >= self.count or self.buffer[:, 0].shape != shape
+                or self.buffer.dtype != prefix.dtype or self.buffer.device != prefix.device):
+            if self.fallback is None:
+                self.fallback = [] if self.buffer is None else list(self.buffer[:, :self.written].unbind(1))
+                self.buffer = None
+            self.fallback.append(torch.cat((prefix, suffix), dim=1))
+            return
+        slot = self.buffer[:, self.written]
+        slot[:, :prefix.shape[1]].copy_(prefix)
+        slot[:, prefix.shape[1]:].copy_(suffix)
+        self.written += 1
+
+    def finish(self):
+        if self.fallback is not None:
+            return torch.stack(self.fallback, dim=1)
+        if self.written != self.count:
+            return self.buffer[:, :self.written].contiguous()
+        return self.buffer
