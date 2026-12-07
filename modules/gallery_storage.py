@@ -58,9 +58,15 @@ def compact_saved_samples(images, start=0):
         if not isinstance(path, (str, os.PathLike)) or not str(path).lower().endswith(".png"):
             continue
         reference = getattr(image, "_forge_saved_reference", None)
-        if isinstance(reference, SavedImage) and reference.unchanged():
-            images[index] = reference
-            compacted += 1
+        if isinstance(reference, SavedImage):
+            if reference.unchanged():
+                images[index] = reference
+                compacted += 1
+            else:
+                # Still own the decoded pixels. Prevent Gradio's saved-path
+                # override from delivering a missing/replaced file.
+                del image._forge_saved_reference
+                del image.already_saved_as
     return compacted
 
 

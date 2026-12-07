@@ -74,6 +74,14 @@ def select_fields(layout, raw, params, unique):
     return raw.index_select(0, unique).contiguous(), replace(params, orig_shape=(unique.numel(), k), **fields)
 
 
+def embedding_row_policy(layout, automatic, experimental, explicit):
+    """Automatic CPU gathering is separate from legacy resident GPU toggles."""
+    if layout not in ("TensorWiseINT8Layout", "TensorCoreAWQW4A16Layout",
+                       "AsymW4A8Int8Layout", "TensorCoreNVFP4Layout"):
+        return False
+    return bool(automatic or experimental and (layout == "TensorWiseINT8Layout" or explicit))
+
+
 def try_mixed_embedding_rows(layer, indices):
     from backend.single_gpu_fastpaths import single_gpu_flag
     from backend.sampling.invariant_cache import cache_dependencies_safe
@@ -82,7 +90,11 @@ def try_mixed_embedding_rows(layer, indices):
                                    awq_w4a16_embedding_lookup, w4a8_embedding_lookup,
                                    nvfp4_embedding_lookup)
     from backend import memory_management
-    if (not (single_gpu_flag("memory_safeguards") or single_gpu_flag("remaining_experiments")) or torch.is_grad_enabled()
+    from modules import shared
+    automatic = (single_gpu_flag("memory_safeguards")
+                 and getattr(shared.opts, "forge_auto_quantized_embedding_rows", True))
+    experimental = single_gpu_flag("remaining_experiments")
+    if (not (automatic or experimental) or torch.is_grad_enabled()
             or torch.compiler.is_compiling() or type(indices) is not torch.Tensor
             or not indices.is_cuda or torch.cuda.is_current_stream_capturing()
             or layer.weight.device.type != "cpu" or layer.padding_idx is not None
@@ -93,10 +105,12 @@ def try_mixed_embedding_rows(layer, indices):
         return None
     weight = layer.weight
     layout = weight._layout_cls
-    if (layout not in ("TensorWiseINT8Layout", "TensorCoreAWQW4A16Layout", "AsymW4A8Int8Layout", "TensorCoreNVFP4Layout")
-            or layout == "TensorCoreNVFP4Layout" and not memory_management.nvfp4_embedding_rowwise_enabled()
-            or layout == "TensorCoreAWQW4A16Layout" and not memory_management.w4a16_embedding_rowwise_enabled()
-            or layout == "AsymW4A8Int8Layout" and not memory_management.w4a8_embedding_rowwise_enabled()):
+    explicit = {
+        "TensorCoreNVFP4Layout": memory_management.nvfp4_embedding_rowwise_enabled(),
+        "TensorCoreAWQW4A16Layout": memory_management.w4a16_embedding_rowwise_enabled(),
+        "AsymW4A8Int8Layout": memory_management.w4a8_embedding_rowwise_enabled(),
+    }.get(layout, False)
+    if not embedding_row_policy(layout, automatic, experimental, explicit):
         return None
     # Reuse the version-pinned metadata and geometry validator. The NVFP4
     # scale swizzle matches the repository's existing rowwise decoder.

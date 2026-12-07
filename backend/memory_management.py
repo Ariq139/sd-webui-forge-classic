@@ -1792,6 +1792,7 @@ def spill_text_encoder(patcher):
 
 def reclaim_host_pins():
     """Release owned registrations only at model-placement boundaries."""
+    global PINNING_SUSPENDED
     if not TOTAL_PINNED_MEMORY or host_pressure_level(force=True) < 2:
         return 0
     device = get_torch_device()
@@ -1804,10 +1805,17 @@ def reclaim_host_pins():
     # allocation references intact until every outstanding copy completes.
     torch.cuda.synchronize(device)
     before = TOTAL_PINNED_MEMORY
+    failures = []
+    seen = set()
     for loaded in list(current_loaded_models):
         patcher = loaded.model
-        if patcher is not None and getattr(patcher, "pinned", None):
-            patcher.unpin_all_weights()
+        if patcher is not None and getattr(patcher, "pinned", None) and id(patcher.pinned) not in seen:
+            seen.add(id(patcher.pinned))
+            failures.extend(patcher.unpin_all_weights(best_effort=True))
+    if failures:
+        PINNING_SUSPENDED = True
+        logger.warning("Host pin reclamation could not release %d registrations; new registrations suspended. Owners retained: %s",
+                       len(failures), ", ".join(key for key, _ in failures[:8]))
     freed = before - TOTAL_PINNED_MEMORY
     if freed > 0:
         logger.info("Host memory pressure: made %.0f MiB of pinned weights pageable", freed / 1024**2)
@@ -1958,6 +1966,9 @@ PINNING_ALLOWED_TYPES = "Parameter"
 TOTAL_PINNED_MEMORY = 0
 MAX_PINNED_MEMORY = -1
 PINNING_ENABLED = bool(args.pin_shared_memory)
+# Failed unregisters retain storage ownership. Do not grow the registered
+# set again until all outstanding owned registrations have been released.
+PINNING_SUSPENDED = False
 
 if args.pin_shared_memory:
     if is_nvidia() or is_amd():
@@ -2023,7 +2034,7 @@ def pin_raw_memory(tensor):
 
 def _pin_raw_memory_locked(tensor):
     global TOTAL_PINNED_MEMORY
-    if (not PINNING_ENABLED or MAX_PINNED_MEMORY <= 0
+    if (not PINNING_ENABLED or PINNING_SUSPENDED or MAX_PINNED_MEMORY <= 0
             or type(tensor) not in (torch.Tensor, torch.nn.Parameter)):
         return False
     if not is_device_cpu(tensor.device):
@@ -2071,7 +2082,7 @@ def unpin_memory(tensor):
 
 
 def _unpin_memory_locked(tensor):
-    global TOTAL_PINNED_MEMORY
+    global TOTAL_PINNED_MEMORY, PINNING_SUSPENDED
     if not is_device_cpu(tensor.device):
         return False
 
@@ -2085,14 +2096,18 @@ def _unpin_memory_locked(tensor):
     if size != size_stored:
         return False
 
-    if torch.cuda.cudart().cudaHostUnregister(ptr) == 0:
+    status = torch.cuda.cudart().cudaHostUnregister(ptr)
+    if status == 0:
         TOTAL_PINNED_MEMORY -= PINNED_MEMORY.pop(ptr)
         if len(PINNED_MEMORY) == 0:
             TOTAL_PINNED_MEMORY = 0
+            PINNING_SUSPENDED = False
         return True
-    else:
-        discard_cuda_async_error()
-
+    PINNING_SUSPENDED = True
+    # Invalid argument, not registered, or unsupported operation can
+    # decline optional reclamation. Never suppress a device/launch fault.
+    if int(status) not in (1, 713, 801):
+        raise RuntimeError(f"cudaHostUnregister failed with CUDA status {status}")
     return False
 
 

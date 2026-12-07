@@ -535,6 +535,7 @@ class ModelPatcher:
         return self.projection_pins.register(keys, raw.detach(), self.pinned, memory_management.pin_raw_memory)
 
     def unpin_weight(self, key):
+        from backend.pin_ranges import HostUnregisterError
         if key in self.pinned:
             if self.projection_pins.release(key, self.pinned, memory_management.unpin_memory):
                 return
@@ -544,16 +545,19 @@ class ModelPatcher:
                 # weight was replaced or repacked. Do not free it on failure.
                 while raw:
                     if not memory_management.unpin_memory(raw[-1]):
-                        raise RuntimeError(f"Unable to unregister packed weight storage: {key}")
+                        raise HostUnregisterError(f"Unable to unregister packed weight storage: {key}")
                     raw.pop()
                 del self.pinned_quantized_sources[key]
             else:
                 weight, _, _ = get_key_weight(self.model, key)
                 if not memory_management.unpin_memory(weight):
-                    raise RuntimeError(f"Unable to unregister weight storage: {key}")
+                    raise HostUnregisterError(f"Unable to unregister weight storage: {key}")
             self.pinned.remove(key)
 
-    def unpin_all_weights(self):
+    def unpin_all_weights(self, *, best_effort=False):
+        if best_effort:
+            from backend.pin_ranges import reclaim_registered_keys
+            return reclaim_registered_keys(self.pinned, self.unpin_weight, self.projection_pins.groups)
         for key in list(self.pinned):
             self.unpin_weight(key)
 

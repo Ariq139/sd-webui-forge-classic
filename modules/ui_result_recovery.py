@@ -66,7 +66,11 @@ def compact_gallery(value):
                     stat = os.stat(path)
                     reference = getattr(value, "_forge_saved_reference", None)
                     if isinstance(reference, SavedImage):
-                        return reference if reference.unchanged() else value
+                        if reference.unchanged():
+                            return reference
+                        del value._forge_saved_reference
+                        del value.already_saved_as
+                        return value
                     return SavedImage(path, stat.st_size, stat.st_mtime_ns, value.width, value.height, stat.st_dev, stat.st_ino)
             except OSError:
                 pass

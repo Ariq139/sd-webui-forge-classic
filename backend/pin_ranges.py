@@ -3,6 +3,26 @@ from bisect import bisect_left
 from collections.abc import MutableMapping
 
 
+class HostUnregisterError(RuntimeError):
+    """An owned registration could not be released; its owner stays live."""
+
+
+def reclaim_registered_keys(pinned, release, groups=None):
+    """Try independent registrations, preserving failed owners and aliases."""
+    failures = []
+    skipped = set()
+    for key in list(pinned):
+        if key not in pinned or key in skipped:
+            continue
+        try:
+            release(key)
+        except HostUnregisterError as error:
+            failures.append((key, str(error)))
+            if groups is not None and key in groups:
+                skipped.update(groups[key][0])
+    return failures
+
+
 class PinnedRanges(MutableMapping):
     def __init__(self):
         self._sizes = {}

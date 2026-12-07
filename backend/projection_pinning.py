@@ -24,7 +24,8 @@ class ProjectionPins:
         keys, owner = group
         if not unpin(owner):
             # Preserve registration owner and all keys until cleanup can succeed.
-            raise RuntimeError(f"Unable to unregister coalesced weight storage: {key}")
+            from backend.pin_ranges import HostUnregisterError
+            raise HostUnregisterError(f"Unable to unregister coalesced weight storage: {key}")
         for member in keys:
             del self.groups[member]
             pinned.remove(member)
