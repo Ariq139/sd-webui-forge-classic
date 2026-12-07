@@ -89,7 +89,8 @@ class WeightPrefetch:
                 if id(entry) in self._reusable:
                     self._reusable.discard(id(entry))
                     values = entry[2] if entry[4] == "quantized" else (entry[2],)
-                    self.pool.offer(values, self.budget - self.bytes)
+                    from backend import memory_management
+                    self.pool.offer(values, memory_management.runtime_prefetch_budget(self.budget) - self.bytes)
             else:
                 remaining.append((entry, event))
         self.retired = remaining
@@ -341,7 +342,8 @@ def weight_prefetch_scope(device, options, enabled=True, *, owner=None, signatur
     shared = enabled and owner is not None and session is not None and _ACTIVE.get() is None
     if shared:
         timing, pool = session.acquire(owner, device, signature, budget,
-                                       bool(reuse and getattr(args, "experimental_performance", False)))
+                                       bool(reuse and (feature_value(args, "memory_safeguards")
+                                                       or getattr(args, "experimental_performance", False))))
         if not feature_value(args, "adaptive_prefetch"):
             timing = None
     elif not enabled and session is not None:

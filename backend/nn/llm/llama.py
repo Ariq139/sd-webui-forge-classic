@@ -433,6 +433,7 @@ class TransformerBlockGemma2(nn.Module):
 
 
 from backend.single_gpu_fastpaths import requested_layer_stop, single_gpu_flag
+from backend.hidden_state_assembly import HiddenStateAssembly, hidden_state_count
 from backend.activation_quantization import shared_activation_scope
 from backend.gate_up_packing import try_packed_projection_group, try_packed_gate_up
 from backend.sampling.invariant_cache import cache_dependencies_safe
@@ -482,7 +483,7 @@ class Llama2_(nn.Module):
         from backend.attention import attention_pytorch
         # Only the audited text-only native encoder may elide padding masks,
         # based on CPU token counts produced by SDClipModel, not a GPU reduction.
-        causal = (type(self) is Llama2_ and single_gpu_flag("remaining_experiments")
+        causal = (type(self) is Llama2_ and (single_gpu_flag("memory_safeguards") or single_gpu_flag("remaining_experiments"))
                   and type(self.config) in (Qwen3_06BConfig, Qwen3_4BConfig, Qwen3_8BConfig)
                   and attention_function is attention_pytorch and x.is_cuda
                   and not torch.version.hip and torch.cuda.get_device_capability(x.device) >= (8, 0)
@@ -518,12 +519,31 @@ class Llama2_(nn.Module):
         intermediate = None
         all_intermediate = None
         only_layers = None
+        count = hidden_state_count(intermediate_output, len(self.layers))
+        direct_assembly = (count > 1 and type(self) is Llama2_
+                           and single_gpu_flag("memory_safeguards")
+                           and type(self.config) in (Qwen3_4BConfig, Qwen3_8BConfig, Qwen3VL_4BConfig)
+                           and type(x) is torch.Tensor and x.is_cuda and not self.training
+                           and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
+                           and not torch.cuda.is_current_stream_capturing()
+                           and not torch.is_autocast_enabled(x.device.type)
+                           and deepstack_embeds is None and visual_pos_masks is None
+                           and cache_dependencies_safe(self))
+
+        def collect(value):
+            if direct_assembly:
+                all_intermediate.append(value)
+            else:
+                all_intermediate.append(value.unsqueeze(1).clone())
+
+        def assembled():
+            return all_intermediate.finish() if direct_assembly else torch.cat(all_intermediate, dim=1)
         if intermediate_output is not None:
             if isinstance(intermediate_output, list):
-                all_intermediate = []
+                all_intermediate = HiddenStateAssembly(count) if direct_assembly else []
                 only_layers = set(intermediate_output)
             elif intermediate_output == "all":
-                all_intermediate = []
+                all_intermediate = HiddenStateAssembly(count) if direct_assembly else []
                 intermediate_output = None
             elif intermediate_output < 0:
                 intermediate_output = len(self.layers) + intermediate_output
@@ -531,9 +551,9 @@ class Llama2_(nn.Module):
         for i, layer in enumerate(self.layers):
             if all_intermediate is not None:
                 if only_layers is None or (i in only_layers):
-                    all_intermediate.append(x.unsqueeze(1).clone())
+                    collect(x)
             if stop == (i, True):
-                return None, torch.cat(all_intermediate, dim=1)
+                return None, assembled()
 
             x, _ = layer(
                 x=x,
@@ -556,10 +576,10 @@ class Llama2_(nn.Module):
 
         if all_intermediate is not None:
             if only_layers is None or ((i + 1) in only_layers):
-                all_intermediate.append(x.unsqueeze(1).clone())
+                collect(x)
 
         if all_intermediate is not None:
-            intermediate = torch.cat(all_intermediate, dim=1)
+            intermediate = assembled()
 
         if intermediate is not None and final_layer_norm_intermediate and self.norm is not None:
             intermediate = self.norm(intermediate)

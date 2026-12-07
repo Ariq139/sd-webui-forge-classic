@@ -176,6 +176,9 @@ def configure_performance(args, *, backend, capability, vram_bytes, ram_bytes, g
     # Memory safeguards are independent of speculative acceleration.
     args.memory_safeguards = backend == "cuda" and not fp32
     args.direct_full_area_cfg = args.native_token_assembly = True
+    # NumPy's output-directed conversion preserves the existing multiply
+    # and truncate semantics without a full float32 image scratch array.
+    args.fast_image_postprocess = args.memory_safeguards
     transfer_mode = not any(getattr(args, key, False) for key in ("gpu_only", "highvram", "novram"))
     if transfer_mode and backend in ("cuda", "rocm", "xpu"):
         args.krea_hot_residency = backend in ("cuda", "rocm")

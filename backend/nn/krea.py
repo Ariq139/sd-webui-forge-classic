@@ -28,7 +28,7 @@ from backend.sampling.krea_cache import cached_krea_text_features
 from backend.sampling.invariant_cache import cached_invariant, cache_dependencies_safe, invariants_enabled, retain_reference_sources
 from backend.single_gpu_fastpaths import device_flag, single_gpu_flag, reference_signature
 from backend.operations_mixed_precision import try_native_int8_input_act
-from backend.native_gqa import try_flash_gqa
+from backend.native_gqa import try_compact_gqa
 from backend.gate_up_packing import try_packed_gate_up, try_packed_projection_group
 from backend.utils import pad_to_patch_size
 
@@ -196,9 +196,10 @@ class Attention(nn.Module):
                 q, k = ck.apply_rope(q, k, freqs)
         v = v.transpose(1, 2)
         out = None
-        if (type(self) is Attention and device_flag("native_krea_gqa", q.device)
+        flash_gqa = device_flag("native_krea_gqa", q.device)
+        if (type(self) is Attention and (flash_gqa or single_gpu_flag("memory_safeguards"))
                 and attention_function is attention_pytorch):
-            out = try_flash_gqa(q, k, v, mask, transformer_options)
+            out = try_compact_gqa(q, k, v, mask, transformer_options, flash=flash_gqa)
         if out is None:
             k, v = repeat_kv_for_gqa(k, v, self.heads, 1)
             out = attention_function(q, k, v, self.heads, mask=mask, skip_reshape=True, transformer_options=transformer_options)
