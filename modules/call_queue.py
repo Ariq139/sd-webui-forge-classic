@@ -24,11 +24,14 @@ def wrap_queued_call(func):
 def wrap_gradio_gpu_call(func, extra_outputs=None, *, result_tab=None):
     @wraps(func)
     def run_job(*args, **kwargs):
+        recovery_owner = kwargs.pop("_forge_recovery_owner", None)
         id_task = args[0] if args and isinstance(args[0], str) and args[0].startswith("task(") and args[0].endswith(")") else None
         result = None
         try:
+            if recovery_owner is not None:
+                progress.prepare_private_state()
             shared.state.begin(job=id_task)
-            progress.start_task(id_task)
+            progress.start_task(id_task, recovery_owner)
             result = func(*args, **kwargs)
         finally:
             try:
@@ -46,14 +49,19 @@ def wrap_gradio_gpu_call(func, extra_outputs=None, *, result_tab=None):
 
     @wraps(func)
     def wrapped(*args, **kwargs):
-        from modules.ui_result_recovery import public_task, recovery_ttl, DEFAULT_RECOVERY_MINUTES
+        from modules.ui_result_recovery import public_task, reserved_task_id, recovery_ttl, DEFAULT_RECOVERY_MINUTES
         token = args[0] if result_tab is not None and args else None
         recovered_id = public_task(token)
         if recovered_id is not None:
             args = (recovered_id, *args[1:])
+        elif args and reserved_task_id(args[0]):
+            # Legacy callers cannot impersonate the private ID namespace.
+            args = (progress.create_task_id("legacy"), *args[1:])
+        recovery_owner = (token, result_tab) if recovered_id is not None else None
+        kwargs["_forge_recovery_owner"] = recovery_owner
         id_task = args[0] if args and isinstance(args[0], str) and args[0].startswith("task(") and args[0].endswith(")") else None
         if id_task is not None:
-            progress.add_task_to_queue(id_task)
+            progress.add_task_to_queue(id_task, recovery_owner)
         # The shared memory monitor, last_exception and GPU state are owned
         # by the serialized request, including the final performance report.
         with queue_lock:

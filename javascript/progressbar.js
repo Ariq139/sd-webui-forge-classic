@@ -343,7 +343,7 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
         if (!divProgress) return;
         previewRequest = request(
             "./internal/progress",
-            { id_task: id_task, id_live_preview: id_live_preview },
+            { id_task: id_task, id_live_preview: id_live_preview, ...(recovery ? {recovery_token: recovery.token, recovery_tab: recovery.tab} : {}) },
             function (res) {
                 if (!divProgress) {
                     return;

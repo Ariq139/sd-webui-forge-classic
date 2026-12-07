@@ -16,33 +16,52 @@ from PIL import Image
 import modules.shared as shared
 from modules.shared import opts
 from modules.infinite_generation import progress_text
-from modules.ui_result_recovery import public_task, receipt, results as recoverable_results
+from modules.ui_result_recovery import public_task, reserved_task_id, receipt, results as recoverable_results
 from modules.preview_delivery import previews
 from modules.completed_gallery import gallery as completed_gallery, thumbnail, thumbnail_slots
 
 current_task = None
+current_recovery_owner = None
+pending_recovery_owners = {}
+# The state can outlive the active job. Keep global API progress redacted
+# until the next legacy job has initialized its own state.
+private_state = False
+task_epoch = 0
 pending_tasks = OrderedDict()
 finished_tasks = []
 recorded_results = []
 recorded_results_limit = 2
 
 
-def start_task(id_task):
-    global current_task
+def prepare_private_state():
+    global private_state, task_epoch
+    private_state = True
+    task_epoch += 1
+
+
+def start_task(id_task, recovery_owner=None):
+    global current_task, current_recovery_owner, private_state, task_epoch
 
     previews.clear(id_task)
+    current_recovery_owner = recovery_owner
+    private_state = recovery_owner is not None or reserved_task_id(id_task)
+    task_epoch += 1
     current_task = id_task
     pending_tasks.pop(id_task, None)
+    pending_recovery_owners.pop(id_task, None)
 
 
 def finish_task(id_task):
-    global current_task
+    global current_task, current_recovery_owner, task_epoch
 
     if current_task == id_task:
         current_task = None
+        current_recovery_owner = None
+        task_epoch += 1
         previews.clear()
 
     pending_tasks.pop(id_task, None)
+    pending_recovery_owners.pop(id_task, None)
     finished_tasks.append(id_task)
     if len(finished_tasks) > 16:
         finished_tasks.pop(0)
@@ -60,7 +79,9 @@ def record_results(id_task, res):
         recorded_results.pop(0)
 
 
-def add_task_to_queue(id_job):
+def add_task_to_queue(id_job, recovery_owner=None):
+    if recovery_owner is not None:
+        pending_recovery_owners[id_job] = recovery_owner
     pending_tasks[id_job] = time.time()
 
 
@@ -107,18 +128,26 @@ def setup_progress_api(app):
 
 
 def get_pending_tasks():
-    pending_tasks_ids = list(pending_tasks)
-    pending_len = len(pending_tasks_ids)
-    return PendingTasksResponse(size=pending_len, tasks=pending_tasks_ids)
+    # Preserve aggregate queue length, but never enumerate private task IDs.
+    pending = list(pending_tasks)
+    return PendingTasksResponse(size=len(pending), tasks=[task for task in pending if not reserved_task_id(task)])
 
 
 def progressapi(req: ProgressRequest):
+    epoch = task_epoch
+    owner = (req.recovery_token, req.recovery_tab)
+    private = reserved_task_id(req.id_task)
+    matching = req.recovery_token and public_task(req.recovery_token) == req.id_task
+    result_status = recoverable_results.status(*owner) if matching else ("unknown" if private else None)
     active = req.id_task is not None and req.id_task == current_task
     pending = pending_tasks.copy()
     queued = req.id_task in pending
     completed = req.id_task in finished_tasks
-    result_status = (recoverable_results.status(req.recovery_token, req.recovery_tab)
-                     if req.recovery_token and public_task(req.recovery_token) == req.id_task else None)
+    if private:
+        authorized_pending = result_status == "pending"
+        active = active and authorized_pending and current_recovery_owner == owner
+        queued = queued and authorized_pending and pending_recovery_owners.get(req.id_task) == owner
+        completed = result_status in ("ready", "partial", "unavailable")
 
     result_stats = (recoverable_results.get_stats(req.recovery_token, req.recovery_tab)
                     if result_status in ("ready", "partial", "unavailable") else None)
@@ -128,6 +157,8 @@ def progressapi(req: ProgressRequest):
         # A bounded final-gallery cache can be evicted before the independent
         # completed-image ledger. Report recoverable partial completion.
         result_status = "partial"
+        if private:
+            completed = True
 
     if not active:
         textinfo = "Waiting..."
@@ -175,10 +206,11 @@ def progressapi(req: ProgressRequest):
                 live_preview = f"data:image/{fmt};base64,{base64.b64encode(payload).decode('ascii')}"
                 id_live_preview = frame
 
-    if current_task != req.id_task:
+    if (current_task != req.id_task or task_epoch != epoch
+            or (private and current_recovery_owner != owner)):
         # A slow preview encode may outlive its generation. Never associate
         # another job's image/progress with the previous request.
-        return ProgressResponse(active=False, queued=False, completed=req.id_task in finished_tasks,
+        return ProgressResponse(active=False, queued=False, completed=completed if private else req.id_task in finished_tasks,
                                 id_live_preview=-1, result_status=result_status, result_stats=result_stats, completed_gallery=gallery_summary)
     return ProgressResponse(active=active, queued=queued, completed=completed, progress=progress, eta=eta, live_preview=live_preview, id_live_preview=id_live_preview, textinfo=textinfo, result_status=result_status, result_stats=result_stats, completed_gallery=gallery_summary,
                             sampling_active=sampling_active, sampling_step=current_step,
@@ -196,7 +228,9 @@ class MobilePreviewRequest(BaseModel):
 def mobile_preview(req: MobilePreviewRequest):
     headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
     task = public_task(req.recovery_token)
-    if (task is None or task != current_task
+    epoch = task_epoch
+    owner = (req.recovery_token, req.recovery_tab)
+    if (task is None or task != current_task or current_recovery_owner != owner
             or recoverable_results.status(req.recovery_token, req.recovery_tab) != "pending"
             or not opts.live_previews_enable or req.side not in (384, 512, 768)):
         return Response(status_code=204, headers=headers)
@@ -204,7 +238,7 @@ def mobile_preview(req: MobilePreviewRequest):
     if image is None or frame == req.id_live_preview:
         return Response(status_code=204, headers=headers)
     encoded = previews.encode(task, frame, image, "jpeg", req.side)
-    if encoded is None or task != current_task:
+    if encoded is None or task != current_task or task_epoch != epoch or current_recovery_owner != owner:
         return Response(status_code=204, headers=headers)
     fmt, payload = encoded
     return Response(payload, media_type=f"image/{fmt}", headers={**headers, "X-Forge-Preview-Id": str(frame)})
@@ -261,6 +295,8 @@ def completed_gallery_media(req: CompletedMediaRequest):
 
 
 def restore_progress(id_task):
+    if reserved_task_id(id_task):
+        return gr.skip(), gr.skip(), gr.skip(), gr.skip(), "Private generation requires its recovery capability."
     while id_task == current_task or id_task in pending_tasks:
         time.sleep(0.1)
 

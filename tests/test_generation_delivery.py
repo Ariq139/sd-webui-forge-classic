@@ -196,7 +196,7 @@ def test_binary_preview_requires_capability_and_frame_identity(isolated_queue):
     h.shared.state.preview_snapshot = lambda: (12, Image.new("RGB", (1024, 512)))
     key = token(9)[:-1] + ".m)"
     assert h.cache.begin(key, "txt2img")
-    h.progress.start_task(recovery.public_task(key))
+    h.progress.start_task(recovery.public_task(key), (key, "txt2img"))
     request = h.progress.MobilePreviewRequest(recovery_token=key, recovery_tab="txt2img", side=384)
     response = h.progress.mobile_preview(request)
     assert response.status_code == 200 and response.headers["X-Forge-Preview-Id"] == "12"
@@ -271,3 +271,60 @@ def test_blocked_workspace_submit_is_not_a_gpu_job(isolated_queue):
     wrapped = h.queue.wrap_gradio_gpu_call(generate, result_tab="txt2img")
     assert wrapped("forge-workspace-no-submit") == ({"__type__": "update"},) * 5
     assert h.progress.current_task is None
+
+
+def test_private_progress_requires_exact_capability_and_tab(isolated_queue):
+    h = isolated_queue
+    key = token(50)
+    task = recovery.public_task(key)
+    # Construct a different valid capability with the same public ID.
+    wrong_key = task[:-1] + "." + "f" * 32 + ")"
+    assert recovery.public_task(wrong_key) == task
+    assert h.cache.begin(key, "txt2img")
+    assert not h.cache.begin(wrong_key, "txt2img")
+    h.progress.add_task_to_queue(task, (key, "txt2img"))
+    legacy = "task(legacy-test)"
+    h.progress.add_task_to_queue(legacy)
+    pending = h.progress.get_pending_tasks()
+    assert pending.size == 2 and pending.tasks == [legacy]
+
+    def poll(capability=None, tab=None):
+        return h.progress.progressapi(h.progress.ProgressRequest(
+            id_task=task, recovery_token=capability, recovery_tab=tab, live_preview=True))
+
+    assert poll(key, "txt2img").queued
+    for capability, tab in ((None, None), (wrong_key, "txt2img"), (key, "img2img")):
+        denied = poll(capability, tab)
+        assert not denied.active and not denied.queued and not denied.completed
+        assert denied.result_status == "unknown" and denied.live_preview is None
+
+    h.shared.opts.live_previews_enable = True
+    h.shared.opts.live_previews_image_format = "png"
+    state = h.shared.state
+    state.job_count, state.job_no = 2, 0
+    state.sampling_steps, state.sampling_step = 10, 4
+    state.sampling_active, state.preview_step = True, 4
+    state.time_start, state.infinite_generation, state.textinfo = 0, False, "private"
+    state.preview_snapshot = lambda: (1, Image.new("RGB", (32, 32)))
+    h.progress.start_task(task, (key, "txt2img"))
+    allowed = poll(key, "txt2img")
+    assert allowed.active and allowed.live_preview.startswith("data:image/png;base64,")
+    for capability, tab in ((None, None), (wrong_key, "txt2img"), (key, "img2img")):
+        denied = poll(capability, tab)
+        assert not denied.active and denied.live_preview is None and denied.progress is None
+        assert denied.result_status == "unknown"
+    assert h.progress.mobile_preview(h.progress.MobilePreviewRequest(
+        recovery_token=wrong_key, recovery_tab="txt2img")).status_code == 204
+    assert h.progress.mobile_preview(h.progress.MobilePreviewRequest(
+        recovery_token=key, recovery_tab="txt2img")).status_code == 200
+    h.progress.finish_task(task)
+    h.cache.finish(key, "txt2img", ([], None, "{}", "info", "log"))
+    assert poll(key, "txt2img").completed
+    assert not poll().completed and not poll(key, "img2img").completed
+    assert h.progress.private_state
+
+    # Ordinary API/extension jobs retain their original progress path.
+    h.progress.start_task(legacy)
+    response = h.progress.progressapi(h.progress.ProgressRequest(id_task=legacy))
+    assert response.active and response.live_preview and not h.progress.private_state
+    h.progress.finish_task(legacy)

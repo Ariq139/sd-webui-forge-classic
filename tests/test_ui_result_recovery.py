@@ -18,6 +18,16 @@ class RecoveryTests(unittest.TestCase):
         self.assertIsNone(cache.get(token(2), "txt2img"))
         self.assertEqual(cache.get(key, "txt2img")[-1], "log")
 
+    def test_public_id_collision_is_rejected(self):
+        cache = ResultCache()
+        key = token(1)
+        other = public_task(key)[:-1] + "." + "f" * 32 + ".p)"
+        self.assertEqual(public_task(other), public_task(key))
+        self.assertTrue(cache.begin(key, "txt2img"))
+        self.assertFalse(cache.begin(other, "img2img"))
+        cache.finish(key, "txt2img", ([], None, "{}", "info", "log"))
+        self.assertFalse(cache.begin(other, "txt2img"))
+
     def test_pending_and_duplicate_generation(self):
         cache = ResultCache()
         key = token(1)

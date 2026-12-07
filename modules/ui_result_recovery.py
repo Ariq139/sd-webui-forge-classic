@@ -29,6 +29,12 @@ def public_task(token):
     return f"task({match[1]})" if match else None
 
 
+def reserved_task_id(value):
+    """Private UI capability and public-ID namespace; never use for legacy jobs."""
+    return isinstance(value, str) and (re.fullmatch(r"task\([0-9a-f]{32}\)", value) is not None
+                                       or public_task(value) is not None)
+
+
 @dataclass(frozen=True)
 class SavedImage:
     path: str
@@ -198,6 +204,12 @@ class ResultCache:
         with self.lock:
             self._prune()
             if token in self.pending or token in self.entries or token in self.statistics or token in self.seen or len(self.pending) >= 64:
+                return False
+            # A forged token with the same public ID must not claim an
+            # active, queued or recently completed task's progress namespace.
+            task = public_task(token)
+            if any(public_task(other) == task for records in
+                   (self.pending, self.entries, self.statistics, self.seen) for other in records):
                 return False
             self.pending[token] = tab
             return True
