@@ -84,6 +84,11 @@ def try_compact_gqa(q, k, v, mask, options, *, flash=True):
             out = torch.nn.functional.scaled_dot_product_attention(q, k, v, dropout_p=0.0,
                                                                    enable_gqa=True)
         return out.transpose(1, 2).reshape(q.shape[0], q.shape[2], -1)
+    from backend.krea_batch_policy import batch_guard_active
+    # The native Flash/efficient kernels above remain eligible. Avoid
+    # serial head-group execution for the constrained batched Krea path.
+    if batch_guard_active():
+        return None
     from backend import memory_management
     extra = (q.shape[1] // k.shape[1] - 1) * (k.numel() + v.numel()) * k.element_size()
     if extra >= 32 * 1024**2 and memory_management.get_free_memory(q.device) < extra + 512 * 1024**2:

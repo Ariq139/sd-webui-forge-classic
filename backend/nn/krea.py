@@ -347,6 +347,14 @@ class SingleStreamDiT(nn.Module):
         )
 
     def forward(self, x, timesteps, context, attention_mask=None, transformer_options={}, **kwargs):
+        from backend.krea_batch_policy import batch_guard, limited_krea_batch
+        guarded = (not torch.is_grad_enabled() and not self.training
+                   and not torch.compiler.is_compiling() and not torch.cuda.is_current_stream_capturing()
+                   and limited_krea_batch(self, x.shape, x.device)) if x.is_cuda else False
+        with batch_guard(guarded), record_region("forge::krea_native_batch" if guarded else "forge::krea_forward"):
+            return self._forward(x, timesteps, context, attention_mask, transformer_options, **kwargs)
+
+    def _forward(self, x, timesteps, context, attention_mask=None, transformer_options={}, **kwargs):
         x = x.squeeze(2)
         bs, c, H_orig, W_orig = x.shape
         patch = self.patch

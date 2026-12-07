@@ -124,6 +124,8 @@ def device_feature_enabled(args, name, device):
 
 
 def device_stream_count(args, device, default=0):
+    if "cuda_stream" in _SUPPRESSED.get():
+        return 0
     policies = getattr(args, "performance_devices", {})
     return policies.get(str(device), {}).get("streams", 0) if policies else default
 

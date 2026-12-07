@@ -430,7 +430,8 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                         if full_precision and isinstance(weight, QuantizedTensor):
                             weight = weight.dequantize()
                         output = None
-                        if (weight_only_quant and getattr(cli_args, "shared_activation_quantization", False)
+                        from backend.performance_profile import feature_value
+                        if (weight_only_quant and feature_value(cli_args, "shared_activation_quantization")
                                 and isinstance(weight, QuantizedTensor) and weight._layout_cls == "TensorWiseINT8Layout"
                                 and getattr(weight._params, "is_weight", True)
                                 and getattr(weight._params, "convrot_groupsize", 256) == 256):

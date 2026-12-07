@@ -1,3 +1,4 @@
+from time import perf_counter
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -47,8 +48,11 @@ class Krea2(ForgeDiffusionEngine):
     def get_learned_conditioning(self, prompt: "SdConditioning"):
         initial_latent = self.ini_latent
         reference_latents = list(dynamic_args.ref_latents)
+        started = perf_counter()
         try:
-            return self._get_learned_conditioning(prompt)
+            result = self._get_learned_conditioning(prompt)
+            memory_management.logger.info("Krea conditioning completed in %.2fs", perf_counter() - started)
+            return result
         except Exception as error:
             if not memory_management.is_oom(error):
                 raise
@@ -75,7 +79,9 @@ class Krea2(ForgeDiffusionEngine):
         if cleanup_errors:
             raise RuntimeError("Krea conditioning retry aborted because memory cleanup failed") from cleanup_errors[0]
         try:
-            return self._get_learned_conditioning(prompt)
+            result = self._get_learned_conditioning(prompt, conservative=True)
+            memory_management.logger.info("Krea conditioning completed after OOM retry in %.2fs", perf_counter() - started)
+            return result
         except Exception as error:
             self.ini_latent = initial_latent
             dynamic_args.ref_latents = list(reference_latents)
@@ -93,16 +99,28 @@ class Krea2(ForgeDiffusionEngine):
                     memory_management.logger.exception("Failed to clear the cache after Krea conditioning OOM")
             raise
 
-    def _get_learned_conditioning(self, prompt: "SdConditioning"):
+    def _get_learned_conditioning(self, prompt: "SdConditioning", *, conservative=False):
         clip_patcher = self.forge_objects.clip.patcher
         has_image_conditioning = self.ini_latent is not None or bool(self.ref_latents)
         device = clip_patcher.load_device
-        headroom = clip_patcher.model_size() + max(4 * 1024**3, memory_management.minimum_inference_memory())
-        if any(model is not clip_patcher for model in memory_management.loaded_models()) and (
-            has_image_conditioning or memory_management.get_free_memory(device) < headroom
-        ):
-            memory_management.unload_models_except([clip_patcher], device=device)
-        memory_management.load_model_gpu(clip_patcher)
+        from backend.single_gpu_fastpaths import single_gpu_flag
+        from backend.krea_batch_policy import conditioning_reserve
+        reserve = (conditioning_reserve(prompt, max(0, memory_management.minimum_inference_memory()
+                                                     - memory_management.extra_reserved_memory()))
+                   if not conservative and not has_image_conditioning and device.type == "cuda"
+                   and single_gpu_flag("memory_safeguards") else None)
+        if reserve is not None:
+            # Let the shared loader free only the required capacity; it can
+            # partially unload the denoiser instead of discarding all weights.
+            memory_management.load_models_gpu([clip_patcher], memory_required=reserve,
+                                               minimum_memory_required=reserve)
+        else:
+            headroom = clip_patcher.model_size() + max(4 * 1024**3, memory_management.minimum_inference_memory())
+            if any(model is not clip_patcher for model in memory_management.loaded_models()) and (
+                has_image_conditioning or memory_management.get_free_memory(device) < headroom
+            ):
+                memory_management.unload_models_except([clip_patcher], device=device)
+            memory_management.load_model_gpu(clip_patcher)
 
         if not prompt.is_negative_prompt:
             _references = [*self.ref_latents]
