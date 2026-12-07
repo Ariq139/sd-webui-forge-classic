@@ -135,3 +135,24 @@ def test_capture_records_wait_events_on_consumer_not_copy_stream():
                 assert start.stream is consumer
                 ticket.accept(start, consumer)
         assert runtime_evidence(model, device, "wait") == {"blocks.0": 2.625}
+
+
+def test_placement_proxy_only_for_baseline_resident_not_unmeasured_incoming():
+    rows = [row("blocks.a", 40), row("blocks.b", 30, 40), row("blocks.c", 20), row("fixed", 5, manual=False)]
+    assert adaptive_resident_set(rows, {"blocks.b": 4.}, 109, 0, placement={"blocks.a": 1.}) == frozenset({
+        "diffusion_model.blocks.b", "diffusion_model.blocks.c", "diffusion_model.fixed"})
+    assert adaptive_resident_set(rows, {"blocks.a": 1.}, 109, 0, placement={"blocks.b": 4.}) is None
+
+
+def test_placement_samples_repeat_and_are_revision_scoped():
+    from backend.runtime_residency import placement_evidence, record_placement_samples
+    model = torch.nn.Module()
+    a, b = Event(), Event()
+    a.record(None)
+    b.record(None)
+    record_placement_samples(model, "cuda:0", "a", [("blocks.a", a, b)])
+    assert not placement_evidence(model, "cuda:0", "a")
+    record_placement_samples(model, "cuda:0", "a", [("blocks.a", a, b)])
+    assert placement_evidence(model, "cuda:0", "a") == {"blocks.a": 3.125}
+    assert not placement_evidence(model, "cuda:1", "a")
+    assert not placement_evidence(model, "cuda:0", "b")

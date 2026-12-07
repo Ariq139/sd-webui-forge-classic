@@ -48,3 +48,6 @@ Experimental mode additionally admits resident dense MLP token tiles, bounded Qw
 Further experimental work adds event-retired ordinary dense weight/bias transfer buffers and selected packed-row tile transfers (32 MiB request cap, no reuse before consumer completion); bounded dense fallback for audited INT8, AWQ, NVFP4 and non-MMA W4A8 layouts; and deterministic unscaled FP8 activation reuse across audited mixed projections. Ordinary native quantized kernels remain authoritative. The VAE raster stripe path keeps one output and bounded overlap stripes, adding the later two decode passes directly into the first; fused multiply-add blending is experimental. The stripe path preserves the original unfused multiply/add/divide order.
 
 GPU arithmetic, allocation behavior and full application integration remain unverified. These are bounded admission paths, not guarantees for every layout or extension.
+
+
+Experimental residency now records repeated actual dense CPU-to-device placement intervals, without additional transfers or an extra synchronization. A padded maximum is an eviction-cost proxy only for baseline resident candidates; incoming candidates still need measured runtime transfer evidence and all original placement ceilings remain unchanged. Placement service is not equivalent to exposed compute stall, and actual benefits require workload measurements.

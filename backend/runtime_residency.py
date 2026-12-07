@@ -8,6 +8,7 @@ from threading import RLock
 from weakref import WeakKeyDictionary, ref
 
 _STORE = WeakKeyDictionary()
+_PLACEMENT_STORE = WeakKeyDictionary()
 _LOCK = RLock()
 _SESSION = ContextVar("forge_residency_session", default=None)
 _ACTIVE = ContextVar("forge_residency_capture", default=None)
@@ -190,12 +191,39 @@ def begin_transfer(module, device, stream=None):
     return TransferTicket(capture, name, start, stream)
 
 
-def adaptive_resident_set(loading, evidence, budget, streams, prefixes=("blocks.",)):
+def record_placement_samples(model, device, revision, samples):
+    """Record actual placement-copy intervals after the existing load sync."""
+    if not samples:
+        return
+    key = (str(device), revision)
+    with _LOCK:
+        entry = _PLACEMENT_STORE.get(model)
+        if entry is None or entry[0] != key:
+            entry = (key, {})
+            _PLACEMENT_STORE[model] = entry
+        for name, start, end in samples:
+            elapsed = start.elapsed_time(end)
+            if isfinite(elapsed) and elapsed > 0 and (name in entry[1] or len(entry[1]) < _MAX_MODULES):
+                entry[1].setdefault(name, deque(maxlen=_SAMPLES)).append(elapsed)
+
+
+def placement_evidence(model, device, revision):
+    with _LOCK:
+        entry = _PLACEMENT_STORE.get(model)
+        if entry is None or entry[0] != (str(device), revision):
+            return {}
+        # Placement service is not exposed stall. Require repeat
+        # measurements and use a padded maximum as an eviction-cost proxy.
+        return {name: max(values) * 1.25 for name, values in entry[1].items() if len(values) >= 2}
+
+
+def adaptive_resident_set(loading, evidence, budget, streams, prefixes=("blocks.",), *, placement=None):
     """Try measured swaps without increasing the baseline bytes or scratch reserve.
 
     Replay ModelPatcher.load's admission arithmetic in its original order.
-    Only fresh CPU weights and measured manual-cast main-block modules may
-    change decisions. Unknown (including already resident) weights stay put.
+    Only fresh CPU weights and manual-cast main-block modules may change
+    decisions. Incoming weights need actual runtime stall evidence; a
+    baseline resident candidate may use repeated placement service samples.
     """
     if not evidence or not loading or streams < 0 or not isfinite(budget):
         return None
@@ -226,12 +254,19 @@ def adaptive_resident_set(loading, evidence, budget, streams, prefixes=("blocks.
 
     baseline, used, reserve = replay()
     scores = {}
+    observed = set()
     for i, row in enumerate(loading):
         if (row[2].startswith("diffusion_model.") and row[2].removeprefix("diffusion_model.").startswith(prefixes)
                 and hasattr(row[3], "parameters_manual_cast")):
-            score = evidence.get(row[2].removeprefix("diffusion_model."))
+            name = row[2].removeprefix("diffusion_model.")
+            score = evidence.get(name)
             if type(score) in (float, int) and isfinite(score) and score > 0:
                 scores[i] = score
+                observed.add(i)
+            elif i in baseline and placement:
+                proxy = placement.get(name)
+                if type(proxy) in (float, int) and isfinite(proxy) and proxy > 0:
+                    scores[i] = proxy
     selected = baseline.copy()
     # A bounded search, not a new global placement algorithm.
     for _ in range(4):
@@ -240,7 +275,7 @@ def adaptive_resident_set(loading, evidence, budget, streams, prefixes=("blocks.
         # replay of the exact original weight and scratch ceilings.
         density = lambda i: scores[i] / max(1, loading[i][1])
         outgoing = sorted(selected & scores.keys(), key=lambda i: (density(i), scores[i], i))[:16]
-        incoming = sorted(scores.keys() - selected, key=lambda i: (-density(i), -scores[i], i))[:16]
+        incoming = sorted(observed - selected, key=lambda i: (-density(i), -scores[i], i))[:16]
         best = None
         for dst in incoming:
             for src in outgoing:

@@ -605,6 +605,9 @@ class ModelPatcher:
         offload_buffer = 0
         loading.sort(reverse=True)
         runtime_resident = None
+        placement_owner = None
+        placement_prefixes = ()
+        placement_samples = []
         # Fresh, unpatched single-device loads only. The measured planner
         # replays the original scratch-reserve arithmetic and admission order.
         from backend.single_gpu_fastpaths import single_gpu_flag
@@ -631,12 +634,17 @@ class ModelPatcher:
                         ordered = hot_krea_load_order(loading)
                     if single_gpu_flag("memory_safeguards") or getattr(args, "experimental_performance", False):
                         from backend.stage_architectures import residency_prefixes
-                        from backend.runtime_residency import adaptive_resident_set, runtime_evidence
+                        from backend.runtime_residency import adaptive_resident_set, runtime_evidence, placement_evidence
                         prefixes = residency_prefixes(self.model.diffusion_model)
                         if prefixes:
                             measured = runtime_evidence(self.model.diffusion_model, device_to, self.patches_uuid)
+                            placement = None
+                            if single_gpu_flag("remaining_experiments"):
+                                placement_owner = self.model.diffusion_model
+                                placement_prefixes = prefixes
+                                placement = placement_evidence(placement_owner, device_to, self.patches_uuid)
                             runtime_resident = adaptive_resident_set(ordered, measured, lowvram_model_memory,
-                                                                     memory_management.NUM_STREAMS, prefixes)
+                                                                     memory_management.NUM_STREAMS, prefixes, placement=placement)
                             if runtime_resident is not None:
                                 logger.info("Applying runtime-measured %s residency within the original memory budget",
                                             type(self.model.diffusion_model).__name__)
@@ -740,7 +748,23 @@ class ModelPatcher:
             m.forge_patched_weights = True
 
         for x in load_completely:
-            x[2].to(device_to)
+            _, name, module, params = x
+            relative = name.removeprefix("diffusion_model.")
+            measure = (placement_owner is not None and len(placement_samples) < 128
+                       and name.startswith("diffusion_model.") and relative.startswith(placement_prefixes)
+                       and hasattr(module, "parameters_manual_cast") and bool(params)
+                       and all(type(p) is torch.nn.Parameter and p.device.type == "cpu"
+                               and p.dtype in (torch.float16, torch.bfloat16, torch.float32)
+                               and p.is_contiguous() for p in params.values()))
+            if measure:
+                stream = torch.cuda.current_stream(device_to)
+                start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+                start.record(stream)
+                module.to(device_to)
+                end.record(stream)
+                placement_samples.append((relative, start, end))
+            else:
+                module.to(device_to)
 
         from backend.gate_up_packing import pack_offloaded_gate_up
         pack_offloaded_gate_up(self, offloaded)
@@ -770,6 +794,9 @@ class ModelPatcher:
         elif memory_management.is_device_xpu(device_to):
             torch.xpu.current_stream(device_to).synchronize()
 
+        if placement_owner is not None and placement_samples:
+            from backend.runtime_residency import record_placement_samples
+            record_placement_samples(placement_owner, device_to, self.patches_uuid, placement_samples)
         self.current_device = device_to
         self.model.lowvram_patch_counter += patch_counter
         self.model.model_loaded_weight_memory = mem_counter
