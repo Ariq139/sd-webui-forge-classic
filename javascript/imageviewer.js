@@ -1,12 +1,96 @@
 // A full size 'lightbox' preview modal shown when left clicking on gallery previews
 let modalGallery = null;
+let modalCompleted = null;
+let modalTrigger = null;
 
-function closeModal() {
-    gradioApp().getElementById("lightboxModal").style.display = "none";
+function closeModal(restoreFocus = true) {
+    const root = gradioApp(), modal = root.getElementById("lightboxModal");
+    if (!modal) return;
+    modal.style.display = "none";
+    const image = root.getElementById("modalImage");
+    if (image) {
+        image.onerror = null;
+        image.removeAttribute("src");
+        image.style.display = "block";
+    }
+    modal.style.setProperty("background-image", "none");
+    const completed = modalCompleted, trigger = modalTrigger;
+    modalCompleted = modalGallery = modalTrigger = null;
+    completed?.owner.cancelViewer();
+    if (restoreFocus === true && trigger?.isConnected) trigger.focus({preventScroll:true});
+}
+
+function closeCompletedModal(owner, card = null) {
+    if (modalCompleted?.owner === owner && (!card || modalCompleted.card === card)) closeModal(false);
+}
+
+// object-fit:contain gives the element a larger box than its drawn pixels.
+function modalPointInsideImage(rect, naturalWidth, naturalHeight, x, y, contain = true) {
+    if (!rect || rect.width <= 0 || rect.height <= 0) return false;
+    let width = rect.width, height = rect.height;
+    if (contain && naturalWidth > 0 && naturalHeight > 0) {
+        const scale = Math.min(width / naturalWidth, height / naturalHeight);
+        width = naturalWidth * scale;
+        height = naturalHeight * scale;
+    }
+    const left = rect.left + (rect.width - width) / 2;
+    const top = rect.top + (rect.height - height) / 2;
+    return x >= left && x <= left + width && y >= top && y <= top + height;
+}
+
+function modalImageTapCloses(rect, naturalWidth, naturalHeight, x, y, contain, touch, gesture) {
+    if (gesture) return false;
+    return !touch || !modalPointInsideImage(rect, naturalWidth, naturalHeight, x, y, contain);
+}
+
+function modalSource(src) {
+    const root = gradioApp(), image = root.getElementById("modalImage");
+    if (src) image.src = src;
+    else image.removeAttribute("src");
+    if (image.style.display === "none") root.getElementById("lightboxModal").style.setProperty("background-image", src ? "url(" + src + ")" : "none");
+}
+
+function openCompletedModal(owner, card, navigate = false) {
+    const root = gradioApp(), modal = root.getElementById("lightboxModal"), image = root.getElementById("modalImage");
+    if (!modal || !image || !owner.hasCard(card)) return false;
+    const sameViewer = navigate && modalCompleted?.owner === owner;
+    if (!sameViewer) {
+        closeModal(false);
+        modalZoomSet(image, getUIOption("js_modal_lightbox_initially_zoomed", true));
+    }
+    image.onerror = null;
     modalGallery = null;
+    modalCompleted = {owner, card};
+    modalTrigger = card.preview;
+    image.alt = "Completed image " + card.entry.ordinal;
+    modalSource(card.url);
+    const status = root.getElementById("modal_completed_status");
+    const actions = root.getElementById("modal_completed_actions");
+    status.hidden = actions.hidden = false;
+    status.textContent = "Loading original — #" + card.entry.ordinal;
+    root.getElementById("modal_toggle_live_preview").style.display = "none";
+    const save = root.getElementById("modal_save");
+    save.style.display = "inline";
+    save.title = "Save selected completed image";
+    modal.style.display = "flex";
+    modal.focus({preventScroll:true});
+    owner.loadViewer(card, (url, message) => {
+        if (modalCompleted?.owner !== owner || modalCompleted.card !== card) return;
+        status.textContent = message;
+        if (url) {
+            image.onerror = () => {
+                image.onerror = null;
+                modalSource(card.url);
+                status.textContent = "Original preview unsupported by browser; download the original.";
+            };
+            modalSource(url);
+        }
+    });
+    return true;
 }
 
 function modalGalleryButtons() {
+    if (modalCompleted) return [];
     if (modalGallery?.isConnected) {
         return Array.from(modalGallery.querySelectorAll(".thumbnails > .thumbnail-item.thumbnail-small"));
     }
@@ -25,10 +109,16 @@ function isModalLivePreviewEnabled() {
 
 function showModal(event) {
     const source = event.target || event.srcElement;
+    if (modalCompleted) closeModal(false);
     modalGallery = source.closest(".gradio-gallery") || active_gallery();
+    modalTrigger = source.closest("button") || source;
+    gradioApp().getElementById("modal_completed_actions").hidden = true;
+    gradioApp().getElementById("modal_completed_status").hidden = true;
     const modalImage = gradioApp().getElementById("modalImage");
     const modalToggleLivePreviewBtn = gradioApp().getElementById("modal_toggle_live_preview");
+    modalToggleLivePreviewBtn.style.display = "";
     modalToggleLivePreviewBtn.innerHTML = isModalLivePreviewEnabled() ? "&#x1F5C7;" : "&#x1F5C6;";
+    gradioApp().getElementById("modal_save").title = "Save Image(s)";
     const lb = gradioApp().getElementById("lightboxModal");
     modalImage.src = source.src;
     if (modalImage.style.display === "none") {
@@ -54,6 +144,7 @@ function negmod(n, m) {
 
 function updateOnBackgroundChange() {
     const modalImage = gradioApp().getElementById("modalImage");
+    if (modalCompleted) return;
     if (modalImage && modalImage.offsetParent) {
         let currentButton = modalGalleryButtons().find(button => button.classList.contains("selected"));
         let preview = modalGallery?.querySelectorAll(".livePreview > img") || [];
@@ -71,6 +162,12 @@ function updateOnBackgroundChange() {
 }
 
 function modalImageSwitch(offset) {
+    if (modalCompleted) {
+        const {owner, card} = modalCompleted;
+        const next = owner.adjacent(card, offset);
+        if (next && next !== card) openCompletedModal(owner, next, true);
+        return;
+    }
     let galleryButtons = modalGalleryButtons();
 
     if (galleryButtons.length > 1) {
@@ -94,6 +191,17 @@ function modalImageSwitch(offset) {
 }
 
 function saveImage() {
+    if (modalCompleted) {
+        const {owner, card} = modalCompleted;
+        if (owner.action(card, "save")) closeModal(false);
+        return;
+    }
+    if (modalGallery) {
+        if (modalGallery.isConnected && ["txt2img_gallery", "img2img_gallery"].includes(modalGallery.id)) {
+            gradioApp().getElementById("save_" + modalGallery.id.replace("_gallery", ""))?.click();
+        }
+        return;
+    }
     const tabTxt2Img = gradioApp().getElementById("tab_txt2img");
     const tabImg2Img = gradioApp().getElementById("tab_img2img");
     const saveTxt2Img = "save_txt2img";
@@ -207,7 +315,7 @@ function modalTileImageToggle(event) {
     event.stopPropagation();
 }
 
-onAfterUiUpdate(function () {
+if (typeof onAfterUiUpdate === "function") onAfterUiUpdate(function () {
     let fullImg_preview = gradioApp().querySelectorAll(
         // Gradio 5.29 wraps the detailed image in a gallery preview button.
         ".gradio-gallery > button > button > img, .gradio-gallery button.media-button > img[data-testid='detailed-image'], .gradio-gallery > .livePreview",
@@ -221,7 +329,11 @@ onAfterUiUpdate(function () {
 function createLightboxModal() {
     //const modalFragment = document.createDocumentFragment();
     const modal = document.createElement("div");
-    modal.onclick = event => { if (event.target === modal) closeModal(); };
+    let suppressDismissUntil = 0;
+    const gestureRecent = () => Date.now() < suppressDismissUntil;
+    modal.onclick = event => {
+        if (!gestureRecent() && (event.target === modal || event.target === modalControls)) closeModal();
+    };
     modal.id = "lightboxModal";
     modal.tabIndex = 0;
     modal.addEventListener("keydown", modalKeyHandler, true);
@@ -263,30 +375,51 @@ function createLightboxModal() {
     const modalClose = document.createElement("span");
     modalClose.className = "modalClose cursor";
     modalClose.innerHTML = "&times;";
-    modalClose.onclick = closeModal;
+    modalClose.onclick = () => closeModal();
     modalClose.title = "Close image viewer";
     modalControls.appendChild(modalClose);
 
     const modalImage = document.createElement("img");
     modalImage.id = "modalImage";
     modalImage.onclick = event => {
-        // Touch users can inspect or swipe without an incidental tap closing the viewer.
-        if (event.pointerType === "mouse" || (!event.pointerType && !matchMedia("(pointer: coarse)").matches)) closeModal();
+        const touch = event.pointerType === "touch" || event.pointerType === "pen" ||
+            (!event.pointerType && matchMedia("(pointer: coarse)").matches);
+        if (modalImageTapCloses(modalImage.getBoundingClientRect(), modalImage.naturalWidth,
+            modalImage.naturalHeight, event.clientX, event.clientY,
+            modalImage.classList.contains("modalImageFullscreen"), touch, gestureRecent())) closeModal();
     };
-    let swipe = null;
-    modalImage.addEventListener("touchstart", event => {
-        swipe = event.touches.length === 1 && modalImage.classList.contains("modalImageFullscreen")
-            ? {x: event.touches[0].clientX, y: event.touches[0].clientY} : null;
-    }, {passive: true});
-    modalImage.addEventListener("touchcancel", () => { swipe = null; });
-    modalImage.addEventListener("touchend", event => {
-        if (swipe && event.touches.length === 0 && event.changedTouches.length === 1) {
-            const point = event.changedTouches[0];
-            const dx = point.clientX - swipe.x, dy = point.clientY - swipe.y;
-            if (Math.abs(dx) >= 60 && Math.abs(dx) > 1.5 * Math.abs(dy)) modalImageSwitch(dx < 0 ? 1 : -1);
+    let gesture = null;
+    modal.addEventListener("touchstart", event => {
+        if (event.touches.length !== 1) {
+            if (gesture) gesture.multi = gesture.moved = true;
+            else gesture = {multi:true, moved:true, swipe:false};
+            return;
         }
-        swipe = null;
-    }, {passive: true});
+        const point = event.touches[0];
+        gesture = {x:point.clientX, y:point.clientY, multi:false, moved:false,
+            swipe:event.target === modalImage && modalImage.classList.contains("modalImageFullscreen") &&
+                modalPointInsideImage(modalImage.getBoundingClientRect(), modalImage.naturalWidth,
+                    modalImage.naturalHeight, point.clientX, point.clientY)};
+    }, {passive:true});
+    modal.addEventListener("touchmove", event => {
+        if (!gesture) return;
+        if (event.touches.length !== 1) gesture.multi = gesture.moved = true;
+        else if (Math.hypot(event.touches[0].clientX - gesture.x, event.touches[0].clientY - gesture.y) > 10) gesture.moved = true;
+    }, {passive:true});
+    modal.addEventListener("touchcancel", () => {
+        suppressDismissUntil = Date.now() + 500;
+        gesture = null;
+    }, {passive:true});
+    modal.addEventListener("touchend", event => {
+        if (!gesture || event.touches.length) return;
+        if (event.changedTouches.length === 1 && !gesture.multi) {
+            const point = event.changedTouches[0], dx = point.clientX - gesture.x, dy = point.clientY - gesture.y;
+            if (Math.hypot(dx, dy) > 10) gesture.moved = true;
+            if (gesture.swipe && Math.abs(dx) >= 60 && Math.abs(dx) > 1.5 * Math.abs(dy)) modalImageSwitch(dx < 0 ? 1 : -1);
+        }
+        if (gesture.multi || gesture.moved) suppressDismissUntil = Date.now() + 500;
+        gesture = null;
+    }, {passive:true});
     modalImage.tabIndex = 0;
     modalImage.addEventListener("keydown", modalKeyHandler, true);
     modal.appendChild(modalImage);
@@ -308,6 +441,29 @@ function createLightboxModal() {
 
     modal.appendChild(modalNext);
 
+    const completedStatus = document.createElement("p");
+    completedStatus.id = "modal_completed_status";
+    completedStatus.setAttribute("role", "status");
+    completedStatus.hidden = true;
+    const completedActions = document.createElement("div");
+    completedActions.id = "modal_completed_actions";
+    completedActions.hidden = true;
+    for (const [action, label] of [["download","Download original"],["img2img","img2img"],
+        ["inpaint","Inpaint"],["extras","Extras"],["zip","Save ZIP"]]) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.textContent = label;
+        button.addEventListener("click", event => {
+            event.stopPropagation();
+            if (!modalCompleted) return;
+            const {owner, card} = modalCompleted;
+            if (action === "download") owner.download(card);
+            else if (owner.action(card, action)) closeModal(false);
+        });
+        completedActions.append(button);
+    }
+    modal.append(completedStatus, completedActions);
+
     for (const control of [...modalControls.children, modalPrev, modalNext]) {
         control.setAttribute("role", "button");
         control.tabIndex = 0;
@@ -324,8 +480,10 @@ function createLightboxModal() {
     (root instanceof ShadowRoot ? root : document.body).appendChild(modal);
 }
 
-if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", createLightboxModal);
-} else {
-    createLightboxModal();
+if (typeof document !== "undefined") {
+    if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", createLightboxModal);
+    else createLightboxModal();
+}
+if (typeof module !== "undefined" && module.exports) {
+    module.exports = {modalPointInsideImage, modalImageTapCloses};
 }

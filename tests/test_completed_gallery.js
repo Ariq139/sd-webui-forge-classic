@@ -54,3 +54,46 @@ test("a retry response for an older manual page returns to latest", () => {
     assert.equal(state.wanted, -1);
     assert.equal(state.accept("a", -1, page(27, 0, 1, 2)), true);
 });
+
+
+test("completed selection and actions use stable image IDs in displayed page order", () => {
+    const {ForgeCompletedGallery} = require("../javascript/completedGallery.js");
+    const calls = [];
+    const gallery = new ForgeCompletedGallery("txt2img", {action: (...args) => {calls.push(args); return true;}});
+    gallery.state.reset("task-a");
+    const entries = [{id:5, available:true}, {id:9, available:true}, {id:11, available:false}];
+    gallery.state.page = {entries};
+    const a = {entry:entries[0]}, b = {entry:entries[1]}, unavailable = {entry:entries[2]};
+    gallery.cards.set(9,b); gallery.cards.set(5,a); gallery.cards.set(11,unavailable);
+    assert.equal(gallery.adjacent(a,1), b);
+    assert.equal(gallery.adjacent(a,-1), b);
+    assert.equal(gallery.adjacent(b,1), a);
+    assert.equal(gallery.action(b,"img2img"), true);
+    assert.deepEqual(calls, [["txt2img","img2img","task-a",9]]);
+    assert.equal(gallery.action(unavailable,"save"), false);
+    gallery.cards.delete(9);
+    assert.equal(gallery.action(b,"save"), false);
+    assert.equal(gallery.adjacent(a,1), a);
+});
+
+test("late full-resolution response cannot change a replacement viewer", async () => {
+    const {ForgeCompletedGallery} = require("../javascript/completedGallery.js");
+    const gallery = new ForgeCompletedGallery("txt2img",{});
+    gallery.state.reset("task-a");
+    const a = {entry:{id:1,available:true,width:1024,height:1024}};
+    const b = {entry:{id:2,available:true,width:512,height:512}};
+    gallery.cards.set(1,a); gallery.cards.set(2,b);
+    const pending = [], shown = [];
+    gallery.post = () => new Promise(resolve => pending.push(resolve));
+    const first = gallery.loadViewer(a,(...args)=>shown.push(["a",...args]));
+    const second = gallery.loadViewer(b,(...args)=>shown.push(["b",...args]));
+    const response = {ok:true, blob:async()=>new Blob(["image"],{type:"image/png"})};
+    pending[0](response);
+    pending[1](response);
+    await Promise.all([first,second]);
+    assert.equal(shown.length,1);
+    assert.equal(shown[0][0],"b");
+    assert.ok(gallery.viewURL);
+    gallery.cancelViewer();
+    assert.equal(gallery.viewURL,null);
+});

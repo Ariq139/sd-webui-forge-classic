@@ -2583,6 +2583,15 @@ div.xyz_entries button.secondary {
 .forge-completed-grid img { width: 100%; aspect-ratio: 1; object-fit: contain; }
 .forge-completed-grid pre { white-space: pre-wrap; max-height: 12rem; overflow: auto; font-size: .75rem; }
 .forge-completed-grid button { width: 100%; margin-top: .3rem; }
+.forge-completed-grid .forge-completed-preview { display: block; border: 0; padding: 0; margin: 0; background: transparent; }
+.forge-completed-preview img { display: block; cursor: zoom-in; }
+.forge-completed-image-actions { display: flex; flex-wrap: wrap; gap: .25rem; }
+.forge-completed-image-actions button { width: auto; flex: 1 1 auto; min-height: 44px; }
+#modal_completed_status, #modal_completed_actions { position: fixed; z-index: 2; color: white; background: rgba(0,0,0,.7); border-radius: .4rem; padding: .35rem; max-width: calc(100% - 1rem); }
+#modal_completed_status { left: .5rem; bottom: 5.5rem; font-size: .85rem; pointer-events: none; }
+#modal_completed_actions { bottom: max(.5rem, env(safe-area-inset-bottom)); left: 50%; transform: translateX(-50%); display: flex; flex-wrap: wrap; gap: .25rem; justify-content: center; }
+#modal_completed_actions button { min-height: 40px; padding: .35rem .5rem; border: 1px solid #aaa; border-radius: .3rem; color: white; background: #222; }
+#modal_completed_actions[hidden], #modal_completed_status[hidden] { display: none !important; }
 
 /* Block interaction before startup preset hydration reaches its marker. */
 .gradio-container:not(:has(#forge_preset_hydrated [data-forge-preset-ready])) :is(
