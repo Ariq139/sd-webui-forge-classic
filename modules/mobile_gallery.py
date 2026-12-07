@@ -85,7 +85,13 @@ def page_result(result, page=0, *, retained=True):
     pages = len(ranges)
     if pages <= 1:
         return result, None
-    page = max(0, min(page, pages - 1)) if retained else 0
+    if not retained:
+        # Do not drop unsaved images when the bounded recovery cache cannot
+        # retain the entire job. The ordinary response is the only copy.
+        if isinstance(result[-1], str):
+            return (*result[:-1], result[-1] + "<p>Mobile pagination unavailable: delivering the full gallery to preserve all results.</p>"), None
+        return result, None
+    page = max(0, min(page, pages - 1))
     start, end = ranges[page]
     before = sum(kind == "image" for kind in kinds[:start])
     within = sum(kind == "image" for kind in kinds[start:end])
@@ -98,7 +104,7 @@ def page_result(result, page=0, *, retained=True):
     info["gallery_kinds"] = selected_kinds
     info["index_of_first_image"] = first
     info["_forge_mobile_page"] = {
-        "page": page, "pages": pages if retained else 1, "total": count,
+        "page": page, "pages": pages, "total": count,
         "start": start, "end": end, "generated_offset": before,
         "generated_total": generated, "retained": retained,
     }
@@ -116,6 +122,4 @@ def page_result(result, page=0, *, retained=True):
         return result, None
     log += ("<p>Mobile gallery: images %d-%d of %d. Save/ZIP applies to the displayed page.</p>"
             % (start + 1, end, count))
-    if not retained:
-        log += "<p>Only the first page could be retained. Other saved images remain in the output directory.</p>"
     return (output, result[1], json.dumps(info), infotext, log), info["_forge_mobile_page"]

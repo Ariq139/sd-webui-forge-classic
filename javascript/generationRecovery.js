@@ -209,7 +209,7 @@ class ForgeGenerationRecovery {
     resume(reload = false) {
         if (!this.record || !this.env.visible()) return;
         this.refreshStats();
-        if (this.restoring && !reload) return;
+        if ((this.restoring || this.stopPoll) && !reload) return;
         if (reload || (this.record.delivered && !this.record.terminal && this.env.hasReceipt && !this.env.hasReceipt(this.tab, this.record.token))) {
             this.record.recover = true;
             this.record.terminal = false;

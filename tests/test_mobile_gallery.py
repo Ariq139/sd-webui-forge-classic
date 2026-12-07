@@ -43,10 +43,10 @@ def test_page_recovery_is_private_and_bounded():
     assert 'data-forge-page="2"' in receipt(value, token, "restore", json.loads(value[2])["_forge_mobile_page"])[-1]
 
 
-def test_unretained_result_is_first_page_only_and_bad_metadata_declines():
+def test_unretained_result_preserves_all_images_and_bad_metadata_declines():
     value, meta = page_result(make_result(), 2, retained=False)
-    assert len(value[0]["value"]) == 12 and meta["pages"] == 1
-    assert "Only the first page" in value[-1]
+    assert len(value[0]["value"]) == 31 and meta is None
+    assert "preserve all results" in value[-1]
     bad = list(make_result())
     bad[2] = "{}"
     assert page_result(bad)[0] is bad

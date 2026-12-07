@@ -39,3 +39,27 @@ def test_desktop_preview_uses_original_size_and_format():
     assert fmt == "png"
     with Image.open(io.BytesIO(payload)) as decoded:
         assert decoded.size == img.size and decoded.mode == img.mode
+
+
+def test_task_transition_does_not_wait_for_or_publish_obsolete_encode(monkeypatch):
+    from threading import Event
+    cache = PreviewCache()
+    cache.clear("job")
+    entered, release = Event(), Event()
+    original = Image.Image.save
+
+    def slow_save(image, *args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return original(image, *args, **kwargs)
+
+    monkeypatch.setattr(Image.Image, "save", slow_save)
+    with ThreadPoolExecutor(2) as pool:
+        future = pool.submit(cache.encode, "job", 1, Image.new("RGB", (512, 512)), "jpeg", 384)
+        assert entered.wait(5)
+        try:
+            pool.submit(cache.clear, "next").result(timeout=2)
+        finally:
+            release.set()
+        assert future.result(timeout=5) is None
+    assert cache.task == "next" and cache.used == 0

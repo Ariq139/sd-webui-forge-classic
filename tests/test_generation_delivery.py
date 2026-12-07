@@ -133,3 +133,62 @@ def test_cleanup_and_start_failure_preserve_outputs_and_fresh_error(isolated_que
     assert "stale exception" not in result[-1]
     assert status(h, token(4), "img2img").result_status == "ready"
     assert h.progress.current_task is None
+
+
+def test_mobile_queue_pages_large_gallery_without_regeneration(isolated_queue, tmp_path):
+    import json
+    h = isolated_queue
+    calls = []
+    count = 160
+    images = []
+    for i in range(count):
+        image = Image.new("RGB", (64, 64), (i, 0, 0))
+        path = tmp_path / f"mobile-{i}.png"
+        image.save(path)
+        image.already_saved_as = str(path)
+        images.append(image)
+    metadata = dict(gallery_kinds=["image"] * count, infotexts=[f"Seed: {i}" for i in range(count)],
+                    index_of_first_image=0, all_prompts=["prompt"] * count,
+                    all_negative_prompts=[""] * count, all_seeds=list(range(count)), all_subseeds=list(range(count)))
+
+    def generate(task):
+        calls.append(task)
+        return ({"value": images, "visible": True}, None, json.dumps(metadata), "info", "log")
+
+    wrapped = h.queue.wrap_gradio_gpu_call(generate, result_tab="txt2img")
+    key = token(7)[:-1] + ".m)"
+    first = wrapped(key)
+    assert len(first[0]["value"]) == 12
+    assert json.loads(first[2])["all_seeds"] == list(range(12))
+    assert 'data-forge-pages="14"' in first[-1]
+    last = h.progress.restore_ui_result(key + "#13", "txt2img")
+    assert last[0]["value"] == [str(tmp_path / f"mobile-{i}.png") for i in range(156, 160)]
+    assert json.loads(last[2])["all_seeds"] == list(range(156, 160))
+    assert "Time taken:" in last[-1]
+    assert len(calls) == 1
+    assert h.progress.restore_ui_result(key + "#13", "img2img")[0] == {"__type__": "update"}
+    desktop = wrapped(token(8))
+    assert len(desktop[0]["value"]) == count and len(calls) == 2
+
+
+def test_binary_preview_requires_capability_and_frame_identity(isolated_queue):
+    import io
+    h = isolated_queue
+    h.shared.opts.live_previews_enable = True
+    h.shared.state.preview_snapshot = lambda: (12, Image.new("RGB", (1024, 512)))
+    key = token(9)[:-1] + ".m)"
+    assert h.cache.begin(key, "txt2img")
+    h.progress.start_task(recovery.public_task(key))
+    request = h.progress.MobilePreviewRequest(recovery_token=key, recovery_tab="txt2img", side=384)
+    response = h.progress.mobile_preview(request)
+    assert response.status_code == 200 and response.headers["X-Forge-Preview-Id"] == "12"
+    with Image.open(io.BytesIO(response.body)) as image:
+        assert image.size == (384, 192)
+    request.id_live_preview = 12
+    assert h.progress.mobile_preview(request).status_code == 204
+    request.id_live_preview = -1
+    request.recovery_tab = "img2img"
+    assert h.progress.mobile_preview(request).status_code == 204
+    request.recovery_tab = "txt2img"
+    h.progress.finish_task(recovery.public_task(key))
+    assert h.progress.mobile_preview(request).status_code == 204

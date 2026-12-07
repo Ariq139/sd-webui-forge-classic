@@ -1,6 +1,6 @@
 """Bounded encoded-preview cache, independent of GPU generation state."""
 from collections import OrderedDict
-from threading import RLock
+from threading import Lock, RLock
 import io
 
 from PIL import Image
@@ -10,6 +10,8 @@ class PreviewCache:
     def __init__(self, budget=8 * 1024**2, limit=6):
         self.budget, self.limit = budget, limit
         self.lock = RLock()
+        self.encode_lock = Lock()
+        self.epoch = 0
         self.entries = OrderedDict()
         self.used = 0
         self.task = None
@@ -19,18 +21,23 @@ class PreviewCache:
             self.entries.clear()
             self.used = 0
             self.task = task
+            self.epoch += 1
 
     def encode(self, task, frame, image, fmt, side=None):
         # The caller captured the image and frame ID together. Keep only
         # encoded bytes, not PIL images or GPU tensors.
         key = (frame, fmt, side)
-        with self.lock:
-            if self.task != task:
-                return None
-            value = self.entries.get(key)
-            if value is not None:
-                self.entries.move_to_end(key)
-                return value
+        # Serialize encoders, not task transitions. Clearing a finished
+        # task must not wait for a potentially expensive PIL encode.
+        with self.encode_lock:
+            with self.lock:
+                if self.task != task:
+                    return None
+                epoch = self.epoch
+                value = self.entries.get(key)
+                if value is not None:
+                    self.entries.move_to_end(key)
+                    return value
             if side is not None:
                 if side not in (384, 512, 768):
                     raise ValueError("Unsupported preview size")
@@ -54,13 +61,16 @@ class PreviewCache:
             image.save(output, format=fmt, **kwargs)
             value = (fmt, output.getvalue())
             size = len(value[1])
-            if size <= self.budget:
-                while self.entries and (len(self.entries) >= self.limit or self.used + size > self.budget):
-                    _, old = self.entries.popitem(last=False)
-                    self.used -= len(old[1])
-                self.entries[key] = value
-                self.used += size
-            return value
+            with self.lock:
+                if self.epoch != epoch or self.task != task:
+                    return None
+                if size <= self.budget:
+                    while self.entries and (len(self.entries) >= self.limit or self.used + size > self.budget):
+                        _, old = self.entries.popitem(last=False)
+                        self.used -= len(old[1])
+                    self.entries[key] = value
+                    self.used += size
+                return value
 
 
 previews = PreviewCache()
