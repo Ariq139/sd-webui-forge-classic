@@ -8,6 +8,40 @@ import json
 from modules.ui_result_utils import valid_gallery_kinds
 
 PAGE_SIZE = 12
+PAGE_PIXELS = 16 * 1024**2
+
+
+def gallery_pages(values, data):
+    """Bound estimated decoded pixels as well as entry count.
+
+    An individual oversized original is isolated, not resized/replaced.
+    Native PIL and compact saved-image records carry the same dimensions.
+    """
+    from PIL import Image
+    from modules.ui_result_recovery import SavedImage
+
+    def pixels(item):
+        if isinstance(item, (list, tuple)) and item:
+            item = item[0]
+        if isinstance(item, (Image.Image, SavedImage)):
+            w, h = item.width, item.height
+        else:
+            w, h = data.get("width"), data.get("height")
+        if type(w) is not int or type(h) is not int or w <= 0 or h <= 0:
+            return 512 * 512
+        return w * h
+
+    pages = []
+    start = used = 0
+    for i, item in enumerate(values):
+        size = pixels(item)
+        if i > start and (i - start >= PAGE_SIZE or used + size > PAGE_PIXELS):
+            pages.append((start, i))
+            start, used = i, 0
+        used += size
+    if start < len(values):
+        pages.append((start, len(values)))
+    return pages
 
 
 def mobile_token(token):
@@ -30,7 +64,7 @@ def page_result(result, page=0, *, retained=True):
         return result, None
     gallery = result[0]
     values = gallery.get("value") if isinstance(gallery, dict) else gallery
-    if not isinstance(values, (tuple, list)) or len(values) <= PAGE_SIZE:
+    if not isinstance(values, (tuple, list)) or len(values) <= 1:
         return result, None
     try:
         data = json.loads(result[2])
@@ -47,9 +81,12 @@ def page_result(result, page=0, *, retained=True):
     arrays = ("all_prompts", "all_negative_prompts", "all_seeds", "all_subseeds")
     if any(not isinstance(data.get(key), list) or len(data[key]) < generated for key in arrays):
         return result, None
-    pages = (count + PAGE_SIZE - 1) // PAGE_SIZE
+    ranges = gallery_pages(values, data)
+    pages = len(ranges)
+    if pages <= 1:
+        return result, None
     page = max(0, min(page, pages - 1)) if retained else 0
-    start, end = page * PAGE_SIZE, min((page + 1) * PAGE_SIZE, count)
+    start, end = ranges[page]
     before = sum(kind == "image" for kind in kinds[:start])
     within = sum(kind == "image" for kind in kinds[start:end])
     selected_kinds = kinds[start:end]

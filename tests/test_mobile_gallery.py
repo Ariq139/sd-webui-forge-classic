@@ -50,3 +50,18 @@ def test_unretained_result_is_first_page_only_and_bad_metadata_declines():
     bad = list(make_result())
     bad[2] = "{}"
     assert page_result(bad)[0] is bad
+
+
+def test_large_images_get_smaller_pages_and_saved_dimensions_match(tmp_path):
+    from PIL import Image
+    from modules.mobile_gallery import gallery_pages
+    from modules.ui_result_recovery import compact_gallery
+    original = make_result(13)
+    image = Image.new("RGB", (4096, 4096))
+    path = tmp_path / "image.png"
+    image.save(path)
+    image.already_saved_as = str(path)
+    values = [image] * 13
+    data = json.loads(original[2])
+    assert gallery_pages(values, data) == [(i, i + 1) for i in range(13)]
+    assert gallery_pages(compact_gallery(values), data) == gallery_pages(values, data)

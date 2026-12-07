@@ -28,6 +28,13 @@ class ForgeGenerationRecovery {
         if (this.record) this.env.stats(this.tab, this.record.stats || "", this.record.warning || "", this.record.token);
     }
 
+    notifyComplete() {
+        if (!this.record?.serverDone || this.record.notified) return;
+        this.record.notified = true;
+        this.persist();
+        this.env.notify?.(this.tab, this.record);
+    }
+
     stop() {
         this.epoch++;
         if (this.stopPoll) this.stopPoll();
@@ -76,6 +83,7 @@ class ForgeGenerationRecovery {
             if (status === "ready") {
                 this.record.serverDone = true;
                 this.persist();
+                this.notifyComplete();
                 this.setBusy(false);
                 // Normal delivery may still be serializing the gallery.
                 // Do not mark it delivered just because sampling finished.
@@ -98,6 +106,7 @@ class ForgeGenerationRecovery {
                 }
                 this.record.recover = false;
                 this.persist();
+                this.notifyComplete();
                 this.refreshStats();
                 this.restoring = false;
                 this.setBusy(false);
@@ -182,6 +191,7 @@ class ForgeGenerationRecovery {
         if (receivedStats) this.record.stats = receivedStats.slice(0, 2048);
         this.record.warning = full ? "" : "Full result recovery is unavailable. Displayed images may be older; check saved output files.";
         this.persist();
+        if (kind !== "unavailable") this.notifyComplete();
         this.attempts = 0;
         this.refreshStats();
         this.setBusy(false);

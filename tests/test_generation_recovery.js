@@ -4,7 +4,7 @@ const test = require("node:test");
 const {ForgeGenerationRecovery} = require("../javascript/generationRecovery.js");
 
 function harness(stored = null) {
-    let value = stored, number = 0, visible = true, busy = false, restored = 0, hasReceipt = true;
+    let value = stored, number = 0, visible = true, busy = false, restored = 0, hasReceipt = true, notifications = 0;
     let stats = [], watches = [], timers = new Map(), next = 0;
     const env = {
         read: () => value,
@@ -12,6 +12,7 @@ function harness(stored = null) {
         token: () => "task(" + String(++number).padStart(32, "0") + "." + "a".repeat(32) + ")",
         visible: () => visible,
         hasReceipt: () => hasReceipt,
+        notify: () => { notifications++; },
         buttons: (_, v) => { busy = v; },
         stats: (_, text, warning) => { stats = [text, warning]; },
         later: fn => { timers.set(++next, fn); return next; },
@@ -26,7 +27,7 @@ function harness(stored = null) {
     return {
         controller, watches,
         get busy() { return busy; }, get record() { return value; }, get restored() { return restored; },
-        get stats() { return stats; },
+        get stats() { return stats; }, get notifications() { return notifications; },
         show(v) { visible = v; },
         receiptPresent(v) { hasReceipt = v; },
         fire() { const callbacks = [...timers.values()]; timers.clear(); callbacks.forEach(fn => fn()); },
@@ -170,4 +171,32 @@ test("online event does not restart an in-flight restore", () => {
     h.controller.resume();
     assert.equal(h.watches.length, count);
     assert.equal(h.record.token, token);
+});
+
+
+test("mobile page recovery keeps the requested page and rejects stale delivery", () => {
+    const key = "task(" + "1".repeat(32) + "." + "2".repeat(32) + ".m)";
+    const h = harness({token:key, page:0, pages:4, total:40, serverDone:true, delivered:true, notified:true});
+    h.controller.changePage(1);
+    assert.equal(h.record.page, 1);
+    assert.equal(h.restored, 1);
+    h.controller.receive("restore:" + key + ":11111111", {page:0, pages:4, total:40});
+    assert.equal(h.record.page, 1);
+    assert.equal(h.record.recover, true);
+    h.controller.receive("restore:" + key + ":22222222", {page:1, pages:4, total:40});
+    assert.equal(h.record.page, 1);
+    assert.equal(h.record.recover, false);
+    assert.equal(h.notifications, 0);
+});
+
+test("only one completion notification per generation", () => {
+    const h = harness();
+    const a = h.controller.begin();
+    h.watches.at(-1).done({result_status:"ready"});
+    h.result("normal", a);
+    h.result("restore", a);
+    assert.equal(h.notifications, 1);
+    const b = h.controller.begin();
+    h.result("normal", b);
+    assert.equal(h.notifications, 2);
 });

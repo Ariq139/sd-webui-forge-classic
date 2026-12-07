@@ -25,6 +25,8 @@ class SavedImage:
     path: str
     size: int
     mtime_ns: int
+    width: int = 0
+    height: int = 0
 
     def unchanged(self):
         try:
@@ -43,7 +45,7 @@ def compact_gallery(value):
                 path = os.path.abspath(path)
                 if os.path.isfile(path):
                     stat = os.stat(path)
-                    return SavedImage(path, stat.st_size, stat.st_mtime_ns)
+                    return SavedImage(path, stat.st_size, stat.st_mtime_ns, value.width, value.height)
             except OSError:
                 pass
         return value

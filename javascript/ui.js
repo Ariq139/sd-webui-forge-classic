@@ -182,6 +182,11 @@ function recoveryController(tab) {
                 showSubmitButtons(name, !busy);
                 showRestoreProgressButton(name, restore);
             },
+            notify(name, record) {
+                document.dispatchEvent(new CustomEvent("forge-generation-complete", {
+                    detail: {tab: name, total: record.total || 0}
+                }));
+            },
             pager(name, record, restoring) {
                 renderMobilePager(name, record, restoring);
             },
