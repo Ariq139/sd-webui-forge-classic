@@ -77,8 +77,8 @@ class OrdinaryTransferPool:
             yield values
         finally:
             # Never recycle before both copy and consuming compute complete.
-            event = torch.cuda.Event()
             try:
+                event = torch.cuda.Event()
                 event.record(stream)
             except BaseException:
                 stream.synchronize()

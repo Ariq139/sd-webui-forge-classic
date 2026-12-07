@@ -59,3 +59,29 @@ def test_resident_mlp_and_lora_preserve_inputs():
     output = lora_residual_tiles(x, hidden, down, 0.25, 5)
     torch.testing.assert_close(output, x + F.linear(hidden, down) * 0.25)
     torch.testing.assert_close(x, original, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@torch.no_grad()
+def test_actual_gated_delta_rule_parity(device, dtype):
+    from backend.bounded_execution import torch_chunk_gated_delta_rule
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    if device == "cuda" and dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
+        pytest.skip("BF16 CUDA required")
+    torch.manual_seed(109)
+    shape = (1, 145, 2, 8)
+    q = torch.randn(shape, device=device, dtype=dtype)
+    k = torch.randn_like(q)
+    v = torch.randn((*shape[:-1], 12), device=device, dtype=dtype) * 0.2
+    g = -torch.rand(shape[:-1], device=device) * 0.1
+    beta = torch.rand(shape[:-1], device=device, dtype=dtype) * 0.5
+    initial = torch.randn(1, 2, 8, 12, device=device) * 0.01
+    expected, state = torch_chunk_gated_delta_rule(q, k, v, g, beta,
+        initial_state=initial, output_final_state=True)
+    actual, final = bounded_delta_rule(torch_chunk_gated_delta_rule, q, k, v, g, beta,
+        initial_state=initial, output_final_state=True)
+    torch.testing.assert_close(actual, expected, rtol=0.02 if dtype != torch.float32 else 2e-4,
+                               atol=0.001 if dtype != torch.float32 else 2e-5)
+    torch.testing.assert_close(final, state, rtol=2e-4, atol=2e-5)
