@@ -51,3 +51,14 @@ GPU arithmetic, allocation behavior and full application integration remain unve
 
 
 Experimental residency now records repeated actual dense CPU-to-device placement intervals, without additional transfers or an extra synchronization. A padded maximum is an eviction-cost proxy only for baseline resident candidates; incoming candidates still need measured runtime transfer evidence and all original placement ceilings remain unchanged. Placement service is not equivalent to exposed compute stall, and actual benefits require workload measurements.
+
+
+## Follow-up: lower-memory text and VAE execution
+
+- Experimental native dense MLP staging visits gate, up and down weights once each, keeps a single full gate/product intermediate, and bounds token GEMM outputs. This is not an all-layout offload implementation. No extra residency is required.
+- Experimental Qwen3.5 unpadded text may use implicit causal SDPA; padded, visual and unknown paths retain the original mask. Gated-delta head repetition occurs inside bounded groups, and audited projection groups share eligible activation quantization. Shared-prefix snapshots fill output slots directly; exclusively owned RMSNorm intermediates may be normalized in token tiles.
+- Experimental native Qwen3/Qwen3.5/T5 GGUF checkpoints preserve audited packed embedding rows and retain legacy FP16 decode precision. Qwen3.5 remapping tiles CPU packed-row and dense-column permutations; the remapped output projection remains dense. Unsupported quantization geometry uses the previous route. This is not universal deferred GGUF loading.
+- Ordinary and prefetch buffers avoid coexistence; experimental activation retention shares a request workspace cap with known transfer charges. Reap completed transfer owners after CUDA synchronization before allocator cleanup. Bounded mixed GEMM retries shrink until one row on typed OOM; the existing ConvRot full-precision fallback may tile output rows with the original epilogue order.
+- Two-dimensional VAE blending uses circular stripe storage. Stripe-aware estimates reserve output, overlap, tile work and mask storage; compatible encode/decode passes accumulate directly into the first output. Video/unsupported geometry retains the previous estimate and path.
+
+The public progress API constructor no longer passes an undeclared task identifier. The regression workflow tests both the older Hub range and the actual pinned Hub version. These checks are focused CPU/UI contracts, not end-to-end generation or CUDA benchmarking.

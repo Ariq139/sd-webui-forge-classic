@@ -26,7 +26,57 @@ def dequantize(p: torch.nn.Parameter, dtype: torch.dtype) -> torch.Tensor:
     return dequantize_tensor(p).to(dtype=dtype)
 
 
+def _remap_qwen35_rows(weight, order, bounded):
+    if bounded and weight.device.type == "cpu":
+        from backend.gguf_remap_tiles import permute_rows
+        from backend.operations_gguf import _packed_k_rows
+        rows = _packed_k_rows(weight)
+        if rows is not None:
+            raw = weight.data
+            weight.data = permute_rows(rows, order).reshape(raw.shape).view(raw.dtype)
+            return
+        if weight.data.shape[0] == order.numel():
+            weight.data = permute_rows(weight.data, order)
+            return
+    weight.data = weight.data[order]
+
+
+def _remap_qwen35_columns(weight, order, bounded):
+    if bounded and weight.device.type == "cpu" and len(weight.shape) == 2:
+        from backend.gguf_remap_tiles import permute_decoded_columns
+        from backend.operations_gguf import _packed_k_rows, _row_subset
+        rows = _packed_k_rows(weight)
+        if rows is not None:
+            def decode(start, stop):
+                # Baking a tile must never mutate its mmap-backed source.
+                selected = _row_subset(weight, rows[start:stop].clone())
+                return dequantize(selected, torch.float16)
+            return permute_decoded_columns(*weight.shape, order, decode)
+        if getattr(weight, "gguf_cls", None) is None and tuple(weight.data.shape) == tuple(weight.shape):
+            return permute_decoded_columns(*weight.shape, order, lambda a, b: weight.data[a:b])
+    return dequantize(weight, torch.float16)[:, order]
+
+
+def _remap_text_embedding(weight, architecture):
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    # Native GGUF Qwen/T5 embedding consumers understand packed rows.
+    # Keep eager behavior for unknown architectures and disabled experiments.
+    if (single_gpu_flag("remaining_experiments")
+            and architecture in ("qwen3", "qwen3vl", "qwen35", "t5", "t5encoder")
+            and weight.device.type == "cpu"):
+        from backend.operations_gguf import _packed_k_rows
+        if (not weight.baked and weight.computation_dtype == torch.float16
+                and _packed_k_rows(weight) is not None):
+            # Match the old remapper's CPU FP16 dequantization, not the
+            # later encoder's potentially different computation dtype.
+            weight._forge_preserved_embedding_fp16 = True
+            return weight
+    return weight.dequantize_as_pytorch_parameter()
+
+
 def _reverse_qwen35(sd: dict[str, torch.Tensor], num_k_heads: int):
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    bounded = single_gpu_flag("remaining_experiments")
     plain = lambda x: dequantize(x, torch.float32).as_subclass(torch.Tensor)
 
     for key in list(sd.keys()):
@@ -47,12 +97,12 @@ def _reverse_qwen35(sd: dict[str, torch.Tensor], num_k_heads: int):
         for name in ("in_proj_qkv.weight", "conv1d.weight", "in_proj_z.weight"):
             t = sd[f"{prefix}{name}"]
             offset = t.shape[0] - v_perm.shape[0]
-            t.data = t.data[torch.cat([torch.arange(offset), offset + v_perm])]
+            _remap_qwen35_rows(t, torch.cat([torch.arange(offset), offset + v_perm]), bounded)
         for name in ("in_proj_a.weight", "in_proj_b.weight", "A_log", "dt_bias"):
             t = sd[f"{prefix}{name}"]
-            t.data = t.data[perm(1)]
+            _remap_qwen35_rows(t, perm(1), bounded)
 
-        sd[f"{prefix}out_proj.weight"] = dequantize(sd[f"{prefix}out_proj.weight"], torch.float16)[:, v_perm]
+        sd[f"{prefix}out_proj.weight"] = _remap_qwen35_columns(sd[f"{prefix}out_proj.weight"], v_perm, bounded)
 
     return sd
 
@@ -92,7 +142,7 @@ def gguf_remapping(state_dict: dict[str, torch.Tensor], metadata: dict) -> dict[
             for s, d in qwen_35_format.items():
                 k = k.replace(s, d)
             new_sd[k] = v
-        new_sd["model.language_model.embed_tokens.weight"] = new_sd["model.language_model.embed_tokens.weight"].dequantize_as_pytorch_parameter()
+        new_sd["model.language_model.embed_tokens.weight"] = _remap_text_embedding(new_sd["model.language_model.embed_tokens.weight"], architecture)
         state_dict.clear()
         state_dict = _reverse_qwen35(new_sd, int(metadata["qwen35.ssm.group_count"]))
 
@@ -118,7 +168,7 @@ def gguf_remapping(state_dict: dict[str, torch.Tensor], metadata: dict) -> dict[
             for s, d in gguf_t5_format.items():
                 k = k.replace(s, d)
             new_sd[k] = v
-        new_sd["shared.weight"] = new_sd["shared.weight"].dequantize_as_pytorch_parameter()
+        new_sd["shared.weight"] = _remap_text_embedding(new_sd["shared.weight"], architecture)
         state_dict.clear()
         state_dict = new_sd
 
@@ -154,7 +204,7 @@ def gguf_remapping(state_dict: dict[str, torch.Tensor], metadata: dict) -> dict[
             for s, d in gguf_llm_format.items():
                 k = k.replace(s, d)
             new_sd[k] = v
-        new_sd["model.embed_tokens.weight"] = new_sd["model.embed_tokens.weight"].dequantize_as_pytorch_parameter()
+        new_sd["model.embed_tokens.weight"] = _remap_text_embedding(new_sd["model.embed_tokens.weight"], architecture)
         state_dict.clear()
         state_dict = new_sd
 

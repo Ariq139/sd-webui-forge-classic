@@ -59,8 +59,9 @@ def load_state_dict(model: torch.nn.Module, sd: dict[str, torch.Tensor], ignore_
     unexpected = [x for x in unexpected if x not in ignore_errors]
 
     if ignore_start is not None:
-        missing = [x for x in missing if not x.startswith(tuple(ignore_start))]
-        unexpected = [x for x in unexpected if not x.startswith(tuple(ignore_start))]
+        prefixes = (ignore_start,) if isinstance(ignore_start, str) else tuple(ignore_start)
+        missing = [x for x in missing if not x.startswith(prefixes)]
+        unexpected = [x for x in unexpected if not x.startswith(prefixes)]
 
     unexpected = [x for x in unexpected if "comfy_attention" not in x]
 

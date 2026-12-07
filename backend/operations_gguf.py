@@ -243,6 +243,8 @@ class ParameterGGUF(torch.nn.Parameter):
         new.computation_dtype = self.computation_dtype
         new.baked = self.baked
         new.is_largest_weight = getattr(self, "is_largest_weight", False)
+        if getattr(self, "_forge_preserved_embedding_fp16", False):
+            new._forge_preserved_embedding_fp16 = True
         return new
 
     def to(self, *args, **kwargs):
@@ -299,11 +301,52 @@ def _row_subset(weight, rows):
     return selected
 
 
+def try_preserved_gguf_embedding(layer, indices):
+    """Decode selected rows on their source device in the legacy FP16 dtype."""
+    from backend.sampling.invariant_cache import cache_dependencies_safe
+    weight = layer.weight
+    if (not getattr(weight, "_forge_preserved_embedding_fp16", False)
+            or type(indices) is not torch.Tensor or indices.dtype not in (torch.int32, torch.int64)
+            or not indices.numel() or weight.computation_dtype != torch.float16
+            or weight.device.type not in ("cpu", "cuda")
+            or indices.device.type not in ("cpu", "cuda")
+            or weight.device.type == "cuda" and indices.device != weight.device
+            or torch.is_grad_enabled() or torch.compiler.is_compiling()
+            or indices.is_cuda and torch.cuda.is_current_stream_capturing()
+            or layer.max_norm is not None or layer.scale_grad_by_freq or layer.sparse
+            or layer.weight_function or layer.bias_function or not cache_dependencies_safe(layer)
+            or getattr(layer, "forge_force_cast_weights", False)):
+        return None
+    rows = _packed_k_rows(weight)
+    if rows is None:
+        return None
+    ids = indices.detach().to(device=rows.device, dtype=torch.long).flatten()
+    if ids.min().item() < 0 or ids.max().item() >= rows.shape[0]:
+        return None
+    width = weight.shape[1]
+    # Bound decoded rows, gather indices and conversion work to a small group.
+    per_row = max(1, width * 12 + rows.shape[1])
+    step = max(1, min(2048, 16 * 1024**2 // per_row))
+    out = torch.empty((ids.numel(), width), device=indices.device, dtype=layer._dtype)
+    for start in range(0, ids.numel(), step):
+        stop = min(start + step, ids.numel())
+        unique, inverse = torch.unique(ids[start:stop], sorted=True, return_inverse=True)
+        selected = _row_subset(weight, rows.index_select(0, unique))
+        decoded = dequantize_tensor(selected)
+        out[start:stop].copy_(decoded.index_select(0, inverse).to(device=indices.device, dtype=layer._dtype))
+        del selected, decoded, unique, inverse
+    return out.reshape(*indices.shape, width)
+
+
 def try_cpu_gguf_embedding(layer, indices):
     from backend.single_gpu_fastpaths import single_gpu_flag
     from backend.sampling.invariant_cache import cache_dependencies_safe
     from backend.remaining_performance import gather_packed_rows
     weight = layer.weight
+    if getattr(weight, "_forge_preserved_embedding_fp16", False):
+        # Do not silently switch a retained table to the native CUDA decoder:
+        # the old remapper dequantized it on the CPU in FP16.
+        return try_preserved_gguf_embedding(layer, indices)
     if (not (single_gpu_flag("memory_safeguards") or single_gpu_flag("remaining_experiments")) or torch.is_grad_enabled()
             or torch.compiler.is_compiling() or indices.device.type not in ("cpu", "cuda")
             or indices.is_cuda and torch.cuda.is_current_stream_capturing()

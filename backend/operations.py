@@ -729,8 +729,13 @@ class ForgeOperationsGGUF(ForgeOperations):
 
         def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
             if prefix + "weight" in state_dict:
-                self.weight = utils.tensor2parameter(state_dict[prefix + "weight"].to(device=self._initial_device))
-                self.weight.computation_dtype = self._computation_dtype
+                source = state_dict[prefix + "weight"]
+                retained = getattr(source, "_forge_preserved_embedding_fp16", False)
+                if retained and (self.max_norm is not None or self.scale_grad_by_freq or self.sparse):
+                    source = source.dequantize_as_pytorch_parameter()
+                    retained = False
+                self.weight = utils.tensor2parameter(source.to(device=self._initial_device))
+                self.weight.computation_dtype = torch.float16 if retained else self._computation_dtype
             self._initial_device = None
 
         def _apply(self, fn, recurse=True):
@@ -747,6 +752,14 @@ class ForgeOperationsGGUF(ForgeOperations):
                 selected = try_cpu_gguf_embedding(self, x)
                 if selected is not None:
                     return selected
+                if getattr(self.weight, "_forge_preserved_embedding_fp16", False):
+                    # Patched/unsupported calls retain the eager dense
+                    # semantics, including FP16 rounding before the cast.
+                    weight, bias, signal = weights_manual_cast(self, x, weight_fn=dequantize_tensor,
+                                                               skip_weight_dtype=True, skip_bias_dtype=True)
+                    with main_stream_worker(weight, bias, signal):
+                        return torch.nn.functional.embedding(x, weight, self.padding_idx, self.max_norm,
+                                                             self.norm_type, self.scale_grad_by_freq, self.sparse).to(self._dtype)
                 weight, bias, signal = weights_manual_cast(self, x, weight_fn=lambda value: value, skip_weight_dtype=True, skip_bias_dtype=True)
                 with main_stream_worker(weight, bias, signal):
                     fast_output = try_llamacpp_cuda_embedding(weight, x, self._dtype)
