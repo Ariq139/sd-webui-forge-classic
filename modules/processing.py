@@ -31,6 +31,7 @@ from backend.image_postprocessing import can_decode_direct_pixels, chw_to_uint8
 from backend.modules.k_prediction import rescale_zero_terminal_snr_sigmas
 from backend.utils import hash_tensor
 from modules.latent_retention import retain_latents, scripts_require_latents
+from modules.grid_policy import DEFAULT_THRESHOLD, requested_images, completed_images, skip_automatic_grid
 from modules import infinite_generation as inf
 from modules import batch_planning, grouped_inputs, devices, errors, extra_networks, images, infotext_utils, masking, profiling, prompt_parser, rng, scripts, script_callbacks, sd_samplers, sd_samplers_common, sd_unet, sd_vae_approx
 from modules.sd_models import apply_token_merging, forge_model_reload
@@ -1231,6 +1232,7 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
     batch_plan = getattr(p, "_extra_network_batch_plan", None)
     original_batch_size = getattr(p, "_extra_network_original_batch_size", p.batch_size)
     original_n_iter = getattr(p, "_extra_network_original_n_iter", p.n_iter)
+    grid_requested_images = requested_images(original_batch_size, original_n_iter, batch_plan)
     grouped_img2img = isinstance(p, StableDiffusionProcessingImg2Img) and (batch_plan is not None or p.infinite_generation)
     if grouped_img2img:
         if _is_video or args.dynamic_args.pid or getattr(p, "init_latent", None) is not None:
@@ -1700,7 +1702,18 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
             p.comment(f"Bulk gallery limit omitted {gallery_omitted} saved images; files remain on disk.")
         index_of_first_image = 0
         unwanted_grid_because_of_img_count = len(output_images) < 2 and opts.grid_only_if_multiple
-        if output_images and (opts.return_grid or opts.grid_save) and not p.do_not_save_grid and not unwanted_grid_because_of_img_count:
+        selected_script = p.script_args.get(0, 0) if isinstance(p.script_args, dict) else (p.script_args[0] if p.script_args else 0)
+        preserve_grid = (p.is_api or bool(selected_script) or getattr(p, "is_xyz_pass", False)
+                         or (p.scripts is not None and scripts_require_latents(p.scripts, p.script_args, "requires_image_grid")))
+        skip_bulk_grid = skip_automatic_grid(
+            getattr(opts, "forge_skip_grid_at_image_count", DEFAULT_THRESHOLD),
+            requested=grid_requested_images,
+            completed=completed_images(output_images, gallery_omitted),
+            infinite=p.infinite_generation,
+            preserve=preserve_grid,
+        )
+        if (output_images and (opts.return_grid or opts.grid_save) and not p.do_not_save_grid
+                and not unwanted_grid_because_of_img_count and not skip_bulk_grid):
             pages = grid_pages(output_images, grid_budget) if grid_budget else (output_images,)
             grids = []
             returned_bytes = 0

@@ -11,6 +11,7 @@ import modules.scripts
 import modules.shared as shared
 from modules import images
 from modules.batch_gallery import BatchGallery
+from modules.grid_policy import grid_request_scope
 from modules.infotext_utils import (
     create_override_settings_dict,
     parse_generation_parameters,
@@ -165,9 +166,12 @@ def process_batch(p: StableDiffusionProcessingImg2Img, input, output_dir, inpain
             p.override_settings["samples_filename_pattern"] = filename_pattern
 
         try:
-            proc = modules.scripts.scripts_img2img.run(p, *args)
-            if proc is None:
-                proc = process_images(p)
+            # The threshold applies to the whole directory/upload request,
+            # not the small per-input calls to process_images.
+            with grid_request_scope(len(batch_images) * requested_batch_size * requested_n_iter):
+                proc = modules.scripts.scripts_img2img.run(p, *args)
+                if proc is None:
+                    proc = process_images(p)
         finally:
             # A grouped single-image fallback must not shrink later inputs.
             p.batch_size, p.n_iter = requested_batch_size, requested_n_iter

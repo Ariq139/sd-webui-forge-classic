@@ -5,6 +5,7 @@ import gradio as gr
 from backend.text_processing import emphasis as sd_emphasis
 from modules import localization, shared, shared_gradio_themes, shared_items, ui_components, util
 from modules.options import OptionDiv, OptionHTML, OptionInfo, OptionRow, categories, options_section
+from modules.grid_policy import DEFAULT_THRESHOLD
 from modules.paths_internal import data_path, default_output_dir
 from modules.shared_cmd_options import cmd_opts
 from modules_forge import presets as forge_presets
@@ -48,6 +49,7 @@ options_templates.update(
             "grid_format": OptionInfo("jpg", "Image Format for Grids", gr.Dropdown, {"choices": ("jpg", "jpeg", "png", "webp", "jxl", "avif", "heif")}),
             "grid_extended_filename": OptionInfo(False, "Append extended info (seed, prompt, etc.) to the filename when saving grids"),
             "grid_only_if_multiple": OptionInfo(True, "Do not save grids that contain only one image"),
+            "forge_skip_grid_at_image_count": OptionInfo(DEFAULT_THRESHOLD, "Skip automatic collage when image count reaches", gr.Number, {"precision": 0, "minimum": 0}).info("Default 32. Ordinary WebUI jobs with at least this many requested or completed images skip saving and displaying the final grid. Counts batch size × batch count and directory/upload inputs. 0 disables the rule. Infinite generation skips automatic grids when this rule is enabled. Selected scripts, scripts requiring grids, API requests and live previews are unchanged."),
             "grid_prevent_empty_spots": OptionInfo(True, "Prevent empty gaps within a grid"),
             "grid_zip_filename_pattern": OptionInfo("", "Filename pattern for saving .zip archives", component_args=hide_dirs).link("wiki", "https://github.com/AUTOMATIC1111/stable-diffusion-webui/wiki/Custom-Images-Filename-Name-and-Subdirectory"),
             "n_rows": OptionInfo(-1, "Grid Row Count", gr.Slider, {"minimum": -1, "maximum": 16, "step": 1}).info("-1 for autodetect; 0 for the same as batch size"),

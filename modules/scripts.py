@@ -73,6 +73,8 @@ class Script:
     """
     requires_all_results = False
     """Disable the opt-in bulk gallery limit for this script."""
+    requires_image_grid = False
+    """Preserve the ordinary final collage even when automatic suppression is enabled."""
     requires_original_batch = False
     """Disable opt-in microbatching when the requested simultaneous batch is required."""
     requires_sync_image_saves = False
