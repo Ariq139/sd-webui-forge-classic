@@ -34,6 +34,7 @@ from backend.weight_prefetch import weight_prefetch_scope
 from backend.fused_pointwise import norm_affine, cast_gated_residual
 from backend.utils import pad_to_patch_size
 from backend.single_gpu_fastpaths import single_gpu_flag, dense_tokenwise_head
+from backend.anima_schedule import scheduled_embedding, scheduled_modulations
 
 BLOCK_MAPPINGS: Final[dict[tuple[int, int], list[int]]] = {
     (28, 40): [0, 1, 1, 2, 3, 3, 4, 5, 5, 6, 7, 7, 8, 9, 9, 10, 11, 11, 12, 13, 14, 14, 15, 16, 16, 17, 18, 18, 19, 20, 20, 21, 22, 22, 23, 24, 24, 25, 26, 27],
@@ -354,7 +355,10 @@ class Block(nn.Module):
                     self.adaln_modulation_mlp)
         # The three branches have an identical stateless SiLU. Do not bypass
         # the Sequential or activation on patched/observable/custom modules.
-        if (type(self) is Block and single_gpu_flag("remaining_experiments")
+        cached_mods = scheduled_modulations(self, emb_B_T_D)
+        if cached_mods is not None:
+            mods = cached_mods
+        elif (type(self) is Block and single_gpu_flag("remaining_experiments")
                 and emb_B_T_D.is_cuda and not torch.is_grad_enabled()
                 and not torch.cuda.is_current_stream_capturing()
                 and all(type(b) is nn.Sequential and len(b) == 3
@@ -554,8 +558,12 @@ class Anima(nn.Module):
 
         if timesteps_B_T.ndim == 1:
             timesteps_B_T = timesteps_B_T.unsqueeze(1)
-        t_embedding_B_T_D, adaln_lora_B_T_3D = self.t_embedder[1](self.t_embedder[0](timesteps_B_T).to(x_B_T_H_W_D.dtype))
-        t_embedding_B_T_D = self.t_embedding_norm(t_embedding_B_T_D)
+        scheduled = scheduled_embedding(self, timesteps_B_T, x_B_T_H_W_D.dtype)
+        if scheduled is None:
+            t_embedding_B_T_D, adaln_lora_B_T_3D = self.t_embedder[1](self.t_embedder[0](timesteps_B_T).to(x_B_T_H_W_D.dtype))
+            t_embedding_B_T_D = self.t_embedding_norm(t_embedding_B_T_D)
+        else:
+            t_embedding_B_T_D, adaln_lora_B_T_3D = scheduled
 
         block_kwargs = {
             "rope_emb_L_1_1_D": rope_emb_L_1_1_D.unsqueeze(1).unsqueeze(0),

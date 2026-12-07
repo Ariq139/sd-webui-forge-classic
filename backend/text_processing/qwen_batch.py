@@ -55,6 +55,11 @@ def encode_prompt_pairs(encoder, tokenizer, formatted_lines, format_condition, *
         from backend.remaining_performance import complete_prefix_sources
         if (type(encoder) is SDClipModel and cache_dependencies_safe(encoder)
                 and encoder.enable_attention_masks and not getattr(encoder, "zero_out_masked", False)
+                and not torch.compiler.is_compiling() and not torch.cuda.is_current_stream_capturing()
+                and not torch.is_autocast_enabled(device.type)
+                and not any(getattr(m, "weight_function", None) or getattr(m, "bias_function", None)
+                            or getattr(m, "forge_force_cast_weights", False)
+                            for m in encoder.transformer.modules())
                 and len(unique) <= 8):
             prefix_sources = complete_prefix_sources(tokens, special_tokens=tuple(
                 value for key, value in encoder.special_tokens.items() if key in ("pad", "end")))
@@ -63,10 +68,11 @@ def encode_prompt_pairs(encoder, tokenizer, formatted_lines, format_condition, *
             result = encoder.encode_token_weights(chunks[source])[0]
             if result.shape[-2] != len(tokens[source]):
                 continue
-            cache[source] = format_condition(result)
+            # Format slices first: format_condition may be a view or rearrangement.
             for line, owner in prefix_sources.items():
                 if owner == source:
                     cache[line] = format_condition(result[..., :len(tokens[line]), :].clone())
+            cache[source] = format_condition(result)
     for length, group in groups.items():
         group = [line for line in group if line not in cache]
         for i in range(0, len(group) - 1, 2):

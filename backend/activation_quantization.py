@@ -147,6 +147,8 @@ def _eager_linear_from_shared_rows(source, weight, weight_scale, bias, cache, qu
         from backend.fused_pointwise import _run
         m, n = q.shape[0], weight.shape[0]
         chunks = bounded_int8_row_chunks(m, n)
+        if chunks is not None and torch.cuda.mem_get_info(source.device)[0] > 512 * 1024**2 + m * n * 4:
+            chunks = None
         transposed = weight.T.contiguous()
         scales = weight_scale.to(device=source.device, dtype=torch.float32).reshape(1, -1)
         if chunks is not None:

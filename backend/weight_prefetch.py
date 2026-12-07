@@ -132,7 +132,11 @@ class WeightPrefetch:
 
         checked_memory = False
         copy_start = None
+        from backend.anima_schedule import cached_modulation_modules
+        cached_modules = cached_modulation_modules(block)
         for module in block.modules():
+            if module in cached_modules:
+                continue
             source = getattr(module, "weight", None)
             if (not isinstance(source, torch.Tensor) or source.device.type != "cpu"
                     or getattr(module, "weight_function", None)

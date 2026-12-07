@@ -90,6 +90,10 @@ def invariant_scope_active():
     return _CACHE.get() is not None and _REVISION.get() is not None
 
 
+def current_invariant_revision():
+    return _REVISION.get() if invariant_scope_active() else None
+
+
 def retain_reference_sources(refs):
     cache = _CACHE.get()
     if cache is None or _REVISION.get() is None:

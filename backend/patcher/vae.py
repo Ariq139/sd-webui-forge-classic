@@ -135,13 +135,20 @@ def tiled_scale_multidim(samples, function, tile=(64, 64), overlap=8, upscale_am
         groups = consecutive_tile_groups(tiles(), allow_pair) if allow_pair is not None else (
             (item,) for item in tiles())
         for group in groups:
+            decoded = None
             if len(group) == 2:
-                decoded = function(torch.cat([item[0] for item in group], dim=0)).to(output_device)
-                if decoded.shape[0] != 2:
+                try:
+                    decoded = function(torch.cat([item[0] for item in group], dim=0)).to(output_device)
+                except Exception as error:
+                    if not memory_management.is_oom(error):
+                        raise
+                if decoded is None:
+                    # Release the failed optional pair before retrying each tile.
+                    memory_management.soft_empty_cache(force=True)
+                elif decoded.shape[0] != 2:
                     raise RuntimeError("Native tiled VAE decode changed batch size")
-                outputs = decoded.split(1)
-            else:
-                outputs = (function(group[0][0]).to(output_device),)
+            outputs = decoded.split(1) if decoded is not None else (
+                function(item[0]).to(output_device) for item in group)
             for (_, upscaled), ps in zip(group, outputs):
                 feathers = tuple(round(get_scale(d, overlap[d])) for d in range(dims))
                 if reuse_masks and type(ps) is torch.Tensor:
@@ -172,6 +179,7 @@ def tiled_scale_multidim(samples, function, tile=(64, 64), overlap=8, upscale_am
 
                 o.add_(ps * mask)
                 o_d.add_(mask)
+            del ps, outputs, decoded
 
         output[b : b + 1] = out / out_div
     return output
