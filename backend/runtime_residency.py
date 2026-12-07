@@ -102,9 +102,6 @@ class Capture:
         self.seen.clear()
 
     def close(self):
-        # Poll completed events once more without synchronizing. Keep the
-        # bounded weak model-keyed evidence for the next compatible load.
-        self.poll()
         self.pending.clear()
         self.accepted.clear()
         self.names.clear()
@@ -117,9 +114,13 @@ def sampling_residency_scope():
     token = _SESSION.set(session)
     try:
         yield session
+        # Do not poll after a failed generation/device error.
+        session.poll()
     finally:
-        session.close()
-        _SESSION.reset(token)
+        try:
+            session.close()
+        finally:
+            _SESSION.reset(token)
 
 
 @contextmanager
@@ -156,7 +157,7 @@ class TransferTicket:
         self.end.record(self.stream)
 
     def begin_wait(self, stream):
-        if self.end is None or _ACTIVE.get() is not self.capture or stream is self.stream:
+        if self.end is None or _ACTIVE.get() is not self.capture or stream == self.stream:
             return None
         import torch
         start = torch.cuda.Event(enable_timing=True)

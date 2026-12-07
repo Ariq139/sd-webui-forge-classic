@@ -132,6 +132,8 @@ class WeightPrefetch:
         # in-flight and retired buffers are still charged until completion.
         from backend import memory_management
         allowance = memory_management.runtime_prefetch_budget(self.budget) - self.bytes
+        if self.pool is not None:
+            self.pool.trim(allowance)
         if allowance <= 0:
             return
         from backend.operations_gguf import ParameterGGUF
@@ -202,7 +204,7 @@ class WeightPrefetch:
                     values = self.pool.take(parts, self.device) if self.pool is not None else None
                     if values is None:
                         if self.pool is not None:
-                            self.pool.trim(self.budget - self.bytes - size)
+                            self.pool.trim(memory_management.runtime_prefetch_budget(self.budget) - self.bytes - size)
                         values = tuple(torch.empty_like(part, device=self.device) for part in parts)
                     else:
                         with record_region("forge::weight_prefetch_buffer_reuse"):

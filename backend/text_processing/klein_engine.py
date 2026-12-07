@@ -34,7 +34,9 @@ class Qwen3_4B_8B_Engine:
         def format_condition(cond):
             # The requested layers are already ordered on axis 1.
             # Keep the old indexing error for incomplete encoder output.
-            if type(cond) is torch.Tensor and cond.ndim == 4 and cond.shape[1] >= 3:
+            from backend.single_gpu_fastpaths import single_gpu_flag
+            if (single_gpu_flag("memory_safeguards") and type(cond) is torch.Tensor
+                    and cond.ndim == 4 and cond.shape[1] >= 3):
                 cond = cond[:, :3]
             else:
                 cond = torch.stack((cond[:, 0], cond[:, 1], cond[:, 2]), dim=1)

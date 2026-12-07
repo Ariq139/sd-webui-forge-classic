@@ -11,15 +11,15 @@ def tile_ranges(total, tile_rows):
 
 @contextmanager
 def packed_tiles(rows, device, tile_rows, *, overlap=False):
-    ranges = tuple(tile_ranges(rows.shape[0], tile_rows))
+    count = (rows.shape[0] + tile_rows - 1) // tile_rows
     stream = None
-    if overlap and device.type == "cuda" and rows.device.type == "cpu" and rows.is_pinned() and len(ranges) > 1:
+    if overlap and device.type == "cuda" and rows.device.type == "cpu" and rows.is_pinned() and count > 1:
         from backend import memory_management
         # This stream is already bounded by the automatic host policy.
         stream = memory_management.get_offload_stream(device)
     if stream is None:
         yield ((start, end, rows[start:end].to(device=device, copy=True, non_blocking=False))
-               for start, end in ranges)
+               for start, end in tile_ranges(rows.shape[0], tile_rows))
         return
 
     current = torch.cuda.current_stream(device)
@@ -32,7 +32,8 @@ def packed_tiles(rows, device, tile_rows, *, overlap=False):
     consumed = [None, None]
 
     def stage(index):
-        start, end = ranges[index]
+        start = index * tile_rows
+        end = min(rows.shape[0], start + tile_rows)
         slot = index % 2
         with torch.cuda.stream(stream):
             if consumed[slot] is not None:
@@ -44,10 +45,10 @@ def packed_tiles(rows, device, tile_rows, *, overlap=False):
 
     def iterate():
         stage(0)
-        for index, (start, end) in enumerate(ranges):
+        for index, (start, end) in enumerate(tile_ranges(rows.shape[0], tile_rows)):
             slot = index % 2
             current.wait_event(ready[slot])
-            if index + 1 < len(ranges):
+            if index + 1 < count:
                 stage(index + 1)
             # The caller consumes this buffer on the original compute stream.
             yield start, end, buffers[slot][:end-start]

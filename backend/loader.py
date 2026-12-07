@@ -1115,7 +1115,8 @@ def _load_diffuser(path: os.PathLike, load_file=load_torch_file):
     return sd, metadata, guess
 
 
-def split_state_dict(path: os.PathLike, additional_state_dicts: list[os.PathLike] = None, *, load_file=load_torch_file):
+def split_state_dict(path: os.PathLike, additional_state_dicts: list[os.PathLike] = None, *, load_file=None):
+    load_file = load_torch_file if load_file is None else load_file
     try:
         sd, metadata, guess = _load_unet(path, load_file)
     except ModuleNotFoundError:
@@ -1259,25 +1260,21 @@ def forge_loader(sd: os.PathLike, additional_state_dicts: list[os.PathLike] = No
     """Load a checkpoint through Forge's normal component loader."""
     from backend.single_gpu_fastpaths import single_gpu_flag
     from backend.metadata_checkpoint import MetadataCheckpoint, MetadataPlanUnsupported, component_metadata_supported
-    files = [sd, *(additional_state_dicts or [])]
+    files = [sd, *(additional_state_dicts if isinstance(additional_state_dicts, list) else [])]
     if (single_gpu_flag("memory_safeguards") and all(str(path).lower().endswith((".safetensors", ".sft")) for path in files)):
         # Admit only the audited native shape/key detection paths. Data
         # transformations and unrecognized models retain the eager loader.
-        from modules_forge.packages.huggingface_guess import model_list
+        from huggingface_guess import model_list
         supported = (model_list.Flux, model_list.FluxSchnell, model_list.Flux2K4B,
                      model_list.Flux2K9B, model_list.ZImage, model_list.Anima, model_list.Krea2)
         with MetadataCheckpoint(disable_mmap=utils.DISABLE_MMAP) as plan:
             try:
                 state_dicts, estimated_config = split_state_dict(sd, additional_state_dicts=additional_state_dicts,
                                                                  load_file=plan.load_file)
-                # huggingface_guess is exposed as a top-level package too;
-                # compare against the exact module imported by guess().
-                import huggingface_guess.model_list as native_models
-                supported = tuple(getattr(native_models, cls.__name__) for cls in supported)
                 if (type(estimated_config) not in supported or getattr(estimated_config, "nunchaku", False)
                         or not component_metadata_supported(state_dicts)):
                     raise MetadataPlanUnsupported("Unaudited component routing")
-            except (MetadataPlanUnsupported, AttributeError, TypeError, NotImplementedError, ModuleNotFoundError):
+            except (MetadataPlanUnsupported, AttributeError, TypeError, NotImplementedError, ModuleNotFoundError, KeyError, AssertionError):
                 # No model has been constructed yet. Drop descriptors/small
                 # tensors before the standard load; never retry a partial model.
                 state_dicts = estimated_config = None

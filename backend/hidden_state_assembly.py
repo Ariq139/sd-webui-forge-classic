@@ -21,7 +21,7 @@ class HiddenStateAssembly:
                 or value.shape != self.buffer[:, 0].shape):
             # Preserve native cat dtype/shape rules if a caller supplies an
             # unexpected state. Previously copied values remain independent.
-            self.fallback = [] if self.buffer is None else list(self.buffer[:, :self.written].split(1, dim=1))
+            self.fallback = [] if self.buffer is None or self.written == 0 else list(self.buffer[:, :self.written].split(1, dim=1))
             self.buffer = None
             self.fallback.append(value.unsqueeze(1).clone())
             return
@@ -40,7 +40,7 @@ class HiddenStateAssembly:
 
 
 def hidden_state_count(request, layer_count):
-    if request == "all":
+    if type(request) is str and request == "all":
         return layer_count + 1
     if type(request) is list and all(type(index) is int for index in request):
         return len(set(request).intersection(range(layer_count + 1)))
