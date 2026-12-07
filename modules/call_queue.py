@@ -105,10 +105,13 @@ def wrap_gradio_gpu_call(func, extra_outputs=None, *, result_tab=None):
                 logging.getLogger(__name__).exception("Failed to retain generation result")
                 results.finish(token, result_tab, None, ttl=recovery_ttl(getattr(shared.opts, "forge_recovery_minutes", DEFAULT_RECOVERY_MINUTES)))
         from modules.mobile_gallery import paginated_token, page_result
+        from modules.ui_result_recovery import resolve_delivery_gallery
+        page = None
         if paginated_token(token):
             result, page = page_result(result, retained=results.status(token, result_tab) == "ready")
-            return receipt(result, token, "normal", page)
-        return receipt(result, token, "normal")
+        # Retain file references through cache admission and page geometry.
+        result, kind = resolve_delivery_gallery(result)
+        return receipt(result, token, kind, page if kind == "normal" else None)
 
     return deliver
 

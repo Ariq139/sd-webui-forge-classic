@@ -230,6 +230,10 @@ def txt2img_function(id_task: str, request: gr.Request, *args, _native_seed=None
         processed = modules.scripts.scripts_txt2img.run(p, *p.script_args)
 
         if processed is None:
+            # Only this native UI fallback may return private saved-image references.
+            # API, extension and hires callers retain PIL results.
+            from modules import progress
+            p._forge_native_ui_request = progress.current_recovery_owner is not None
             processed = processing.process_images(p)
 
     shared.total_tqdm.clear()

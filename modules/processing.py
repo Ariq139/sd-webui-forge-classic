@@ -1053,10 +1053,10 @@ def process_images_inner(p: StableDiffusionProcessing) -> Processed:
         return _process_images_inner(p)
 
 
-def _bulk_plain_txt2img(p, attribute):
+def _bulk_plain_txt2img(p, attribute, *, require_bulk=True):
     from modules.batch_resources import current_bulk
     selected = p.script_args.get(0, 0) if isinstance(p.script_args, dict) else (p.script_args[0] if p.script_args else 0)
-    return (current_bulk() is not None and type(p) is StableDiffusionProcessingTxt2Img
+    return ((not require_bulk or current_bulk() is not None) and type(p) is StableDiffusionProcessingTxt2Img
             and not p.infinite_generation and not p.refiner_checkpoint_info
             and not getattr(p, "enable_hr", False) and not getattr(p, "txt2img_upscale", False)
             and not shared.sd_model.is_wan and not args.dynamic_args.pid
@@ -1065,8 +1065,12 @@ def _bulk_plain_txt2img(p, attribute):
 
 
 def _bulk_microbatch(p):
-    if (not getattr(opts, "forge_bulk_microbatch", False) or p.batch_size <= 1
-            or not _bulk_plain_txt2img(p, "requires_original_batch") or p.restore_faces
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    from modules.batch_resources import current_bulk
+    explicit = current_bulk() is not None and getattr(opts, "forge_bulk_microbatch", False)
+    automatic = single_gpu_flag("memory_safeguards") and getattr(p, "_forge_native_ui_request", False) and not p.is_api
+    if (not (explicit or automatic) or p.batch_size <= 1
+            or not _bulk_plain_txt2img(p, "requires_original_batch", require_bulk=not automatic) or p.restore_faces
             or any(script_callbacks.callback_map.get(name) for name in
                    ("callbacks_cfg_denoiser", "callbacks_cfg_denoised", "callbacks_cfg_after_cfg", "callbacks_extra_noise"))):
         return
@@ -1076,6 +1080,14 @@ def _bulk_microbatch(p):
     unet = p.sd_model.forge_objects.unet
     if type(unet.model) is not KModel or unet.load_device.type != "cuda":
         return
+    if not explicit:
+        if memory_management.get_total_memory(unet.load_device) > 8.5 * 1024**3:
+            return
+        # Never silently split a batch observed by an extension.
+        if p.scripts is not None and any(p.scripts.ordered_scripts(name) for name in
+                ("before_process_batch", "process_batch", "postprocess_batch", "postprocess_batch_list",
+                 "post_sample", "process_before_every_sampling", "after_extra_networks_activate")):
+            return
     vae = p.sd_model.forge_objects.vae
     ratio = vae.downscale_ratio
     if not isinstance(ratio, int) or ratio <= 0:
@@ -1261,6 +1273,30 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
     gallery_omitted = 0
     gallery_kept = 0
     plain_bulk = _bulk_plain_txt2img(p, "requires_all_results")
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    from backend import memory_management
+    from modules.gallery_storage import compact_saved_samples, materialize_saved_samples
+    file_gallery = (
+        single_gpu_flag("memory_safeguards") and getattr(p, "_forge_native_ui_request", False)
+        and not p.is_api and progress.current_recovery_owner is not None
+        and _bulk_plain_txt2img(p, "requires_all_results", require_bulk=False)
+        and not getattr(p, "is_xyz_pass", False)
+        and p.save_samples() and not opts.return_mask and not opts.return_mask_composite
+        and not getattr(opts, "forge_bulk_gallery_mib", 0)
+        and str(opts.samples_format).lower() == "png"
+        and getattr(opts, "save_images_replace_action", "Override") != "Override"
+        and not any(script_callbacks.callback_map.get(name) for name in
+                    ("callbacks_before_image_saved", "callbacks_image_saved", "callbacks_image_grid"))
+        and (p.scripts is None or not p.scripts.ordered_scripts("postprocess"))
+        and (grid_requested_images >= 8 or memory_management.host_pressure_level() > 0)
+        and (p.do_not_save_grid or not (opts.return_grid or opts.grid_save)
+             or skip_automatic_grid(getattr(opts, "forge_skip_grid_at_image_count", DEFAULT_THRESHOLD),
+                                    requested=grid_requested_images, completed=0,
+                                    preserve=p.scripts is not None and scripts_require_latents(
+                                        p.scripts, p.script_args, "requires_image_grid")))
+    )
+    gallery_compacted = 0
+    compacted_through = 0
     if (plain_bulk and batch_plan is None and not p.is_api and p.save_samples()
             and not opts.return_mask and not opts.return_mask_composite):
         gallery_budget = max(0, int(getattr(opts, "forge_bulk_gallery_mib", 0))) * 1024**2
@@ -1650,6 +1686,12 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
                             logger.warning("Unable to publish completed image", exc_info=True)
                 completed_batch.clear()
 
+            if file_gallery:
+                if async_save:
+                    flush_saves()
+                gallery_compacted += compact_saved_samples(output_images, min(compacted_through, len(output_images)))
+                compacted_through = len(output_images)
+
             if not save_samples or state.interrupted or state.skipped:
                 if gallery_omitted:
                     # Preserve incomplete results without changing the gallery prefix.
@@ -1742,6 +1784,9 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
         )
         if (output_images and (opts.return_grid or opts.grid_save) and not p.do_not_save_grid
                 and not unwanted_grid_because_of_img_count and not skip_bulk_grid):
+            # If a late setting requires a grid, preserve the PIL contract.
+            if file_gallery:
+                output_images = materialize_saved_samples(output_images)
             pages = grid_pages(output_images, grid_budget) if grid_budget else (output_images,)
             grids = []
             returned_bytes = 0
@@ -1793,7 +1838,12 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
         res.seed, res.subseed = res.all_seeds[0], res.all_subseeds[0]
     res.video_path = video_path
 
+    if file_gallery and gallery_compacted:
+        logger.info("Retained %s completed saved samples as file references", gallery_compacted)
     if p.scripts is not None:
+        if file_gallery and p.scripts.ordered_scripts("postprocess"):
+            res.images = materialize_saved_samples(res.images)
+            res.extra_images = materialize_saved_samples(res.extra_images)
         p.scripts.postprocess(p, res)
 
     return res

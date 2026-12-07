@@ -160,6 +160,16 @@ def result_size(value, limit):
         return None
 
 
+def resolve_delivery_gallery(result):
+    if not isinstance(result, (tuple, list)) or len(result) != 5:
+        return result, "normal"
+    try:
+        return (restore_gallery(result[0]), *result[1:]), "normal"
+    except FileNotFoundError:
+        partial = stats_only(result)
+        return (partial if partial is not None else result), "partial"
+
+
 def receipt(result, token, kind, page=None):
     """Keep the existing five-component Gradio output contract."""
     if public_task(token) is None or kind not in ("normal", "restore", "partial", "unavailable"):
