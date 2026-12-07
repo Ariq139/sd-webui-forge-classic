@@ -99,10 +99,10 @@ def stats_only(result):
     if len(log.encode("utf-8")) > 256 * 1024:
         from html import escape
         log = "<p>" + escape(stats_text(result)) + "</p>"
-    # A partial receipt clears stale media and its matching metadata together.
-    return ({"value": [], "visible": True, "__type__": "update"},
-            {"value": None, "visible": False, "__type__": "update"},
-            "", "", log + "<p>Gallery recovery is unavailable; check saved output files.</p>")
+    # A delayed partial response must never erase a successfully delivered
+    # gallery. Skip all media/metadata updates and warn about possible staleness.
+    return (*({"__type__": "update"} for _ in range(4)),
+            log + "<p>Gallery recovery is unavailable; displayed images may be older. Check saved output files.</p>")
 
 
 def result_size(value, limit):

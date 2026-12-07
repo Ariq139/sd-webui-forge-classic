@@ -44,11 +44,11 @@ class ForgeGenerationRecovery {
     begin() {
         // Duplicate click/keyboard events reuse the same capability only
         // while the current request still owns the generation controls.
-        if (this.busy && this.record) return this.record.token;
+        if (this.busy && this.record && !this.record.serverDone) return this.record.token;
         this.stop();
         this.restoring = false;
         this.attempts = 0;
-        this.record = {token: this.env.token(), delivered: false, recover: false, terminal: false, stats: "", warning: ""};
+        this.record = {token: this.env.token(), delivered: false, serverDone: false, recover: false, terminal: false, stats: "", warning: ""};
         this.persist();
         this.refreshStats();
         this.setBusy(true);
@@ -61,7 +61,7 @@ class ForgeGenerationRecovery {
         if (!this.record || !this.env.visible()) return;
         const token = this.record.token;
         const epoch = this.epoch;
-        this.setBusy(true);
+        this.setBusy(!this.record.serverDone);
         this.stopPoll = this.env.watch(this.tab, token, response => {
             if (epoch !== this.epoch || !this.record || this.record.token !== token) return;
             this.stopPoll = null;
@@ -73,6 +73,9 @@ class ForgeGenerationRecovery {
                 this.refreshStats();
             }
             if (status === "ready") {
+                this.record.serverDone = true;
+                this.persist();
+                this.setBusy(false);
                 // Normal delivery may still be serializing the gallery.
                 // Do not mark it delivered just because sampling finished.
                 this.timer = this.env.later(() => {
@@ -87,6 +90,7 @@ class ForgeGenerationRecovery {
             } else if (status === "partial" || status === "unavailable") {
                 // Avoid overwriting an intact gallery with a partial recovery.
                 // Independent stats are still available even for huge results.
+                this.record.serverDone = true;
                 this.record.terminal = true;
                 if (!this.record.delivered || this.record.recover) {
                     this.record.warning = "Generation finished, but the full gallery is unavailable for recovery. Displayed images may be from the previous job; check saved output files.";
@@ -112,7 +116,7 @@ class ForgeGenerationRecovery {
         this.persist();
         this.restoring = true;
         this.attempts++;
-        this.setBusy(true);
+        this.setBusy(!this.record.serverDone);
         const token = this.record.token;
         this.timer = this.env.later(() => {
             this.timer = null;
@@ -142,12 +146,14 @@ class ForgeGenerationRecovery {
         }
         this.stop();
         this.restoring = false;
-        this.record.delivered = kind === "normal" || kind === "restore";
-        this.record.terminal = !this.record.delivered;
-        this.record.recover = !this.env.visible() && this.record.delivered;
+        this.record.serverDone = true;
+        const full = kind === "normal" || kind === "restore";
+        this.record.delivered = full || this.record.delivered;
+        this.record.terminal = !full;
+        this.record.recover = !this.env.visible() && full;
         const receivedStats = this.env.readStats?.(this.tab, token);
         if (receivedStats) this.record.stats = receivedStats.slice(0, 2048);
-        this.record.warning = this.record.delivered ? "" : "Full result recovery is unavailable. Check saved output files.";
+        this.record.warning = full ? "" : "Full result recovery is unavailable. Displayed images may be older; check saved output files.";
         this.persist();
         this.attempts = 0;
         this.refreshStats();
@@ -166,9 +172,11 @@ class ForgeGenerationRecovery {
     resume(reload = false) {
         if (!this.record || !this.env.visible()) return;
         this.refreshStats();
-        if (reload) {
+        if (this.restoring && !reload) return;
+        if (reload || (this.record.delivered && !this.record.terminal && this.env.hasReceipt && !this.env.hasReceipt(this.tab, this.record.token))) {
             this.record.recover = true;
             this.record.terminal = false;
+            this.persist();
         }
         if (this.record.recover || (!this.record.delivered && !this.record.terminal)) {
             this.attempts = 0;

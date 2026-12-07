@@ -4,13 +4,14 @@ const test = require("node:test");
 const {ForgeGenerationRecovery} = require("../javascript/generationRecovery.js");
 
 function harness(stored = null) {
-    let value = stored, number = 0, visible = true, busy = false, restored = 0;
+    let value = stored, number = 0, visible = true, busy = false, restored = 0, hasReceipt = true;
     let stats = [], watches = [], timers = new Map(), next = 0;
     const env = {
         read: () => value,
         write: (_, record) => { value = {...record}; },
         token: () => "task(" + String(++number).padStart(32, "0") + "." + "a".repeat(32) + ")",
         visible: () => visible,
+        hasReceipt: () => hasReceipt,
         buttons: (_, v) => { busy = v; },
         stats: (_, text, warning) => { stats = [text, warning]; },
         later: fn => { timers.set(++next, fn); return next; },
@@ -27,6 +28,7 @@ function harness(stored = null) {
         get busy() { return busy; }, get record() { return value; }, get restored() { return restored; },
         get stats() { return stats; },
         show(v) { visible = v; },
+        receiptPresent(v) { hasReceipt = v; },
         fire() { const callbacks = [...timers.values()]; timers.clear(); callbacks.forEach(fn => fn()); },
         result(kind, token) { controller.receive(kind + ":" + token + ":12345678"); },
     };
@@ -38,7 +40,7 @@ test("progress completion does not acknowledge gallery; later generations work",
     assert.equal(h.controller.begin(), a);
     h.watches.at(-1).done({result_status:"ready", result_stats:"Time taken: 90 sec."});
     assert.equal(h.record.delivered, false);
-    assert.equal(h.busy, true);
+    assert.equal(h.busy, false);
     h.result("normal", a);
     assert.equal(h.busy, false);
     const b = h.controller.begin();
@@ -118,4 +120,54 @@ test("duplicate restore does not start another gallery transfer", () => {
     const token = h.controller.begin();
     assert.equal(h.controller.requestRestore(), token);
     assert.equal(h.controller.requestRestore(), "");
+});
+
+
+test("new generation can start during recovery of a completed task", () => {
+    const h = harness();
+    const first = h.controller.begin();
+    h.watches.at(-1).done({result_status: "ready", result_stats: "Time taken: 100 sec."});
+    h.fire();
+    assert.equal(h.restored, 1);
+    assert.equal(h.record.serverDone, true);
+    assert.equal(h.busy, false);
+    const second = h.controller.begin();
+    assert.notEqual(second, first);
+    h.result("restore", first);
+    assert.equal(h.record.token, second);
+    assert.equal(h.record.delivered, false);
+    h.result("normal", second);
+    assert.equal(h.busy, false);
+});
+
+test("late partial recovery does not revoke an already delivered gallery", () => {
+    const h = harness();
+    const token = h.controller.begin();
+    h.result("normal", token);
+    h.result("partial", token);
+    assert.equal(h.record.delivered, true);
+    assert.equal(h.record.serverDone, true);
+    assert.equal(h.record.terminal, true);
+    assert.match(h.stats[1], /may be older/);
+});
+
+test("resume recovers a delivered job if its receipt disappeared", () => {
+    const h = harness();
+    const token = h.controller.begin();
+    h.result("normal", token);
+    h.receiptPresent(false);
+    h.controller.resume();
+    assert.equal(h.watches.at(-1).token, token);
+    assert.equal(h.record.recover, true);
+});
+
+test("online event does not restart an in-flight restore", () => {
+    const h = harness();
+    const token = h.controller.begin();
+    h.watches.at(-1).done({result_status: "ready"});
+    h.fire();
+    const count = h.watches.length;
+    h.controller.resume();
+    assert.equal(h.watches.length, count);
+    assert.equal(h.record.token, token);
 });

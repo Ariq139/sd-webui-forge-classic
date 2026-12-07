@@ -75,11 +75,8 @@ def no_config(*comps: gr.components.Component):
         setattr(comp, "_internal_preset_param", True)
 
 
-def cleanup():
-    from modules_forge.main_thread import last_exception
-
-    if last_exception == "OOM":
-        sd_models.unload_model_weights()
+# OOM recovery is performed on the serialized main-thread task. A delayed
+# browser event must not unload weights based on another job's last_exception.
 
 
 # Using constants for these since the variation selector isn't visible.
@@ -402,8 +399,8 @@ def create_ui():
                 show_progress=False,
             )
 
-            toprow.prompt.submit(**txt2img_args).then(fn=cleanup)
-            toprow.submit.click(**txt2img_args).then(fn=cleanup)
+            toprow.prompt.submit(**txt2img_args)
+            toprow.submit.click(**txt2img_args)
 
             txt2img_upscale_inputs = txt2img_inputs[0:1] + [output_panel.gallery, dummy_component_number, output_panel.generation_info] + txt2img_inputs[1:]
             output_panel.button_upscale.click(
@@ -770,8 +767,8 @@ def create_ui():
                 show_progress=False,
             )
 
-            toprow.prompt.submit(**img2img_args).then(fn=cleanup)
-            toprow.submit.click(**img2img_args).then(fn=cleanup)
+            toprow.prompt.submit(**img2img_args)
+            toprow.submit.click(**img2img_args)
 
             res_switch_btn.click(lambda w, h: (h, w), inputs=[width, height], outputs=[width, height], show_progress=False)
 

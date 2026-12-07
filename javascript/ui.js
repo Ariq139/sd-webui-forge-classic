@@ -181,6 +181,11 @@ function recoveryController(tab) {
                 showSubmitButtons(name, !busy);
                 showRestoreProgressButton(name, restore);
             },
+            hasReceipt(name, token) {
+                const log = gradioApp().getElementById("html_log_" + name);
+                const marker = log?.querySelector("[data-forge-result]");
+                return !!marker?.getAttribute("data-forge-result")?.includes(":" + token + ":");
+            },
             readStats(name, token) {
                 const log = gradioApp().getElementById("html_log_" + name);
                 const marker = log?.querySelector("[data-forge-result]");
@@ -411,8 +416,9 @@ function restoreStyleDeselection(tabname) {
 }
 
 onUiLoaded(function () {
-    showRestoreProgressButton("txt2img", localGet("txt2img_task_id"));
-    showRestoreProgressButton("img2img", localGet("img2img_task_id"));
+    for (const tab of ["txt2img", "img2img"]) {
+        showRestoreProgressButton(tab, !!recoveryController(tab).record);
+    }
     setTimeout(() => restoreProgressAfterPageResume(true), 0);
     setupResolutionPasting("txt2img");
     setupResolutionPasting("img2img");

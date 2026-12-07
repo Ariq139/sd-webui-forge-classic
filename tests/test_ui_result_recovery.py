@@ -59,7 +59,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(cache.status(key, "txt2img"), "partial")
         self.assertIn("120 sec.", cache.get_stats(key, "txt2img"))
         recovered = cache.get(key, "txt2img")
-        self.assertEqual(recovered[0]["value"], [])
+        self.assertEqual(recovered[:4], ({"__type__": "update"},) * 4)
         self.assertIn("7 GB", recovered[-1])
         self.assertEqual(cache.get_stats(key, "img2img"), "")
 
