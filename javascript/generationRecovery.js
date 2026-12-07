@@ -1,6 +1,6 @@
 // Generation completion and browser delivery are separate events.
-const forgeTokenPattern = /^task\(([0-9a-f]{32})\.([0-9a-f]{32})\)$/;
-const forgeReceiptPattern = /^(normal|restore|partial|unavailable):(task\([0-9a-f]{32}\.[0-9a-f]{32}\)):[0-9a-f]{8}$/;
+const forgeTokenPattern = /^task\(([0-9a-f]{32})\.([0-9a-f]{32})(?:\.m)?\)$/;
+const forgeReceiptPattern = /^(normal|restore|partial|unavailable):(task\([0-9a-f]{32}\.[0-9a-f]{32}(?:\.m)?\)):[0-9a-f]{8}$/;
 
 function forgePublicTask(token) {
     const match = forgeTokenPattern.exec(token || "");
@@ -39,6 +39,7 @@ class ForgeGenerationRecovery {
     setBusy(value) {
         this.busy = value;
         this.env.buttons(this.tab, value, !!this.record);
+        this.env.pager?.(this.tab, this.record, this.restoring);
     }
 
     begin() {
@@ -48,7 +49,7 @@ class ForgeGenerationRecovery {
         this.stop();
         this.restoring = false;
         this.attempts = 0;
-        this.record = {token: this.env.token(), delivered: false, serverDone: false, recover: false, terminal: false, stats: "", warning: ""};
+        this.record = {token: this.env.token(), delivered: false, serverDone: false, recover: false, terminal: false, stats: "", warning: "", page: 0, pages: 0, total: 0};
         this.persist();
         this.refreshStats();
         this.setBusy(true);
@@ -125,10 +126,20 @@ class ForgeGenerationRecovery {
             if (this.attempts < 3 && this.env.visible()) this.watch();
             else this.setBusy(false);
         }, 15000);
-        return token;
+        return token.endsWith(".m)") ? token + "#" + (this.record.page || 0) : token;
     }
 
-    receive(raw) {
+    changePage(page) {
+        if (!this.record || this.restoring || !this.record.delivered || this.record.terminal
+                || !Number.isInteger(page) || page < 0 || page >= this.record.pages || page === this.record.page) return;
+        this.record.page = page;
+        this.record.recover = true;
+        this.persist();
+        this.attempts = 0;
+        if (!this.env.restore(this.tab)) this.watch();
+    }
+
+    receive(raw, page = null) {
         const match = forgeReceiptPattern.exec(raw || "");
         if (!match || !this.record || this.lastReceipt === raw) return;
         this.lastReceipt = raw;
@@ -144,10 +155,26 @@ class ForgeGenerationRecovery {
             }
             return;
         }
+        const full = kind === "normal" || kind === "restore";
+        if (full && page && page.page !== (this.record.page || 0)) {
+            // An older page's Gradio output arrived out of order. Reapply the
+            // requested page without acknowledging this delivery.
+            this.record.recover = true;
+            this.persist();
+            this.restoring = false;
+            if (this.env.visible()) this.watch();
+            return;
+        }
         this.stop();
         this.restoring = false;
         this.record.serverDone = true;
-        const full = kind === "normal" || kind === "restore";
+        if (full && page) {
+            this.record.page = page.page;
+            this.record.pages = page.pages;
+            this.record.total = page.total;
+        } else if (full) {
+            this.record.page = this.record.pages = this.record.total = 0;
+        }
         this.record.delivered = full || this.record.delivered;
         this.record.terminal = !full;
         this.record.recover = !this.env.visible() && full;

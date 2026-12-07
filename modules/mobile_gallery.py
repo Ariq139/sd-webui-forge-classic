@@ -1,0 +1,84 @@
+"""Page the native UI result before Gradio serializes images.
+
+Only audited metadata with a known gallery-to-generated-image mapping is
+admitted. Full results remain in the existing capability-scoped cache.
+"""
+import html
+import json
+from modules.ui_result_utils import valid_gallery_kinds
+
+PAGE_SIZE = 12
+
+
+def mobile_token(token):
+    return isinstance(token, str) and token.endswith(".m)")
+
+
+def split_restore_request(value):
+    if not isinstance(value, str):
+        return None, 0
+    token, separator, page = value.partition("#")
+    if not separator:
+        return token, 0
+    if not mobile_token(token) or not page.isascii() or not page.isdecimal() or len(page) > 7:
+        return None, 0
+    return token, int(page)
+
+
+def page_result(result, page=0, *, retained=True):
+    if not isinstance(result, (tuple, list)) or len(result) != 5:
+        return result, None
+    gallery = result[0]
+    values = gallery.get("value") if isinstance(gallery, dict) else gallery
+    if not isinstance(values, (tuple, list)) or len(values) <= PAGE_SIZE:
+        return result, None
+    try:
+        data = json.loads(result[2])
+    except (ValueError, TypeError):
+        return result, None
+    if not isinstance(data, dict):
+        return result, None
+    count = len(values)
+    kinds = data.get("gallery_kinds")
+    texts = data.get("infotexts")
+    if not valid_gallery_kinds(kinds, count) or not isinstance(texts, list) or len(texts) != count:
+        return result, None
+    generated = sum(kind == "image" for kind in kinds)
+    arrays = ("all_prompts", "all_negative_prompts", "all_seeds", "all_subseeds")
+    if any(not isinstance(data.get(key), list) or len(data[key]) < generated for key in arrays):
+        return result, None
+    pages = (count + PAGE_SIZE - 1) // PAGE_SIZE
+    page = max(0, min(page, pages - 1)) if retained else 0
+    start, end = page * PAGE_SIZE, min((page + 1) * PAGE_SIZE, count)
+    before = sum(kind == "image" for kind in kinds[:start])
+    within = sum(kind == "image" for kind in kinds[start:end])
+    selected_kinds = kinds[start:end]
+    first = next((i for i, kind in enumerate(selected_kinds) if kind != "grid"), len(selected_kinds))
+    info = dict(data)
+    for key in arrays:
+        info[key] = data[key][before:before + within]
+    info["infotexts"] = texts[start:end]
+    info["gallery_kinds"] = selected_kinds
+    info["index_of_first_image"] = first
+    info["_forge_mobile_page"] = {
+        "page": page, "pages": pages if retained else 1, "total": count,
+        "start": start, "end": end, "generated_offset": before,
+        "generated_total": generated, "retained": retained,
+    }
+    # Native seed reuse is based on per-image infotext. Also align the
+    # top-level fallback seed and prompt with the page's first generated image.
+    for scalar, array in zip(("prompt", "negative_prompt", "seed", "subseed"), arrays):
+        if info[array]:
+            info[scalar] = info[array][0]
+    output = dict(gallery) if isinstance(gallery, dict) else {"__type__": "update"}
+    output.update(value=list(values[start:end]), selected_index=0)
+    text = texts[start]
+    infotext = "<p>" + html.escape(text).replace("\n", "<br>\n") + "</p>" if isinstance(text, str) else ""
+    log = result[-1]
+    if not isinstance(log, str):
+        return result, None
+    log += ("<p>Mobile gallery: images %d-%d of %d. Save/ZIP applies to the displayed page.</p>"
+            % (start + 1, end, count))
+    if not retained:
+        log += "<p>Only the first page could be retained. Other saved images remain in the output directory.</p>"
+    return (output, result[1], json.dumps(info), infotext, log), info["_forge_mobile_page"]

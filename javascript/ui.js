@@ -174,12 +174,16 @@ function recoveryController(tab) {
                 const bytes = new Uint8Array(32);
                 window.crypto.getRandomValues(bytes);
                 const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
-                return "task(" + hex.slice(0, 32) + "." + hex.slice(32) + ")";
+                const mobile = window.matchMedia("(max-width: 700px), (pointer: coarse)").matches;
+                return "task(" + hex.slice(0, 32) + "." + hex.slice(32) + (mobile ? ".m)" : ")");
             },
             visible: () => document.visibilityState !== "hidden",
             buttons(name, busy, restore) {
                 showSubmitButtons(name, !busy);
                 showRestoreProgressButton(name, restore);
+            },
+            pager(name, record, restoring) {
+                renderMobilePager(name, record, restoring);
             },
             hasReceipt(name, token) {
                 const log = gradioApp().getElementById("html_log_" + name);
@@ -282,12 +286,62 @@ function submit_extras() {
 function restoreProgressTxt2img() { return [recoveryController("txt2img").requestRestore()]; }
 function restoreProgressImg2img() { return [recoveryController("img2img").requestRestore()]; }
 
+function renderMobilePager(tab, record, restoring) {
+    const root = gradioApp();
+    const gallery = root.getElementById(tab + "_gallery");
+    if (!gallery) return;
+    let bar = root.getElementById(tab + "_mobile_pager");
+    const show = record?.pages > 1;
+    if (!show) {
+        bar?.remove();
+        return;
+    }
+    if (!bar) {
+        bar = document.createElement("div");
+        bar.id = tab + "_mobile_pager";
+        bar.className = "forge-mobile-pager";
+        const prev = document.createElement("button"), next = document.createElement("button"), label = document.createElement("span");
+        prev.type = next.type = "button";
+        prev.textContent = "Previous";
+        next.textContent = "Next";
+        prev.addEventListener("click", () => {
+            const c = recoveryController(tab);
+            c.changePage(c.record.page - 1);
+        });
+        next.addEventListener("click", () => {
+            const c = recoveryController(tab);
+            c.changePage(c.record.page + 1);
+        });
+        bar.append(prev, label, next);
+    }
+    if (bar.previousElementSibling !== gallery) gallery.after(bar);
+    const label = "Page " + (record.page + 1) + " / " + record.pages + " (" + record.total + " images)";
+    if (bar.children[1].textContent !== label) bar.children[1].textContent = label;
+    bar.children[0].disabled = !!restoring || !!record.terminal || record.page === 0;
+    bar.children[2].disabled = !!restoring || !!record.terminal || record.page + 1 >= record.pages;
+}
+
 function observeGenerationReceipts() {
     for (const tab of ["txt2img", "img2img"]) {
         const log = gradioApp().getElementById("html_log_" + tab);
         const marker = log?.querySelector("[data-forge-result]");
-        if (marker) recoveryController(tab).receive(marker.getAttribute("data-forge-result"));
-        generationRecovery[tab]?.refreshStats();
+        if (marker) {
+            const page = marker.hasAttribute("data-forge-page") ? {
+                page: Number(marker.dataset.forgePage), pages: Number(marker.dataset.forgePages),
+                total: Number(marker.dataset.forgeTotal)
+            } : null;
+            recoveryController(tab).receive(marker.getAttribute("data-forge-result"), page);
+        }
+        const controller = generationRecovery[tab];
+        controller?.refreshStats();
+        if (controller) renderMobilePager(tab, controller.record, controller.restoring);
+        const gallery = gradioApp().getElementById(tab + "_gallery");
+        if (controller?.record?.token.endsWith(".m)")) {
+            for (const img of gallery?.querySelectorAll(".thumbnail-item img") || []) {
+                if (img.loading !== "lazy") img.loading = "lazy";
+                if (img.decoding !== "async") img.decoding = "async";
+            }
+        }
     }
 }
 

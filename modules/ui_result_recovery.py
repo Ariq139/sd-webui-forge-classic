@@ -11,7 +11,7 @@ from time import monotonic
 
 from PIL import Image
 
-_TOKEN = re.compile(r"task\(([0-9a-f]{32})\.([0-9a-f]{32})\)")
+_TOKEN = re.compile(r"task\(([0-9a-f]{32})\.([0-9a-f]{32})(?:\.m)?\)")
 _TABS = {"txt2img", "img2img"}
 
 
@@ -143,7 +143,7 @@ def result_size(value, limit):
         return None
 
 
-def receipt(result, token, kind):
+def receipt(result, token, kind, page=None):
     """Keep the existing five-component Gradio output contract."""
     if public_task(token) is None or kind not in ("normal", "restore", "partial", "unavailable"):
         raise ValueError("Invalid result receipt")
@@ -151,7 +151,10 @@ def receipt(result, token, kind):
     if not isinstance(log, str):
         return tuple(result)
     # Tokens contain only fixed-format hexadecimal data and parentheses.
-    return (*result[:-1], log + f'<span hidden data-forge-result="{kind}:{token}:{token_hex(4)}"></span>')
+    attrs = ""
+    if page is not None:
+        attrs = f' data-forge-page="{page["page"]}" data-forge-pages="{page["pages"]}" data-forge-total="{page["total"]}"'
+    return (*result[:-1], log + f'<span hidden data-forge-result="{kind}:{token}:{token_hex(4)}"{attrs}></span>')
 
 
 class ResultCache:
@@ -237,7 +240,7 @@ class ResultCache:
             item = self.statistics.get(token)
             return item[2] if item is not None and item[0] == tab else ""
 
-    def replay(self, token, tab):
+    def replay(self, token, tab, page=None):
         with self.lock:
             status = self.status(token, tab)
             if status not in ("ready", "partial"):
@@ -251,6 +254,9 @@ class ResultCache:
         if len(result) != 5:
             return status, result
         try:
+            if page is not None and status == "ready":
+                from modules.mobile_gallery import page_result
+                result, _ = page_result(result, page)
             return status, (restore_gallery(result[0]), *result[1:])
         except FileNotFoundError:
             return "partial", stats_only(result)

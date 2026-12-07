@@ -121,9 +121,16 @@ def save_files(js_data, images, do_make_zip, index):
             seed = parameters.get("Seed")
             p = MyObject(data)
             p.batch_size = ui_result_utils.safe_batch_size(data)
-            ordinal = ordinals[image_index]
+            page = data.get("_forge_mobile_page")
+            offset = page.get("generated_offset", 0) if isinstance(page, dict) else 0
+            total = page.get("generated_total", generated) if isinstance(page, dict) else generated
+            if type(offset) is not int or not 0 <= offset <= 10000000:
+                offset = 0
+            if type(total) is not int or not generated <= total <= 10000000:
+                total = generated
+            ordinal = ordinals[image_index] + offset
             p.iteration, p.batch_index = divmod(ordinal, p.batch_size)
-            p.n_iter = max(1, (generated + p.batch_size - 1) // p.batch_size)
+            p.n_iter = max(1, (total + p.batch_size - 1) // p.batch_size)
             p.prompt = prompt
             p.negative_prompt = parameters.get("Negative prompt", data.get("negative_prompt", "") if native else "")
             p.sd_model_name = parameters.get("Model", data.get("sd_model_name", ""))

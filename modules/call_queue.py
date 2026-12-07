@@ -77,7 +77,6 @@ def wrap_gradio_gpu_call(func, extra_outputs=None, *, result_tab=None):
         result = None
         try:
             result = wrapped(*args, **kwargs)
-            return receipt(result, token, "normal")
         finally:
             try:
                 results.finish(token, result_tab, result)
@@ -85,6 +84,11 @@ def wrap_gradio_gpu_call(func, extra_outputs=None, *, result_tab=None):
                 # Recovery bookkeeping must not invalidate an ordinary result.
                 logging.getLogger(__name__).exception("Failed to retain generation result")
                 results.finish(token, result_tab, None)
+        from modules.mobile_gallery import mobile_token, page_result
+        if mobile_token(token):
+            result, page = page_result(result, retained=results.status(token, result_tab) == "ready")
+            return receipt(result, token, "normal", page)
+        return receipt(result, token, "normal")
 
     return deliver
 
