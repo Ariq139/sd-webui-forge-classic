@@ -729,7 +729,7 @@ class Api:
         if shared.state.current_image and not req.skip_current_image:
             current_image = encode_pil_to_base64(shared.state.current_image)
 
-        response = models.ProgressResponse(progress=progress, eta_relative=eta_relative, state=shared.state.dict(), current_image=current_image, textinfo=textinfo, current_task=generation_progress.current_task
+        response = models.ProgressResponse(progress=progress, eta_relative=eta_relative, state=shared.state.dict(), current_image=current_image, textinfo=textinfo)
         return redacted if generation_progress.private_state or generation_progress.task_epoch != epoch else response
 
     def interruptapi(self):
