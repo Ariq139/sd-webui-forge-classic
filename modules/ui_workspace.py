@@ -8,6 +8,7 @@ import json
 import math
 
 import gradio as gr
+from gradio.context import Context
 
 
 _COMMON = {
@@ -82,7 +83,7 @@ def validated_value(component, value):
     return _INVALID
 
 
-def restore_fields(raw, fields):
+def restore_fields(raw, fields, session=None):
     data = {}
     nonce = ""
     if isinstance(raw, str) and len(raw.encode("utf-8")) <= MAX_DRAFT:
@@ -96,8 +97,15 @@ def restore_fields(raw, fields):
     output = []
     for key, component in fields.items():
         try:
+            if session is not None:
+                # Gradio 5.29 stores preset-updated component definitions in
+                # SessionState, not necessarily the original component object.
+                component = session[component._id]
+                if not isinstance(component, _ALLOWED_TYPES) or getattr(component, "interactive", None) is False or getattr(component, "visible", True) is False:
+                    output.append(gr.skip())
+                    continue
             value = validated_value(component, data[key]) if key in data else _INVALID
-        except (ValueError, TypeError, OverflowError, UnicodeError):
+        except (KeyError, ValueError, TypeError, OverflowError, UnicodeError):
             value = _INVALID
         output.append(gr.skip() if value is _INVALID else value)
     return (*output, nonce if isinstance(nonce, str) and len(nonce) <= 64 else "")
@@ -115,14 +123,24 @@ def register_workspace(tab, inputs, dummy):
         )
     restore = gr.Button("Restore workspace", elem_id=f"{tab}_workspace_restore",
                         elem_classes=["forge-workspace-hidden"])
-    ack = gr.Textbox(visible=False)
+    validated = gr.Textbox(visible=False)
+    root = Context.root_block
+
+    def validate_draft(raw, request: gr.Request):
+        # Only this browser session's live schema is valid for restoration.
+        if not request.session_hash or root is None:
+            return json.dumps({"nonce": "", "values": [gr.skip() for _ in fields]})
+        session = root.state_holder[request.session_hash]
+        *values, nonce = restore_fields(raw, fields, session)
+        return json.dumps({"nonce": nonce, "values": values})
+
     restore.click(
-        fn=lambda raw: restore_fields(raw, fields),
+        fn=validate_draft,
         js=f"() => [forgeWorkspaceDraftRequest({json.dumps(tab)})]",
-        inputs=[dummy], outputs=[*fields.values(), ack], queue=False,
+        inputs=[dummy], outputs=[validated], queue=False,
         show_progress=False, api_name=False, trigger_mode="once",
     ).then(
-        fn=None, js=f"(nonce) => forgeWorkspaceDraftDone({json.dumps(tab)}, nonce)",
-        inputs=[ack], outputs=[], queue=False, show_progress=False, api_name=False,
+        fn=None, js=f"(payload) => forgeWorkspaceApply({json.dumps(tab)}, payload, {len(fields)})",
+        inputs=[validated], outputs=list(fields.values()), queue=False, show_progress=False, api_name=False,
     )
     return positions

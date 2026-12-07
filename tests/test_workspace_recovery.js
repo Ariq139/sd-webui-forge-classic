@@ -126,3 +126,35 @@ test("only an explicit page selection overrides newer view state", () => {
     store.writeResult("txt2img", {...before, recover:false}, before);
     assert.equal(store.read("result:txt2img").recover, false);
 });
+
+
+test("late draft response is ignored after timeout, user edit or nonce replacement", () => {
+    const fs = require("node:fs");
+    const vm = require("node:vm");
+    const source = fs.readFileSync(require.resolve("../javascript/workspaceRecovery.js"), "utf8");
+    const timers = new Map();
+    let nextTimer = 0, presetReady = true, enabled = true;
+    const context = vm.createContext({
+        gradioApp: () => ({querySelector: () => presetReady ? {} : null, getElementById: () => null}),
+        getUIOption: () => enabled,
+        setTimeout: fn => { timers.set(++nextTimer, fn); return nextTimer; },
+        clearTimeout: id => timers.delete(id),
+    });
+    vm.runInContext(source + "\nforgeWorkspaceDraftMessage = (_, message) => {}; globalThis.api = {forgeDraftState, forgeWorkspaceApply, forgeCancelDraft, forgeWorkspaceDraftReady};", context);
+    const {forgeDraftState, forgeWorkspaceApply, forgeCancelDraft, forgeWorkspaceDraftReady} = context.api;
+    const state = forgeDraftState("txt2img");
+    const payload = JSON.stringify({nonce: "old", values: ["restored", 20]});
+    state.restoring = true; state.nonce = "old";
+    const values = forgeWorkspaceApply("txt2img", payload, 2);
+    assert.deepEqual(Array.from(values), ["restored", 20]);
+    assert.equal(forgeWorkspaceDraftReady("txt2img"), false);
+    for (const callback of [...timers.values()]) callback();
+    assert.equal(forgeWorkspaceDraftReady("txt2img"), true);
+    state.ready = false; state.restoring = true; state.nonce = "old";
+    forgeCancelDraft("txt2img", "canceled");
+    assert.equal(forgeWorkspaceApply("txt2img", payload, 2).every(v => v.__type__ === "update"), true);
+    state.ready = false; state.restoring = true; state.nonce = "new";
+    assert.equal(forgeWorkspaceApply("txt2img", payload, 2).every(v => v.__type__ === "update"), true);
+    presetReady = false; enabled = false;
+    assert.equal(forgeWorkspaceDraftReady("txt2img"), false);
+});

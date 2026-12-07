@@ -48,3 +48,23 @@ def test_native_restore_registration_has_no_generation_dependency():
     restore = [fn for fn in demo.fns.values() if fn.fn is not None]
     assert len(restore) == 1
     assert restore[0].queue is False
+    assert restore[0].outputs[0] is not prompt
+    apply = [fn for fn in demo.fns.values() if fn.fn is None and prompt in fn.outputs]
+    assert len(apply) == 1 and "forgeWorkspaceApply" in apply[0].js
+
+
+def test_restore_uses_session_updated_ranges_and_choices():
+    with gr.Blocks():
+        size = gr.Slider(1, 8, step=1, elem_id="txt2img_batch_size")
+        sampler = gr.Dropdown(["Euler"], elem_id="txt2img_sampling")
+        cfg = gr.Slider(1, 24, step=0.5, elem_id="txt2img_cfg_scale")
+        frames = gr.Slider(9, 241, step=8, value=121)
+        updated_sampler = gr.Dropdown(["New Sampler"])
+        disabled_cfg = gr.Slider(1, 24, step=0.5, value=1, interactive=False)
+    fields = {item.elem_id: item for item in (size, sampler, cfg)}
+    session = {size._id: frames, sampler._id: updated_sampler, cfg._id: disabled_cfg}
+    raw = json.dumps({"nonce": "current", "fields": {
+        size.elem_id: 121, sampler.elem_id: "New Sampler", cfg.elem_id: 6}})
+    assert restore_fields(raw, fields, session) == (121, "New Sampler", gr.skip(), "current")
+    raw = json.dumps({"nonce": "current", "fields": {size.elem_id: 8, sampler.elem_id: "Euler"}})
+    assert restore_fields(raw, fields, session) == (gr.skip(), gr.skip(), gr.skip(), "current")

@@ -213,7 +213,6 @@ def make_checkpoint_manager_ui():
 
     refresh_button = ui_common.ToolButton(value=ui_common.refresh_symbol, elem_id="forge_refresh_checkpoint", tooltip="Refresh")
     _event_refresh = refresh_button.click(fn=refresh_model_list, outputs=[ui_checkpoint, ui_vae], queue=False)
-    Context.root_block.load(fn=refresh_model_list, outputs=[ui_checkpoint, ui_vae], queue=False)
 
     ui_forge_unet_dtype = gr.Dropdown(
         label="Diffusion in Low Bits",
@@ -634,6 +633,9 @@ def forge_main_entry():
     preset_hydrated = gr.HTML("", elem_id="forge_preset_hydrated", elem_classes=["forge-workspace-hidden"])
 
     def hydrate_preset():
+        # Fold the independent startup model refresh into the hydration
+        # response so a late refresh cannot overwrite model selections.
+        refresh_models()
         preset = shared.opts.forge_preset
         return [preset, *on_preset_change(preset, apply_global=False), "<span data-forge-preset-ready='1'></span>"]
 

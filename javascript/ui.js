@@ -307,6 +307,11 @@ function recoveryController(tab) {
 
 function submitGeneration(tab, args, upscale = false, workspaceFields = []) {
     const res = Array.from(args);
+    if (typeof forgePresetReady === "function" && !forgePresetReady()) {
+        res[0] = "forge-workspace-no-submit";
+        forgeWorkspaceDraftMessage(tab, "Waiting for preset initialization before generating.");
+        return res;
+    }
     if (typeof forgeWorkspaceStore !== "function" || typeof ForgeGenerationRecovery !== "function" || typeof ForgeCompletedGallery !== "function") {
         // An unrelated failed script load must not make native Generate
         // unusable; explicit submits can still use the legacy task path.

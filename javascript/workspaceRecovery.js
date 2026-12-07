@@ -283,8 +283,12 @@ function forgeDraftValue(value) {
         value.every(item => typeof item === "string" && item.length <= 4096 || typeof item === "number" && Number.isFinite(item) || typeof item === "boolean");
 }
 
+function forgePresetReady() {
+    return !!gradioApp().querySelector("#forge_preset_hydrated [data-forge-preset-ready]");
+}
+
 function forgeWorkspaceDraftReady(tab) {
-    return !forgeWorkspaceEnabled() || forgeDraftState(tab).ready;
+    return forgePresetReady() && (!forgeWorkspaceEnabled() || forgeDraftState(tab).ready);
 }
 
 function forgeWorkspaceField(tab, key, value) {
@@ -335,47 +339,106 @@ function forgeWorkspaceDraftDone(tab, nonce) {
     return [];
 }
 
+// The server returns validated values to a hidden component first. Only this
+// synchronous, nonce-guarded frontend stage can update native fields.
+// Gradio 5.29 handles {"__type__":"update"} without props as a no-op.
+function forgeWorkspaceApply(tab, raw, count) {
+    const state = forgeDraftState(tab);
+    const skip = () => Array.from({length: count}, () => ({__type__: "update"}));
+    let payload;
+    try { payload = JSON.parse(raw); } catch (_) { return skip(); }
+    if (!forgeWorkspaceEnabled() || !forgePresetReady() || !state.restoring ||
+            state.nonce !== payload?.nonce || !Array.isArray(payload.values) ||
+            payload.values.length !== count) return skip();
+    const nonce = state.nonce;
+    if (state.timer !== null) clearTimeout(state.timer);
+    // Gradio applies frontend outputs through microtasks; keep capture and
+    // Generate blocked until that update has been applied.
+    state.timer = setTimeout(() => forgeWorkspaceDraftDone(tab, nonce), 0);
+    return payload.values;
+}
+
+function forgeCancelDraft(tab, message) {
+    const state = forgeDraftState(tab);
+    if (state.ready || !forgePresetReady()) return;
+    if (state.timer !== null) clearTimeout(state.timer);
+    if (state.waiting !== null) clearTimeout(state.waiting);
+    state.timer = state.waiting = null;
+    state.nonce = "";
+    state.restoring = false;
+    state.ready = true;
+    forgeWorkspaceDraftMessage(tab, message);
+}
+
 function forgeRestoreDraft(tab) {
     const state = forgeDraftState(tab);
     if (state.ready || state.restoring) return;
-    if (!forgeWorkspaceEnabled()) { state.ready = true; return; }
-    const root = gradioApp();
-    const fields = forgeWorkspaceStore().read("draft:" + tab);
-    if (!fields || !Object.keys(fields).length) { state.ready = true; return; }
-    const element = root.getElementById(tab + "_workspace_restore");
-    const button = element?.matches("button") ? element : element?.querySelector("button");
-    if (!button?.isConnected || !root.querySelector("#forge_preset_hydrated [data-forge-preset-ready]")) {
-        // Wait for native preset defaults; otherwise their late response can
-        // overwrite the restored values or be captured as the user's draft.
+    // Native preset hydration updates component ranges and choices in the
+    // Gradio session. Never unlock editing or generation before its marker.
+    if (!forgePresetReady()) {
         if (state.waiting === null) {
-            forgeWorkspaceDraftMessage(tab, "Waiting for preset initialization before restoring saved settings.");
+            forgeWorkspaceDraftMessage(tab, "Waiting for preset initialization.");
             state.waiting = setTimeout(() => {
-                state.waiting = null;
-                if (!state.ready && !state.restoring) {
-                    state.ready = true;
-                    forgeWorkspaceDraftMessage(tab, "Saved settings could not be restored. Check the displayed fields before generating.");
-                }
+                state.waiting = -1;
+                if (!forgePresetReady()) forgeWorkspaceDraftMessage(tab,
+                    "Preset initialization is delayed. Reload the page if it does not complete.");
             }, 15000);
         }
         return;
     }
     if (state.waiting !== null) clearTimeout(state.waiting);
     state.waiting = null;
+    if (!forgeWorkspaceEnabled()) { state.ready = true; forgeWorkspaceDraftMessage(tab, ""); return; }
+    const root = gradioApp();
+    const fields = forgeWorkspaceStore().read("draft:" + tab);
+    if (!fields || !Object.keys(fields).length) { state.ready = true; forgeWorkspaceDraftMessage(tab, ""); return; }
+    const element = root.getElementById(tab + "_workspace_restore");
+    const button = element?.matches("button") ? element : element?.querySelector("button");
+    if (!button?.isConnected) {
+        // There is no in-flight restore yet; allow user edits to cancel it.
+        forgeWorkspaceDraftMessage(tab, "Waiting for saved settings controls.");
+        return;
+    }
     state.restoring = true;
     forgeWorkspaceDraftMessage(tab, "Restoring saved generation settings…");
     state.nonce = forgeRandomWorkspaceId();
     state.timer = setTimeout(() => {
-        // Don't block generation forever if Gradio's restore event failed.
-        // Leave the saved draft intact rather than treating defaults as saved.
-        state.restoring = false;
-        state.ready = true;
-        state.timer = null;
-        forgeWorkspaceDraftMessage(tab, "Saved settings could not be restored. Check the displayed fields before generating.");
+        forgeCancelDraft(tab, "Saved settings could not be restored. Check the displayed fields before generating.");
     }, 15000);
     button.click();
 }
 
 if (typeof document !== "undefined") {
+    const presetControls = "#forge_ui_preset, #setting_sd_model_checkpoint, #setting_sd_modules, #forge_refresh_checkpoint, #forge_ui_dtype, #forge_vram_mode";
+    const generationInputs = {
+        txt2img: "#txt2img_settings, #txt2img_prompt, #txt2img_neg_prompt",
+        img2img: "#img2img_settings, #img2img_prompt, #img2img_neg_prompt",
+    };
+    const generateControls = "#txt2img_generate, #img2img_generate, #txt2img_upscale";
+    const pathMatches = (event, selector) => event.composedPath().some(node => node?.matches?.(selector));
+    // Protect keyboard and accessibility interactions as well as pointer
+    // clicks while startup's native Gradio output can still replace values.
+    for (const type of ["pointerdown", "click", "keydown", "beforeinput", "input", "change"]) {
+        document.addEventListener(type, event => {
+            if (!event.isTrusted || (type === "keydown" && event.key === "Tab")) return;
+            const preset = pathMatches(event, presetControls);
+            const generating = pathMatches(event, generateControls);
+            const tabs = Object.keys(generationInputs).filter(tab => pathMatches(event, generationInputs[tab]));
+            if (!forgePresetReady() && (preset || generating || tabs.length)) {
+                if (event.cancelable) event.preventDefault();
+                event.stopImmediatePropagation();
+                return;
+            }
+            // A real edit or preset selection invalidates the restore epoch.
+            // Do not treat scrolling, focus or a Generate click as an edit.
+            if (!generating && ["click", "beforeinput", "input", "change"].includes(type) &&
+                    (type !== "click" || pathMatches(event, "button, input, select, textarea, [role=option], [role=combobox], [role=checkbox], [role=slider]"))) {
+                for (const tab of preset ? Object.keys(generationInputs) : tabs) {
+                    forgeCancelDraft(tab, "Saved settings restore canceled by user input. Check the displayed fields before generating.");
+                }
+            }
+        }, true);
+    }
     // Persist direct prompt input synchronously in case the OS discards the
     // page before Gradio's debounced change event runs.
     document.addEventListener("input", event => {
