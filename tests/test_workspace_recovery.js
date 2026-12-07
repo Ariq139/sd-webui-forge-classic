@@ -235,3 +235,38 @@ test("simultaneous shared-workspace submissions serialize the read and publish d
     const failed = await forgeWithWorkspaceSubmitLock({open() { throw Error("disabled"); }}, "test", () => { throw Error("must not run"); });
     assert.equal(failed.ok, false);
 });
+
+
+test("preset startup is single flight and retries only in a fresh document", () => {
+    const {ForgePresetStartup, forgePresetRetryURL} = require("../javascript/workspaceRecovery.js");
+    let ready = false, mounted = false, clicks = 0, success = 0, reloaded = 0, failed = 0, callback;
+    const startup = new ForgePresetStartup({
+        ready: () => ready,
+        button: () => mounted ? {click: () => clicks++} : null,
+        later: fn => { callback = fn; return 1; },
+        cancel: () => {},
+        status: error => { if (error) failed++; },
+        success: () => success++,
+        reloadOnce: () => { reloaded++; return false; },
+    });
+    startup.ensure();
+    assert.equal(clicks, 0);
+    mounted = true;
+    startup.ensure();
+    startup.ensure();
+    assert.equal(clicks, 1);
+    callback();
+    assert.equal(reloaded, 1);
+    assert.equal(failed, 1);
+    startup.ensure();
+    assert.equal(clicks, 1);
+    ready = true;
+    assert.equal(startup.ensure(), true);
+    assert.equal(success, 1);
+    const url = "http://localhost:7860/?forge_workspace=" + "a".repeat(32) + "#txt2img";
+    const retry = forgePresetRetryURL(url);
+    assert.equal(new URL(retry).searchParams.get("forge_workspace"), "a".repeat(32));
+    assert.equal(new URL(retry).hash, "#txt2img");
+    assert.equal(forgePresetRetryURL(retry), null);
+    assert.equal(forgePresetRetryURL(retry, true), retry);
+});

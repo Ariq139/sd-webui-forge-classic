@@ -6,6 +6,7 @@ from starlette.background import BackgroundTask
 import random
 import string
 import time
+from uuid import uuid4
 from collections import OrderedDict
 from typing import List
 
@@ -27,6 +28,8 @@ pending_recovery_owners = {}
 # until the next legacy job has initialized its own state.
 private_state = False
 task_epoch = 0
+# Non-secret process identity, independent of private recovery capabilities.
+SERVER_INSTANCE = uuid4().hex
 pending_tasks = OrderedDict()
 finished_tasks = []
 recorded_results = []
@@ -99,6 +102,7 @@ class ProgressRequest(BaseModel):
 
 
 class ProgressResponse(BaseModel):
+    server_instance: str = SERVER_INSTANCE
     active: bool = Field(title="Whether the task is being worked on right now")
     queued: bool = Field(title="Whether the task is in queue")
     completed: bool = Field(title="Whether the task has already finished")
