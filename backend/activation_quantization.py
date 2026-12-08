@@ -70,7 +70,7 @@ def _retain(cache, source, key, value):
 
 
 @contextmanager
-def shared_activation_scope(source, modules=()):
+def shared_activation_scope(source, modules=(), *, allow_lora=False):
     enabled = (feature_value(args, "shared_activation_quantization")
                and type(source) is torch.Tensor and source.is_cuda
                and not torch.is_grad_enabled()
@@ -81,10 +81,16 @@ def shared_activation_scope(source, modules=()):
                and not torch.nn.modules.module._global_forward_pre_hooks
                and not any(m.training or m._forward_hooks or m._forward_pre_hooks
                            or any(name in vars(m) for name in ("forward", "_forward", "_call_impl"))
-                           or getattr(m, "weight_function", None) or getattr(m, "bias_function", None)
+                           or getattr(m, "bias_function", None)
                            for m in modules)
                and not any(getattr(args, key, None) is not None
                            for key in ("multi_gpu_anima", "parallel_cfg", "parallel_batch")))
+    patched = tuple(m for m in modules if getattr(m, "weight_function", None))
+    if enabled and patched:
+        from backend.operations_mixed_precision import is_native_mixed_linear
+        from backend.operations_lora import mixed_int8_activation_lora
+        enabled = allow_lora and all(is_native_mixed_linear(m) and mixed_int8_activation_lora(m) is not None
+                                     for m in patched)
     # Native row reuse is narrower than the original eager experiment: every
     # projection must be the audited mixed-precision Linear implementation.
     cache = {}
@@ -94,7 +100,9 @@ def shared_activation_scope(source, modules=()):
                     and "forward" not in vars(m) and "_forward" not in vars(m)
                     for m in modules)):
         cache[_NATIVE_CACHE] = {}
-        if (getattr(args, "shared_qkv_output", False) and len(modules) >= 3
+        # Adapter residuals own new outputs; do not retain packed output
+        # destinations in addition to those outputs.
+        if (not patched and getattr(args, "shared_qkv_output", False) and len(modules) >= 3
                 and source.ndim >= 2 and source.shape[-1] and source.is_contiguous()):
             from backend.projection_packing import ProjectionDestinations
             cache[_DESTINATIONS] = ProjectionDestinations(source, [(m, m.out_features) for m in modules],

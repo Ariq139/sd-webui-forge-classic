@@ -76,3 +76,17 @@ def test_adapter_version_and_inference_tensor_bypass():
             cached_adapter_cast(t, inputs, cast)
             cached_adapter_cast(t, inputs, cast)
         assert len(calls) == 4
+
+def test_adapter_reservation_shares_existing_cache_budget():
+    from backend.sampling.invariant_cache import InvariantCache
+    cache = InvariantCache(64, adapter_reserve=32)
+    value = torch.zeros(4, dtype=torch.float32)
+    assert cache.put(("invariant", 1), value.clone())
+    assert cache.put(("invariant", 2), value.clone())
+    assert not cache.put(("invariant", 3), value.clone())
+    assert cache.put(("adapter", 1), value.clone(), adapter=True)
+    assert cache.put(("adapter", 2), value.clone(), adapter=True)
+    assert not cache.put(("adapter", 3), value.clone(), adapter=True)
+    assert cache.bytes_used == 64 and cache.adapter_bytes == 32
+    cache.clear()
+    assert cache.bytes_used == cache.adapter_bytes == 0

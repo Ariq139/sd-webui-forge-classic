@@ -9,8 +9,8 @@ _activation_lora_logged = False
 
 
 def activation_space_lora_patches(weight_functions, bias_functions, in_features, out_features, *, allow_low_vram=False):
-    global _activation_lora_logged
     """Return validated adapters, or None so callers can use legacy merging."""
+    global _activation_lora_logged
     from backend.args import args
 
     if not args.activation_space_lora or not weight_functions or bias_functions:
@@ -47,6 +47,10 @@ def activation_space_lora_patches(weight_functions, bias_functions, in_features,
                 or down.shape[1] != in_features or up.shape[0] != out_features
                 or up.shape[1] != down.shape[0]):
             return None
+        if allow_low_vram and any(type(t) not in (torch.Tensor, torch.nn.Parameter)
+                                  or t.layout != torch.strided or not t.is_floating_point()
+                                  or t.device.type == "meta" for t in (up, down)):
+            return None
         if alpha is not None and (not isinstance(alpha, (int, float)) or not math.isfinite(alpha)):
             return None
         if not isinstance(strength, (int, float)) or not math.isfinite(strength):
@@ -70,8 +74,12 @@ def mixed_int8_activation_lora(layer):
             or getattr(layer, "_full_precision_mm", True)
             or getattr(layer, "forge_force_cast_weights", False)):
         return None
-    from backend.quant_ops import QuantizedTensor
-    if not isinstance(layer.weight, QuantizedTensor) or layer.weight._layout_cls != "TensorWiseINT8Layout":
+    from backend.quant_ops import QuantizedTensor, QUANT_ALGOS
+    if (type(layer.weight) is not QuantizedTensor or layer.weight._layout_cls != "TensorWiseINT8Layout"
+            or not getattr(layer.weight._params, "is_weight", True)
+            or getattr(layer.weight._params, "transposed", False)
+            or QUANT_ALGOS.get(getattr(layer, "quant_format", None), {}).get("quantize_input", True)
+            or getattr(layer, "input_scale", None) is not None):
         return None
     return activation_space_lora_patches(layer.weight_function, layer.bias_function,
                                          layer.in_features, layer.out_features, allow_low_vram=True)

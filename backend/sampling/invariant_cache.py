@@ -21,18 +21,22 @@ def _bytes(value):
 
 
 class InvariantCache:
-    def __init__(self, max_bytes):
+    def __init__(self, max_bytes, *, adapter_reserve=0):
         self.max_bytes = max(0, int(max_bytes))
+        self.adapter_reserve = min(self.max_bytes, max(0, int(adapter_reserve)))
         self.bytes_used = 0
+        self.adapter_bytes = 0
         self.entries = {}
         self.sources = {}
         self.revision = None
 
-    def put(self, key, value):
+    def put(self, key, value, *, adapter=False):
         size = _bytes(value)
         # Admission rather than LRU eviction avoids thrashing when all layers
         # are visited in the same order on each denoising evaluation.
         if key in self.entries or not size or self.bytes_used + size > self.max_bytes:
+            return False
+        if not adapter and self.bytes_used - self.adapter_bytes + size > self.max_bytes - self.adapter_reserve:
             return False
         # Avoid retaining additional GPU storage under pressure. The reserved
         # allocator pool may be reusable, but the driver-only check is deliberately
@@ -40,21 +44,24 @@ class InvariantCache:
         sample = value[0] if isinstance(value, tuple) and value else value
         if isinstance(sample, torch.Tensor) and sample.is_cuda:
             free, _ = torch.cuda.mem_get_info(sample.device)
-            if free < 256 * 1024 * 1024 + size:
+            if free < (384 if adapter else 256) * 1024 * 1024 + size:
                 return False
         self.entries[key] = value
         self.bytes_used += size
+        if adapter:
+            self.adapter_bytes += size
         return True
 
     def clear(self):
         self.entries.clear()
         self.sources.clear()
         self.bytes_used = 0
+        self.adapter_bytes = 0
 
 
 @contextmanager
-def sampling_invariant_scope(max_bytes):
-    cache = InvariantCache(max_bytes) if max_bytes > 0 else None
+def sampling_invariant_scope(max_bytes, *, adapter_reserve=0):
+    cache = InvariantCache(max_bytes, adapter_reserve=adapter_reserve) if max_bytes > 0 else None
     token = _CACHE.set(cache)
     try:
         yield cache
@@ -190,8 +197,10 @@ def cached_adapter_cast(source, inputs, cast):
     key = ("adapter", id(source), version, inputs.device, inputs.dtype)
     value = cache.entries.get(key)
     if value is not None and cache.sources.get(id(source)) is source:
-        return value
-    value = cast(source, inputs.device, inputs.dtype)
-    if cache.put(key, value):
+        with record_region("forge::adapter_cache_hit"):
+            return value
+    with record_region("forge::adapter_cache_miss"):
+        value = cast(source, inputs.device, inputs.dtype)
+    if cache.put(key, value, adapter=True):
         cache.sources[id(source)] = source
     return value
