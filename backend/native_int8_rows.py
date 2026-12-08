@@ -8,12 +8,14 @@ from functools import lru_cache
 from importlib.metadata import PackageNotFoundError, version
 
 import torch
+from backend.preparation_timing import timed
 
 
 MAX_ROW_BYTES = 32 * 1024**2
 
 
 @lru_cache(maxsize=1)
+@timed("kernel/native INT8 backend discovery")
 def _cuda_backend():
     try:
         if version("comfy-kitchen") != "0.2.40":

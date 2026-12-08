@@ -27,6 +27,7 @@ import modules.shared as shared
 from backend import args, memory_management
 from backend.logging import setup_logger
 from backend.performance import record_region
+from backend.preparation_timing import phase, preparation_request
 from backend.image_postprocessing import can_decode_direct_pixels, chw_to_uint8
 from backend.modules.k_prediction import rescale_zero_terminal_snr_sigmas
 from backend.utils import hash_tensor
@@ -471,7 +472,8 @@ class StableDiffusionProcessing:
 
         shared.sd_model.set_clip_skip(int(opts.CLIP_stop_at_last_layers))
 
-        cache[1] = function(shared.sd_model, required_prompts, steps, hires_steps)
+        with phase("conditioning/text encode and scheduling"):
+            cache[1] = function(shared.sd_model, required_prompts, steps, hires_steps)
 
         last_extra_generation_params = args.dynamic_args.last_extra_generation_params
 
@@ -980,6 +982,7 @@ def apply_model_capabilities(p: StableDiffusionProcessing):
 _overridden_modules: Optional[list[str]] = None
 
 
+@preparation_request
 def process_images(p: StableDiffusionProcessing) -> Processed:
     """applies settings overrides (if any) before processing images, then restores settings as applicable."""
     if p.scripts is not None:
@@ -1320,7 +1323,8 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
     with torch.inference_mode():
         with devices.autocast():
             if not grouped_img2img:
-                p.init(p.all_prompts, p.all_seeds, p.all_subseeds)
+                with phase("request/latent and sampler init"):
+                    p.init(p.all_prompts, p.all_seeds, p.all_subseeds)
 
             # for OSX, loading the model during sampling changes the generated picture, so it is loaded here
             if shared.opts.live_previews_enable and opts.show_progress_type == "Approx NN":
@@ -1423,14 +1427,16 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
             p.parse_extra_network_prompts()
 
             if not p.disable_extra_networks:
-                extra_networks.activate(p, p.extra_network_data)
+                with phase("request/extra networks and LoRA"):
+                    extra_networks.activate(p, p.extra_network_data)
 
             p.sd_model.forge_objects = p.sd_model.forge_objects_after_applying_lora.shallow_copy()
 
             if p.scripts is not None:
                 p.scripts.process_batch(p, batch_number=n, prompts=p.prompts, seeds=p.seeds, subseeds=p.subseeds)
 
-            p.setup_conds()
+            with phase("request/conditioning"):
+                p.setup_conds()
             if n == 0:
                 _bulk_keep_models(p, _shape)
             p.extra_generation_params.update(p.sd_model.extra_generation_params)

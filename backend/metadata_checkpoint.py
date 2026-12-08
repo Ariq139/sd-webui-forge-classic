@@ -7,12 +7,14 @@ decline before any model is constructed, using the normal eager loader.
 """
 from contextlib import ExitStack
 from dataclasses import dataclass
+from functools import lru_cache
 from math import prod
 import os
 import sys
 
 import safetensors
 import torch
+from backend.preparation_timing import timed
 
 _SMALL_BYTES = 64 * 1024
 _SMALL_TOTAL = 32 * 1024**2
@@ -32,6 +34,11 @@ class MetadataPlanUnsupported(Exception):
 def _signature(path):
     stat = os.stat(path)
     return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+
+
+@lru_cache(maxsize=32)
+def _element_size(dtype):
+    return torch.empty((), device="meta", dtype=dtype).element_size()
 
 
 @dataclass(frozen=True)
@@ -54,7 +61,7 @@ class DeferredTensor:
     nelement = numel
 
     def element_size(self):
-        return torch.empty((), device="meta", dtype=self.dtype).element_size()
+        return _element_size(self.dtype)
 
     def materialize(self):
         return self.source.read(self.key, self.shape, self.dtype)
@@ -90,6 +97,7 @@ class MetadataCheckpoint:
     def __exit__(self, *exc):
         return self.stack.__exit__(*exc)
 
+    @timed("checkpoint/header plan")
     def load_file(self, path, *, return_metadata=False):
         path = os.path.abspath(os.fspath(path))
         if not path.lower().endswith((".safetensors", ".sft")):

@@ -7,6 +7,7 @@ import torch.nn.functional as F
 
 from backend.args import args
 from backend.performance_profile import feature_value
+from backend.preparation_timing import phase
 
 logger = logging.getLogger(__name__)
 _FAILED = set()
@@ -63,7 +64,8 @@ def _run(fn, x, *others):
         return fn(x, *others)
     from torch._dynamo.exc import TorchDynamoException
     try:
-        return _compile(fn)(x, *others)
+        with phase("kernel/pointwise first call/" + fn.__name__, first=True):
+            return _compile(fn)(x, *others)
     except (TorchDynamoException, ImportError) as error:
         # A missing/unsupported compiler is not a reason to change the
         # numerical expression or intercept an actual device-memory error.

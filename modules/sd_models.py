@@ -10,6 +10,7 @@ import torch
 from backend import memory_management
 from backend.args import dynamic_args
 from backend.loader import forge_loader
+from backend.preparation_timing import phase, timed
 from modules import cache, errors, extra_networks, hashes, modelloader, paths, processing, script_callbacks, sd_unet, sd_vae, shared  # noqa
 from modules.prompt_parser import DictWithShape, SdConditioning  # noqa
 from modules.shared import cmd_opts, opts
@@ -329,6 +330,7 @@ def apply_token_merging(sd_model, token_merging_ratio):
 
 
 @torch.inference_mode()
+@timed("request/model reload")
 def forge_model_reload():
     current_hash = str(model_data.forge_loading_parameters)
 
@@ -382,7 +384,8 @@ def forge_model_reload():
     sd_model.comments = []
     sd_model.sd_checkpoint_info = checkpoint_info
     sd_model.filename = checkpoint_info.filename
-    sd_model.sd_model_hash = checkpoint_info.calculate_shorthash()
+    with phase("checkpoint/sha256"):
+        sd_model.sd_model_hash = checkpoint_info.calculate_shorthash()
     timer.record("calculate hash")
 
     if _last_frame is not None:

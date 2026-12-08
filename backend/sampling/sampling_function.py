@@ -1090,6 +1090,10 @@ def _load_parallel_cfg(unet, cond, uncond, model_options, x, batch_mode=False):
         unet._experimental_cfg_loading = False
 
 
+from backend.preparation_timing import timed as _preparation_timed
+
+
+@_preparation_timed("request/sampler placement")
 def sampling_prepare(unet: "UnetPatcher", x: torch.Tensor, cfg_scale=None, cfg1_single_condition=False):
     global _parallel_cfg_cache
     from backend.prefetch_runtime import reset_sampling_prefetch

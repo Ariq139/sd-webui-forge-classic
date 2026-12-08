@@ -35,6 +35,7 @@ import torch
 
 from backend.args import args
 from backend.logging import setup_logger
+from backend.preparation_timing import timed
 from backend.quant_ops import QuantizedTensor, ck
 
 if TYPE_CHECKING:
@@ -728,6 +729,7 @@ def minimum_inference_memory() -> float:
     return (1024 * 1024 * 1024) * 0.8 + extra_reserved_memory()
 
 
+@timed("placement/reclaim VRAM")
 def free_memory(memory_required: float, device: torch.device, keep_loaded: list["LoadedModel"] = []):
     from backend.prefetch_runtime import release_idle_prefetch
     from modules.batch_resources import current_bulk, evict_bulk_graph
@@ -784,6 +786,7 @@ def free_memory(memory_required: float, device: torch.device, keep_loaded: list[
     return unloaded_models
 
 
+@timed("placement/models")
 def load_models_gpu(models: list["ModelPatcher"], memory_required: float = 0, force_patch_weights: bool = False, minimum_memory_required: float = None, force_full_load: bool = False):
     execution_start_time = time.perf_counter()
     reclaim_host_pins()
@@ -1654,6 +1657,7 @@ def lora_compute_dtype(device: torch.device) -> torch.dtype:
 signal_empty_cache = False
 
 
+@timed("placement/allocator cleanup")
 def soft_empty_cache(force=True):
     global signal_empty_cache
 
@@ -1671,7 +1675,8 @@ def soft_empty_cache(force=True):
     elif is_intel_xpu():
         torch.xpu.synchronize()
         torch.xpu.empty_cache()
-    elif torch.cuda.is_available():
+    elif torch.cuda.is_initialized():
+        # No PyTorch CUDA cache or pending transfer exists before initialization.
         torch.cuda.synchronize()
         # Transfers still pending at the first trim are complete now.
         release_idle_prefetch()

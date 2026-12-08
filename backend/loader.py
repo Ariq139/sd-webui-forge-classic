@@ -34,6 +34,7 @@ from backend.diffusion_engine.sdxl import StableDiffusionXL, StableDiffusionXLRe
 from backend.diffusion_engine.wan import Wan
 from backend.diffusion_engine.zimage import ZImage
 from backend.logging import setup_logger
+from backend.preparation_timing import phase, timed
 from backend.operations import using_forge_operations
 from backend.state_dict import (
     convert_quantization,
@@ -1118,9 +1119,21 @@ def _load_diffuser(path: os.PathLike, load_file=load_torch_file):
 def split_state_dict(path: os.PathLike, additional_state_dicts: list[os.PathLike] = None, *, load_file=None):
     load_file = load_torch_file if load_file is None else load_file
     try:
-        sd, metadata, guess = _load_unet(path, load_file)
-    except ModuleNotFoundError:
-        sd, metadata, guess = _load_diffuser(path, load_file)
+        if load_file is load_torch_file and str(path).lower().endswith((".safetensors", ".sft")):
+            # Native eager detection only inspects names and shapes.
+            import huggingface_guess
+            from backend.checkpoint_detection import detect_checkpoint_once
+            sd, metadata, guess = detect_checkpoint_once(path, load_file, convert_quantization,
+                                                         preprocess_state_dict, huggingface_guess.guess,
+                                                         convert_diffusers_mmdit, phase)
+        else:
+            # Custom readers, GGUF and lazy plans retain their original fallback.
+            try:
+                with phase("checkpoint/architecture"):
+                    sd, metadata, guess = _load_unet(path, load_file)
+            except ModuleNotFoundError:
+                with phase("checkpoint/diffusers conversion"):
+                    sd, metadata, guess = _load_diffuser(path, load_file)
     finally:
         memory_management.soft_empty_cache(force=True)
 
@@ -1140,10 +1153,11 @@ def split_state_dict(path: os.PathLike, additional_state_dicts: list[os.PathLike
     has_external_vae = False
     if isinstance(additional_state_dicts, list):
         for asd in additional_state_dicts:
-            _asd, _meta = load_file(asd, return_metadata=True)
-            _asd, _meta = convert_quantization(_asd, _meta)
-            has_external_vae |= _is_detectable_standalone_vae(_asd)
-            sd = replace_state_dict(sd, _asd, guess, asd, metadata=_meta)
+            with phase("checkpoint/additional module"):
+                _asd, _meta = load_file(asd, return_metadata=True)
+                _asd, _meta = convert_quantization(_asd, _meta)
+                has_external_vae |= _is_detectable_standalone_vae(_asd)
+                sd = replace_state_dict(sd, _asd, guess, asd, metadata=_meta)
             del _asd
 
     guess._forge_external_vae = has_external_vae
@@ -1226,8 +1240,10 @@ def _forge_loader_from_components(state_dicts, estimated_config, sd: os.PathLike
                     or single_gpu_flag("remaining_experiments")
                     and marked_component_streaming_supported(component_sd))
                 if not streaming:
-                    materialize_component(component_sd)
-            component = load_huggingface_component(estimated_config, component_name, lib_name, cls_name, local_path, component_sd)
+                    with phase("checkpoint/materialize/" + component_name):
+                        materialize_component(component_sd)
+            with phase("checkpoint/component/" + component_name):
+                component = load_huggingface_component(estimated_config, component_name, lib_name, cls_name, local_path, component_sd)
             if component_sd is not None:
                 del component_sd
             if component is not None:
@@ -1271,6 +1287,7 @@ def _forge_loader_from_components(state_dicts, estimated_config, sd: os.PathLike
 
 
 @torch.inference_mode()
+@timed("checkpoint/loader")
 def forge_loader(sd: os.PathLike, additional_state_dicts: list[os.PathLike] = None) -> "ForgeDiffusionEngine":
     """Load a checkpoint through Forge's normal component loader."""
     from backend.single_gpu_fastpaths import single_gpu_flag

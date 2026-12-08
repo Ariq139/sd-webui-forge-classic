@@ -32,6 +32,7 @@ import torch
 from backend import memory_management, utils
 from backend.float import stochastic_rounding
 from backend.logging import setup_logger
+from backend.preparation_timing import phase, timed
 from backend.patcher.lora import merge_lora_to_weight, string_to_seed
 from backend.quant_ops import QuantizedTensor
 
@@ -561,6 +562,7 @@ class ModelPatcher:
         for key in list(self.pinned):
             self.unpin_weight(key)
 
+    @timed("placement/build module list")
     def _load_list(self):
         loading = []
         for n, m in self.model.named_modules():
@@ -591,6 +593,7 @@ class ModelPatcher:
                 loading.append((module_offload_mem, module_mem, n, m, params))
         return loading
 
+    @timed("placement/patch and transfer")
     def load(self, device_to=None, lowvram_model_memory=0, force_patch_weights=False, full_load=False):
         from modules.batch_resources import evict_bulk_graph
         evict_bulk_graph(self.model)
@@ -767,13 +770,14 @@ class ModelPatcher:
                 module.to(device_to)
 
         from backend.gate_up_packing import pack_offloaded_gate_up
-        pack_offloaded_gate_up(self, offloaded)
+        with phase("placement/coalesce and pin offloaded weights"):
+            pack_offloaded_gate_up(self, offloaded)
 
-        for x in offloaded:
-            n = x[1]
-            params = x[3]
-            for param in params:
-                self.pin_weight_to_device(key_param_name_to_key(n, param))
+            for x in offloaded:
+                n = x[1]
+                params = x[3]
+                for param in params:
+                    self.pin_weight_to_device(key_param_name_to_key(n, param))
 
         usable_stat = "{:.2f} MB usable, ".format(lowvram_model_memory / (1024 * 1024)) if lowvram_model_memory < 1e32 else ""
         if lowvram_counter > 0:
