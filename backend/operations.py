@@ -185,7 +185,10 @@ def weights_manual_cast(
     if skip_bias_dtype or bias_has_function:
         bias_args.pop("dtype")
 
-    if layer.weight is not None and not layer.weight_function and not layer.bias_function and fp8_scale is None:
+    # Skipping the callbacks is legal only after the caller has validated
+    # the complete activation-space chain. Prefetch must transfer the base,
+    # never a reconstructed dense weight or a custom weight transform.
+    if layer.weight is not None and not weight_has_function and not bias_has_function and fp8_scale is None:
         weight = take_prefetched_weight(layer, layer.weight, target_device, weight_args.get("dtype"))
 
     needs_offload_transfer = (

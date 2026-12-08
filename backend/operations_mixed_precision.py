@@ -7,7 +7,7 @@ import torch
 from backend import memory_management
 from backend.args import args as cli_args
 from backend.memory_management import cast_to_device, logger
-from backend.operations_lora import activation_space_lora_patches, apply_activation_space_lora
+from backend.operations_lora import activation_space_lora_patches, apply_activation_space_lora, mixed_int8_activation_lora
 from backend.activation_quantization import quantize_shared_activation, try_shared_int8_linear
 from backend.performance import record_region, record_module_region
 
@@ -372,6 +372,8 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                 reshaped_nd = False
 
                 activation_loras = activation_space_lora_patches(self.weight_function, self.bias_function, self.in_features, self.out_features) if cli_args.activation_space_lora else None
+                if activation_loras is None and self.weight_function:
+                    activation_loras = mixed_int8_activation_lora(self)
                 full_precision = self._full_precision_mm
                 if (full_precision and device_quant_formats and cli_args.experimental_performance
                         and not cli_args.disable_auto_performance and not cli_args.deterministic

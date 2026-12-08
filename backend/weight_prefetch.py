@@ -152,7 +152,6 @@ class WeightPrefetch:
                 continue
             source = getattr(module, "weight", None)
             if (not isinstance(source, torch.Tensor) or source.device.type != "cpu"
-                    or getattr(module, "weight_function", None)
                     or getattr(module, "bias_function", None)
                     or getattr(module, "weight_scale", None) is not None
                     or getattr(module, "_forward_hooks", None)
@@ -160,6 +159,11 @@ class WeightPrefetch:
                     or any(name in vars(module) for name in ("forward", "_forward", "_call_impl"))
                     or module in self.pending or module in self.in_use):
                 continue
+            if getattr(module, "weight_function", None):
+                from backend.operations_mixed_precision import is_native_mixed_linear
+                from backend.operations_lora import mixed_int8_activation_lora
+                if not is_native_mixed_linear(module) or mixed_int8_activation_lora(module) is None:
+                    continue
             packed = (type(source) is ParameterGGUF
                       and getattr(source, "gguf_cls", None) is not None
                       and not source.baked)

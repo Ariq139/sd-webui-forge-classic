@@ -8,7 +8,7 @@ from backend.sampling.invariant_cache import cached_adapter_cast
 _activation_lora_logged = False
 
 
-def activation_space_lora_patches(weight_functions, bias_functions, in_features, out_features):
+def activation_space_lora_patches(weight_functions, bias_functions, in_features, out_features, *, allow_low_vram=False):
     global _activation_lora_logged
     """Return validated adapters, or None so callers can use legacy merging."""
     from backend.args import args
@@ -16,14 +16,24 @@ def activation_space_lora_patches(weight_functions, bias_functions, in_features,
     if not args.activation_space_lora or not weight_functions or bias_functions:
         return None
 
-    from backend.patcher.base import OnlineLoRAPatch
+    from backend.patcher.base import LowVramPatch, OnlineLoRAPatch
     from modules_forge.packages.comfy.weight_adapter.lora import LoRAAdapter
 
-    result = []
+    # Flatten only exact, additive callbacks. Validate the whole chain
+    # before skipping any legacy weight function (including mixed chains).
+    chain = []
     for weight_function in weight_functions:
-        if type(weight_function) is not OnlineLoRAPatch or len(weight_function.patch) != 1:
+        if type(weight_function) is OnlineLoRAPatch and len(weight_function.patch) == 1:
+            chain.extend(weight_function.patch)
+        elif allow_low_vram and type(weight_function) is LowVramPatch:
+            patches = weight_function.patches.get(weight_function.key)
+            if not isinstance(patches, (list, tuple)) or not patches:
+                return None
+            chain.extend(patches)
+        else:
             return None
-        patch = weight_function.patch[0]
+    result = []
+    for patch in chain:
         if not isinstance(patch, (tuple, list)) or len(patch) != 5:
             return None
         strength, adapter, strength_model, offset, function = patch
@@ -51,6 +61,20 @@ def activation_space_lora_patches(weight_functions, bias_functions, in_features,
         )
         _activation_lora_logged = True
     return result
+
+
+def mixed_int8_activation_lora(layer):
+    """Audit the exact mixed INT8 path; other low-VRAM formats keep merging."""
+    from backend.args import args
+    if (not args.activation_space_lora or getattr(layer, "layout_type", None) != "TensorWiseINT8Layout"
+            or getattr(layer, "_full_precision_mm", True)
+            or getattr(layer, "forge_force_cast_weights", False)):
+        return None
+    from backend.quant_ops import QuantizedTensor
+    if not isinstance(layer.weight, QuantizedTensor) or layer.weight._layout_cls != "TensorWiseINT8Layout":
+        return None
+    return activation_space_lora_patches(layer.weight_function, layer.bias_function,
+                                         layer.in_features, layer.out_features, allow_low_vram=True)
 
 
 def apply_activation_space_lora(output, inputs, patches):

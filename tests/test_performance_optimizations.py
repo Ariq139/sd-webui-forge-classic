@@ -11,7 +11,7 @@ from backend.nn.flux import EmbedND
 from backend.nn.krea import _imgids
 from backend.operations_lora import activation_space_lora_patches
 from backend.operations_mixed_precision import mixed_precision_ops
-from backend.patcher.base import OnlineLoRAPatch
+from backend.patcher.base import LowVramPatch, OnlineLoRAPatch
 from backend.quant_ops import ck
 from backend.sampling.condition import ConditionCrossAttn
 from backend.sampling.sampling_function import (
@@ -53,6 +53,23 @@ class PerformanceOptimizationTests(unittest.TestCase):
         merged_weight = weight + strength * (alpha / down.shape[0]) * (up @ down)
         expected = torch.nn.functional.linear(inputs, merged_weight)
         torch.testing.assert_close(result, expected, rtol=1e-5, atol=1e-6)
+
+    def test_low_vram_activation_chain_matches_dense_merge(self):
+        up = torch.tensor([[1.0, -2.0], [0.5, 3.0]])
+        down = torch.tensor([[2.0, 1.0, -1.0], [-1.0, 0.25, 2.0]])
+        first = online_lora(up, down, strength=0.5, alpha=2.0)
+        second = online_lora(up, down, strength=-0.125)
+        low = LowVramPatch("weight", {"weight": first.patch + second.patch})
+        self.assertIsNone(activation_space_lora_patches([low], [], 3, 2))
+        patches = activation_space_lora_patches([low, second], [], 3, 2, allow_low_vram=True)
+        self.assertEqual(len(patches), 3)
+        weight = torch.randn(2, 3)
+        inputs = torch.randn(2, 4, 3)
+        merged = second(low(weight.clone()))
+        actual = operations.apply_activation_space_lora(torch.nn.functional.linear(inputs, weight), inputs, patches)
+        torch.testing.assert_close(actual, torch.nn.functional.linear(inputs, merged), rtol=1e-5, atol=1e-6)
+        low.patches["weight"].append(online_lora(up, down, offset=(0, 0, 1)).patch[0])
+        self.assertIsNone(activation_space_lora_patches([low, second], [], 3, 2, allow_low_vram=True))
 
     def test_unit_strength_lora_weight_merge_keeps_expected_delta(self):
         up = torch.tensor([[1.0, -2.0], [0.5, 3.0]])
