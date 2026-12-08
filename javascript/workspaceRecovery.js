@@ -419,7 +419,7 @@ function forgeRenderWorkspaceChooser(refresh = false) {
         const id = tab === "txt2img" ? "forge_workspace_chooser" : "forge_workspace_chooser_img2img";
         let box = root.getElementById(id);
         if (box && !refresh) {
-            if (box.previousElementSibling !== anchor) anchor.after(box);
+            if (box.parentNode !== anchor.parentNode) anchor.before(box);
             continue;
         }
         if (!box) {
@@ -456,7 +456,7 @@ function forgeRenderWorkspaceChooser(refresh = false) {
         const note = document.createElement("p");
         note.textContent = "Current workspace: " + store.id.slice(0, 8) + ". Workspaces are local to this browser profile. Clearing does not remove images saved on the server.";
         box.replaceChildren(summary, controls, note, list);
-        if (box.previousElementSibling !== anchor) anchor.after(box);
+        if (box.parentNode !== anchor.parentNode) anchor.before(box);
     }
 }
 
