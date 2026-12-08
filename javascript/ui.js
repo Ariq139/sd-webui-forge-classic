@@ -633,74 +633,67 @@ window.addEventListener("pagehide", () => {
     for (const gallery of Object.values(completedGalleries)) gallery.pause();
 });
 
-function syncPresetTabOverflow() {
-    // Use the browser document here because this helper also runs while the
-    // compact overflow menu is being rebuilt by Gradio.
-    const root = document;
-    const tabs = root.querySelector("#tabs");
-    const overflow = tabs?.querySelector(":scope > .tab-wrapper > .overflow-menu");
-    if (!overflow) return;
-
-    const preset = root.querySelector("#forge_ui_preset input")?.value?.trim().toLowerCase();
-    const presetTabs = {
-        "LTX Video": { id: "tab_ltx_video", preset: "ltx2" },
-        "Ideogram 4": { id: "tab_ideogram", preset: "ideogram" },
-    };
-
-    overflow.querySelectorAll(":scope > .overflow-dropdown > button").forEach((button) => {
-        const entry = presetTabs[button.textContent.trim()];
-        if (!entry) return;
-
-        const tab = root.getElementById(entry.id);
-        const display = preset
-            ? (preset === entry.preset ? "" : "none")
-            : (tab && getComputedStyle(tab).display === "none" ? "none" : "");
-        if (button.style.display !== display) button.style.display = display;
+const forgeTabWidths = new WeakMap();
+const forgeTabSelections = new WeakMap();
+let forgeTabScrollScheduled = false;
+let forgeTabResizeScheduled = false;
+function forgeRequestTabRemeasure() {
+    if (forgeTabResizeScheduled) return;
+    forgeTabResizeScheduled = true;
+    requestAnimationFrame(() => {
+        forgeTabResizeScheduled = false;
+        window.dispatchEvent(new Event("resize"));
     });
 }
 
-let presetTabOverflowSyncPending = false;
-
-function schedulePresetTabOverflowSync() {
-    if (presetTabOverflowSyncPending) return;
-    presetTabOverflowSyncPending = true;
-
-    const run = () => {
-        presetTabOverflowSyncPending = false;
-        syncPresetTabOverflow();
-    };
-    if (typeof window.requestAnimationFrame === "function") window.requestAnimationFrame(run);
-    else window.setTimeout(run, 0);
+function forgeSyncScrollableTabs() {
+    const root = gradioApp();
+    // Ordinary Gradio tabs only; the Settings sidebar and extra-network
+    // filter/search toolbar have their own layouts and must not be moved.
+    for (const wrapper of root.querySelectorAll(".tabs > .tab-wrapper")) {
+        if (wrapper.closest("#settings, .extra-networks, #txt2img_extra_tabs, #img2img_extra_tabs")) continue;
+        const measure = wrapper.querySelector(":scope > .tab-container.visually-hidden");
+        const nav = wrapper.querySelector(":scope > .tab-container[role='tablist']");
+        if (!measure || !nav || !wrapper.getClientRects().length) continue;
+        wrapper.classList.add("forge-scroll-tabs");
+        const buttons = Array.from(measure.children).filter(button => button.matches("button"));
+        // Make the real row wide enough for Gradio's own overflow
+        // calculation (it uses a strict less-than boundary). All real
+        // buttons retain native click handlers, IDs, disabled states and ARIA.
+        const measured = Math.ceil(measure.getBoundingClientRect().width) + 4;
+        if (measured > 4 && forgeTabWidths.get(wrapper) !== measured) {
+            forgeTabWidths.set(wrapper, measured);
+            wrapper.style.setProperty("--forge-tab-content-width", measured + "px");
+            forgeRequestTabRemeasure();
+        }
+        const actual = nav.querySelectorAll(":scope > button[role='tab']");
+        const ready = actual.length >= buttons.length;
+        wrapper.classList.toggle("forge-scroll-tabs-ready", ready);
+        if (!ready) continue;
+        const selected = nav.querySelector(":scope > button[aria-selected='true']");
+        if (selected && forgeTabSelections.get(wrapper) !== selected) {
+            forgeTabSelections.set(wrapper, selected);
+            const bounds = wrapper.getBoundingClientRect(), rect = selected.getBoundingClientRect();
+            if (rect.left < bounds.left) wrapper.scrollLeft -= bounds.left-rect.left;
+            else if (rect.right > bounds.right) wrapper.scrollLeft += rect.right-bounds.right;
+        }
+    }
 }
 
-window.setTimeout(schedulePresetTabOverflowSync, 1000);
-window.setTimeout(schedulePresetTabOverflowSync, 2500);
-document.addEventListener("change", (event) => {
-    if (event.target?.closest?.("#forge_ui_preset")) schedulePresetTabOverflowSync();
-}, true);
-document.addEventListener("input", (event) => {
-    if (event.target?.closest?.("#forge_ui_preset")) schedulePresetTabOverflowSync();
-}, true);
-if (typeof onUiUpdate === "function") onUiUpdate(schedulePresetTabOverflowSync);
+function forgeScheduleScrollableTabs() {
+    if (forgeTabScrollScheduled) return;
+    forgeTabScrollScheduled = true;
+    requestAnimationFrame(() => {
+        forgeTabScrollScheduled = false;
+        forgeSyncScrollableTabs();
+    });
+}
 
-if (typeof onUiLoaded === "function") onUiLoaded(function () {
-    const attachPresetTabOverflowObserver = () => {
-        const tabs = gradioApp().querySelector("#tabs");
-        if (!tabs) {
-            window.setTimeout(attachPresetTabOverflowObserver, 100);
-            return;
-        }
-
-        syncPresetTabOverflow();
-        if (tabs.dataset.presetOverflowObserver) return;
-
-        const observer = new MutationObserver(schedulePresetTabOverflowSync);
-        observer.observe(tabs, { attributes: true, childList: true, subtree: true, attributeFilter: ["aria-hidden", "class", "style"] });
-        tabs.dataset.presetOverflowObserver = "true";
-    };
-
-    attachPresetTabOverflowObserver();
-});
+window.addEventListener("resize", forgeScheduleScrollableTabs);
+window.addEventListener("forge-scripts-ready", forgeScheduleScrollableTabs);
+if (typeof onUiUpdate === "function") onUiUpdate(forgeScheduleScrollableTabs);
+if (typeof onUiLoaded === "function") onUiLoaded(forgeScheduleScrollableTabs);
+document.fonts?.ready.then(forgeScheduleScrollableTabs);
 
 /**
  * Configure the width and height elements on `tabname` to accept

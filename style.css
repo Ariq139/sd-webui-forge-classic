@@ -837,6 +837,39 @@ table.popup-table .link {
     padding: 1em;
 }
 
+/* Give native tab navigation its full measured width, then scroll the
+   wrapper instead of exposing Gradio's overflow dropdown. */
+.tab-wrapper.forge-scroll-tabs {
+    width: 100%; max-width: 100%; min-width: 0;
+    justify-content: flex-start; overflow-x: auto; overflow-y: hidden;
+    scrollbar-width: thin; scrollbar-color: var(--border-color-primary) transparent;
+    padding-bottom: var(--size-2, .5rem);
+    box-sizing: border-box; -webkit-overflow-scrolling: touch;
+}
+.tab-wrapper.forge-scroll-tabs > .tab-container.visually-hidden {
+    width: max-content !important; min-width: max-content !important;
+    max-width: none !important; display: flex !important; flex-wrap: nowrap !important;
+    position: absolute !important; visibility: hidden; pointer-events: none;
+    height: 1px !important; padding: 0 !important; margin: 0 !important;
+    overflow: hidden !important; clip: rect(0,0,0,0);
+}
+.tab-wrapper.forge-scroll-tabs > .tab-container[role="tablist"] {
+    width: max(100%, var(--forge-tab-content-width, 0px)) !important;
+    min-width: max(100%, var(--forge-tab-content-width, 0px)) !important;
+    flex: 0 0 auto !important; justify-content: flex-start !important;
+    flex-wrap: nowrap !important; overflow: visible !important;
+}
+.tab-wrapper.forge-scroll-tabs > .tab-container > button {
+    flex: 0 0 auto !important; white-space: nowrap;
+}
+/* Keep native overflow as a fallback until Gradio has rendered every
+   visible tab. Unhide the original menu without clipping its popup. */
+.tab-wrapper.forge-scroll-tabs:not(.forge-scroll-tabs-ready) { overflow: visible; }
+.tab-wrapper.forge-scroll-tabs-ready > .overflow-menu { display: none !important; }
+@media (max-width: 700px) {
+    .tab-wrapper.forge-scroll-tabs > .tab-container[role="tablist"] { overflow: visible !important; }
+}
+
 /* Gradio 5.29 can leave an orphan tab button in the visible tab list. */
 .tab-wrapper > .tab-container[role="tablist"] > button:not([id]):not([aria-controls]) {
     display: none !important;
@@ -2548,9 +2581,17 @@ div.xyz_entries button.secondary {
     touch-action: none;
 }
 
-#lightboxModal > img.modalImageFullscreen {
-    touch-action: pan-y pinch-zoom;
+/* The lightbox handles focal-point zoom, pinch and pan locally. */
+#lightboxModal { overflow: hidden; }
+#lightboxModal > #modalImage {
+    position: absolute; inset: 0; width: 100%; height: 100%; min-height: 0;
+    max-width: none; max-height: none; object-fit: contain; margin: 0;
+    transform-origin: center; touch-action: none; z-index: 0;
 }
+#lightboxModal > #modalImage.forge-image-pannable { cursor: grab; }
+#lightboxModal > #modalImage.forge-image-pannable:active { cursor: grabbing; }
+#lightboxModal > .modalControls, #lightboxModal > .modalPrev, #lightboxModal > .modalNext { z-index: 2; }
+#lightboxModal > #modal_completed_status, #lightboxModal > #modal_completed_actions { z-index: 3; }
 
 /* Render the actual button for mobile recovery; visibility is controlled by JS. */
 .forge-restore-progress { display: none !important; }
