@@ -15,7 +15,7 @@ from backend.args import dynamic_args
 from backend.logging import setup_logger
 from backend.file_identity import file_identity
 from backend.preparation_timing import phase, timed
-from backend.adapter_key_maps import ActivationKeyMaps
+from backend.adapter_key_maps import activation_key_maps, current_key_maps
 from backend.nn.anima import BLOCK_MAPPINGS
 from backend.patcher.lora import load_lora, model_lora_keys_clip, model_lora_keys_unet
 from backend.state_dict import state_dict_prefix_replace
@@ -102,7 +102,7 @@ def process_anima(lora: dict[str, torch.Tensor], blocks: int) -> bool:
     return True
 
 
-def load_lora_for_models(model: "UnetPatcher", clip: "CLIP", lora: dict[str, torch.Tensor], strength_model: float, strength_clip: float, filename: str = "default", online_mode: bool = False, *, key_maps=None):
+def load_lora_for_models(model: "UnetPatcher", clip: "CLIP", lora: dict[str, torch.Tensor], strength_model: float, strength_clip: float, filename: str = "default", online_mode: bool = False):
     if dynamic_args.nunchaku:
         model.model.diffusion_model.loras.append((filename, strength_model))
         return model, clip
@@ -112,7 +112,7 @@ def load_lora_for_models(model: "UnetPatcher", clip: "CLIP", lora: dict[str, tor
 
     model_flag: str = type(model.model).__name__ if model is not None else "default"
 
-    maps = key_maps if key_maps is not None else ActivationKeyMaps()
+    maps = current_key_maps()
     with phase("LoRA/model key mapping"):
         unet_keys = maps.get("unet", model.model, model_lora_keys_unet) if model is not None else {}
         clip_keys = maps.get("clip", clip.cond_stage_model, model_lora_keys_clip) if clip is not None else {}
@@ -198,7 +198,11 @@ def load_networks(names: list[str], te_multipliers: list[float] = None, unet_mul
             assert network_on_disk is not None, "LoRA does not exist"
             net = load_network(name, network_on_disk)
             net.mentioned_name = name
-            revisions[name] = network_on_disk.read_hash()
+            revision = file_identity(network_on_disk.filename)
+            network_on_disk.read_hash()
+            if file_identity(network_on_disk.filename) != revision:
+                raise OSError("LoRA changed during metadata/hash lookup")
+            revisions[name] = revision
             loaded_networks.append(net)
         except Exception as e:
             logger.error(f'Failed to load LoRA: "{name}"')
@@ -222,29 +226,29 @@ def load_networks(names: list[str], te_multipliers: list[float] = None, unet_mul
         return failed
 
     # Do not publish a partial application as reusable on exception.
-    current_sd.current_lora_hash = None
+    current_sd.current_lora_hash = ""
     current_sd.forge_objects.unet = current_sd.forge_objects_original.unet
     current_sd.forge_objects.clip = current_sd.forge_objects_original.clip
 
     if dynamic_args.nunchaku:
         current_sd.forge_objects.unet.model.diffusion_model.loras.clear()
 
-    key_maps = ActivationKeyMaps()
-    for (filename, strength_model, strength_clip, online_mode), name in zip(compiled_lora_targets, compiled_names):
-        try:
-            if file_identity(filename) != revisions[name]:
-                raise OSError("LoRA changed before loading")
-            lora_sd = load_torch_file(filename)
-            if file_identity(filename) != revisions[name]:
-                raise OSError("LoRA changed while loading")
-        except Exception as e:
-            logger.error(f'Failed to read LoRA: "{filename}"')
-            failed[name] = failed_networks[name] = str(e)
-            loaded_networks[:] = [item for item in loaded_networks if item.network_on_disk.filename != filename]
-            continue
-        if any(key.startswith("lora_unet__") for key in lora_sd):
-            lora_sd = state_dict_prefix_replace(lora_sd, {"lora_unet__": "lora_unet_"})
-        current_sd.forge_objects.unet, current_sd.forge_objects.clip = load_lora_for_models(current_sd.forge_objects.unet, current_sd.forge_objects.clip, lora_sd, strength_model, strength_clip, filename=filename, online_mode=online_mode, key_maps=key_maps)
+    with activation_key_maps():
+        for (filename, strength_model, strength_clip, online_mode), name in zip(compiled_lora_targets, compiled_names):
+            try:
+                if file_identity(filename) != revisions[name]:
+                    raise OSError("LoRA changed before loading")
+                lora_sd = load_torch_file(filename)
+                if file_identity(filename) != revisions[name]:
+                    raise OSError("LoRA changed while loading")
+            except Exception as e:
+                logger.error(f'Failed to read LoRA: "{filename}"')
+                failed[name] = failed_networks[name] = str(e)
+                loaded_networks[:] = [item for item in loaded_networks if item.network_on_disk.filename != filename]
+                continue
+            if any(key.startswith("lora_unet__") for key in lora_sd):
+                lora_sd = state_dict_prefix_replace(lora_sd, {"lora_unet__": "lora_unet_"})
+            current_sd.forge_objects.unet, current_sd.forge_objects.clip = load_lora_for_models(current_sd.forge_objects.unet, current_sd.forge_objects.clip, lora_sd, strength_model, strength_clip, filename=filename, online_mode=online_mode)
 
     current_sd.forge_objects_after_applying_lora = current_sd.forge_objects.shallow_copy()
     if not failed:

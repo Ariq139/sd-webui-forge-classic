@@ -76,3 +76,18 @@ def test_adapter_map_is_reused_only_within_current_model_identity():
     assert maps.get("unet", b, build)["model"] is b
     assert len(calls) == 3
     assert ActivationKeyMaps().get("unet", a, build) is not first
+
+
+def test_activation_map_scope_is_reset_on_error():
+    import pytest
+    from backend.adapter_key_maps import activation_key_maps, current_key_maps
+    outside = current_key_maps()
+    with pytest.raises(ValueError):
+        with activation_key_maps() as maps:
+            assert current_key_maps() is maps
+            with activation_key_maps() as nested:
+                assert current_key_maps() is nested and nested is not maps
+            assert current_key_maps() is maps
+            raise ValueError("failed adapter")
+    assert current_key_maps() is not maps
+    assert current_key_maps() is not outside

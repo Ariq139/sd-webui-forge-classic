@@ -1,4 +1,9 @@
 """Reuse schema-only LoRA key maps during one activation, not across models."""
+from contextlib import contextmanager
+from contextvars import ContextVar
+
+
+_CURRENT = ContextVar("forge_adapter_key_maps", default=None)
 
 
 class ActivationKeyMaps:
@@ -12,3 +17,19 @@ class ActivationKeyMaps:
         value = build(model)
         self._maps[kind] = (model, value)
         return value
+
+
+
+@contextmanager
+def activation_key_maps():
+    maps = ActivationKeyMaps()
+    token = _CURRENT.set(maps)
+    try:
+        yield maps
+    finally:
+        _CURRENT.reset(token)
+
+
+def current_key_maps():
+    maps = _CURRENT.get()
+    return maps if maps is not None else ActivationKeyMaps()

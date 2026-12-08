@@ -59,9 +59,7 @@ class NetworkOnDisk:
             self.set_hash(hashes.sha256(self.filename, "lora/" + self.name, use_addnet_hash=self.is_safetensors) or "")
         if file_identity(self.filename) != identity:
             raise OSError("LoRA changed while reading metadata/hash")
-        return identity
-
-    def get_alias(self) -> str:
+def get_alias(self) -> str:
         import networks
 
         if shared.opts.lora_preferred_name == "Filename" or self.alias.lower() in networks.forbidden_network_aliases:
