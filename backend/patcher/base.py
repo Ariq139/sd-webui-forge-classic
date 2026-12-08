@@ -611,14 +611,16 @@ class ModelPatcher:
         placement_owner = None
         placement_prefixes = ()
         placement_samples = []
-        # Fresh, unpatched single-device loads only. The measured planner
-        # replays the original scratch-reserve arithmetic and admission order.
+        # Fresh, single-device loads only. Standard additive native patches
+        # may use revision-specific evidence, with unchanged scratch reserves.
         from backend.single_gpu_fastpaths import single_gpu_flag
         if ((single_gpu_flag("residency_plan") or single_gpu_flag("krea_hot_residency"))
                 and not full_load and not force_patch_weights
                 and getattr(device_to, "type", None) == "cuda"
-                and not self.force_cast_weights and not self.patches and not self.object_patches
-                and not self.weight_wrapper_patches and not self.backup
+                and not self.force_cast_weights and not self.object_patches
+                and (not self.patches and not self.weight_wrapper_patches
+                     or getattr(self, "_forge_lora_residency_revision", None) == self.patches_uuid)
+                and not self.backup
                 and not getattr(self, "extra_model_patchers_during_sampling", None)):
             from backend.args import args
             from backend.modules.k_model import KModel
@@ -627,7 +629,8 @@ class ModelPatcher:
             if (type(self.model) is KModel
                     and not getattr(self.model.diffusion_model, "_anima_shard_devices", None)
                     and cache_dependencies_safe(self.model.diffusion_model)):
-                evidence = load_plan(args.residency_plan, self.model.diffusion_model) if args.residency_plan else None
+                evidence = (load_plan(args.residency_plan, self.model.diffusion_model)
+                            if args.residency_plan and not self.patches and not self.weight_wrapper_patches else None)
                 ordered = loading
                 if evidence:
                     ordered = fresh_load_order(loading, evidence)

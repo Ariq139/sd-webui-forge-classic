@@ -8,7 +8,7 @@ def lora_addmm(output, hidden, up, scale):
     return torch.addmm(flat, rows, up.t(), alpha=scale).reshape_as(output)
 
 
-def try_lora_addmm(output, hidden, up, scale):
+def try_lora_addmm(output, hidden, up, scale, *, owned_output=False):
     from backend.single_gpu_fastpaths import single_gpu_flag
     enabled = single_gpu_flag("remaining_experiments")
     if not enabled and output.is_cuda:
@@ -16,7 +16,7 @@ def try_lora_addmm(output, hidden, up, scale):
         from backend.krea_batch_policy import batch_workspace_ready, batch_optional_allowance
         # The broad experimental flag stays suppressed in constrained batches.
         # Admit just the small, out-of-place fused residual under live headroom.
-        need = output.numel() * output.element_size() + 16 * 1024**2
+        need = (0 if owned_output else output.numel() * output.element_size()) + 16 * 1024**2
         enabled = (getattr(args, "remaining_experiments", False)
                    and batch_workspace_ready(output.device)
                    and batch_optional_allowance(output.device, need) >= need)
@@ -33,6 +33,9 @@ def try_lora_addmm(output, hidden, up, scale):
         return None
     # The fused GEMM changes rounding relative to separate scale and addition.
     # Keep the existing activation-space path as the non-experimental baseline.
+    if owned_output:
+        output.view(-1, output.shape[-1]).addmm_(hidden.reshape(-1, hidden.shape[-1]), up.t(), alpha=scale)
+        return output
     return lora_addmm(output, hidden, up, scale)
 
 

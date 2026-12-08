@@ -30,6 +30,8 @@ class InvariantCache:
         self.entries = {}
         self.sources = {}
         self.revision = None
+        self.adapter_hits = self.adapter_misses = self.adapter_bypasses = 0
+        self.peak_adapter_bytes = 0
 
     def put(self, key, value, *, adapter=False):
         size = _bytes(value)
@@ -62,6 +64,7 @@ class InvariantCache:
         self.bytes_used += size
         if adapter:
             self.adapter_bytes += size
+            self.peak_adapter_bytes = max(self.peak_adapter_bytes, self.adapter_bytes)
         return True
 
     def clear(self):
@@ -80,6 +83,10 @@ def sampling_invariant_scope(max_bytes, *, adapter_reserve=0, adaptive_adapters=
         yield cache
     finally:
         if cache is not None:
+            if cache.adaptive_adapters and (cache.adapter_hits or cache.adapter_misses or cache.adapter_bypasses):
+                print(f"LoRA sampling cache: {cache.adapter_hits} hits, {cache.adapter_misses} misses, "
+                      f"{cache.adapter_bypasses} unversioned bypasses, "
+                      f"{cache.peak_adapter_bytes / 1024**2:.1f} MiB peak retained", flush=True)
             cache.clear()
         _CACHE.reset(token)
 
@@ -109,6 +116,11 @@ def invariant_condition(key):
 def retained_invariant_bytes():
     cache = _CACHE.get()
     return cache.bytes_used if cache is not None else 0
+
+
+def retained_adaptive_invariant_bytes():
+    cache = _CACHE.get()
+    return cache.bytes_used if cache is not None and cache.adaptive_adapters else 0
 
 
 def invariant_scope_active():
@@ -205,7 +217,9 @@ def cached_invariant(module, kind, tensor, options, compute, *, geometry=(), clo
 def cached_adapter_cast(source, inputs, cast):
     """Reuse a converted adapter only while its source/version is unchanged."""
     cache = _CACHE.get()
-    if (cache is None or torch.is_grad_enabled() or type(source) not in (torch.Tensor, torch.nn.Parameter)
+    if (cache is None or torch.is_grad_enabled() or torch.compiler.is_compiling()
+            or (inputs.is_cuda and torch.cuda.is_current_stream_capturing())
+            or type(source) not in (torch.Tensor, torch.nn.Parameter)
             or source.layout != torch.strided or not source.is_floating_point()
             or source.device.type == "meta"
             or (source.device == inputs.device and source.dtype == inputs.dtype)):
@@ -213,13 +227,16 @@ def cached_adapter_cast(source, inputs, cast):
     try:
         version = source._version
     except RuntimeError:
+        cache.adapter_bypasses += 1
         return cast(source, inputs.device, inputs.dtype)
     key = ("adapter", id(source), version, source.device, source.dtype,
            tuple(source.shape), tuple(source.stride()), source.data_ptr(), inputs.device, inputs.dtype)
     value = cache.entries.get(key)
     if value is not None and cache.sources.get(id(source)) is source:
+        cache.adapter_hits += 1
         with record_region("forge::adapter_cache_hit"):
             return value
+    cache.adapter_misses += 1
     with record_region("forge::adapter_cache_miss"):
         value = cast(source, inputs.device, inputs.dtype)
     if cache.put(key, value, adapter=True):

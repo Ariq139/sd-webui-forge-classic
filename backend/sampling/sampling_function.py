@@ -813,14 +813,16 @@ def sampling_function(self, denoiser_params, cond_scale, cond_composition, extra
                                 ("callbacks_cfg_denoiser", "callbacks_cfg_denoised", "callbacks_cfg_after_cfg"))):
                 invariant_revision_key = (revision, ref_signature) if ref_signature is not None else revision
         residency_capture = contextlib.nullcontext()
+        lora_residency = getattr(unet_patcher, "_forge_lora_residency_revision", None) == unet_patcher.patches_uuid
         if ((single_gpu_flag("memory_safeguards") or getattr(args, "experimental_performance", False))
                 and single_gpu_flag("krea_hot_residency") and x.device.type == "cuda"
                 and not dynamic_args.ref_latents and not torch.is_grad_enabled()
                 and not torch.is_autocast_enabled(x.device.type) and not torch.compiler.is_compiling()
                 and getattr(model, "model_lowvram", False) and control is None and extra_concat_condition is None
-                and not unet_patcher.patches and not unet_patcher.force_cast_weights
-                and not unet_patcher.object_patches and not unet_patcher.weight_wrapper_patches
-                and not unet_patcher.extra_model_patchers_during_sampling and not unet_patcher.backup
+                and (lora_residency or not unet_patcher.patches and not unet_patcher.weight_wrapper_patches)
+                and not unet_patcher.force_cast_weights and not unet_patcher.object_patches
+                and not unet_patcher.extra_model_patchers_during_sampling
+                and (not unet_patcher.backup or lora_residency and unet_patcher.backup.keys() <= unet_patcher.patches.keys())
                 and parallel_cfg is None and dynamic_args.context_handler is None
                 and model_options.keys() <= {"transformer_options"}
                 and model_options.get("transformer_options", {}).keys() <= {
@@ -1194,6 +1196,16 @@ def sampling_prepare(unet: "UnetPatcher", x: torch.Tensor, cfg_scale=None, cfg1_
             memory_management.logger.info("CFG 1 memory plan uses batch %s (single conditioning branch)", shape[0])
         additional_inference_memory = unet.extra_preserved_memory_during_sampling
         additional_model_patchers = unet.extra_model_patchers_during_sampling
+
+        unet._forge_lora_residency_revision = None
+        if (single_gpu_flag("krea_hot_residency") and not krea_guarded
+                and fallback is None and single_fallback is None and secondary_index is None
+                and unet.controlnet_linked_list is None and not additional_model_patchers
+                and not dynamic_args.ref_latents and dynamic_args.context_handler is None
+                and (unet.patches or unet.weight_wrapper_patches)):
+            from backend.operations_lora import native_lora_residency_eligible
+            if native_lora_residency_eligible(unet):
+                unet._forge_lora_residency_revision = unet.patches_uuid
 
         if unet.controlnet_linked_list is not None:
             additional_inference_memory += unet.controlnet_linked_list.inference_memory_requirements(unet.model_dtype())

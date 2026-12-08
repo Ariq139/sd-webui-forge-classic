@@ -67,8 +67,12 @@ def pack_offloaded_gate_up(patcher, offloaded):
     pack_mlp = single_gpu_flag("pack_int8_gate_up")
     pack_attention = single_gpu_flag("pack_int8_qkv")
     if (not (pack_mlp or pack_attention)
-            or patcher.force_cast_weights or patcher.object_patches or patcher.weight_wrapper_patches):
+            or patcher.force_cast_weights or patcher.object_patches):
         return
+    if patcher.weight_wrapper_patches:
+        from backend.operations_lora import native_lora_residency_eligible
+        if not native_lora_residency_eligible(patcher):
+            return
     from backend.nn.lumina import FeedForward, NextDiT
     from backend.nn.flux import YakMLP, IntegratedFluxTransformer2DModel
     from backend.nn.krea import Attention as KreaAttention, SwiGLU, SingleStreamDiT
@@ -134,7 +138,7 @@ def pack_offloaded_gate_up(patcher, offloaded):
                 or any(key in patcher.pinned or key in patcher.backup for key in keys)):
             continue
         layers = tuple(getattr(parent, n) for n in names)
-        allow_lora = (not text and type(patcher.model.diffusion_model) is SingleStreamDiT
+        allow_lora = (not text and type(parent) in (KreaAttention, SwiGLU, FeedForward, YakMLP, SelfCrossAttention)
                       and not patcher.weight_inplace_update)
         # Coalesce only unchanged offloaded bases with their exact deferred
         # additive callback. Bias, resident and custom patches stay excluded.

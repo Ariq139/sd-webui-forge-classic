@@ -148,8 +148,8 @@ class FeedForward(nn.Module):
         return silu_gate(x1, x3, fix_fp16=True)
 
     def forward(self, x):
-        with shared_activation_scope(x, (self.w1, self.w3)):
-            pair = try_packed_gate_up(x, self.w1, self.w3)
+        with shared_activation_scope(x, (self.w1, self.w3), allow_lora=type(self) is FeedForward):
+            pair = try_packed_gate_up(x, self.w1, self.w3, allow_lora=type(self) is FeedForward)
             w1, w3 = (self.w1(x), self.w3(x)) if pair is None else pair
         # BF16 has no FP16 clamp in the original gating function.
         # Only the native ConvRot quantizer is eligible; do not concatenate

@@ -104,8 +104,8 @@ class YakMLP(nn.Module):
         self.act_fn = nn.SiLU()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        with shared_activation_scope(x, (self.gate_proj, self.up_proj)):
-            pair = try_packed_gate_up(x, self.gate_proj, self.up_proj)
+        with shared_activation_scope(x, (self.gate_proj, self.up_proj), allow_lora=type(self) is YakMLP):
+            pair = try_packed_gate_up(x, self.gate_proj, self.up_proj, allow_lora=type(self) is YakMLP)
             gate = self.gate_proj(x) if pair is None else pair[0]
             def up_projection():
                 return self.up_proj(x) if pair is None else pair[1]

@@ -67,9 +67,9 @@ def _activation_budget(source):
                                                             retained_invariant_bytes()))
     if source.is_cuda and feature_value(args, "remaining_experiments"):
         from backend.prefetch_runtime import request_workspace_cap, retained_transfer_bytes, remaining_workspace_budget
-        from backend.sampling.invariant_cache import retained_invariant_bytes
+        from backend.sampling.invariant_cache import retained_adaptive_invariant_bytes
         return min(MAX_SHARED_BYTES, remaining_workspace_budget(request_workspace_cap(), retained_transfer_bytes(),
-                                                                 retained_invariant_bytes()))
+                                                                 retained_adaptive_invariant_bytes()))
     return MAX_SHARED_BYTES
 
 

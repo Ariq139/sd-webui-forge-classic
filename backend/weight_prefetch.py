@@ -175,9 +175,8 @@ class WeightPrefetch:
                 if not is_native_mixed_linear(module) or not native_weight_only_int8(module):
                     continue
             if getattr(module, "weight_function", None):
-                from backend.operations_mixed_precision import is_native_mixed_linear
-                from backend.operations_lora import mixed_int8_activation_lora
-                if not is_native_mixed_linear(module) or mixed_int8_activation_lora(module) is None:
+                from backend.operations_lora import prefetch_lora_eligible
+                if not prefetch_lora_eligible(module):
                     continue
             packed = (type(source) is ParameterGGUF
                       and getattr(source, "gguf_cls", None) is not None

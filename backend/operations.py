@@ -209,7 +209,7 @@ def weights_manual_cast(
             ticket = None
             if (layer.weight.device.type == "cpu" and target_device.type == "cuda"
                     and not weight_has_function and not bias_has_function
-                    and not layer.weight_function and not layer.bias_function
+                    and (not layer.weight_function or skip_weight_functions) and not layer.bias_function
                     and weight_args.get("dtype") in (None, layer.weight.dtype)):
                 ticket = begin_transfer(layer, target_device, offload_stream if context is not None else None)
             weight = memory_management.cast_to(
@@ -317,16 +317,21 @@ class ForgeOperations:
             return None
 
         def forward(self, x):
+            native = False
+            activation_loras = None
+            if self.weight_function and args.activation_space_lora:
+                from backend.sampling.invariant_cache import cache_dependencies_safe
+                native = (type(self) in (ForgeOperations.Linear, ForgeOperationsFP8.Linear)
+                          and torch.nn.functional.linear is _NATIVE_TORCH_LINEAR
+                          and weights_manual_cast is _NATIVE_WEIGHTS_MANUAL_CAST
+                          and not torch.is_grad_enabled() and cache_dependencies_safe(self))
+                activation_loras = linear_activation_lora(self, allow_low_vram=native
+                        and not getattr(self, "forge_force_cast_weights", False))
             if self.parameters_manual_cast and getattr(args, "remaining_experiments", False):
                 from backend.ordinary_transfer import try_pooled_dense_linear
-                pooled = try_pooled_dense_linear(self, x)
+                pooled = try_pooled_dense_linear(self, x, allow_lora=activation_loras is not None and native)
                 if pooled is not None:
-                    return pooled
-            native = (type(self) in (ForgeOperations.Linear, ForgeOperationsFP8.Linear)
-                      and torch.nn.functional.linear is _NATIVE_TORCH_LINEAR
-                      and weights_manual_cast is _NATIVE_WEIGHTS_MANUAL_CAST)
-            activation_loras = linear_activation_lora(self, allow_low_vram=native
-                    and not getattr(self, "forge_force_cast_weights", False)) if self.weight_function and args.activation_space_lora else None
+                    return apply_activation_space_lora(pooled, x, activation_loras, owned_output=native)
             if self.parameters_manual_cast:
                 weight, bias, signal = weights_manual_cast(self, x, skip_weight_functions=activation_loras is not None)
                 with main_stream_worker(weight, bias, signal):
@@ -346,7 +351,7 @@ class ForgeOperations:
                     and weights_manual_cast is _NATIVE_WEIGHTS_MANUAL_CAST
                     and torch.nn.functional.linear is _NATIVE_TORCH_LINEAR
                     and self.parameters_manual_cast and not self.training and not torch.is_grad_enabled()
-                    and not self.weight_function and not self.bias_function
+                    and (not self.weight_function or activation_loras is not None and native) and not self.bias_function
                     and not any(name in vars(self) for name in ("forward", "_forward", "_call_impl"))
                     and not self._forward_hooks and not self._forward_pre_hooks
                     and not torch.nn.modules.module._global_forward_hooks
@@ -606,6 +611,7 @@ class ForgeOperationsGGUF(ForgeOperations):
                 activation_loras = activation_space_lora_patches(
                     self.weight_function, self.bias_function, self.weight.shape[1], self.weight.shape[0],
                     allow_low_vram=type(self) is ForgeOperationsGGUF.Linear
+                    and not torch.is_grad_enabled() and not self.training
                     and weights_manual_cast is _NATIVE_WEIGHTS_MANUAL_CAST
                     and torch.nn.functional.linear is _NATIVE_TORCH_LINEAR)
             base_only = not self.weight_function or activation_loras is not None
@@ -798,7 +804,7 @@ from backend.operations_mixed_precision import (
 )
 
 
-def fp8_linear(self: torch.nn.Linear, input: torch.Tensor):
+def fp8_linear(self: torch.nn.Linear, input: torch.Tensor, *, skip_weight_functions=False):
     # https://github.com/Comfy-Org/ComfyUI/blob/v0.16.4/comfy/ops.py#L615
     dtype = self.weight.dtype
     if dtype is not torch.float8_e4m3fn:
@@ -817,10 +823,12 @@ def fp8_linear(self: torch.nn.Linear, input: torch.Tensor):
     scale_weight = torch.ones((), device=input.device, dtype=torch.float32)
     scale_input = torch.ones((), device=input.device, dtype=torch.float32)
 
-    w, bias, signal = weights_manual_cast(self, input, dtype=dtype)
+    w, bias, signal = weights_manual_cast(self, input, dtype=dtype,
+                                         skip_weight_functions=skip_weight_functions)
 
     with main_stream_worker(w, bias, signal):
-        input = torch.clamp(input, min=-448, max=448, out=input)
+        # A LoRA residual must read the original, unclamped activation.
+        input = torch.clamp(input, min=-448, max=448) if skip_weight_functions else torch.clamp(input, min=-448, max=448, out=input)
         input_fp8 = input.to(dtype).contiguous()
         layout_params_input = TensorCoreFP8Layout.Params(scale=scale_input, orig_dtype=input_dtype, orig_shape=tuple(input_fp8.shape))
         quantized_input = QuantizedTensor(input_fp8, "TensorCoreFP8Layout", layout_params_input)
@@ -838,12 +846,24 @@ def fp8_linear(self: torch.nn.Linear, input: torch.Tensor):
 class ForgeOperationsFP8(ForgeOperations):
     class Linear(ForgeOperations.Linear, ForgeWeights):
         def forward(self, x):
-            if len(self.weight_function) > 0 or len(self.bias_function) > 0:
-                return super().forward(x)
+            loras = None
+            if self.weight_function or self.bias_function:
+                from backend.sampling.invariant_cache import cache_dependencies_safe
+                from backend.single_gpu_fastpaths import single_gpu_flag
+                if (type(self) is ForgeOperationsFP8.Linear and single_gpu_flag("activation_space_lora")
+                        and type(x) is torch.Tensor and x.is_cuda and x.dtype in (torch.float16, torch.bfloat16)
+                        and not torch.is_grad_enabled() and not torch.is_autocast_enabled(x.device.type)
+                        and not torch.compiler.is_compiling() and not torch.cuda.is_current_stream_capturing()
+                        and not getattr(self, "forge_force_cast_weights", False)
+                        and getattr(self, "weight_scale", None) is None
+                        and cache_dependencies_safe(self)):
+                    loras = linear_activation_lora(self, allow_low_vram=True)
+                if loras is None:
+                    return super().forward(x)
 
             try:
-                if (out := fp8_linear(self, x)) is not None:
-                    return out
+                if (out := fp8_linear(self, x, skip_weight_functions=loras is not None)) is not None:
+                    return apply_activation_space_lora(out, x, loras, owned_output=True)
             except Exception as e:
                 if memory_management.is_oom(e):
                     raise
