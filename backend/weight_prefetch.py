@@ -225,7 +225,13 @@ class WeightPrefetch:
                 if size > allowance:
                     continue
             if self.stream is None:
-                self.stream = torch.cuda.Stream(device=self.device)
+                try:
+                    self.stream = torch.cuda.Stream(device=self.device)
+                except torch.cuda.OutOfMemoryError:
+                    if not guarded:
+                        raise
+                    decline_batch_acceleration()
+                    break
             with torch.cuda.stream(self.stream):
                 try:
                     values = self.pool.take(parts, self.device) if self.pool is not None else None

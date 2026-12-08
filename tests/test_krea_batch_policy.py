@@ -141,3 +141,34 @@ def test_batch_optional_oom_is_sticky_and_other_errors_are_not_hidden():
         finally:
             policy._WORKSPACE.reset(token)
     assert not policy.batch_workspace_ready()
+
+
+def test_workspace_uses_live_device_headroom_and_request_failure_latch(monkeypatch):
+    import torch
+    import sys
+    from backend import krea_batch_policy as policy
+    session = SimpleNamespace(batch_acceleration_failed=False)
+    # Only the sampler-session accessor is replaced; exercise the actual
+    # workspace and suppression implementations without a CUDA device.
+    monkeypatch.setitem(sys.modules, "backend.prefetch_runtime",
+                        SimpleNamespace(current_prefetch_session=lambda: session))
+    device = torch.device("cuda:0")
+    margin = policy.workspace_margin(2048, 6144, 16384, 2)
+    free = [margin + 48*MIB]
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda dev: (free[0], 8192*MIB))
+    with batch_guard(True, mode="bounded"):
+        assert policy.batch_optional_allowance(device, 128*MIB) == 0
+        with policy.batch_workspace(device, 2048, 6144, 16384, 2):
+            assert policy.batch_optional_allowance(device, 128*MIB) == 48*MIB
+            assert policy.batch_optional_allowance(torch.device("cuda:1"), 128*MIB) == 0
+            assert policy.batch_optional_allowance(device, 128*MIB, 100*MIB) == 28*MIB
+            free[0] = margin - 1
+            assert policy.batch_optional_allowance(device, 128*MIB) == 0
+            policy.decline_batch_acceleration()
+        free[0] = margin + 256*MIB
+        with policy.batch_workspace(device, 2048, 6144, 16384, 2):
+            assert policy.batch_optional_allowance(device, 128*MIB) == 0
+        session.batch_acceleration_failed = False
+        with policy.batch_workspace(device, 2048, 6144, 16384, 2):
+            assert policy.batch_optional_allowance(device, 128*MIB) == 128*MIB
+    assert not policy.batch_workspace_ready()

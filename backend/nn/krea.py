@@ -369,12 +369,21 @@ class SingleStreamDiT(nn.Module):
         guarded = (not torch.is_grad_enabled() and not self.training
                    and not torch.compiler.is_compiling() and not torch.cuda.is_current_stream_capturing()
                    and limited_krea_batch(self, x.shape, x.device)) if x.is_cuda else False
-        bounded = (guarded and not dynamic_args.ref_latents and dynamic_args.context_handler is None
+        from backend.args import args
+        from backend.performance_profile import feature_value
+        bounded = (guarded and x.dtype in (torch.float16, torch.bfloat16)
+                   and any(feature_value(args, name) for name in ("weight_prefetch_mib", "shared_activation_quantization",
+                                                                    "pack_int8_qkv", "pack_int8_gate_up"))
+                   and not dynamic_args.ref_latents and dynamic_args.context_handler is None
                    and not getattr(self, "_anima_shard_devices", None)
+                   and kwargs.get("control") is None and kwargs.keys() <= {"control", "y", "guidance"}
                    and not torch.is_autocast_enabled(x.device.type)
                    and type(transformer_options) is dict
                    and transformer_options.keys() <= {"cond_or_uncond", "sigmas", "cond_mark", "cond_indices",
                                                        "uncond_indices", "sampling_sigmas"}
+                   and len(self.blocks) > 0
+                   and all(type(block) is SingleStreamBlock and type(block.attn) is Attention
+                           and type(block.mlp) is SwiGLU for block in self.blocks)
                    and cache_dependencies_safe(self))
         with batch_guard(guarded, mode="bounded" if bounded else "strict"), record_region("forge::krea_native_batch" if guarded else "forge::krea_forward"):
             return SingleStreamDiT._forge_forward(self, x, timesteps, context, attention_mask, transformer_options, **kwargs)
@@ -474,7 +483,8 @@ class SingleStreamDiT(nn.Module):
         if bounded_batch_active() and not shard and not _edit and len(self.blocks):
             rows = combined.numel() // combined.shape[-1]
             workspace = batch_workspace(combined.device, rows, combined.shape[-1],
-                                        self.blocks[0].mlp.gate.out_features, combined.element_size())
+                                        max(block.mlp.gate.out_features for block in self.blocks),
+                                        combined.element_size())
         with workspace, weight_prefetch_scope(combined.device, transformer_options,
                                                enabled=not shard and (not _edit or edit_prefetch) and not self.training,
                                                owner=self, signature=(tuple(combined.shape), combined.dtype)) as prefetch:
