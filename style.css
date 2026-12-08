@@ -842,6 +842,7 @@ table.popup-table .link {
 .tab-wrapper.forge-scroll-tabs {
     width: 100%; max-width: 100%; min-width: 0;
     justify-content: flex-start; overflow-x: auto; overflow-y: hidden;
+    height: auto !important; min-height: var(--size-8, 2rem);
     scrollbar-width: thin; scrollbar-color: var(--border-color-primary) transparent;
     padding-bottom: var(--size-2, .5rem);
     box-sizing: border-box; -webkit-overflow-scrolling: touch;
@@ -849,7 +850,7 @@ table.popup-table .link {
 .tab-wrapper.forge-scroll-tabs > .tab-container.visually-hidden {
     width: max-content !important; min-width: max-content !important;
     max-width: none !important; display: flex !important; flex-wrap: nowrap !important;
-    position: absolute !important; visibility: hidden; pointer-events: none;
+    position: absolute !important; left: 0; top: 0; visibility: hidden; pointer-events: none;
     height: 1px !important; padding: 0 !important; margin: 0 !important;
     overflow: hidden !important; clip: rect(0,0,0,0);
 }
@@ -857,6 +858,7 @@ table.popup-table .link {
     width: max(100%, var(--forge-tab-content-width, 0px)) !important;
     min-width: max(100%, var(--forge-tab-content-width, 0px)) !important;
     flex: 0 0 auto !important; justify-content: flex-start !important;
+    min-height: var(--size-8, 2rem);
     flex-wrap: nowrap !important; overflow: visible !important;
 }
 .tab-wrapper.forge-scroll-tabs > .tab-container > button {
@@ -871,7 +873,7 @@ table.popup-table .link {
 }
 
 /* Gradio 5.29 can leave an orphan tab button in the visible tab list. */
-.tab-wrapper > .tab-container[role="tablist"] > button:not([id]):not([aria-controls]) {
+.tab-wrapper > .tab-container[role="tablist"] > button:not([id]):not([aria-controls]):not([data-tab-id]) {
     display: none !important;
 }
 

@@ -94,6 +94,7 @@ class ForgeCompletedGallery {
         const target = ((page.page + (offset > 0 ? 1 : -1)) % page.pages + page.pages) % page.pages;
         const nav = {card, token: this.state.token, attempt: page.attempt};
         this.viewerNavigation = nav;
+        this.selectNewest = false;
         this.state.wanted = target;
         this.rememberPage();
         try {
@@ -103,7 +104,10 @@ class ForgeCompletedGallery {
             const candidates = this.state.page.entries.map(entry => this.cards.get(entry.id)).filter(item => this.hasCard(item));
             return candidates[offset > 0 ? 0 : candidates.length - 1] || null;
         } finally {
-            if (this.viewerNavigation === nav) this.viewerNavigation = null;
+            if (this.viewerNavigation === nav) {
+                this.viewerNavigation = null;
+                this.updateSelection();
+            }
         }
     }
 

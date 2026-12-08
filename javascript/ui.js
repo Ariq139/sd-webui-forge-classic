@@ -669,10 +669,25 @@ function forgeSyncScrollableTabs() {
         const actual = nav.querySelectorAll(":scope > button[role='tab']");
         const ready = actual.length >= buttons.length;
         wrapper.classList.toggle("forge-scroll-tabs-ready", ready);
-        if (!ready) continue;
+        if (!ready) {
+            // Preserve preset visibility in Gradio's fallback menu.
+            if (wrapper.parentElement.id === "tabs") {
+                const preset = root.querySelector("#forge_ui_preset input")?.value?.trim().toLowerCase();
+                const presets = {"LTX Video":"ltx2", "Ideogram 4":"ideogram"};
+                for (const button of wrapper.querySelectorAll(":scope > .overflow-menu > .overflow-dropdown > button")) {
+                    const required = presets[button.textContent.trim()];
+                    if (required && preset) {
+                        const display = required === preset ? "" : "none";
+                        if (button.style.display !== display) button.style.display = display;
+                    }
+                }
+            }
+            continue;
+        }
         const selected = nav.querySelector(":scope > button[aria-selected='true']");
-        if (selected && forgeTabSelections.get(wrapper) !== selected) {
-            forgeTabSelections.set(wrapper, selected);
+        const previous = forgeTabSelections.get(wrapper);
+        if (selected && (previous?.selected !== selected || previous?.width !== wrapper.clientWidth)) {
+            forgeTabSelections.set(wrapper, {selected, width:wrapper.clientWidth});
             const bounds = wrapper.getBoundingClientRect(), rect = selected.getBoundingClientRect();
             if (rect.left < bounds.left) wrapper.scrollLeft -= bounds.left-rect.left;
             else if (rect.right > bounds.right) wrapper.scrollLeft += rect.right-bounds.right;
@@ -693,6 +708,13 @@ window.addEventListener("resize", forgeScheduleScrollableTabs);
 window.addEventListener("forge-scripts-ready", forgeScheduleScrollableTabs);
 if (typeof onUiUpdate === "function") onUiUpdate(forgeScheduleScrollableTabs);
 if (typeof onUiLoaded === "function") onUiLoaded(forgeScheduleScrollableTabs);
+if (typeof onUiTabChange === "function") onUiTabChange(forgeScheduleScrollableTabs);
+document.addEventListener("click", event => {
+    if (event.target?.closest?.(".tab-wrapper button")) forgeScheduleScrollableTabs();
+}, true);
+document.addEventListener("change", event => {
+    if (event.target?.closest?.("#forge_ui_preset")) forgeScheduleScrollableTabs();
+}, true);
 document.fonts?.ready.then(forgeScheduleScrollableTabs);
 
 /**

@@ -160,3 +160,41 @@ test("Latest rejects delayed responses for a previously selected page", () => {
     assert.equal(s.accept("a",1,page(26,1,26)),false);
     assert.equal(s.accept("a",-1,page(26,2,26)),true);
 });
+
+
+test("Latest aborts an older page request and only renders the fresh response", async () => {
+    const {ForgeCompletedGallery} = require("../javascript/completedGallery.js");
+    const g = new ForgeCompletedGallery("txt2img",{enabled:()=>true,visible:()=>true});
+    g.state.reset("a");
+    g.state.accept("a",-1,page(25,2,25));
+    g.state.move(-1);
+    const pending=[], rendered=[];
+    g.reconcile=()=>{};
+    g.render=()=>rendered.push(g.state.page.page);
+    g.post=(_,data,signal)=>new Promise(resolve=>pending.push({data,signal,resolve}));
+    const old=g.refresh(), latest=g.latest();
+    assert.equal(pending[0].data.page,1);
+    assert.equal(pending[0].signal.aborted,true);
+    assert.equal(pending[1].data.page,-1);
+    pending[1].resolve({ok:true,json:async()=>page(38,3,38)});
+    await latest;
+    pending[0].resolve({ok:true,json:async()=>page(26,1,26)});
+    await old;
+    assert.deepEqual(rendered,[3]);
+    assert.equal(g.state.wanted,-1);
+});
+
+test("failed follow-latest request remains retryable without another generation poll", async () => {
+    const {ForgeCompletedGallery} = require("../javascript/completedGallery.js");
+    const g = new ForgeCompletedGallery("txt2img",{enabled:()=>true,visible:()=>true});
+    g.state.reset("a");
+    g.reconcile=()=>{};
+    g.render=()=>{};
+    g.post=async()=>({ok:false});
+    await g.latest();
+    assert.ok(g.pageError.includes("Tap Latest"));
+    g.post=async()=>({ok:true,json:async()=>page(38,3,38)});
+    await g.latest();
+    assert.equal(g.pageError,"");
+    assert.equal(g.state.page.page,3);
+});
