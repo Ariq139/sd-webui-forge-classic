@@ -323,5 +323,5 @@ test("legacy old tasks use a short grace but new submissions retain registration
     const {forgeRecoveryGrace} = require("../javascript/generationRecovery.js");
     assert.equal(forgeRecoveryGrace({startedAt: 1000}, 100000), 5);
     assert.equal(forgeRecoveryGrace({startedAt: 1000}, 2000), 90);
-    assert.equal(forgeRecoveryGrace({startedAt: 1000, serverInstance: "a".repeat(32)}, 100000), 90);
+    assert.equal(forgeRecoveryGrace({startedAt: 1000, serverInstance: "a".repeat(32)}, 100000), 5);
 });

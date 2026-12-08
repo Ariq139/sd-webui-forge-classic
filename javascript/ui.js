@@ -731,7 +731,15 @@ function load_webui_settings() {
             valueProp.set.call(textarea, newValue);
 
             if (oldValue != newValue) {
-                opts = JSON.parse(textarea.value);
+                try {
+                    const next = JSON.parse(textarea.value);
+                    if (!next || typeof next !== "object" || Array.isArray(next) || !Object.keys(next).length) return;
+                    opts = next;
+                } catch (_) {
+                    // Gradio can temporarily replace the settings value with
+                    // an empty or incomplete payload while remounting.
+                    return;
+                }
             }
 
             executeCallbacks(optionsChangedCallbacks);

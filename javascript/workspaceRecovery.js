@@ -200,6 +200,32 @@ class ForgeWorkspaceStore {
         return saved;
     }
 
+    // Only authoritative task responses can clear a saved pending flag.
+    // Never infer completion from a network error, or from a young task
+    // that has not yet registered on the server.
+    reconcileSavedTask(id, tab, token, response, now = this.env.now()) {
+        if (!/^[0-9a-f]{32}$/.test(id) || !["txt2img", "img2img"].includes(tab) || this.isDeleted(id)) return false;
+        const prefix = this.root + id + ":";
+        try {
+            const storage = this.env.storage("local");
+            const head = this.parse(storage.getItem(prefix + "result:" + tab));
+            if (head?.value?.token !== token) return false;
+            const key = prefix + this.resultStateKey(tab, token);
+            const record = this.parse(storage.getItem(key))?.value || head.value;
+            if (record.token !== token || record.serverDone || record.terminal ||
+                    this.parse(storage.getItem(key + ":serverDone"))?.value === true) return false;
+            const verdict = forgeSavedTaskStatus(record, response, now, head.updated);
+            if (!verdict.done) return false;
+            const next = {...record, serverDone: true, terminal: verdict.terminal,
+                recover: !verdict.terminal && !record.delivered,
+                warning: verdict.terminal ? "The previous generation is no longer recoverable. Check saved output files; it was not restarted." : ""};
+            if (typeof response.result_stats === "string" && response.result_stats) next.stats = response.result_stats.slice(0, 2048);
+            storage.setItem(key, JSON.stringify({updated: now, value: next}));
+            storage.setItem(key + ":serverDone", JSON.stringify({updated: now, value: true}));
+            return true;
+        } catch (_) { return false; }
+    }
+
     recent(includeEmpty = false) {
         const found = new Map();
         try {
@@ -212,7 +238,7 @@ class ForgeWorkspaceStore {
                 if (!/^[0-9a-f]{32}$/.test(id) || rest[32] !== ":" || this.isDeleted(id)) continue;
                 const data = this.parse(storage.getItem(key));
                 if (!data || !Number.isFinite(data.updated)) continue;
-                const entry = found.get(id) || {id, updated: 0, active: false, keys: [], hasData: false};
+                const entry = found.get(id) || {id, updated: 0, active: false, keys: [], hasData: false, pending: []};
                 entry.updated = Math.max(entry.updated, data.updated);
                 entry.keys.push(key);
                 const name = rest.slice(33);
@@ -221,7 +247,10 @@ class ForgeWorkspaceStore {
                     const stateKey = this.root + id + ":" + this.resultStateKey(name.slice(7), data.value.token);
                     const state = this.parse(storage.getItem(stateKey))?.value || data.value;
                     const done = this.parse(storage.getItem(stateKey + ":serverDone"))?.value === true;
-                    if (!done && !state.serverDone && !state.terminal) entry.active = true;
+                    if (!done && !state.serverDone && !state.terminal) {
+                        entry.active = true;
+                        entry.pending.push({tab: name.slice(7), ...state, updated: data.updated});
+                    }
                 }
                 found.set(id, entry);
             }
@@ -291,6 +320,23 @@ class ForgeWorkspaceStore {
             }
         } catch (_) {}
     }
+}
+
+function forgeSavedTaskStatus(record, response, now, updated = 0) {
+    if (!response || !/^[0-9a-f]{32}$/.test(response.server_instance || "")) return {label: "Status unavailable"};
+    if (response.active) return {label: "Generating"};
+    if (response.queued) return {label: "Queued"};
+    if (response.result_status === "ready") return {label: "Completed", done: true, terminal: false};
+    if (["partial", "unavailable"].includes(response.result_status)) return {label: "Result unavailable", done: true, terminal: true};
+    if (response.result_status === "unknown") {
+        const since = Number.isFinite(record.startedAt) ? record.startedAt : updated;
+        const restarted = /^[0-9a-f]{32}$/.test(record.serverInstance || "") && record.serverInstance !== response.server_instance;
+        if (restarted || (Number.isFinite(since) && now - since >= 90000)) {
+            return {label: "No active generation", done: true, terminal: true};
+        }
+        return {label: "Awaiting registration"};
+    }
+    return {label: "Awaiting server result"};
 }
 
 function forgeRandomWorkspaceId() {
@@ -410,6 +456,60 @@ async function forgeDeleteWorkspaces(id = null, all = false) {
     else forgeRenderWorkspaceChooser(true);
 }
 
+const forgeWorkspaceStatus = new Map();
+let forgeWorkspaceStatusCheck = null;
+let forgeWorkspaceStatusLast = 0;
+async function forgeRefreshWorkspaceStatuses(force = false) {
+    if (!forgeWorkspaceEnabled() || document.hidden || forgeWorkspaceStatusCheck ||
+            (!force && Date.now() - forgeWorkspaceStatusLast < 15000)) return;
+    const store = forgeWorkspaceStore();
+    const pending = store.recent().flatMap(entry => entry.pending.map(record => ({id: entry.id, record})));
+    if (!pending.length) return;
+    forgeWorkspaceStatusLast = Date.now();
+    const check = new AbortController();
+    forgeWorkspaceStatusCheck = check;
+    const timer = setTimeout(() => check.abort(), 15000);
+    try {
+        // Limit simultaneous requests. Tokens stay inside same-origin POSTs.
+        for (let start = 0; start < pending.length && !check.signal.aborted; start += 4) {
+            await Promise.all(pending.slice(start, start + 4).map(async ({id, record}) => {
+                const publicId = typeof forgePublicTask === "function" ? forgePublicTask(record.token) : null;
+                if (!publicId || !["txt2img", "img2img"].includes(record.tab)) return;
+                let response = null;
+                try {
+                    const reply = await fetch("./internal/progress", {method: "POST", credentials: "same-origin",
+                        cache: "no-store", headers: {"Content-Type": "application/json"}, signal: check.signal,
+                        body: JSON.stringify({id_task: publicId, recovery_token: record.token, recovery_tab: record.tab, live_preview: false})});
+                    if (reply.ok) response = await reply.json();
+                } catch (_) {}
+                const verdict = forgeSavedTaskStatus(record, response, Date.now(), record.updated);
+                forgeWorkspaceStatus.set(record.token, {label: verdict.label, at: Date.now()});
+                if (verdict.done) {
+                    const reconcile = () => store.reconcileSavedTask(id, record.tab, record.token, response, Date.now());
+                    let factory;
+                    try { factory = window.indexedDB; } catch (_) {}
+                    if (factory) await forgeWithWorkspaceSubmitLock(factory, store.root + id + ":" + record.tab, reconcile);
+                }
+            }));
+        }
+    } finally {
+        clearTimeout(timer);
+        forgeWorkspaceStatusCheck = null;
+        forgeRenderWorkspaceChooser(true);
+    }
+}
+
+function forgeWorkspaceStatusLabel(entry) {
+    if (!entry.active) return "Saved";
+    const labels = entry.pending.map(record => {
+        const status = forgeWorkspaceStatus.get(record.token);
+        return status && Date.now() - status.at < 30000 ? status.label : "Status unverified";
+    });
+    if (labels.includes("Generating")) return "Generating";
+    if (labels.includes("Queued")) return "Queued";
+    return labels[0] || "Status unverified";
+}
+
 function forgeRenderWorkspaceChooser(refresh = false) {
     const store = forgeWorkspaceStore();
     const root = gradioApp();
@@ -426,7 +526,12 @@ function forgeRenderWorkspaceChooser(refresh = false) {
             box = document.createElement("details");
             box.id = id;
             box.className = "forge-completed-gallery forge-workspace-manager";
-            box.addEventListener("toggle", () => { if (box.open) forgeRenderWorkspaceChooser(true); });
+            box.addEventListener("toggle", () => {
+                if (box.open) {
+                    forgeRenderWorkspaceChooser(true);
+                    forgeRefreshWorkspaceStatuses();
+                }
+            });
         }
         const summary = document.createElement("summary");
         summary.textContent = "Manage workspaces (this browser)";
@@ -442,12 +547,13 @@ function forgeRenderWorkspaceChooser(refresh = false) {
         addButton(controls, "New workspace", () => window.location.assign(forgeWorkspaceURL()));
         addButton(controls, "Clear current", () => forgeDeleteWorkspaces(store.id));
         addButton(controls, "Clear all", () => forgeDeleteWorkspaces(null, true));
+        addButton(controls, "Refresh status", () => forgeRefreshWorkspaceStatuses(true));
         const list = document.createElement("div");
         const recent = store.recent().filter(entry => entry.id !== store.id);
         for (const entry of recent) {
             const row = document.createElement("div");
             row.className = "forge-completed-image-actions";
-            const label = (entry.active ? "Possibly running · " : "Saved · ") + new Date(entry.updated).toLocaleString();
+            const label = forgeWorkspaceStatusLabel(entry) + " · " + new Date(entry.updated).toLocaleString();
             if (forgeWorkspaceEnabled()) addButton(row, "Resume " + label, () => window.location.assign(forgeWorkspaceURL(entry.id)));
             else row.append(label);
             addButton(row, "Delete", () => forgeDeleteWorkspaces(entry.id));
@@ -461,6 +567,9 @@ function forgeRenderWorkspaceChooser(refresh = false) {
 }
 
 if (typeof window !== "undefined") {
+    window.setInterval(() => {
+        if (gradioApp().querySelector(".forge-workspace-manager[open]")) forgeRefreshWorkspaceStatuses();
+    }, 15000);
     window.addEventListener("storage", event => {
         const store = forgeWorkspace;
         if (!store) return;
@@ -559,7 +668,7 @@ class ForgePresetStartup {
             }
             this.failed = true;
             if (!this.env.reloadOnce()) this.env.status(true);
-        }, 15000);
+        }, this.requested ? 90000 : 45000);
     }
 
     ensure() {
@@ -579,6 +688,11 @@ class ForgePresetStartup {
             this.requested = false;
             this.failed = false;
         }
+        if (this.env.error?.()) {
+            if (this.timer !== null) this.env.cancel(this.timer);
+            this.timer = null;
+            this.failed = true;
+        }
         if (this.failed) {
             this.env.status(true);
             return false;
@@ -589,11 +703,17 @@ class ForgePresetStartup {
             this.env.status(false);
             this.arm();
         }
-        if (!button || this.requested) return false;
+        if (!button || button.disabled || this.requested) return false;
         this.requested = true;
         this.env.status(false);
         this.arm();
-        button.click();
+        try { button.click(); }
+        catch (_) {
+            this.env.cancel(this.timer);
+            this.timer = null;
+            this.failed = true;
+            this.env.status(true);
+        }
         return false;
     }
 }
@@ -610,6 +730,7 @@ function forgeEnsurePresetHydration() {
     if (!forgePresetStartup) {
         forgePresetStartup = new ForgePresetStartup({
             ready: forgePresetReady,
+            error: () => !!gradioApp().querySelector("#forge_preset_hydrated [data-forge-preset-error]"),
             button() {
                 const element = gradioApp().getElementById("forge_preset_initialize");
                 const button = element?.matches("button") ? element : element?.querySelector("button");
@@ -643,7 +764,7 @@ function forgeEnsurePresetHydration() {
                     const root = gradioApp();
                     if (failed && root.getElementById(tab + "_workspace_status")?.querySelector("[data-forge-init-retry]")) continue;
                     forgeWorkspaceDraftMessage(tab, failed
-                        ? "Preset initialization failed. Reconnect to Forge to restore this workspace."
+                        ? "Preset initialization failed. Check the Forge server log, then retry the connection."
                         : "Waiting for preset initialization.");
                     if (!failed) continue;
                     const status = root.getElementById(tab + "_workspace_status");
@@ -665,7 +786,7 @@ function forgeEnsurePresetHydration() {
     return forgePresetStartup.ensure();
 }
 
-if (typeof module !== "undefined" && module.exports) module.exports = {ForgeWorkspaceStore, forgeWithWorkspaceSubmitLock, ForgePresetStartup, forgePresetRetryURL};
+if (typeof module !== "undefined" && module.exports) module.exports = {ForgeWorkspaceStore, forgeWithWorkspaceSubmitLock, ForgePresetStartup, forgePresetRetryURL, forgeSavedTaskStatus};
 
 
 // Native Gradio values are captured, including dropdown values and checkbox

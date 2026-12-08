@@ -36,9 +36,9 @@ function forgeRestartedTaskMissing(previous, response) {
 }
 
 function forgeRecoveryGrace(record, now = Date.now()) {
-    // Keep the original grace for new submissions, which may not have been
-    // registered yet. Old records from before server IDs need not wait 90s.
-    return record && !record.serverInstance && Number.isFinite(record.startedAt) &&
+    // Old saved jobs have already had time to register. An unknown task
+    // must still be confirmed by an authoritative response, not a timeout.
+    return record && Number.isFinite(record.startedAt) &&
         now - record.startedAt > 90000 ? 5 : 90;
 }
 
@@ -323,6 +323,13 @@ class ForgeGenerationRecovery {
 
     resume(reload = false) {
         if (!this.record || !this.env.visible()) return;
+        const saved = this.env.read(this.tab);
+        if (saved?.token === this.record.token && saved.serverDone && !this.record.serverDone) {
+            this.stop();
+            this.record = {...saved};
+            this.persistedRecord = {...saved};
+            this.restoring = false;
+        }
         this.refreshStats();
         // A terminal record remains terminal across subsequent page reloads.
         // Only an explicit Restore action may request it again.

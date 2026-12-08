@@ -337,3 +337,40 @@ test("missing initialization control also times out, and remounts reinitialize",
     startup.ensure();
     assert.deepEqual(successes, [false, true]);
 });
+
+test("workspace status reconciliation never treats connection loss or a young unknown task as completion", () => {
+    const {forgeSavedTaskStatus} = require("../javascript/workspaceRecovery.js");
+    const server = "a".repeat(32), record = {startedAt:1000, serverInstance:server};
+    const unknown = {server_instance:server, result_status:"unknown", active:false, queued:false};
+    assert.equal(forgeSavedTaskStatus(record, null, 200000).done, undefined);
+    assert.equal(forgeSavedTaskStatus(record, unknown, 2000).done, undefined);
+    assert.equal(forgeSavedTaskStatus(record, {...unknown, active:true}, 200000).label, "Generating");
+    assert.equal(forgeSavedTaskStatus(record, {...unknown, queued:true}, 200000).label, "Queued");
+    assert.equal(forgeSavedTaskStatus(record, unknown, 200000).terminal, true);
+    assert.equal(forgeSavedTaskStatus(record, {...unknown, server_instance:"b".repeat(32)}, 2000).terminal, true);
+    assert.equal(forgeSavedTaskStatus(record, {...unknown, result_status:"ready"}, 2000).terminal, false);
+    assert.equal(forgeSavedTaskStatus(record, {...unknown, result_status:"pending"}, 200000).done, undefined);
+});
+
+test("authoritative stale workspace reconciliation cannot replace another generation", () => {
+    const b = browser(), store = new ForgeWorkspaceStore(b.env);
+    const token = "private", server = "a".repeat(32);
+    store.writeResult("txt2img", {token, startedAt:1, serverInstance:server, serverDone:false});
+    const response = {server_instance:server, result_status:"unknown", active:false, queued:false};
+    assert.equal(store.reconcileSavedTask(store.id, "txt2img", "old", response, 100000), false);
+    assert.equal(store.reconcileSavedTask(store.id, "txt2img", token, response, 100000), true);
+    assert.equal(store.read("result:txt2img").serverDone, true);
+    assert.equal(store.read("result:txt2img").terminal, true);
+    assert.equal(store.recent()[0].active, false);
+});
+
+test("preset startup waits for enabled control and reports explicit backend failure", () => {
+    const {ForgePresetStartup} = require("../javascript/workspaceRecovery.js");
+    let disabled = true, clicks = 0, failed = 0, error = false, delay;
+    const startup = new ForgePresetStartup({ready:()=>false, error:()=>error,
+        button:()=>({disabled, click:()=>clicks++}), later:(_, ms)=>{delay=ms;return 1;},
+        cancel:()=>{}, status:value=>{if(value)failed++;}, reloadOnce:()=>false});
+    startup.ensure(); assert.equal(clicks, 0); assert.equal(delay, 45000);
+    disabled=false; startup.ensure(); assert.equal(clicks, 1); assert.equal(delay, 90000);
+    error=true; startup.ensure(); assert.equal(failed, 1); assert.equal(clicks, 1);
+});
