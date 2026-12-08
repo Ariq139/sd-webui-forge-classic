@@ -3,60 +3,38 @@ import os.path
 
 import modules.cache
 from modules import shared
+from backend.file_identity import cached_sha256, get_or_hash, stable_sha256
+from backend.preparation_timing import phase
 
 dump_cache = modules.cache.dump_cache
 cache = modules.cache.cache
 
 
 def calculate_sha256_real(filename: os.PathLike):
-    with open(filename, "rb") as f:
-        return hashlib.file_digest(f, "sha256").hexdigest()
+    return stable_sha256(filename)[0]
 
 
 calculate_sha256 = calculate_sha256_real
 
 
 def sha256_from_cache(filename: os.PathLike, title: str, use_addnet_hash=False):
-    hashes = cache("hashes-addnet") if use_addnet_hash else cache("hashes")
-    try:
-        ondisk_mtime = os.path.getmtime(filename)
-    except FileNotFoundError:
-        return None
-
-    if title not in hashes:
-        return None
-
-    cached_sha256 = hashes[title].get("sha256", None)
-    cached_mtime = hashes[title].get("mtime", 0)
-
-    if ondisk_mtime > cached_mtime or cached_sha256 is None:
-        return None
-
-    return cached_sha256
+    # Keep the public title argument and the two cache namespaces. A title
+    # is not a file identity; legacy mtime-only records cannot be trusted.
+    records = cache("hashes-addnet") if use_addnet_hash else cache("hashes")
+    return cached_sha256(records, filename)
 
 
 def sha256(filename: os.PathLike, title: str, use_addnet_hash=False):
-    hashes = cache("hashes-addnet") if use_addnet_hash else cache("hashes")
+    records = cache("hashes-addnet") if use_addnet_hash else cache("hashes")
 
-    sha256_value = sha256_from_cache(filename, title, use_addnet_hash)
-    if sha256_value is not None:
-        return sha256_value
+    def calculate(path):
+        print(f"Calculating sha256 for {path}: ", end="", flush=True)
+        with phase("hash/exact file read"):
+            result = stable_sha256(path)
+        print(result[0])
+        return result
 
-    if shared.cmd_opts.no_hashing:
-        return None
-
-    print(f"Calculating sha256 for {filename}: ", end="", flush=True)
-    sha256_value = calculate_sha256_real(filename)
-    print(sha256_value)
-
-    hashes[title] = {
-        "mtime": os.path.getmtime(filename),
-        "sha256": sha256_value,
-    }
-
-    dump_cache()
-
-    return sha256_value
+    return get_or_hash(records, filename, allow_hash=not shared.cmd_opts.no_hashing, calculate=calculate)
 
 
 def addnet_hash_safetensors(b):

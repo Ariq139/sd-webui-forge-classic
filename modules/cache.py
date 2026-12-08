@@ -3,6 +3,7 @@ import diskcache
 import os
 
 from modules.paths import data_path
+from backend.file_identity import file_identity
 
 cache_lock = threading.Lock()
 cache_dir = os.environ.get("SD_WEBUI_CACHE_DIR", os.path.join(data_path, "cache"))
@@ -36,45 +37,19 @@ def cache(subsection):
 
 
 def cached_data_for_file(subsection, title, filename, func):
-    """
-    Retrieves or generates data for a specific file, using a caching mechanism.
-
-    Parameters:
-        subsection (str): The subsection of the cache to use.
-        title (str): The title of the data entry in the subsection of the cache.
-        filename (str): The path to the file to be checked for modifications.
-        func (callable): A function that generates the data if it is not available in the cache.
-
-    Returns:
-        dict or None: The cached or generated data, or None if data generation fails.
-
-    The function implements a caching mechanism for data stored in files.
-    It checks if the data associated with the given `title` is present in the cache and compares the
-    modification time of the file with the cached modification time. If the file has been modified,
-    the cache is considered invalid and the data is regenerated using the provided `func`.
-    Otherwise, the cached data is returned.
-
-    If the data generation fails, None is returned to indicate the failure. Otherwise, the generated
-    or cached data is returned as a dictionary.
-    """
-
+    """Cache a derived value only for the same file and revision."""
     existing_cache = cache(subsection)
-    ondisk_mtime = os.path.getmtime(filename)
+    identity = file_identity(filename)
+    key = ("file-v2", title, identity[0])
+    entry = existing_cache.get(key)
+    if entry and entry.get("identity") == identity and "value" in entry:
+        return entry["value"]
 
-    entry = existing_cache.get(title)
-    if entry:
-        cached_mtime = entry.get("mtime", 0)
-        if ondisk_mtime > cached_mtime:
-            entry = None
-
-    if not entry or "value" not in entry:
-        value = func()
-        if value is None:
-            return None
-
-        entry = {"mtime": ondisk_mtime, "value": value}
-        existing_cache[title] = entry
-
-        dump_cache()
-
-    return entry["value"]
+    value = func()
+    if value is None:
+        return None
+    if file_identity(filename) != identity:
+        raise OSError("File changed while reading cached metadata")
+    existing_cache[key] = {"identity": identity, "value": value}
+    dump_cache()
+    return value
