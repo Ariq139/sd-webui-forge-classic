@@ -7,7 +7,7 @@ import torch
 from backend import memory_management
 from backend.args import args as cli_args
 from backend.memory_management import cast_to_device, logger
-from backend.operations_lora import activation_space_lora_patches, apply_activation_space_lora, mixed_int8_activation_lora
+from backend.operations_lora import activation_space_lora_patches, apply_activation_space_lora, native_mixed_activation_lora
 from backend.activation_quantization import quantize_shared_activation, try_shared_int8_linear
 from backend.performance import record_region, record_module_region
 
@@ -371,9 +371,13 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                 input_shape = input.shape
                 reshaped_nd = False
 
-                activation_loras = activation_space_lora_patches(self.weight_function, self.bias_function, self.in_features, self.out_features) if cli_args.activation_space_lora else None
-                if activation_loras is None and self.weight_function:
-                    activation_loras = mixed_int8_activation_lora(self)
+                activation_loras = None
+                if self.weight_function and cli_args.activation_space_lora:
+                    if type(input) is torch.Tensor:
+                        activation_loras = native_mixed_activation_lora(self)
+                    if activation_loras is None:
+                        activation_loras = activation_space_lora_patches(self.weight_function, self.bias_function,
+                                                                       self.in_features, self.out_features)
                 full_precision = self._full_precision_mm
                 if (full_precision and device_quant_formats and cli_args.experimental_performance
                         and not cli_args.disable_auto_performance and not cli_args.deterministic
@@ -416,9 +420,9 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
 
                 if full_precision and isinstance(self.weight, QuantizedTensor):
                     from backend.bounded_mixed_linear import try_bounded_mixed_linear
-                    bounded = try_bounded_mixed_linear(self, input)
+                    bounded = try_bounded_mixed_linear(self, input, allow_lora=activation_loras is not None)
                     if bounded is not None:
-                        return bounded
+                        return apply_activation_space_lora(bounded, input, activation_loras, owned_output=True)
 
                 if weight_only_quant:
                     weight, bias, signal = weights_manual_cast(self, x=None, dtype=self.weight.dtype, device=input.device, bias_dtype=input.dtype, skip_weight_functions=activation_loras is not None)
@@ -448,7 +452,8 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                     output = output.reshape((*input_shape[:-1], self.weight.shape[0]))
 
                 if activation_loras is not None:
-                    output = apply_activation_space_lora(output, lora_input, activation_loras)
+                    output = apply_activation_space_lora(output, lora_input, activation_loras,
+                                                         owned_output=is_native_mixed_linear(self))
                 return output
 
             def convert_weight(self, weight, inplace=False, **kwargs):

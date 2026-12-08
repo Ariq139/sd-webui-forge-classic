@@ -11,7 +11,7 @@ import torch
 
 from backend import memory_management, stream, utils
 from backend.args import args, dynamic_args
-from backend.operations_lora import activation_space_lora_patches, apply_activation_space_lora
+from backend.operations_lora import activation_space_lora_patches, apply_activation_space_lora, linear_activation_lora
 from backend.weight_prefetch import take_prefetched_weight
 from backend.runtime_residency import begin_transfer
 from backend.performance import record_region, record_module_region
@@ -322,7 +322,11 @@ class ForgeOperations:
                 pooled = try_pooled_dense_linear(self, x)
                 if pooled is not None:
                     return pooled
-            activation_loras = activation_space_lora_patches(self.weight_function, self.bias_function, self.in_features, self.out_features) if args.activation_space_lora else None
+            native = (type(self) in (ForgeOperations.Linear, ForgeOperationsFP8.Linear)
+                      and torch.nn.functional.linear is _NATIVE_TORCH_LINEAR
+                      and weights_manual_cast is _NATIVE_WEIGHTS_MANUAL_CAST)
+            activation_loras = linear_activation_lora(self, allow_low_vram=native
+                    and not getattr(self, "forge_force_cast_weights", False)) if self.weight_function and args.activation_space_lora else None
             if self.parameters_manual_cast:
                 weight, bias, signal = weights_manual_cast(self, x, skip_weight_functions=activation_loras is not None)
                 with main_stream_worker(weight, bias, signal):
@@ -336,7 +340,7 @@ class ForgeOperations:
                 with record_module_region("forge::linear", self, "compute"):
                     output = torch.nn.functional.linear(x, weight, bias)
             if activation_loras is not None:
-                output = apply_activation_space_lora(output, x, activation_loras)
+                output = apply_activation_space_lora(output, x, activation_loras, owned_output=native)
             if (getattr(args, "reuse_prefetch_buffers", False) and type(self) is ForgeOperations.Linear
                     and getattr(self.forward, "__func__", None) is ForgeOperations.Linear._forge_native_forward
                     and weights_manual_cast is _NATIVE_WEIGHTS_MANUAL_CAST
@@ -600,7 +604,10 @@ class ForgeOperationsGGUF(ForgeOperations):
                     and not getattr(self, "forge_force_cast_weights", False)
                     and not isinstance(x, QuantizedTensor)):
                 activation_loras = activation_space_lora_patches(
-                    self.weight_function, self.bias_function, self.weight.shape[1], self.weight.shape[0])
+                    self.weight_function, self.bias_function, self.weight.shape[1], self.weight.shape[0],
+                    allow_low_vram=type(self) is ForgeOperationsGGUF.Linear
+                    and weights_manual_cast is _NATIVE_WEIGHTS_MANUAL_CAST
+                    and torch.nn.functional.linear is _NATIVE_TORCH_LINEAR)
             base_only = not self.weight_function or activation_loras is not None
 
             if isinstance(self.weight, QuantizedTensor) and base_only and not self.bias_function and x.ndim >= 2:

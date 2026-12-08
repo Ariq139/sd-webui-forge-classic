@@ -1,9 +1,10 @@
-"""Narrow activation-space execution for standard online linear LoRAs."""
+"""Audited activation-space execution for standard additive linear LoRAs."""
 import math
 import torch
 import torch.nn.functional as functional
 from backend import memory_management
 from backend.sampling.invariant_cache import cached_adapter_cast
+from backend.performance import record_region
 
 _activation_lora_logged = False
 
@@ -85,31 +86,78 @@ def mixed_int8_activation_lora(layer):
     from backend.args import args
     if not args.activation_space_lora or not native_weight_only_int8(layer):
         return None
+    return linear_activation_lora(layer, allow_low_vram=True)
+
+
+def linear_activation_lora(layer, *, allow_low_vram=False):
+    """Reuse an already validated read-only projection-group plan."""
+    if allow_low_vram:
+        from backend.activation_quantization import active_lora_plan
+        found, plan = active_lora_plan(layer)
+        if found:
+            return plan
     return activation_space_lora_patches(layer.weight_function, layer.bias_function,
-                                         layer.in_features, layer.out_features, allow_low_vram=True)
+                                         layer.in_features, layer.out_features,
+                                         allow_low_vram=allow_low_vram)
 
 
-def apply_activation_space_lora(output, inputs, patches):
+def native_mixed_activation_lora(layer):
+    """Additional formats are admitted only through the audited native forward."""
+    from backend.operations_mixed_precision import is_native_mixed_linear
+    from backend.quant_ops import QuantizedTensor
+    weight = getattr(layer, "weight", None)
+    if (not is_native_mixed_linear(layer) or getattr(layer, "forge_force_cast_weights", False)
+            or weight is None or len(weight.shape) != 2):
+        return None
+    if type(weight) is QuantizedTensor:
+        if (weight._layout_cls not in ("TensorWiseINT8Layout", "TensorCoreFP8E4M3Layout",
+                                       "TensorCoreFP8E5M2Layout", "TensorCoreFP8Layout")
+                or getattr(weight._params, "transposed", False)
+                or not getattr(weight._params, "is_weight", True)):
+            return None
+    elif type(weight) not in (torch.Tensor, torch.nn.Parameter) or not weight.is_floating_point():
+        return None
+    return linear_activation_lora(layer, allow_low_vram=True)
+
+
+def apply_activation_space_lora(output, inputs, patches, *, owned_output=False):
     if not patches:
         return output
+    from backend.activation_quantization import shared_lora_hidden
+    from backend.bounded_execution import try_bounded_lora
+    from backend.remaining_performance import try_lora_addmm
+    # In-place writes are limited to callers that own a fresh native linear
+    # output. The public helper remains out-of-place, including packed views.
+    owned_output = (owned_output and type(output) is torch.Tensor
+                    and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
+                    and not torch.is_autocast_enabled(output.device.type)
+                    and (not output.is_cuda or not torch.cuda.is_current_stream_capturing()))
     for up, down, scale in patches:
         if scale == 0:
             continue
-        down = cached_adapter_cast(down, inputs, memory_management.cast_to_device)
+        def project_down():
+            with record_region("forge::lora_down"):
+                return functional.linear(inputs, cached_adapter_cast(down, inputs, memory_management.cast_to_device))
+        hidden = shared_lora_hidden(inputs, down, project_down)
         up = cached_adapter_cast(up, inputs, memory_management.cast_to_device)
-        hidden = functional.linear(inputs, down)
-        from backend.bounded_execution import try_bounded_lora
-        bounded = try_bounded_lora(output, hidden, up, scale)
-        if bounded is not None:
-            output = bounded
-            continue
-        from backend.remaining_performance import try_lora_addmm
-        fused = try_lora_addmm(output, hidden, up, scale)
-        if fused is not None:
-            output = fused
-            continue
-        delta = functional.linear(hidden, up)
-        if scale != 1:
-            delta = delta * scale
-        output = output + delta.to(dtype=output.dtype)
+        with record_region("forge::lora_residual"):
+            bounded = try_bounded_lora(output, hidden, up, scale, owned_output=owned_output)
+            if bounded is not None:
+                output = bounded
+                continue
+            fused = try_lora_addmm(output, hidden, up, scale)
+            if fused is not None:
+                output = fused
+                continue
+            delta = functional.linear(hidden, up)
+            if scale != 1:
+                if not torch.is_grad_enabled() and type(delta) is torch.Tensor:
+                    delta.mul_(scale)
+                else:
+                    delta = delta * scale
+            delta = delta.to(dtype=output.dtype)
+            if owned_output and delta.shape == output.shape and delta.device == output.device:
+                output.add_(delta)
+            else:
+                output = output + delta
     return output

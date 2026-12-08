@@ -10,7 +10,17 @@ def lora_addmm(output, hidden, up, scale):
 
 def try_lora_addmm(output, hidden, up, scale):
     from backend.single_gpu_fastpaths import single_gpu_flag
-    if (not single_gpu_flag("remaining_experiments")
+    enabled = single_gpu_flag("remaining_experiments")
+    if not enabled and output.is_cuda:
+        from backend.args import args
+        from backend.krea_batch_policy import batch_workspace_ready, batch_optional_allowance
+        # The broad experimental flag stays suppressed in constrained batches.
+        # Admit just the small, out-of-place fused residual under live headroom.
+        need = output.numel() * output.element_size() + 16 * 1024**2
+        enabled = (getattr(args, "remaining_experiments", False)
+                   and batch_workspace_ready(output.device)
+                   and batch_optional_allowance(output.device, need) >= need)
+    if (not enabled
             or not all(type(t) in (torch.Tensor, torch.nn.Parameter) for t in (output, hidden, up))
             or not output.is_cuda or output.dtype not in (torch.float16, torch.bfloat16)
             or not all(t.dtype == output.dtype and t.device == output.device and t.is_contiguous()

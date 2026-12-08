@@ -109,6 +109,37 @@ class PerformanceOptimizationTests(unittest.TestCase):
         merged = layer.weight + 0.5 * (up @ down)
         torch.testing.assert_close(result, torch.nn.functional.linear(inputs, merged), rtol=1e-5, atol=1e-6)
 
+    def test_low_vram_dense_and_mixed_linear_skip_legacy_merging(self):
+        up = torch.randn(2, 2)
+        down = torch.randn(2, 3)
+        x = torch.randn(2, 4, 3)
+        weight = torch.randn(2, 3)
+        patch = online_lora(up, down, strength=0.5)
+        with operations.using_forge_operations(device=torch.device("cpu"), dtype=torch.float32):
+            dense = torch.nn.Linear(3, 2, bias=False)
+        mixed = mixed_precision_ops(compute_dtype=torch.float32).Linear(3, 2, bias=False, device="cpu")
+        for layer in (dense, mixed):
+            layer.weight = torch.nn.Parameter(weight.clone(), requires_grad=False)
+            layer.weight_function = [LowVramPatch("weight", {"weight": patch.patch})]
+            with torch.no_grad(), mock.patch.object(LowVramPatch, "__call__", side_effect=AssertionError("dense merge")):
+                result = layer(x)
+            torch.testing.assert_close(result, torch.nn.functional.linear(x, weight + 0.5 * (up @ down)),
+                                       rtol=1e-5, atol=1e-6)
+
+    def test_owned_residual_does_not_change_input_or_adapter(self):
+        from backend.operations_lora import apply_activation_space_lora
+        x = torch.randn(2, 4, 3)
+        up, down = torch.randn(2, 2), torch.randn(2, 3)
+        base = torch.randn(2, 4, 2)
+        x_before, up_before, down_before = x.clone(), up.clone(), down.clone()
+        with torch.no_grad():
+            expected = apply_activation_space_lora(base, x, [(up, down, 0.25)])
+            owned = base.clone()
+            actual = apply_activation_space_lora(owned, x, [(up, down, 0.25)], owned_output=True)
+            self.assertIs(actual, owned)
+        torch.testing.assert_close(actual, expected)
+        self.assertTrue(torch.equal(x, x_before) and torch.equal(up, up_before) and torch.equal(down, down_before))
+
     def test_unsupported_online_lora_uses_legacy_path(self):
         up = torch.ones((2, 2))
         down = torch.ones((2, 3))
