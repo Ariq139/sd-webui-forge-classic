@@ -64,6 +64,7 @@ class ForgeCompletedGallery {
         this.retryTimer = null;
         this.viewRequest = null;
         this.viewURL = null;
+        this.viewerNavigation = null;
     }
 
     hasCard(card) {
@@ -78,14 +79,39 @@ class ForgeCompletedGallery {
         return index < 0 || !ordered.length ? null : ordered[((index + offset) % ordered.length + ordered.length) % ordered.length];
     }
 
+    async navigateViewer(card, offset) {
+        if (this.viewerNavigation || !this.hasCard(card)) return null;
+        const page = this.state.page;
+        const ordered = (page?.entries || []).map(entry => this.cards.get(entry.id)).filter(item => this.hasCard(item));
+        const index = ordered.indexOf(card);
+        if (index < 0) return null;
+        if (index + offset >= 0 && index + offset < ordered.length) return ordered[index + offset];
+        if (!(page.pages > 1)) return this.adjacent(card, offset);
+        const target = ((page.page + (offset > 0 ? 1 : -1)) % page.pages + page.pages) % page.pages;
+        const nav = {card, token: this.state.token, attempt: page.attempt};
+        this.viewerNavigation = nav;
+        this.state.wanted = target;
+        this.rememberPage();
+        try {
+            await this.refresh(true);
+            if (this.viewerNavigation !== nav || this.state.token !== nav.token
+                    || this.state.page?.attempt !== nav.attempt || this.state.page?.page !== target) return null;
+            const candidates = this.state.page.entries.map(entry => this.cards.get(entry.id)).filter(item => this.hasCard(item));
+            return candidates[offset > 0 ? 0 : candidates.length - 1] || null;
+        } finally {
+            if (this.viewerNavigation === nav) this.viewerNavigation = null;
+        }
+    }
+
     action(card, action) {
-        if (!this.hasCard(card)) return false;
+        if (this.viewerNavigation || !this.hasCard(card)) return false;
         const sent = this.env.action?.(this.tab, action, this.state.token, card.entry.id) === true;
         if (!sent && this.nodes?.label) this.nodes.label.textContent = "Image action unavailable; try again.";
         return sent;
     }
 
     cancelViewer() {
+        this.viewerNavigation = null;
         this.viewRequest?.abort();
         this.viewRequest = null;
         if (this.viewURL) URL.revokeObjectURL(this.viewURL);
@@ -158,7 +184,7 @@ class ForgeCompletedGallery {
     }
 
     releaseCard(card) {
-        if (typeof closeCompletedModal === "function") closeCompletedModal(this, card);
+        if (this.viewerNavigation?.card !== card && typeof closeCompletedModal === "function") closeCompletedModal(this, card);
         card.image.removeAttribute("src");
         if (card.url) URL.revokeObjectURL(card.url);
         card.node.remove();
@@ -237,8 +263,12 @@ class ForgeCompletedGallery {
         if (!this.state.summary) return;
         const anchor = this.env.anchor(this.tab);
         if (!anchor) return;
-        if (!this.panel) this.makePanel();
+        const created = !this.panel;
+        if (created) this.makePanel();
         if (this.panel.previousElementSibling !== anchor) anchor.after(this.panel);
+        // Re-enabling a hidden gallery restores the retained page even if
+        // the server revision did not change while it was hidden.
+        if (created && this.state.page) this.render(this.state.page.entries);
         const summary = this.state.summary, page = this.state.page;
         const count = summary.expected === null ? String(summary.completed) : summary.completed + "/" + summary.expected;
         const title = "Completed images — " + count + (summary.finished ? " (finished)" : "");
@@ -397,7 +427,7 @@ class ForgeCompletedGallery {
     }
 
     async download(card) {
-        if (this.downloadRequest || !this.hasCard(card)) return;
+        if (this.viewerNavigation || this.downloadRequest || !this.hasCard(card)) return;
         const controller = new AbortController();
         this.downloadRequest = controller;
         card.download.disabled = true;

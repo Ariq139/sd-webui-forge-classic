@@ -2,10 +2,13 @@
 let modalGallery = null;
 let modalCompleted = null;
 let modalTrigger = null;
+let modalPageTransition = null;
 
 function closeModal(restoreFocus = true) {
     const root = gradioApp(), modal = root.getElementById("lightboxModal");
     if (!modal) return;
+    if (modalPageTransition) clearTimeout(modalPageTransition.timer);
+    modalPageTransition = null;
     modal.style.display = "none";
     const image = root.getElementById("modalImage");
     if (image) {
@@ -116,7 +119,7 @@ function isModalLivePreviewEnabled() {
 
 function showModal(event) {
     const source = event.target || event.srcElement;
-    if (modalCompleted) closeModal(false);
+    if (modalCompleted || modalPageTransition) closeModal(false);
     modalGallery = source.closest("[id$='_gallery'].gradio-gallery") ||
         source.closest(".gradio-gallery") || active_gallery();
     modalTrigger = source.closest("button") || source;
@@ -155,6 +158,10 @@ function negmod(n, m) {
 function updateOnBackgroundChange() {
     const modalImage = gradioApp().getElementById("modalImage");
     if (modalCompleted) return;
+    if (modalPageTransition) {
+        forgeCompleteModalPage(modalPageTransition.tab);
+        return;
+    }
     if (modalImage && modalImage.offsetParent) {
         if (modalGallery && !modalGallery.isConnected) {
             closeModal(false);
@@ -175,36 +182,90 @@ function updateOnBackgroundChange() {
     }
 }
 
+function forgePageTarget(page, pages, index, length, offset) {
+    if (!Number.isInteger(page) || !Number.isInteger(pages) || pages < 2 || length < 1 || index < 0) return null;
+    if (index + offset >= 0 && index + offset < length) return null;
+    return negmod(page + (offset > 0 ? 1 : -1), pages);
+}
+
+function forgeCompleteModalPage(tab) {
+    const pending = modalPageTransition;
+    if (!pending || pending.tab !== tab || typeof recoveryController !== "function") return false;
+    const root = gradioApp(), controller = recoveryController(tab);
+    if (controller.record?.token !== pending.token || controller.record.terminal) {
+        closeModal(false);
+        return false;
+    }
+    if (controller.restoring || controller.record.page !== pending.page) return false;
+    const marker = root.getElementById("html_log_" + tab)?.querySelector("[data-forge-result]");
+    const raw = marker?.getAttribute("data-forge-result");
+    if (!raw || raw === pending.receipt || !raw.includes(":" + pending.token + ":")
+            || Number(marker.dataset.forgePage) !== pending.page) return false;
+    const gallery = root.getElementById(tab + "_gallery");
+    if (!gallery?.isConnected) return false;
+    const buttons = Array.from(gallery.querySelectorAll(".thumbnails > .thumbnail-item.thumbnail-small"));
+    const button = buttons[pending.last ? buttons.length - 1 : 0];
+    const source = button?.querySelector("img") || (!buttons.length ? gallery.querySelector("img[data-testid='detailed-image']") : null);
+    if (!source?.src) return false;
+    clearTimeout(pending.timer);
+    modalPageTransition = null;
+    modalGallery = gallery;
+    modalTrigger = button || source;
+    button?.click();
+    modalSource(source.src);
+    root.getElementById("lightboxModal")?.focus({preventScroll:true});
+    return true;
+}
+
 function modalImageSwitch(offset) {
+    if (modalPageTransition) return;
     if (modalCompleted) {
         const {owner, card} = modalCompleted;
-        const next = owner.adjacent(card, offset);
-        if (next && next !== card) openCompletedModal(owner, next, true);
+        if (owner.viewerNavigation) return;
+        owner.navigateViewer(card, offset).then(next => {
+            if (modalCompleted?.owner !== owner || modalCompleted.card !== card) return;
+            if (next && next !== card) openCompletedModal(owner, next, true);
+            else if (!owner.hasCard(card)) closeModal(false);
+        });
         return;
     }
     let galleryButtons = modalGalleryButtons();
-
-    if (galleryButtons.length > 1) {
-        let result = galleryButtons.findIndex(button => button.classList.contains("selected"));
-
-        if (result != -1) {
-            let nextButton = galleryButtons[negmod(result + offset, galleryButtons.length)];
-            if (!nextButton?.querySelector("img")) return;
-            nextButton.click();
-            const modalImage = gradioApp().getElementById("modalImage");
-            const modal = gradioApp().getElementById("lightboxModal");
-            modalImage.src = nextButton.querySelector("img").src;
-            if (modalImage.style.display === "none") {
-                modal.style.setProperty("background-image", `url(${modalImage.src})`);
+    let index = galleryButtons.findIndex(button => button.classList.contains("selected"));
+    if (index < 0 && galleryButtons.length === 1) index = 0;
+    const tab = modalGallery?.id === "txt2img_gallery" ? "txt2img" : modalGallery?.id === "img2img_gallery" ? "img2img" : null;
+    if (tab && typeof recoveryController === "function") {
+        const c = recoveryController(tab);
+        const record = c.record;
+        if (record?.delivered && !c.restoring && !record.terminal && record.pages > 1 && record.layoutOverride !== "full") {
+            const target = forgePageTarget(record.page, record.pages, galleryButtons.length ? index : 0, galleryButtons.length || 1, offset);
+            if (target !== null) {
+                const marker = gradioApp().getElementById("html_log_" + tab)?.querySelector("[data-forge-result]");
+                const transition = {tab, token: record.token, page: target, last: offset < 0,
+                    receipt: marker?.getAttribute("data-forge-result"), timer: null};
+                modalPageTransition = transition;
+                transition.timer = setTimeout(() => {
+                    if (modalPageTransition === transition) closeModal(false);
+                }, 60000);
+                if (!c.changePage(target)) {
+                    clearTimeout(transition.timer);
+                    modalPageTransition = null;
+                }
+                return;
             }
-            setTimeout(function () {
-                modal.focus();
-            }, 10);
         }
+    }
+    if (galleryButtons.length > 1 && index >= 0) {
+        const nextButton = galleryButtons[negmod(index + offset, galleryButtons.length)];
+        const source = nextButton?.querySelector("img");
+        if (!source) return;
+        nextButton.click();
+        modalSource(source.src);
+        setTimeout(() => gradioApp().getElementById("lightboxModal")?.focus(), 10);
     }
 }
 
 function saveImage() {
+    if (modalPageTransition || modalCompleted?.owner.viewerNavigation) return;
     if (modalCompleted) {
         const {owner, card} = modalCompleted;
         if (owner.action(card, "save")) closeModal(false);
@@ -500,5 +561,5 @@ if (typeof document !== "undefined") {
     else createLightboxModal();
 }
 if (typeof module !== "undefined" && module.exports) {
-    module.exports = {modalPointInsideImage, modalImageTapCloses};
+    module.exports = {modalPointInsideImage, modalImageTapCloses, forgePageTarget};
 }

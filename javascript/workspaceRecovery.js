@@ -180,7 +180,7 @@ class ForgeWorkspaceStore {
                 if (value === true || !(field in merged)) merged[field] = value;
                 continue;
             }
-            if (field === "page" && selectPage) {
+            if (["page", "layoutOverride"].includes(field) && selectPage) {
                 merged[field] = value;
                 continue;
             }

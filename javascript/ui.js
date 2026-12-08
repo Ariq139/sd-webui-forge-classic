@@ -180,8 +180,8 @@ function renderGalleryMode(tab) {
         select = document.createElement("select");
         select.id = tab + "_gallery_mode";
         select.className = "forge-gallery-mode";
-        select.setAttribute("aria-label", "Gallery layout for next generation");
-        select.title = "Gallery layout (next generation): Auto = paged on mobile; Paged = pages on any device; Full = all images at once (higher browser memory use).";
+        select.setAttribute("aria-label", "Gallery layout");
+        select.title = "Auto = paged on mobile; Paged = bounded pages; Full = all images in one gallery (higher browser memory use). Changes apply to recoverable completed results immediately, and to the next generation.";
         for (const [value, label] of Object.entries(forgeGalleryModes)) {
             const option = document.createElement("option");
             option.value = value;
@@ -194,9 +194,47 @@ function renderGalleryMode(tab) {
             // The in-memory preference also works if storage is unavailable.
             forgeGalleryModePreferences[tab] = select.value;
             forgeWorkspaceStore().write("gallery-mode:" + tab, select.value);
+            const mobile = window.matchMedia("(max-width: 700px), (pointer: coarse)").matches;
+            const layout = select.value === "full" || (select.value === "auto" && !mobile) ? "full" : "paged";
+            const controller = generationRecovery[tab];
+            if (controller?.record?.delivered) controller.changeLayout(layout);
         });
     }
     if (select.parentNode !== toolbar) toolbar.appendChild(select);
+    const controller = generationRecovery[tab];
+    if (select.disabled !== !!controller?.restoring) select.disabled = !!controller?.restoring;
+    let toggle = root.getElementById(tab + "_completed_gallery_toggle");
+    if (!toggle) {
+        toggle = document.createElement("label");
+        toggle.id = tab + "_completed_gallery_toggle";
+        toggle.className = "forge-gallery-mode";
+        const checkbox = document.createElement("input");
+        checkbox.type = "checkbox";
+        checkbox.checked = forgeCompletedVisible(tab);
+        checkbox.addEventListener("change", () => {
+            forgeCompletedPreferences[tab] = checkbox.checked;
+            forgeWorkspaceStore().write("completed-visible:" + tab, checkbox.checked);
+            completedGallery(tab).reconcile();
+            if (checkbox.checked) completedGallery(tab).refresh(true);
+        });
+        toggle.append(checkbox, " Completed images");
+        toggle.title = "Show or hide the separate current-generation gallery. The global completed-image setting controls collection for new jobs.";
+    }
+    const checkbox = toggle.querySelector("input");
+    const enabled = !!getUIOption("forge_show_completed_images", true) && !getUIOption("do_not_show_images", false);
+    if (checkbox.disabled !== !enabled) checkbox.disabled = !enabled;
+    const checked = enabled && forgeCompletedVisible(tab);
+    if (checkbox.checked !== checked) checkbox.checked = checked;
+    if (toggle.parentNode !== toolbar) toolbar.appendChild(toggle);
+}
+
+const forgeCompletedPreferences = Object.create(null);
+function forgeCompletedVisible(tab) {
+    if (!(tab in forgeCompletedPreferences)) {
+        const saved = forgeWorkspaceStore().read("completed-visible:" + tab);
+        forgeCompletedPreferences[tab] = typeof saved === "boolean" ? saved : true;
+    }
+    return forgeCompletedPreferences[tab];
 }
 
 const forgeCompletedActions = new Map();
@@ -230,7 +268,7 @@ function forgeDispatchCompletedAction(tab, action, token, imageId) {
 function completedGallery(tab) {
     if (!completedGalleries[tab]) completedGalleries[tab] = new ForgeCompletedGallery(tab, {
         visible: () => document.visibilityState !== "hidden" && navigator.onLine !== false,
-        enabled: () => getUIOption("forge_show_completed_images", true) && !getUIOption("do_not_show_images", false),
+        enabled: () => getUIOption("forge_show_completed_images", true) && !getUIOption("do_not_show_images", false) && forgeCompletedVisible(tab),
         anchor: name => gradioApp().getElementById(name + "_gallery_container"),
         action: forgeDispatchCompletedAction,
         readPage: (name, token) => {
@@ -428,7 +466,7 @@ function renderMobilePager(tab, record, restoring) {
     const gallery = root.getElementById(tab + "_gallery");
     if (!gallery) return;
     let bar = root.getElementById(tab + "_mobile_pager");
-    const show = record?.pages > 1;
+    const show = record?.pages > 1 && record.layoutOverride !== "full";
     if (!show) {
         bar?.remove();
         return;
@@ -470,7 +508,8 @@ function observeGenerationReceipts() {
                 page: Number(marker.dataset.forgePage), pages: Number(marker.dataset.forgePages),
                 total: Number(marker.dataset.forgeTotal)
             } : null;
-            recoveryController(tab).receive(marker.getAttribute("data-forge-result"), page);
+            recoveryController(tab).receive(marker.getAttribute("data-forge-result"), page, marker.dataset.forgeLayout || null);
+            if (typeof forgeCompleteModalPage === "function") forgeCompleteModalPage(tab);
         }
         const controller = generationRecovery[tab];
         controller?.refreshStats();
@@ -478,7 +517,7 @@ function observeGenerationReceipts() {
         completedGalleries[tab]?.reconcile();
         const gallery = gradioApp().getElementById(tab + "_gallery");
         if (recoveryOptionsReady && typeof forgeGalleryTokenSuffix === "function") renderGalleryMode(tab);
-        if (typeof forgeMobileToken === "function" && forgeMobileToken(controller?.record?.token)) {
+        if (gallery) {
             for (const img of gallery?.querySelectorAll(".thumbnail-item img") || []) {
                 if (img.loading !== "lazy") img.loading = "lazy";
                 if (img.decoding !== "async") img.decoding = "async";
@@ -541,6 +580,15 @@ function reconcileRecoveryMounts() {
 
 onUiUpdate(reconcileRecoveryMounts);
 onAfterUiUpdate(observeGenerationReceipts);
+onOptionsChanged(() => {
+    for (const tab of ["txt2img", "img2img"]) {
+        const gallery = completedGalleries[tab];
+        if (!gallery) continue;
+        gallery.reconcile();
+        if (gallery.env.enabled()) gallery.refresh();
+        if (recoveryOptionsReady) renderGalleryMode(tab);
+    }
+});
 onOptionsAvailable(() => {
     recoveryOptionsReady = true;
     restoreProgressAfterPageResume();

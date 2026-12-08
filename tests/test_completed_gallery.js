@@ -119,3 +119,20 @@ test("closing viewer aborts in-flight full-resolution request and ignores late r
     assert.equal(shown,0);
     assert.equal(gallery.viewURL,null);
 });
+
+test("completed viewer loads adjacent pages and selects their boundary image", async () => {
+    const {ForgeCompletedGallery} = require("../javascript/completedGallery.js");
+    const g = new ForgeCompletedGallery("txt2img", {});
+    const a={entry:{id:1,available:true}}, b={entry:{id:2,available:true}}, c={entry:{id:3,available:true}};
+    g.state.reset("a");
+    g.state.page={page:0,pages:2,attempt:1,entries:[a.entry,b.entry]};
+    g.cards.set(1,a);g.cards.set(2,b);
+    g.refresh=async()=>{
+        assert.equal(g.state.wanted,1);
+        g.state.page={page:1,pages:2,attempt:1,entries:[c.entry]};
+        g.cards.clear();g.cards.set(3,c);
+    };
+    assert.equal(await g.navigateViewer(a,1),b);
+    assert.equal(await g.navigateViewer(b,1),c);
+    assert.equal(g.viewerNavigation,null);
+});
