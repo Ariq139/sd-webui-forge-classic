@@ -33,8 +33,8 @@ def save_style(name, prompt, negative_prompt):
 
 
 def delete_style(name):
-    if name == "":
-        return
+    if not name:
+        return gr.skip(), gr.skip(), gr.skip()
 
     shared.prompt_styles.styles.pop(name, None)
     shared.prompt_styles.save_styles()
@@ -61,11 +61,14 @@ class UiPromptStyles:
 
         with gr.Row(elem_id=f"{tabname}_styles_row"):
             self.dropdown = gr.Dropdown(label="Styles", show_label=False, elem_id=f"{tabname}_styles", choices=list(shared.prompt_styles.styles), value=[], multiselect=True, tooltip="Styles")
-            edit_button = ui_components.ToolButton(value=styles_edit_symbol, elem_id=f"{tabname}_styles_edit_button", tooltip="Edit styles")
+            ui_components.ToolButton(value=styles_edit_symbol, elem_id=f"{tabname}_styles_edit_button", tooltip="Edit styles",
+                                     interactive=True, elem_classes=["forge-style-dialog-trigger"])
 
-        with gr.Group(elem_id=f"{tabname}_styles_dialog", elem_classes="popup-dialog") as styles_dialog:
+        # Keep this editor mounted. CSS hides it until the browser opens it;
+        # opening must not depend on a queued server visibility event.
+        with gr.Group(elem_id=f"{tabname}_styles_dialog", elem_classes=["popup-dialog", "forge-style-dialog"]):
             with gr.Row():
-                self.selection = gr.Dropdown(label="Styles", elem_id=f"{tabname}_styles_edit_select", choices=list(shared.prompt_styles.styles), value=[], allow_custom_value=True, info="Styles allow you to add custom text to prompt. Use the {prompt} token in style text, and it will be replaced with user's prompt when applying style. Otherwise, style's text will be added to the end of the prompt.")
+                self.selection = gr.Dropdown(label="Styles", elem_id=f"{tabname}_styles_edit_select", choices=list(shared.prompt_styles.styles), value=None, allow_custom_value=True, info="Styles allow you to add custom text to prompt. Use the {prompt} token in style text, and it will be replaced with user's prompt when applying style. Otherwise, style's text will be added to the end of the prompt.")
                 ui_common.create_refresh_button([self.dropdown, self.selection], shared.prompt_styles.reload, lambda: {"choices": list(shared.prompt_styles.styles)}, f"refresh_{tabname}_styles")
                 self.materialize = ui_components.ToolButton(value=styles_materialize_symbol, elem_id=f"{tabname}_style_apply_dialog", tooltip="Apply all selected styles from the style selection dropdown in main UI to the prompt. Strips comments, if enabled.")
                 self.copy = ui_components.ToolButton(value=styles_copy_symbol, elem_id=f"{tabname}_style_copy", tooltip="Copy main UI prompt to style.")
@@ -79,13 +82,15 @@ class UiPromptStyles:
             with gr.Row():
                 self.save = gr.Button("Save", variant="primary", elem_id=f"{tabname}_edit_style_save", visible=False)
                 self.delete = gr.Button("Delete", variant="primary", elem_id=f"{tabname}_edit_style_delete", visible=False)
-                self.close = gr.Button("Close", variant="secondary", elem_id=f"{tabname}_edit_style_close")
+                self.close = gr.Button("Close", variant="secondary", elem_id=f"{tabname}_edit_style_close",
+                                       interactive=True, elem_classes=["forge-style-dialog-close"])
 
         self.selection.change(
             fn=select_style,
             inputs=[self.selection],
             outputs=[self.prompt, self.neg_prompt, self.delete, self.save],
-            show_progress=False,
+            queue=False,
+            show_progress="hidden",
         )
 
         self.save.click(
@@ -97,7 +102,7 @@ class UiPromptStyles:
 
         self.delete.click(
             fn=delete_style,
-            _js='function(name){ if(name == "") return ""; return confirm("Delete style " + name + "?") ? name : ""; }',
+            _js='function(name){ if(!name) return ""; return confirm("Delete style " + name + "?") ? name : ""; }',
             inputs=[self.selection],
             outputs=[self.selection, self.prompt, self.neg_prompt],
             show_progress=False,
@@ -109,10 +114,9 @@ class UiPromptStyles:
             fn=lambda p, n: (p, n),
             inputs=[main_ui_prompt, main_ui_negative_prompt],
             outputs=[self.prompt, self.neg_prompt],
-            show_progress=False,
+            queue=False,
+            show_progress="hidden",
         )
-
-        ui_common.setup_dialog(button_show=edit_button, dialog=styles_dialog, button_close=self.close)
 
     def setup_apply_button(self, button):
         button.click(
@@ -120,4 +124,4 @@ class UiPromptStyles:
             inputs=[self.main_ui_prompt, self.main_ui_negative_prompt, self.dropdown],
             outputs=[self.main_ui_prompt, self.main_ui_negative_prompt, self.dropdown],
             show_progress=False,
-        ).then(fn=None, _js="function(){update_" + self.tabname + "_tokens(); closePopup();}", show_progress=False)
+        ).then(fn=None, _js="function(){ if(typeof forgeCloseStyleDialog === 'function') forgeCloseStyleDialog('" + self.tabname + "_styles_dialog'); update_" + self.tabname + "_tokens(); }", show_progress=False)
