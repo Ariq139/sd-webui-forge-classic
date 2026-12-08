@@ -6,11 +6,18 @@ class ForgeWorkspaceStore {
         const url = new URL(env.href());
         const existing = url.searchParams.get("forge_workspace");
         const valid = typeof existing === "string" && /^[0-9a-f]{32}$/.test(existing);
-        this.id = valid ? existing : env.id();
         this.root = "forge.workspace.v1:" + encodeURIComponent(url.pathname) + ":";
+        this.deletedRoot = "forge.workspace.deleted.v1:" + encodeURIComponent(url.pathname) + ":";
+        // Only locally known workspace URLs can resume saved browser state.
+        // Copied URLs on another browser profile receive a new random ID.
+        // Keep locally saved pre-upgrade workspaces available.
+        const owned = valid && this.knownWorkspace(existing);
+        this.id = owned ? existing : env.id();
         this.prefix = this.root + this.id + ":";
-        this.isNew = !valid;
-        if (!valid) {
+        this.isNew = !owned;
+        this.revoked = false;
+        this.rememberOwnership();
+        if (!owned) {
             url.searchParams.set("forge_workspace", this.id);
             try { env.replace(url.href); } catch (_) { /* session fallback */ }
         }
@@ -24,6 +31,45 @@ class ForgeWorkspaceStore {
             }
         }
         if (env.enabled()) this.prune();
+    }
+
+    workspaceIds(kind) {
+        const ids = new Set();
+        try {
+            const storage = this.env.storage(kind);
+            for (let i = 0; i < storage.length; i++) {
+                const key = storage.key(i);
+                if (!key?.startsWith(this.root)) continue;
+                const rest = key.slice(this.root.length);
+                if (/^[0-9a-f]{32}:/.test(rest)) ids.add(rest.slice(0, 32));
+            }
+        } catch (_) {}
+        return ids;
+    }
+
+    isDeleted(id = this.id) {
+        const key = this.deletedRoot + id;
+        return this.get("local", key) !== null || this.get("session", key) !== null;
+    }
+
+    knownWorkspace(id) {
+        return !this.isDeleted(id) && (this.workspaceIds("session").has(id) ||
+            (this.env.enabled() && this.workspaceIds("local").has(id)));
+    }
+
+    rememberOwnership() {
+        const key = this.prefix + "__owner";
+        const raw = JSON.stringify({updated: this.env.now(), value: true});
+        for (const kind of this.env.enabled() ? ["session", "local"] : ["session"]) {
+            try {
+                const storage = this.env.storage(kind);
+                if (storage.getItem(key) === null) storage.setItem(key, raw);
+            } catch (_) {}
+        }
+    }
+
+    isRevoked() {
+        return this.revoked || this.isDeleted();
     }
 
     parse(raw) {
@@ -40,6 +86,7 @@ class ForgeWorkspaceStore {
     }
 
     readValue(name) {
+        if (this.isRevoked()) return null;
         const key = this.prefix + name;
         const session = this.parse(this.get("session", key));
         const local = this.env.enabled() ? this.parse(this.get("local", key)) : null;
@@ -69,7 +116,7 @@ class ForgeWorkspaceStore {
     }
 
     hasDurableResult(tab, token) {
-        return this.parse(this.get("local", this.prefix + "result:" + tab))?.value?.token === token;
+        return !this.isRevoked() && this.parse(this.get("local", this.prefix + "result:" + tab))?.value?.token === token;
     }
 
     pruneResultStates(tab, token) {
@@ -88,6 +135,8 @@ class ForgeWorkspaceStore {
     }
 
     write(name, value) {
+        if (this.isRevoked()) return false;
+        this.rememberOwnership();
         const key = this.prefix + name;
         let raw;
         try { raw = JSON.stringify({updated: this.env.now(), value}); } catch (_) { return false; }
@@ -151,7 +200,7 @@ class ForgeWorkspaceStore {
         return saved;
     }
 
-    recent() {
+    recent(includeEmpty = false) {
         const found = new Map();
         try {
             const storage = this.env.storage("local");
@@ -160,13 +209,14 @@ class ForgeWorkspaceStore {
                 if (!key?.startsWith(this.root)) continue;
                 const rest = key.slice(this.root.length);
                 const id = rest.slice(0, 32);
-                if (!/^[0-9a-f]{32}$/.test(id) || rest[32] !== ":") continue;
+                if (!/^[0-9a-f]{32}$/.test(id) || rest[32] !== ":" || this.isDeleted(id)) continue;
                 const data = this.parse(storage.getItem(key));
                 if (!data || !Number.isFinite(data.updated)) continue;
-                const entry = found.get(id) || {id, updated: 0, active: false, keys: []};
+                const entry = found.get(id) || {id, updated: 0, active: false, keys: [], hasData: false};
                 entry.updated = Math.max(entry.updated, data.updated);
                 entry.keys.push(key);
                 const name = rest.slice(33);
+                if (name !== "__owner") entry.hasData = true;
                 if (name.startsWith("result:") && typeof data.value?.token === "string") {
                     const stateKey = this.root + id + ":" + this.resultStateKey(name.slice(7), data.value.token);
                     const state = this.parse(storage.getItem(stateKey))?.value || data.value;
@@ -176,17 +226,60 @@ class ForgeWorkspaceStore {
                 found.set(id, entry);
             }
         } catch (_) {}
-        return [...found.values()].sort((a, b) => b.updated - a.updated);
+        return [...found.values()].filter(entry => includeEmpty || entry.hasData).sort((a, b) => b.updated - a.updated);
     }
 
     prune() {
         let inactive = 0;
-        for (const entry of this.recent()) {
+        for (const entry of this.recent(true)) {
             if (entry.id === this.id || entry.active) continue;
             if (++inactive > 12 || this.env.now() - entry.updated > 7 * 86400000) {
                 for (const key of entry.keys) this.remove("local", key);
             }
         }
+    }
+
+    deleteWorkspace(id = this.id) {
+        if (!/^[0-9a-f]{32}$/.test(id)) return false;
+        const prefix = this.root + id + ":";
+        const tombstone = this.deletedRoot + id;
+        // Mark deletion first so stale tabs cannot recreate a deleted draft
+        // or task record. Tombstones contain only random workspace IDs.
+        let durable = false, session = false;
+        try {
+            const storage = this.env.storage("local");
+            storage.setItem(tombstone, "1");
+            durable = storage.getItem(tombstone) === "1";
+        } catch (_) {}
+        if (!durable && this.env.enabled()) return false;
+        try {
+            const storage = this.env.storage("session");
+            storage.setItem(tombstone, "1");
+            session = storage.getItem(tombstone) === "1";
+        } catch (_) {}
+        if (!durable && !session) return false;
+        if (id === this.id) this.revoked = true;
+        let removed = true;
+        for (const kind of ["local", "session"]) {
+            try {
+                const storage = this.env.storage(kind);
+                for (let i = storage.length - 1; i >= 0; i--) {
+                    const key = storage.key(i);
+                    if (key?.startsWith(prefix)) storage.removeItem(key);
+                }
+            } catch (_) {
+                if (kind === "local" && !this.env.enabled() && !durable) continue;
+                removed = false;
+            }
+        }
+        return removed;
+    }
+
+    deleteAllWorkspaces() {
+        const ids = new Set([this.id, ...this.workspaceIds("local"), ...this.workspaceIds("session")]);
+        let success = true;
+        for (const id of ids) if (!this.deleteWorkspace(id)) success = false;
+        return success;
     }
 
     clearDurable() {
@@ -271,10 +364,18 @@ function forgeWithWorkspaceSubmitLock(factory, key, callback, timeout = 4000) {
 }
 
 async function forgeWorkspaceSubmitClaim(tab, callback) {
-    if (!forgeWorkspaceEnabled()) return callback();
+    const store = forgeWorkspaceStore();
+    const guarded = () => {
+        if (store.isRevoked()) {
+            forgeWorkspaceDraftMessage(tab, "This workspace was cleared. Open a new workspace before generating.");
+            return "forge-workspace-no-submit";
+        }
+        return callback();
+    };
+    if (!forgeWorkspaceEnabled()) return guarded();
     let factory;
     try { factory = window.indexedDB; } catch (_) {}
-    const result = factory ? await forgeWithWorkspaceSubmitLock(factory, forgeWorkspaceStore().prefix + tab, callback) : {ok: false};
+    const result = factory ? await forgeWithWorkspaceSubmitLock(factory, store.prefix + tab, guarded) : {ok: false};
     if (result.ok) return result.value;
     // Never fall back to an unlocked shared-workspace submit. Users may
     // disable persistent recovery to use the independent session path.
@@ -282,33 +383,92 @@ async function forgeWorkspaceSubmitClaim(tab, callback) {
     return "forge-workspace-no-submit";
 }
 
-function forgeRenderWorkspaceChooser() {
-    if (!forgeWorkspaceEnabled()) return;
+function forgeWorkspaceURL(id = null) {
+    const url = new URL(window.location.href);
+    if (id) url.searchParams.set("forge_workspace", id);
+    else url.searchParams.delete("forge_workspace");
+    url.searchParams.delete("forge_init_retry");
+    return url.href;
+}
+
+async function forgeDeleteWorkspaces(id = null, all = false) {
     const store = forgeWorkspaceStore();
-    if (!store.isNew) return;
-    const root = gradioApp();
-    const anchor = root.getElementById("txt2img_gallery_container") || root.getElementById("img2img_gallery_container");
-    if (!anchor || root.getElementById("forge_workspace_chooser")) return;
-    const recent = store.recent().filter(entry => entry.id !== store.id).slice(0, 12);
-    if (!recent.length) return;
-    const box = document.createElement("details");
-    box.id = "forge_workspace_chooser";
-    box.className = "forge-completed-gallery";
-    const summary = document.createElement("summary");
-    summary.textContent = "Resume a saved workspace";
-    box.append(summary);
-    for (const entry of recent) {
-        const button = document.createElement("button");
-        button.type = "button";
-        button.textContent = (entry.active ? "Possibly running · " : "Saved · ") + new Date(entry.updated).toLocaleString();
-        button.addEventListener("click", () => {
-            const url = new URL(window.location.href);
-            url.searchParams.set("forge_workspace", entry.id);
-            window.location.assign(url.href);
-        });
-        box.append(button);
+    const subject = all ? "all workspaces on this browser for this Forge instance" : "this workspace";
+    if (!window.confirm("Clear " + subject + "? Saved prompts, gallery recovery and settings drafts will be removed. Running server jobs and saved output files will not be deleted or stopped.")) return;
+    const clear = () => all ? store.deleteAllWorkspaces() : store.deleteWorkspace(id);
+    let factory;
+    try { factory = window.indexedDB; } catch (_) {}
+    // Share the submission mutex with Generate. Its readwrite transaction
+    // serializes all workspace keys in the same object store.
+    const result = factory ? await forgeWithWorkspaceSubmitLock(factory, store.prefix, clear)
+        : (!forgeWorkspaceEnabled() ? {ok: true, value: clear()} : {ok: false});
+    if (!result.ok || !result.value) {
+        window.alert("Could not fully clear workspace storage. Close other Forge tabs and try again, or clear this site's browser storage.");
+        if (!store.isRevoked()) return;
     }
-    anchor.after(box);
+    if (all || id === store.id) window.location.replace(forgeWorkspaceURL());
+    else forgeRenderWorkspaceChooser(true);
+}
+
+function forgeRenderWorkspaceChooser(refresh = false) {
+    const store = forgeWorkspaceStore();
+    const root = gradioApp();
+    for (const tab of ["txt2img", "img2img"]) {
+        const anchor = root.getElementById(tab + "_gallery_container");
+        if (!anchor?.isConnected) continue;
+        const id = tab === "txt2img" ? "forge_workspace_chooser" : "forge_workspace_chooser_img2img";
+        let box = root.getElementById(id);
+        if (box && !refresh) {
+            if (box.previousElementSibling !== anchor) anchor.after(box);
+            continue;
+        }
+        if (!box) {
+            box = document.createElement("details");
+            box.id = id;
+            box.className = "forge-completed-gallery forge-workspace-manager";
+            box.addEventListener("toggle", () => { if (box.open) forgeRenderWorkspaceChooser(true); });
+        }
+        const summary = document.createElement("summary");
+        summary.textContent = "Manage workspaces (this browser)";
+        const controls = document.createElement("div");
+        controls.className = "forge-completed-image-actions";
+        const addButton = (container, label, action) => {
+            const button = document.createElement("button");
+            button.type = "button";
+            button.textContent = label;
+            button.addEventListener("click", action);
+            container.append(button);
+        };
+        addButton(controls, "New workspace", () => window.location.assign(forgeWorkspaceURL()));
+        addButton(controls, "Clear current", () => forgeDeleteWorkspaces(store.id));
+        addButton(controls, "Clear all", () => forgeDeleteWorkspaces(null, true));
+        const list = document.createElement("div");
+        const recent = store.recent().filter(entry => entry.id !== store.id);
+        for (const entry of recent) {
+            const row = document.createElement("div");
+            row.className = "forge-completed-image-actions";
+            const label = (entry.active ? "Possibly running · " : "Saved · ") + new Date(entry.updated).toLocaleString();
+            if (forgeWorkspaceEnabled()) addButton(row, "Resume " + label, () => window.location.assign(forgeWorkspaceURL(entry.id)));
+            else row.append(label);
+            addButton(row, "Delete", () => forgeDeleteWorkspaces(entry.id));
+            list.append(row);
+        }
+        const note = document.createElement("p");
+        note.textContent = "Current workspace: " + store.id.slice(0, 8) + ". Workspaces are local to this browser profile. Clearing does not remove images saved on the server.";
+        box.replaceChildren(summary, controls, note, list);
+        if (box.previousElementSibling !== anchor) anchor.after(box);
+    }
+}
+
+if (typeof window !== "undefined") {
+    window.addEventListener("storage", event => {
+        const store = forgeWorkspace;
+        if (!store) return;
+        if (event.key === store.deletedRoot + store.id && store.isRevoked()) {
+            store.revoked = true;
+            window.location.replace(forgeWorkspaceURL());
+        }
+    });
 }
 
 // Restore a view once after mounting. User interaction cancels retries so

@@ -2,8 +2,8 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const {ForgeWorkspaceStore, forgeWithWorkspaceSubmitLock} = require("../javascript/workspaceRecovery.js");
 
-function browser() {
-    let n = 0, time = 0, href = "http://host:7860/proxy/?x=1#old";
+function browser(seed = 0) {
+    let n = seed, time = 0, href = "http://host:7860/proxy/?x=1#old";
     const local = new Map();
     let session = new Map(), enabled = true;
     const storage = map => ({
@@ -43,9 +43,47 @@ test("new workspace URL and different origin storage are isolated", () => {
     const second = new ForgeWorkspaceStore(b.env);
     assert.notEqual(first.id, second.id);
     assert.equal(second.read("result:txt2img"), null);
-    const other = browser();
+    const other = browser(100);
     other.open(b.href);
-    assert.equal(new ForgeWorkspaceStore(other.env).read("result:txt2img"), null);
+    const foreign = new ForgeWorkspaceStore(other.env);
+    assert.notEqual(foreign.id, second.id);
+    assert.match(other.href, new RegExp(foreign.id));
+    assert.equal(foreign.read("result:txt2img"), null);
+    assert.equal(new ForgeWorkspaceStore(other.env).id, foreign.id);
+});
+
+test("clearing a workspace revokes stale tabs and copied URLs", () => {
+    const b = browser(), current = new ForgeWorkspaceStore(b.env);
+    current.write("draft:txt2img", {prompt:"private"});
+    const oldURL = b.href, oldSession = b.env.storage("session");
+    b.reload();
+    const another = new ForgeWorkspaceStore(b.env);
+    assert.equal(another.id, current.id);
+    assert.equal(another.deleteWorkspace(), true);
+    assert.equal(current.write("draft:txt2img", {prompt:"late"}), false);
+    assert.equal(current.read("draft:txt2img"), null);
+    b.open(oldURL);
+    const replacement = new ForgeWorkspaceStore({...b.env, storage: kind => kind === "session" ? oldSession : b.env.storage(kind)});
+    assert.notEqual(replacement.id, current.id);
+    assert.equal(replacement.read("draft:txt2img"), null);
+    assert.equal(replacement.recent().length, 0);
+});
+
+test("clear all workspaces is scoped to this origin and Forge path", () => {
+    const b = browser(), a = new ForgeWorkspaceStore(b.env);
+    a.write("draft:txt2img", {prompt:"a"});
+    b.open("http://host:7860/other/");
+    const other = new ForgeWorkspaceStore(b.env);
+    other.write("draft:txt2img", {prompt:"other"});
+    b.open("http://host:7860/proxy/");
+    const current = new ForgeWorkspaceStore(b.env);
+    current.write("draft:img2img", {prompt:"b"});
+    b.local.set("unrelated", "keep");
+    assert.equal(current.deleteAllWorkspaces(), true);
+    assert.equal(a.write("view", {}), false);
+    assert.equal(current.recent().length, 0);
+    assert.equal(other.read("draft:txt2img").prompt, "other");
+    assert.equal(b.local.get("unrelated"), "keep");
 });
 
 test("storage failure and disabled durable storage preserve session-only recovery", () => {
