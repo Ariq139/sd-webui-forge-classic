@@ -369,7 +369,14 @@ class SingleStreamDiT(nn.Module):
         guarded = (not torch.is_grad_enabled() and not self.training
                    and not torch.compiler.is_compiling() and not torch.cuda.is_current_stream_capturing()
                    and limited_krea_batch(self, x.shape, x.device)) if x.is_cuda else False
-        with batch_guard(guarded), record_region("forge::krea_native_batch" if guarded else "forge::krea_forward"):
+        bounded = (guarded and not dynamic_args.ref_latents and dynamic_args.context_handler is None
+                   and not getattr(self, "_anima_shard_devices", None)
+                   and not torch.is_autocast_enabled(x.device.type)
+                   and type(transformer_options) is dict
+                   and transformer_options.keys() <= {"cond_or_uncond", "sigmas", "cond_mark", "cond_indices",
+                                                       "uncond_indices", "sampling_sigmas"}
+                   and cache_dependencies_safe(self))
+        with batch_guard(guarded, mode="bounded" if bounded else "strict"), record_region("forge::krea_native_batch" if guarded else "forge::krea_forward"):
             return SingleStreamDiT._forge_forward(self, x, timesteps, context, attention_mask, transformer_options, **kwargs)
 
     def _forge_forward(self, x, timesteps, context, attention_mask=None, transformer_options={}, **kwargs):
@@ -462,9 +469,15 @@ class SingleStreamDiT(nn.Module):
         # Reference edits are admitted only on the audited immutable native path.
         edit_prefetch = (_edit and ref_key is not None and type(self) is SingleStreamDiT
                          and single_gpu_flag("krea_edit_prefetch") and cache_dependencies_safe(self))
-        with weight_prefetch_scope(combined.device, transformer_options,
-                                   enabled=not shard and (not _edit or edit_prefetch) and not self.training,
-                                   owner=self, signature=(tuple(combined.shape), combined.dtype)) as prefetch:
+        from backend.krea_batch_policy import batch_workspace, bounded_batch_active
+        workspace = nullcontext()
+        if bounded_batch_active() and not shard and not _edit and len(self.blocks):
+            rows = combined.numel() // combined.shape[-1]
+            workspace = batch_workspace(combined.device, rows, combined.shape[-1],
+                                        self.blocks[0].mlp.gate.out_features, combined.element_size())
+        with workspace, weight_prefetch_scope(combined.device, transformer_options,
+                                               enabled=not shard and (not _edit or edit_prefetch) and not self.training,
+                                               owner=self, signature=(tuple(combined.shape), combined.dtype)) as prefetch:
             for index, block in enumerate(self.blocks):
                 if prefetch is not None:
                     prefetch.stage_ahead(self.blocks, index, combined.dtype)

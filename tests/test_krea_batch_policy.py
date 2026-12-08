@@ -72,3 +72,72 @@ def test_native_first_only_falls_back_on_typed_allocation_failure():
         native_first(lambda: (_ for _ in ()).throw(RuntimeError("illegal memory access")),
                      fallback, oom, cleanup)
     assert calls == []
+
+
+def test_selective_batch_modes_preserve_placement_and_disable_unbounded_paths():
+    flags = SimpleNamespace(remaining_experiments=True, shared_activation_quantization=True,
+                            pack_int8_qkv=True, pack_int8_gate_up=True, shared_qkv_output=True,
+                            adaptive_prefetch=True, reuse_prefetch_buffers=True, weight_prefetch_mib=128,
+                            performance_devices={"cuda:0": {"streams":2}})
+    from backend.krea_batch_policy import bounded_batch_active
+    with batch_guard(True, mode="placement"):
+        assert batch_guard_active()
+        assert feature_value(flags, "pack_int8_qkv")
+        assert not feature_value(flags, "weight_prefetch_mib", 0)
+        assert not feature_value(flags, "shared_activation_quantization")
+    with batch_guard(True, mode="bounded"):
+        assert bounded_batch_active()
+        assert feature_value(flags, "pack_int8_qkv")
+        assert feature_value(flags, "shared_activation_quantization")
+        assert feature_value(flags, "weight_prefetch_mib", 0) == 128
+        for name in ("remaining_experiments", "adaptive_prefetch", "reuse_prefetch_buffers", "shared_qkv_output"):
+            assert not feature_value(flags, name)
+        assert device_stream_count(flags, "cuda:0") == 0
+        with batch_guard(True):
+            assert not feature_value(flags, "pack_int8_qkv")
+        assert feature_value(flags, "pack_int8_qkv")
+    with batch_guard(True):
+        with batch_guard(True, mode="bounded"):
+            assert not feature_value(flags, "pack_int8_qkv")
+            assert not bounded_batch_active()
+    assert not batch_guard_active()
+
+
+def test_live_workspace_admission_scales_with_actual_geometry():
+    from backend.krea_batch_policy import workspace_margin, workspace_allowance
+    small = workspace_margin(2048, 6144, 16384, 2)
+    large = workspace_margin(10240, 6144, 16384, 2)
+    assert large > small >= 512 * MIB
+    assert workspace_margin(0, 6144, 16384, 2) is None
+    assert workspace_allowance(128*MIB, large + 64*MIB, large) == 64*MIB
+    assert workspace_allowance(128*MIB, large - 1, large) == 0
+    assert workspace_allowance(128*MIB, large + 256*MIB, large, 100*MIB) == 28*MIB
+    assert workspace_allowance(128*MIB, large + 256*MIB, large, 129*MIB) == 0
+    assert workspace_allowance(128*MIB, large, None) == 0
+
+
+def test_batch_optional_oom_is_sticky_and_other_errors_are_not_hidden():
+    import torch
+    from backend import krea_batch_policy as policy
+    session = SimpleNamespace(batch_acceleration_failed=False)
+    state = policy.BatchWorkspace("cuda:0", 512*MIB, session)
+    calls = []
+    def fail():
+        calls.append("attempt")
+        raise torch.cuda.OutOfMemoryError("optional allocation")
+    def cleanup():
+        calls.append("cleanup")
+    with batch_guard(True, mode="bounded"):
+        token = policy._WORKSPACE.set(state)
+        try:
+            with pytest.raises(RuntimeError, match="illegal"):
+                policy.try_batch_optional(lambda: (_ for _ in ()).throw(RuntimeError("illegal memory access")))
+            assert state.ready
+            assert policy.try_batch_optional(fail, cleanup=cleanup) is None
+            assert calls == ["attempt", "cleanup"]
+            assert not state.ready and session.batch_acceleration_failed
+            assert policy.try_batch_optional(fail) is None
+            assert calls == ["attempt", "cleanup"]
+        finally:
+            policy._WORKSPACE.reset(token)
+    assert not policy.batch_workspace_ready()

@@ -115,7 +115,8 @@ class WeightPrefetch:
         # Sample one block in four; do not synchronize to obtain measurements.
         measure = self.timing is not None and index % 4 == 0 and len(self.timing.pending) < 16
         self.stage(first, dtype, measure=measure)
-        if (deep and getattr(args, "adaptive_prefetch", False) and index + 2 < len(blocks)):
+        from backend.performance_profile import feature_value
+        if (deep and feature_value(args, "adaptive_prefetch") and index + 2 < len(blocks)):
             from backend.performance_profile import should_stage_second
             if should_stage_second(self.budget, self.bytes, any(m in self.pending for m in first.modules())):
                 self.stage(blocks[index + 2], dtype)
@@ -136,6 +137,10 @@ class WeightPrefetch:
 
     def stage(self, block, dtype, *, measure=False):
         if block is None:
+            return
+        from backend.krea_batch_policy import batch_guard_active, batch_workspace_ready, batch_optional_allowance, decline_batch_acceleration
+        guarded = batch_guard_active()
+        if guarded and not batch_workspace_ready(self.device):
             return
         self._reap()
         # Permit a single large packed matrix to occupy the remaining budget;
@@ -164,6 +169,11 @@ class WeightPrefetch:
                     or any(name in vars(module) for name in ("forward", "_forward", "_call_impl"))
                     or module in self.pending or module in self.in_use):
                 continue
+            if guarded:
+                from backend.operations_mixed_precision import is_native_mixed_linear
+                from backend.operations_lora import native_weight_only_int8
+                if not is_native_mixed_linear(module) or not native_weight_only_int8(module):
+                    continue
             if getattr(module, "weight_function", None):
                 from backend.operations_mixed_precision import is_native_mixed_linear
                 from backend.operations_lora import mixed_int8_activation_lora
@@ -201,9 +211,12 @@ class WeightPrefetch:
                 continue
             # Fully resident blocks should not create a stream or query VRAM.
             if not checked_memory:
-                free, _ = torch.cuda.mem_get_info(self.device)
-                margin = self.headroom.margin if self.headroom is not None else _MIN_HEADROOM
-                allowance = min(allowance, max(0, free - margin))
+                if guarded:
+                    allowance = batch_optional_allowance(self.device, allowance)
+                else:
+                    free, _ = torch.cuda.mem_get_info(self.device)
+                    margin = self.headroom.margin if self.headroom is not None else _MIN_HEADROOM
+                    allowance = min(allowance, max(0, free - margin))
                 checked_memory = True
                 if allowance <= 0:
                     if self.pool is not None:
@@ -228,6 +241,8 @@ class WeightPrefetch:
                     # Only a failed speculative allocation is recoverable here.
                     if self.headroom is not None:
                         self.headroom.failed()
+                    if guarded:
+                        decline_batch_acceleration()
                     if self.pool is not None:
                         self.pool.clear()
                     break
@@ -342,6 +357,9 @@ def weight_prefetch_scope(device, options, enabled=True, *, owner=None, signatur
     from backend.performance_profile import feature_value
     from backend import memory_management
     budget = memory_management.runtime_prefetch_budget(feature_value(args, "weight_prefetch_mib", 0) * 1024 * 1024)
+    from backend.krea_batch_policy import batch_guard_active, batch_workspace_ready
+    if batch_guard_active() and not batch_workspace_ready(device):
+        budget = 0
     enabled = (enabled and budget > 0 and device.type == "cuda"
                and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
                and not torch.is_autocast_enabled(device.type)

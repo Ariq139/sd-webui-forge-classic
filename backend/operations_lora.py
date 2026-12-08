@@ -67,19 +67,23 @@ def activation_space_lora_patches(weight_functions, bias_functions, in_features,
     return result
 
 
+def native_weight_only_int8(layer):
+    from backend.quant_ops import QuantizedTensor, QUANT_ALGOS
+    weight = getattr(layer, "weight", None)
+    return (getattr(layer, "layout_type", None) == "TensorWiseINT8Layout"
+            and not getattr(layer, "_full_precision_mm", True)
+            and not getattr(layer, "forge_force_cast_weights", False)
+            and type(weight) is QuantizedTensor and weight._layout_cls == "TensorWiseINT8Layout"
+            and getattr(weight._params, "is_weight", True)
+            and not getattr(weight._params, "transposed", False)
+            and not QUANT_ALGOS.get(getattr(layer, "quant_format", None), {}).get("quantize_input", True)
+            and getattr(layer, "input_scale", None) is None)
+
+
 def mixed_int8_activation_lora(layer):
     """Audit the exact mixed INT8 path; other low-VRAM formats keep merging."""
     from backend.args import args
-    if (not args.activation_space_lora or getattr(layer, "layout_type", None) != "TensorWiseINT8Layout"
-            or getattr(layer, "_full_precision_mm", True)
-            or getattr(layer, "forge_force_cast_weights", False)):
-        return None
-    from backend.quant_ops import QuantizedTensor, QUANT_ALGOS
-    if (type(layer.weight) is not QuantizedTensor or layer.weight._layout_cls != "TensorWiseINT8Layout"
-            or not getattr(layer.weight._params, "is_weight", True)
-            or getattr(layer.weight._params, "transposed", False)
-            or QUANT_ALGOS.get(getattr(layer, "quant_format", None), {}).get("quantize_input", True)
-            or getattr(layer, "input_scale", None) is not None):
+    if not args.activation_space_lora or not native_weight_only_int8(layer):
         return None
     return activation_space_lora_patches(layer.weight_function, layer.bias_function,
                                          layer.in_features, layer.out_features, allow_low_vram=True)

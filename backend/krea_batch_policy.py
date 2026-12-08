@@ -9,12 +9,18 @@ from contextvars import ContextVar
 MIB = 1024 ** 2
 LIMITED_VRAM = int(8.5 * 1024 ** 3)
 _BATCH = ContextVar("forge_krea_batch_guard", default=False)
+_MODE = ContextVar("forge_krea_batch_mode", default="strict")
+_WORKSPACE = ContextVar("forge_krea_batch_workspace", default=None)
 _BATCH_FEATURES = ("remaining_experiments", "shared_activation_quantization",
                    "native_int8_mlp_activation", "pack_int8_gate_up",
                    "pack_int8_qkv", "weight_prefetch_mib", "adaptive_prefetch",
                    "reuse_prefetch_buffers", "krea_reference_cache",
                    "resident_denoiser_graph_mib", "krea_hot_residency",
-                   "cuda_stream")
+                   "cuda_stream", "shared_qkv_output")
+# CPU coalescing changes no GPU placement budget. Runtime admission is
+# separate and still requires a live workspace and native INT8 operands.
+_PLACEMENT_FEATURES = frozenset(("pack_int8_gate_up", "pack_int8_qkv"))
+_BOUNDED_FEATURES = _PLACEMENT_FEATURES | frozenset(("shared_activation_quantization", "weight_prefetch_mib"))
 
 
 def constrained_batch(batch, vram_bytes, *, enabled, explicit_mode=False):
@@ -64,17 +70,115 @@ def batch_guard_active():
 
 
 @contextmanager
-def batch_guard(enabled):
+def batch_guard(enabled, *, mode="strict"):
     if not enabled:
         yield
         return
+    if mode not in ("strict", "placement", "bounded"):
+        raise ValueError("Invalid Krea batch guard mode")
     from backend.performance_profile import suppress_features
+    allowed = _BOUNDED_FEATURES if mode == "bounded" else _PLACEMENT_FEATURES if mode == "placement" else frozenset()
+    # Nested scopes may suppress more features, never undo an outer guard.
+    if batch_guard_active() and _MODE.get() != "bounded":
+        mode = "strict"
+        allowed = frozenset()
     token = _BATCH.set(True)
+    mode_token = _MODE.set(mode)
     try:
-        with suppress_features(_BATCH_FEATURES):
+        with suppress_features(name for name in _BATCH_FEATURES if name not in allowed):
             yield
     finally:
+        _MODE.reset(mode_token)
         _BATCH.reset(token)
+
+
+def bounded_batch_active():
+    return batch_guard_active() and _MODE.get() == "bounded"
+
+
+def workspace_margin(rows, width, mlp_width, element_size):
+    """Reserve the next native block's live activations and one large INT8 weight."""
+    if min(rows, width, mlp_width, element_size) <= 0:
+        return None
+    # Include two model-width and two MLP-width activations, a native
+    # weight transfer, and a fixed allocator/kernel safety margin.
+    return max(512 * MIB, rows * (2 * width + 2 * mlp_width) * element_size
+               + max(width * mlp_width, width * width) + 128 * MIB)
+
+
+def workspace_allowance(capacity, free, margin, charged=0):
+    if margin is None:
+        return 0
+    return max(0, min(max(0, int(capacity) - max(0, int(charged))),
+                      max(0, int(free) - int(margin))))
+
+
+class BatchWorkspace:
+    def __init__(self, device, margin, session=None):
+        self.device = device
+        self.margin = margin
+        self.session = session
+        self.failed = False
+
+    @property
+    def ready(self):
+        return (self.margin is not None and not self.failed
+                and not getattr(self.session, "batch_acceleration_failed", False))
+
+
+@contextmanager
+def batch_workspace(device, rows, width, mlp_width, element_size):
+    if not bounded_batch_active():
+        yield
+        return
+    from backend.prefetch_runtime import current_prefetch_session
+    state = BatchWorkspace(device, workspace_margin(rows, width, mlp_width, element_size),
+                           current_prefetch_session())
+    token = _WORKSPACE.set(state)
+    try:
+        yield
+    finally:
+        _WORKSPACE.reset(token)
+
+
+def batch_workspace_ready(device=None):
+    state = _WORKSPACE.get()
+    return (bounded_batch_active() and state is not None and state.ready
+            and (device is None or state.device == device))
+
+
+def batch_optional_allowance(device, capacity, charged=0):
+    if not batch_workspace_ready(device):
+        return 0
+    import torch
+    return workspace_allowance(capacity, torch.cuda.mem_get_info(device)[0],
+                               _WORKSPACE.get().margin, charged)
+
+
+def decline_batch_acceleration():
+    state = _WORKSPACE.get()
+    if state is not None:
+        state.failed = True
+        if state.session is not None:
+            state.session.batch_acceleration_failed = True
+
+
+def try_batch_optional(run, *, cleanup=None):
+    """Retry only a read-only optional operation, never an in-place model block."""
+    if not batch_guard_active():
+        return run()
+    if not batch_workspace_ready():
+        return None
+    import torch
+    try:
+        return run()
+    except torch.cuda.OutOfMemoryError:
+        # The failed frame is unwound; do not swallow unrelated CUDA errors.
+        pass
+    decline_batch_acceleration()
+    if cleanup is not None:
+        cleanup()
+    return None
 
 
 def conditioning_reserve(prompt, minimum):

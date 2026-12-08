@@ -52,6 +52,14 @@ def retained_activation_bytes():
 
 
 def _activation_budget(source):
+    from backend.krea_batch_policy import batch_guard_active, batch_workspace_ready
+    if batch_guard_active():
+        if not batch_workspace_ready(source.device):
+            return 0
+        from backend.prefetch_runtime import request_workspace_cap, retained_transfer_bytes, remaining_workspace_budget
+        from backend.sampling.invariant_cache import retained_invariant_bytes
+        return min(64 * 1024**2, remaining_workspace_budget(request_workspace_cap(), retained_transfer_bytes(),
+                                                            retained_invariant_bytes()))
     if source.is_cuda and feature_value(args, "remaining_experiments"):
         from backend.prefetch_runtime import request_workspace_cap, retained_transfer_bytes, remaining_workspace_budget
         return min(MAX_SHARED_BYTES, remaining_workspace_budget(request_workspace_cap(), retained_transfer_bytes()))
@@ -85,6 +93,14 @@ def shared_activation_scope(source, modules=(), *, allow_lora=False):
                            for m in modules)
                and not any(getattr(args, key, None) is not None
                            for key in ("multi_gpu_anima", "parallel_cfg", "parallel_batch")))
+    from backend.krea_batch_policy import batch_guard_active, batch_workspace_ready
+    guarded = batch_guard_active()
+    if enabled and guarded:
+        from backend.operations_mixed_precision import is_native_mixed_linear
+        from backend.operations_lora import native_weight_only_int8
+        enabled = (allow_lora and batch_workspace_ready(source.device) and bool(modules)
+                   and feature_value(args, "native_shared_int8_rows")
+                   and all(is_native_mixed_linear(m) and native_weight_only_int8(m) for m in modules))
     patched = tuple(m for m in modules if getattr(m, "weight_function", None))
     if enabled and patched:
         from backend.operations_mixed_precision import is_native_mixed_linear
@@ -102,7 +118,7 @@ def shared_activation_scope(source, modules=(), *, allow_lora=False):
         cache[_NATIVE_CACHE] = {}
         # Adapter residuals own new outputs; do not retain packed output
         # destinations in addition to those outputs.
-        if (not patched and getattr(args, "shared_qkv_output", False) and len(modules) >= 3
+        if (not guarded and not patched and feature_value(args, "shared_qkv_output") and len(modules) >= 3
                 and source.ndim >= 2 and source.shape[-1] and source.is_contiguous()):
             from backend.projection_packing import ProjectionDestinations
             cache[_DESTINATIONS] = ProjectionDestinations(source, [(m, m.out_features) for m in modules],
@@ -278,6 +294,10 @@ def try_shared_int8_linear(source, weight, weight_scale, bias, *, convrot=False,
             return None
     except NoCapableBackendError:
         return None
+    from backend.krea_batch_policy import batch_guard_active, batch_optional_allowance, try_batch_optional
+    guarded = batch_guard_active()
+    if guarded and selected != "cuda":
+        return None
     if selected == "cuda" and native_cache is not None:
         from backend.native_int8_rows import _cuda_backend, try_native_cutlass
         cuda = _cuda_backend()
@@ -290,10 +310,21 @@ def try_shared_int8_linear(source, weight, weight_scale, bias, *, convrot=False,
                 if destinations.buffer is None and not _can_retain(active[1], source, destinations.total * source.element_size()):
                     return None
                 return destinations.take(module)
-            output = try_native_cutlass(source, weight, weight_scale, bias, convrot, native_cache, cuda,
-                                        destination_factory=None if destinations is None else destination,
-                                        budget=max(0, _activation_budget(source) - _retained_bytes(active[1], include_native=False)
-                                                   - _destination_bytes(active[1])))
+            budget = max(0, _activation_budget(source) - _retained_bytes(active[1], include_native=False)
+                         - _destination_bytes(active[1]))
+            if guarded:
+                rows = source.numel() // source.shape[-1]
+                # A new row buffer plus the native output must fit even
+                # when the allocator's reusable cache is fragmented.
+                row_bytes = source.numel() + 4 * rows
+                needed = row_bytes + rows * weight.shape[0] * source.element_size() + weight.shape[0] * 8
+                if row_bytes > budget or batch_optional_allowance(source.device, needed) < needed:
+                    native_cache.clear()
+                    return None
+            output = try_batch_optional(
+                lambda: try_native_cutlass(source, weight, weight_scale, bias, convrot, native_cache, cuda,
+                                           destination_factory=None if destinations is None else destination, budget=budget),
+                cleanup=native_cache.clear)
             if output is not None and getattr(args, "reuse_prefetch_buffers", False):
                 from backend.weight_prefetch import mark_native_int8_prefetch_consumed
                 mark_native_int8_prefetch_consumed(module, weight, weight_scale, torch.cuda.current_stream(source.device))

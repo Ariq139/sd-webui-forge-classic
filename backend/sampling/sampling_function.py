@@ -1182,7 +1182,7 @@ def sampling_prepare(unet: "UnetPatcher", x: torch.Tensor, cfg_scale=None, cfg1_
                                    memory_management.dtype_size(unet.model.computation_dtype))
             base_reserve = max(0, memory_management.minimum_inference_memory() - memory_management.extra_reserved_memory())
             unet_inference_memory = activation_reserve(unet_inference_memory, base_reserve, extra)
-            memory_management.logger.info("Krea batched native plan: batch %d, activation reserve %.0f MiB (incremental %.0f MiB); speculative staging disabled",
+            memory_management.logger.info("Krea batched native plan: batch %d, activation reserve %.0f MiB (incremental %.0f MiB); speculative staging subject to live workspace limits",
                                           mem_shape[0], unet_inference_memory / 1024**2, extra / 1024**2)
         placement_minimum = unet_inference_memory if krea_guarded else unet_inference_memory // 2
         memory_management.logger.debug("Sampling memory plan: CFG=%s, latent batch=%s, estimated batch=%s, inference bytes=%s", cfg_scale, shape[0], mem_shape[0], unet_inference_memory)
@@ -1204,7 +1204,10 @@ def sampling_prepare(unet: "UnetPatcher", x: torch.Tensor, cfg_scale=None, cfg1_
                                         placement_minimum + additional_inference_memory)
         else:
             try:
-                with batch_guard(krea_guarded):
+                placement_pack = (krea_guarded and single_fallback is None and not additional_model_patchers
+                                  and not dynamic_args.ref_latents and dynamic_args.context_handler is None
+                                  and not unet.object_patches and not unet.weight_wrapper_patches)
+                with batch_guard(krea_guarded, mode="placement" if placement_pack else "strict"):
                     memory_management.load_models_gpu(models=[single_fallback or unet] + additional_model_patchers, memory_required=unet_inference_memory + additional_inference_memory, minimum_memory_required=placement_minimum + additional_inference_memory)
             except Exception as error:
                 if single_fallback is not None or not memory_management.is_oom(error):

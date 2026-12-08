@@ -82,6 +82,8 @@ class PrefetchSession:
         self.stage_pools = {}
         self.stage_headrooms = {}
         self.ordinary = None
+        # Sticky only for this sampler invocation, not subsequent requests.
+        self.batch_acceleration_failed = False
 
     def close_ordinary(self):
         if self.ordinary is not None:
@@ -240,6 +242,14 @@ def transfer_budget_with_activations(budget):
     from backend import memory_management
     from backend.single_gpu_fastpaths import single_gpu_flag
     allowed = memory_management.runtime_prefetch_budget(budget)
+    from backend.krea_batch_policy import batch_guard_active, batch_workspace_ready
+    if batch_guard_active():
+        if not batch_workspace_ready():
+            return 0
+        from backend.activation_quantization import retained_activation_bytes
+        from backend.sampling.invariant_cache import retained_invariant_bytes
+        return min(allowed, remaining_workspace_budget(request_workspace_cap(),
+                                                       retained_activation_bytes(), retained_invariant_bytes()))
     if not single_gpu_flag("remaining_experiments"):
         return allowed
     from backend.activation_quantization import retained_activation_bytes

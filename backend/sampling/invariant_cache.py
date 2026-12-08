@@ -93,6 +93,11 @@ def invariant_condition(key):
         _CONDITION.reset(token)
 
 
+def retained_invariant_bytes():
+    cache = _CACHE.get()
+    return cache.bytes_used if cache is not None else 0
+
+
 def invariant_scope_active():
     return _CACHE.get() is not None and _REVISION.get() is not None
 
