@@ -148,8 +148,9 @@ class WeightPrefetch:
         from backend import memory_management
         allowance = transfer_budget_with_activations(self.budget) - self.bytes
         if self.pool is not None:
-            self.pool.trim(allowance)
-        if allowance <= 0:
+            self.pool.trim(max(0, allowance))
+        from backend.sampling.invariant_cache import reclaim_adapters_for_transfer, reclaimable_adapter_bytes
+        if allowance <= 0 and not reclaimable_adapter_bytes():
             return
         from backend.operations_gguf import ParameterGGUF
 
@@ -206,8 +207,16 @@ class WeightPrefetch:
                 continue
             parts = storage.transfer_parts if packed == "quantized" else (version.raw,)
             size = sum(part.numel() * part.element_size() for part in parts)
-            if not size or size > allowance:
+            if not size:
                 continue
+            if size > allowance:
+                # Adapter reuse is optional. Do not let it starve a valid
+                # native base transfer that otherwise fits the same budget.
+                deficit = size - allowance
+                if not guarded and 0 < deficit <= reclaimable_adapter_bytes():
+                    allowance += reclaim_adapters_for_transfer(deficit)
+                if size > allowance:
+                    continue
             # Fully resident blocks should not create a stream or query VRAM.
             if not checked_memory:
                 if guarded:

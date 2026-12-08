@@ -32,6 +32,8 @@ class InvariantCache:
         self.revision = None
         self.adapter_hits = self.adapter_misses = self.adapter_bypasses = 0
         self.peak_adapter_bytes = 0
+        self.adapter_limit = None
+        self.adapter_reclaims = 0
 
     def put(self, key, value, *, adapter=False):
         size = _bytes(value)
@@ -58,7 +60,8 @@ class InvariantCache:
             free, _ = torch.cuda.mem_get_info(sample.device)
             if free < (384 if adapter else 256) * 1024 * 1024 + size:
                 return False
-        if self.bytes_used + size > limit:
+        if (self.bytes_used + size > limit
+                or adapter and self.adapter_limit is not None and self.adapter_bytes + size > self.adapter_limit):
             return False
         self.entries[key] = value
         self.bytes_used += size
@@ -66,6 +69,31 @@ class InvariantCache:
             self.adapter_bytes += size
             self.peak_adapter_bytes = max(self.peak_adapter_bytes, self.adapter_bytes)
         return True
+
+    def reclaim_adapters(self, required):
+        """Yield cache storage to an eligible base transfer; do not thrash."""
+        if not self.adaptive_adapters or required <= 0 or required > self.adapter_bytes:
+            return 0
+        released = 0
+        # Reverse admission order protects the earliest stable cache entries.
+        for key in reversed(tuple(self.entries)):
+            if not isinstance(key, tuple) or not key or key[0] != "adapter":
+                continue
+            value = self.entries.pop(key)
+            size = _bytes(value)
+            self.adapter_bytes -= size
+            self.bytes_used -= size
+            released += size
+            # Other device/dtype revisions can still refer to this source.
+            if not any(isinstance(k, tuple) and len(k) > 1 and k[0] == "adapter" and k[1] == key[1]
+                       for k in self.entries):
+                self.sources.pop(key[1], None)
+            if released >= required:
+                break
+        if released:
+            self.adapter_limit = self.adapter_bytes
+            self.adapter_reclaims += 1
+        return released
 
     def clear(self):
         self.entries.clear()
@@ -86,7 +114,8 @@ def sampling_invariant_scope(max_bytes, *, adapter_reserve=0, adaptive_adapters=
             if cache.adaptive_adapters and (cache.adapter_hits or cache.adapter_misses or cache.adapter_bypasses):
                 print(f"LoRA sampling cache: {cache.adapter_hits} hits, {cache.adapter_misses} misses, "
                       f"{cache.adapter_bypasses} unversioned bypasses, "
-                      f"{cache.peak_adapter_bytes / 1024**2:.1f} MiB peak retained", flush=True)
+                      f"{cache.peak_adapter_bytes / 1024**2:.1f} MiB peak retained, "
+                      f"{cache.adapter_reclaims} transfer-priority reclaims", flush=True)
             cache.clear()
         _CACHE.reset(token)
 
@@ -116,6 +145,16 @@ def invariant_condition(key):
 def retained_invariant_bytes():
     cache = _CACHE.get()
     return cache.bytes_used if cache is not None else 0
+
+
+def reclaim_adapters_for_transfer(required):
+    cache = _CACHE.get()
+    return cache.reclaim_adapters(required) if cache is not None else 0
+
+
+def reclaimable_adapter_bytes():
+    cache = _CACHE.get()
+    return cache.adapter_bytes if cache is not None and cache.adaptive_adapters else 0
 
 
 def retained_adaptive_invariant_bytes():

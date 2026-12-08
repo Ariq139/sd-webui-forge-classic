@@ -127,10 +127,12 @@ def native_mixed_activation_lora(layer):
 
 def prefetch_lora_eligible(layer):
     """Only stage a base that the audited forward can consume unchanged."""
-    from backend.operations import ForgeOperations
+    from backend.operations import ForgeOperations, _NATIVE_TORCH_LINEAR, _NATIVE_WEIGHTS_MANUAL_CAST, weights_manual_cast
     from backend.operations_mixed_precision import is_native_mixed_linear
     from backend.sampling.invariant_cache import cache_dependencies_safe
-    if (getattr(layer, "forge_force_cast_weights", False) or not cache_dependencies_safe(layer)):
+    if (getattr(layer, "forge_force_cast_weights", False) or not cache_dependencies_safe(layer)
+            or functional.linear is not _NATIVE_TORCH_LINEAR or weights_manual_cast is not _NATIVE_WEIGHTS_MANUAL_CAST
+            or torch.is_grad_enabled()):
         return False
     if is_native_mixed_linear(layer) and not layer._full_precision_mm:
         return native_mixed_activation_lora(layer) is not None

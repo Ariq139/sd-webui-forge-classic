@@ -862,12 +862,14 @@ class ForgeOperationsFP8(ForgeOperations):
                     return super().forward(x)
 
             try:
-                if (out := fp8_linear(self, x, skip_weight_functions=loras is not None)) is not None:
-                    return apply_activation_space_lora(out, x, loras, owned_output=True)
+                out = fp8_linear(self, x) if loras is None else fp8_linear(self, x, skip_weight_functions=True)
             except Exception as e:
                 if memory_management.is_oom(e):
                     raise
                 memory_management.logger.error(f"Error during fp8_fast: {e}")
+            else:
+                if out is not None:
+                    return apply_activation_space_lora(out, x, loras, owned_output=True)
 
             return super().forward(x)
 

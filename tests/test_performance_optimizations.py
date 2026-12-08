@@ -119,6 +119,7 @@ class PerformanceOptimizationTests(unittest.TestCase):
             dense = torch.nn.Linear(3, 2, bias=False)
         mixed = mixed_precision_ops(compute_dtype=torch.float32).Linear(3, 2, bias=False, device="cpu")
         for layer in (dense, mixed):
+            layer.eval()
             layer.weight = torch.nn.Parameter(weight.clone(), requires_grad=False)
             layer.weight_function = [LowVramPatch("weight", {"weight": patch.patch})]
             with torch.no_grad(), mock.patch.object(LowVramPatch, "__call__", side_effect=AssertionError("dense merge")):
