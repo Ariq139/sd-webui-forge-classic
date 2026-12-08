@@ -27,6 +27,11 @@ def prefetch_active():
     return _ACTIVE.get() is not None
 
 
+def has_prefetched_weights(modules):
+    state = _ACTIVE.get()
+    return state is not None and any(module in state.pending or module in state.in_use for module in modules)
+
+
 def current_prefetch_charge():
     state = _ACTIVE.get()
     return (0, None) if state is None else (state.bytes, state.pool)

@@ -147,7 +147,7 @@ class SwiGLU(nn.Module):
 
     def forward(self, x):
         with shared_activation_scope(x, (self.gate, self.up), allow_lora=type(self) is SwiGLU):
-            pair = try_packed_gate_up(x, self.gate, self.up)
+            pair = try_packed_gate_up(x, self.gate, self.up, allow_lora=type(self) is SwiGLU)
             gate = self.gate(x) if pair is None else pair[0]
             def up_projection():
                 return self.up(x) if pair is None else pair[1]
@@ -181,7 +181,7 @@ class Attention(nn.Module):
 
     def forward(self, x, freqs=None, mask=None, transformer_options={}):
         with shared_activation_scope(x, (self.wq, self.wk, self.wv, self.gate), allow_lora=type(self) is Attention):
-            packed = try_packed_projection_group(x, self.wq, self.wk, self.wv, self.gate) if type(self) is Attention else None
+            packed = try_packed_projection_group(x, self.wq, self.wk, self.wv, self.gate, allow_lora=True) if type(self) is Attention else None
             q, k, v, gate = (self.wq(x), self.wk(x), self.wv(x), self.gate(x)) if packed is None else packed
         q = q.unflatten(-1, (self.heads, self.headdim))
         k = k.unflatten(-1, (self.kvheads, self.headdim))
