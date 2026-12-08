@@ -1471,14 +1471,11 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
             if any(getattr(backend_args, key, None) is not None for key in ("multi_gpu_anima", "parallel_cfg", "parallel_batch")):
                 invariant_mib = 0
             invariant_bytes = invariant_mib * 1024 * 1024
-            adapter_reserve = 0
-            if (invariant_bytes and getattr(backend_args, "activation_space_lora", False)
-                    and (getattr(unet_patcher, "patches", None) or getattr(unet_patcher, "weight_wrapper_patches", None))):
-                from backend.nn.krea import SingleStreamDiT
-                if type(getattr(model, "diffusion_model", None)) is SingleStreamDiT:
-                    # Repartition the existing budget, never add GPU memory.
-                    adapter_reserve = invariant_bytes // 2
-            with sampling_krea_cache_scope(cache_namespace, position_embedder=position_embedder), sampling_invariant_scope(invariant_bytes, adapter_reserve=adapter_reserve):
+            adaptive_adapters = bool(invariant_bytes and getattr(backend_args, "activation_space_lora", False)
+                    and (getattr(unet_patcher, "patches", None) or getattr(unet_patcher, "weight_wrapper_patches", None)))
+            adapter_reserve = invariant_bytes // 2 if adaptive_adapters else 0
+            with sampling_krea_cache_scope(cache_namespace, position_embedder=position_embedder), sampling_invariant_scope(
+                    invariant_bytes, adapter_reserve=adapter_reserve, adaptive_adapters=adaptive_adapters):
                 samples_ddim = p.sample(conditioning=p.c, unconditional_conditioning=p.uc, seeds=p.seeds, subseeds=p.subseeds, subseed_strength=p.subseed_strength, prompts=p.prompts)
 
             for sample_index, x_sample in enumerate(samples_ddim):

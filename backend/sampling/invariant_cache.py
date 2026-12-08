@@ -21,8 +21,9 @@ def _bytes(value):
 
 
 class InvariantCache:
-    def __init__(self, max_bytes, *, adapter_reserve=0):
+    def __init__(self, max_bytes, *, adapter_reserve=0, adaptive_adapters=False):
         self.max_bytes = max(0, int(max_bytes))
+        self.adaptive_adapters = bool(adaptive_adapters)
         self.adapter_reserve = min(self.max_bytes, max(0, int(adapter_reserve)))
         self.bytes_used = 0
         self.adapter_bytes = 0
@@ -34,18 +35,29 @@ class InvariantCache:
         size = _bytes(value)
         # Admission rather than LRU eviction avoids thrashing when all layers
         # are visited in the same order on each denoising evaluation.
-        if key in self.entries or not size or self.bytes_used + size > self.max_bytes:
+        if key in self.entries or not size:
             return False
         if not adapter and self.bytes_used - self.adapter_bytes + size > self.max_bytes - self.adapter_reserve:
             return False
-        # Avoid retaining additional GPU storage under pressure. The reserved
-        # allocator pool may be reusable, but the driver-only check is deliberately
-        # conservative for an experimental cache on an 8 GB GPU.
         sample = value[0] if isinstance(value, tuple) and value else value
+        limit = self.max_bytes
         if isinstance(sample, torch.Tensor) and sample.is_cuda:
+            # A bigger adapter cache borrows from the existing request
+            # workspace, not from the model placement/activation reserve.
+            if self.adaptive_adapters:
+                from backend.prefetch_runtime import request_workspace_cap, retained_transfer_bytes
+                from backend.activation_quantization import retained_activation_bytes
+                from backend.krea_batch_policy import batch_guard_active, batch_optional_allowance
+                capacity = request_workspace_cap()
+                available = max(0, capacity - retained_transfer_bytes() - retained_activation_bytes())
+                limit = min(available, capacity if adapter else self.adapter_bytes + self.max_bytes - self.adapter_reserve)
+                if batch_guard_active() and batch_optional_allowance(sample.device, size) < size:
+                    return False
             free, _ = torch.cuda.mem_get_info(sample.device)
             if free < (384 if adapter else 256) * 1024 * 1024 + size:
                 return False
+        if self.bytes_used + size > limit:
+            return False
         self.entries[key] = value
         self.bytes_used += size
         if adapter:
@@ -60,8 +72,9 @@ class InvariantCache:
 
 
 @contextmanager
-def sampling_invariant_scope(max_bytes, *, adapter_reserve=0):
-    cache = InvariantCache(max_bytes, adapter_reserve=adapter_reserve) if max_bytes > 0 else None
+def sampling_invariant_scope(max_bytes, *, adapter_reserve=0, adaptive_adapters=False):
+    cache = InvariantCache(max_bytes, adapter_reserve=adapter_reserve,
+                           adaptive_adapters=adaptive_adapters) if max_bytes > 0 else None
     token = _CACHE.set(cache)
     try:
         yield cache
@@ -192,14 +205,17 @@ def cached_invariant(module, kind, tensor, options, compute, *, geometry=(), clo
 def cached_adapter_cast(source, inputs, cast):
     """Reuse a converted adapter only while its source/version is unchanged."""
     cache = _CACHE.get()
-    if (cache is None or torch.is_grad_enabled() or not isinstance(source, torch.Tensor)
+    if (cache is None or torch.is_grad_enabled() or type(source) not in (torch.Tensor, torch.nn.Parameter)
+            or source.layout != torch.strided or not source.is_floating_point()
+            or source.device.type == "meta"
             or (source.device == inputs.device and source.dtype == inputs.dtype)):
         return cast(source, inputs.device, inputs.dtype)
     try:
         version = source._version
     except RuntimeError:
         return cast(source, inputs.device, inputs.dtype)
-    key = ("adapter", id(source), version, inputs.device, inputs.dtype)
+    key = ("adapter", id(source), version, source.device, source.dtype,
+           tuple(source.shape), tuple(source.stride()), source.data_ptr(), inputs.device, inputs.dtype)
     value = cache.entries.get(key)
     if value is not None and cache.sources.get(id(source)) is source:
         with record_region("forge::adapter_cache_hit"):

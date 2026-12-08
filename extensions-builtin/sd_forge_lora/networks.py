@@ -96,7 +96,9 @@ def process_anima(lora: dict[str, torch.Tensor], blocks: int) -> bool:
 
     for k, (source, tail) in parsed.items():
         for target in reverse.get(source, []):
-            lora[f"{prefix}{target}{sep}{tail}"] = temp[k].clone()
+            # Keep remapped adapters versioned as well.
+            with torch.inference_mode(False), torch.no_grad():
+                lora[f"{prefix}{target}{sep}{tail}"] = temp[k].clone()
 
     del temp
     return True
@@ -238,7 +240,10 @@ def load_networks(names: list[str], te_multipliers: list[float] = None, unet_mul
             try:
                 if file_identity(filename) != revisions[name]:
                     raise OSError("LoRA changed before loading")
-                lora_sd = load_torch_file(filename)
+                # Adapter casts require real mutation counters. Loading inside
+                # process_images' inference_mode otherwise defeats that cache.
+                from backend.adapter_key_maps import read_versioned_adapter
+                lora_sd = read_versioned_adapter(load_torch_file, filename)
                 if file_identity(filename) != revisions[name]:
                     raise OSError("LoRA changed while loading")
             except Exception as e:

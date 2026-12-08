@@ -90,3 +90,24 @@ def test_adapter_reservation_shares_existing_cache_budget():
     assert cache.bytes_used == 64 and cache.adapter_bytes == 32
     cache.clear()
     assert cache.bytes_used == cache.adapter_bytes == 0
+
+
+def test_builtin_adapter_load_keeps_version_counter_inside_inference_mode(tmp_path):
+    from safetensors.torch import save_file, load_file
+    from backend.adapter_key_maps import read_versioned_adapter
+    path = str(tmp_path / "adapter.safetensors")
+    save_file({"down": torch.ones(2, 3)}, path)
+    calls = []
+    def cast(t, device, dtype):
+        calls.append(t)
+        return t.to(device=device, dtype=dtype)
+    with torch.inference_mode(), sampling_invariant_scope(1024):
+        source = read_versioned_adapter(load_file, path)["down"]
+        assert not source.is_inference()
+        inputs = torch.ones(1, 3, dtype=torch.float64)
+        first = cached_adapter_cast(source, inputs, cast)
+        assert cached_adapter_cast(source, inputs, cast) is first
+        source.add_(1)
+        second = cached_adapter_cast(source, inputs, cast)
+        assert second is not first and len(calls) == 2
+        torch.testing.assert_close(second, torch.full_like(second, 2))

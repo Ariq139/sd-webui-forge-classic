@@ -253,4 +253,6 @@ def transfer_budget_with_activations(budget):
     if not single_gpu_flag("remaining_experiments"):
         return allowed
     from backend.activation_quantization import retained_activation_bytes
-    return min(allowed, remaining_workspace_budget(request_workspace_cap(), retained_activation_bytes()))
+    from backend.sampling.invariant_cache import retained_invariant_bytes
+    return min(allowed, remaining_workspace_budget(request_workspace_cap(), retained_activation_bytes(),
+                                                   retained_invariant_bytes()))

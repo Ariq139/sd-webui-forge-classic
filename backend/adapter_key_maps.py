@@ -33,3 +33,10 @@ def activation_key_maps():
 def current_key_maps():
     maps = _CURRENT.get()
     return maps if maps is not None else ActivationKeyMaps()
+
+
+def read_versioned_adapter(read, filename):
+    """Do not enable caching for arbitrary unversioned extension tensors."""
+    import torch
+    with torch.inference_mode(False), torch.no_grad():
+        return read(filename)
