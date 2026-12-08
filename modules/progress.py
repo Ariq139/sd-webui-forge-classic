@@ -114,6 +114,9 @@ class ProgressResponse(BaseModel):
     result_status: str | None = None
     result_stats: str | None = None
     completed_gallery: dict | None = None
+    batch_no: int | None = None
+    batch_count: int | None = None
+    batch_progress: float | None = None
     sampling_active: bool = False
     sampling_step: int | None = None
     sampling_steps: int | None = None
@@ -186,6 +189,13 @@ def progressapi(req: ProgressRequest):
     if sampling_steps > 0 and job_count > 0:
         progress += 1 / job_count * sampling_step / sampling_steps
 
+    from modules.batch_progress import batch_progress
+    batch_no, batch_count, batch_fraction, overall = batch_progress(
+        getattr(shared.state, "forge_batch_progress", None), job_no, sampling_steps,
+        getattr(shared.state, "preview_step", sampling_step))
+    if overall is not None:
+        progress = overall
+
     textinfo = shared.state.textinfo
     if shared.state.infinite_generation:
         # Only the current sampling pass has a meaningful percentage, never the entire run.
@@ -219,7 +229,8 @@ def progressapi(req: ProgressRequest):
     return ProgressResponse(active=active, queued=queued, completed=completed, progress=progress, eta=eta, live_preview=live_preview, id_live_preview=id_live_preview, textinfo=textinfo, result_status=result_status, result_stats=result_stats, completed_gallery=gallery_summary,
                             sampling_active=sampling_active, sampling_step=current_step,
                             sampling_steps=sampling_steps if sampling_active else None,
-                            job_no=job_no, job_count=job_count, elapsed=elapsed, infinite=infinite)
+                            job_no=job_no, job_count=job_count, elapsed=elapsed, infinite=infinite,
+                            batch_no=batch_no, batch_count=batch_count, batch_progress=batch_fraction)
 
 
 class MobilePreviewRequest(BaseModel):

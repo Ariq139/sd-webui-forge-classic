@@ -123,6 +123,7 @@ def _reset_job_state():
     shared.state.infinite_generation = False
     shared.state.infinite_batch = 0
     shared.state.job_count = 0
+    shared.state.forge_batch_progress = None
     shared.state.job = ""
 
 

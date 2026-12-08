@@ -1336,6 +1336,12 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
             p.iteration = n
             if state.interrupted or state.stopping_generation:
                 break
+            # Track actual processing batches independently of the legacy
+            # sampler-pass counter (hires fix increments that twice).
+            hires = bool(getattr(p, "enable_hr", False))
+            skipped_first = hires and getattr(p, "firstpass_image", None) is not None
+            state.forge_batch_progress = (n + 1, None if p.infinite_generation else p.n_iter,
+                                          state.job_no + int(skipped_first), 2 if hires and not skipped_first else 1)
             if n and not p._retain_all_pixels:
                 p.pixels_after_sampling.clear()
 
