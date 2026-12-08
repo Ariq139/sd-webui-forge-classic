@@ -643,8 +643,8 @@ def forge_main_entry():
                                   elem_classes=["forge-workspace-hidden"])
 
     def hydrate_preset():
-        # Fold the independent startup model refresh into the hydration
-        # response so a late refresh cannot overwrite model selections.
+        # Use the existing model list and initialize only this browser's
+        # component schema; explicit Refresh remains responsible for rescans.
         try:
             # Model choices were populated when the UI was constructed.
             # Avoid repeating a potentially slow disk scan for every browser

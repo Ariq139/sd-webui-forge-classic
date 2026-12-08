@@ -161,6 +161,7 @@ const generationRecovery = {};
 const completedGalleries = {};
 const forgeGalleryModes = {auto: "Auto", paged: "Paged", full: "Full"};
 const forgeGalleryModePreferences = Object.create(null);
+const forgeGalleryPendingLayouts = Object.create(null);
 
 function forgeGalleryMode(tab) {
     if (!(tab in forgeGalleryModePreferences)) {
@@ -198,6 +199,8 @@ function renderGalleryMode(tab) {
             const layout = select.value === "full" || (select.value === "auto" && !mobile) ? "full" : "paged";
             const controller = generationRecovery[tab];
             if (controller?.record?.delivered) controller.changeLayout(layout);
+            else if (controller?.record?.token && !controller.record.terminal)
+                forgeGalleryPendingLayouts[tab] = {token: controller.record.token, layout};
         });
     }
     if (select.parentNode !== toolbar) toolbar.appendChild(select);
@@ -508,7 +511,14 @@ function observeGenerationReceipts() {
                 page: Number(marker.dataset.forgePage), pages: Number(marker.dataset.forgePages),
                 total: Number(marker.dataset.forgeTotal)
             } : null;
-            recoveryController(tab).receive(marker.getAttribute("data-forge-result"), page, marker.dataset.forgeLayout || null);
+            const c = recoveryController(tab);
+            c.receive(marker.getAttribute("data-forge-result"), page, marker.dataset.forgeLayout || null);
+            const pending = forgeGalleryPendingLayouts[tab];
+            if (pending && pending.token !== c.record?.token) delete forgeGalleryPendingLayouts[tab];
+            else if (pending && c.record?.delivered && c.record.serverDone && !c.restoring && !c.record.terminal) {
+                delete forgeGalleryPendingLayouts[tab];
+                c.changeLayout(pending.layout);
+            }
             if (typeof forgeCompleteModalPage === "function") forgeCompleteModalPage(tab);
         }
         const controller = generationRecovery[tab];
