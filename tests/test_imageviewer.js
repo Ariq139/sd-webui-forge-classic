@@ -1,6 +1,6 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const {modalPointInsideImage, modalImageTapCloses, forgePageTarget, modalZoomGeometry, modalClampZoom, modalFocalZoom} = require("../javascript/imageviewer.js");
+const {modalPointInsideImage, modalImageTapCloses, forgePageTarget, modalZoomGeometry, modalClampZoom, modalFocalZoom, modalGestureScale} = require("../javascript/imageviewer.js");
 
 test("touch blank letterboxing dismisses landscape and portrait images", () => {
     const rect = {left:10,top:20,width:400,height:800};
@@ -56,4 +56,15 @@ test("pinch can move its midpoint while zooming and pan stays within image bound
     assert.equal(fit.x,0);
     assert.equal(fit.y,0);
     assert.equal(modalZoomGeometry({width:0,height:800},1024,512),null);
+});
+
+
+test("wheel and pinch scaling respect small native originals without snapping to fit", () => {
+    const g=modalZoomGeometry({width:400,height:800},100,100);
+    assert.equal(g.nativeScale,.25);
+    assert.equal(modalGestureScale(.2,g),.25);
+    assert.equal(modalGestureScale(.5,g),.5);
+    assert.equal(modalGestureScale(20,g),12);
+    const large=modalZoomGeometry({width:400,height:800},1024,1024);
+    assert.equal(modalGestureScale(.8,large),1);
 });

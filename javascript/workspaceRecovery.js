@@ -604,9 +604,7 @@ function forgeRestoreView() {
     const saved = forgeWorkspaceStore().read("view");
     if (!saved) { forgeViewReady = true; return; }
     forgeViewRestoring = true;
-    const tab = buttons.find(button => button.textContent.trim() === saved.tab && !button.disabled && button.offsetParent);
-    if (tab && !tab.classList.contains("selected")) tab.click();
-    let tries = 0;
+    let tries = 0, tabTries = 0;
     const apply = () => {
         if (!forgeViewRestoring) return;
         if (Number.isFinite(saved.y)) window.scrollTo(0, Math.max(0, saved.y));
@@ -618,7 +616,24 @@ function forgeRestoreView() {
         if (++tries < 12) forgeViewTimer = setTimeout(apply, 500);
         else { forgeViewRestoring = false; forgeViewReady = true; forgeViewTimer = null; }
     };
-    forgeViewTimer = setTimeout(apply, 150);
+    const selectTab = () => {
+        if (!forgeViewRestoring) return;
+        const wrapper = gradioApp().querySelector("#tabs > .tab-wrapper");
+        const tab = [...(wrapper?.querySelectorAll(":scope > .tab-container[role='tablist'] > button[role='tab']") || [])]
+            .find(button => button.textContent.trim() === saved.tab && !button.disabled && button.offsetParent);
+        const measured = [...(wrapper?.querySelectorAll(":scope > .tab-container.visually-hidden > button") || [])]
+            .some(button => button.textContent.trim() === saved.tab);
+        if (!tab && measured && ++tabTries < 20) {
+            // The saved tab can initially be in Gradio's overflow slice.
+            // Wait for native scrollable buttons, not a synthetic duplicate.
+            if (typeof forgeScheduleScrollableTabs === "function") forgeScheduleScrollableTabs();
+            forgeViewTimer = setTimeout(selectTab, 100);
+            return;
+        }
+        if (tab && !tab.classList.contains("selected") && tab.getAttribute("aria-selected") !== "true") tab.click();
+        forgeViewTimer = setTimeout(apply, 150);
+    };
+    selectTab();
 }
 
 function forgeFinishViewRestore() {

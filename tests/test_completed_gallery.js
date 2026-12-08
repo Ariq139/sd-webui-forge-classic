@@ -198,3 +198,71 @@ test("failed follow-latest request remains retryable without another generation 
     assert.equal(g.pageError,"");
     assert.equal(g.state.page.page,3);
 });
+
+
+test("Latest follows selection until a user chooses another image", () => {
+    const {ForgeCompletedGallery} = require("../javascript/completedGallery.js");
+    const g = new ForgeCompletedGallery("txt2img", {});
+    g.state.reset("a");
+    const a={entry:{id:1,available:true}}, b={entry:{id:2,available:true}}, c={entry:{id:3,available:true}};
+    g.cards.set(1,a); g.syncSelection([a.entry]);
+    assert.equal(g.selectedId,1);
+    g.cards.set(2,b); g.syncSelection([a.entry,b.entry]);
+    assert.equal(g.selectedId,2);
+    assert.equal(g.selectCard(a),true);
+    g.cards.set(3,c); g.syncSelection([a.entry,b.entry,c.entry]);
+    assert.equal(g.selectedId,1);
+    g.selectNewest=true; g.syncSelection([a.entry,b.entry,c.entry]);
+    assert.equal(g.selectedId,3);
+});
+
+test("retention clamps a manual page without losing the follow sentinel", () => {
+    const s = new ForgeCompletedPageState();
+    s.reset("a");
+    s.wanted=10;
+    assert.equal(s.accept("a",10,page(25,2,25)),true);
+    assert.equal(s.wanted,2);
+    s.wanted=-1;
+    assert.equal(s.accept("a",-1,page(38,3,38)),true);
+    assert.equal(s.wanted,-1);
+});
+
+test("Latest retries a failed thumbnail, but does not retry on each poll", async () => {
+    const {ForgeCompletedGallery} = require("../javascript/completedGallery.js");
+    const g = new ForgeCompletedGallery("txt2img", {});
+    g.state.reset("a");
+    const card={entry:{id:1,available:true},node:{},url:null,failed:true};
+    g.cards.set(1,card);
+    g.panel={};
+    g.nodes={grid:{children:[card.node]}};
+    g.updateSelection=()=>{}; g.pump=()=>{};
+    g.refresh=async()=>g.render([card.entry]);
+    g.render([card.entry]);
+    assert.equal(card.failed,true);
+    await g.latest();
+    assert.equal(card.failed,false);
+    assert.equal(g.retryThumbnails,false);
+    card.failed=true;
+    g.render([card.entry]);
+    assert.equal(card.failed,true);
+});
+
+test("OOM retry first reported by a page response discards old-attempt cards", async () => {
+    const {ForgeCompletedGallery} = require("../javascript/completedGallery.js");
+    const g = new ForgeCompletedGallery("txt2img", {enabled:()=>true,visible:()=>true});
+    g.state.reset("a");
+    g.state.accept("a",-1,page(25,2,25));
+    g.state.move(-1);
+    g.cards.set(1,{entry:{id:1,available:true}});
+    g.releaseCard=()=>{};
+    g.reconcile=()=>{};
+    g.post=async()=>({ok:true,json:async()=>page(26,0,0,2)});
+    // Do not schedule a follow-up test timer; assert the immediate reset.
+    g.paused=false;
+    const clear=g.clearCards.bind(g);
+    g.clearCards=()=>{clear();g.paused=true;};
+    await g.refresh();
+    assert.equal(g.cards.size,0);
+    assert.equal(g.state.page,null);
+    assert.equal(g.state.wanted,-1);
+});

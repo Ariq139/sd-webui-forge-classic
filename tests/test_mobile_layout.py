@@ -216,12 +216,13 @@ class MobileLayoutTests(unittest.TestCase):
         }""")
         modal = page.locator('#lightboxModal')
         self.assertTrue(modal.is_visible())
+        page.wait_for_function("document.getElementById('modalImage').naturalWidth > 0")
         page.evaluate("""() => {
             const target = document.getElementById('modalImage');
             const first = new Touch({identifier:1,target,clientX:250,clientY:300});
             const last = new Touch({identifier:1,target,clientX:110,clientY:310});
-            target.dispatchEvent(new TouchEvent('touchstart',{touches:[first]}));
-            target.dispatchEvent(new TouchEvent('touchend',{touches:[],changedTouches:[last]}));
+            target.dispatchEvent(new TouchEvent('touchstart',{touches:[first],bubbles:true,cancelable:true}));
+            target.dispatchEvent(new TouchEvent('touchend',{touches:[],changedTouches:[last],bubbles:true,cancelable:true}));
         }""")
         self.assertEqual(page.locator('#extra_gallery .selected').get_attribute('data-color'), 'black')
         self.assertEqual(page.locator('#txt2img_gallery .selected').get_attribute('data-color'), 'red')

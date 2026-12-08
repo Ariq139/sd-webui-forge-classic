@@ -54,10 +54,16 @@ function modalCenterPoint(image, clientX, clientY) {
     return {x:clientX - rect.left - rect.width / 2, y:clientY - rect.top - rect.height / 2};
 }
 
+function modalGestureScale(scale, geometry) {
+    // Preserve native-size mode for originals smaller than the viewport.
+    // A wheel/pinch zoom-out must never snap a small original up to fit.
+    return Math.max(Math.min(1, geometry.nativeScale), Math.min(12, scale));
+}
+
 function modalZoomAt(image, scale, from, to = from) {
     const geometry = modalGeometry(image);
     if (!geometry) return;
-    modalZoomState = modalFocalZoom(modalZoomState, scale, from, to, geometry);
+    modalZoomState = modalFocalZoom(modalZoomState, modalGestureScale(scale, geometry), from, to, geometry);
     image.classList.add("modalImageFullscreen");
     modalApplyZoom(image);
 }
@@ -577,7 +583,7 @@ function createLightboxModal() {
         const focus = modalCenterPoint(modalImage, event.clientX, event.clientY);
         const delta = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? modal.clientHeight : 1);
         modalZoomFocus = focus;
-        modalZoomAt(modalImage, Math.max(1, modalZoomState.scale * Math.exp(-delta * .002)), focus);
+        modalZoomAt(modalImage, modalZoomState.scale * Math.exp(-delta * .002), focus);
         suppressDismissUntil = Date.now() + 500;
     }, {passive:false});
     let drag = null;
@@ -633,7 +639,7 @@ function createLightboxModal() {
         if (event.touches.length > 1) {
             const now = pinch(event.touches), before = gesture.pinch;
             if (before?.distance > 0 && now.distance > 0) {
-                modalZoomAt(modalImage, Math.max(1, modalZoomState.scale * now.distance / before.distance),
+                modalZoomAt(modalImage, modalZoomState.scale * now.distance / before.distance,
                     before.point, now.point);
                 modalZoomFocus = now.point;
             }
@@ -743,5 +749,5 @@ if (typeof document !== "undefined") {
     else createLightboxModal();
 }
 if (typeof module !== "undefined" && module.exports) {
-    module.exports = {modalPointInsideImage, modalImageTapCloses, forgePageTarget, modalZoomGeometry, modalClampZoom, modalFocalZoom};
+    module.exports = {modalPointInsideImage, modalImageTapCloses, forgePageTarget, modalZoomGeometry, modalClampZoom, modalFocalZoom, modalGestureScale};
 }

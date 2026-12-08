@@ -170,7 +170,8 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
     }
     const batchBar = makeTrack("Current batch");
     const overallBar = makeTrack("Overall progress");
-    batchBar.row.hidden = !getUIOption("forge_show_sampling_progress", true);
+    const batchTask = !!recovery || ["txt2img_gallery_container", "img2img_gallery_container"].includes(progressbarContainer.id);
+    batchBar.row.hidden = !batchTask || !getUIOption("forge_show_sampling_progress", true);
     parentProgressbar.insertBefore(divProgress, progressbarContainer);
 
     function paint(bar, value, label) {
@@ -188,7 +189,8 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
 
     function updateBars(res) {
         divProgress.hidden = !getUIOption("show_progressbar", true);
-        batchBar.row.hidden = !getUIOption("forge_show_sampling_progress", true);
+        batchBar.row.hidden = !getUIOption("forge_show_sampling_progress", true) ||
+            !(batchTask || res.batch_no > 0 || res.sampling_active);
         const elapsed = Number.isFinite(res.elapsed) ? " · " + formatTime(res.elapsed) : "";
         const batch = res.batch_no > 0 ? " " + res.batch_no + (res.batch_count > 0 ? "/" + res.batch_count : "") : "";
         const step = res.sampling_active && res.sampling_steps > 0

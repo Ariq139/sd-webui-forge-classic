@@ -635,6 +635,23 @@ window.addEventListener("pagehide", () => {
 
 const forgeTabWidths = new WeakMap();
 const forgeTabSelections = new WeakMap();
+const forgeTabObservers = new WeakMap();
+
+function forgeObserveScrollableTab(wrapper, measure, nav) {
+    const previous = forgeTabObservers.get(wrapper);
+    if (previous?.measure === measure && previous.nav === nav) return;
+    previous?.selection.disconnect();
+    previous?.size?.disconnect();
+    // Svelte can update the selected tab using attributes only. Legacy
+    // onUiUpdate observes childList, so a programmatic selection otherwise
+    // remains offscreen until the next click or resize.
+    const selection = new MutationObserver(forgeScheduleScrollableTabs);
+    selection.observe(nav, {subtree:true, attributes:true, attributeFilter:["aria-selected"]});
+    const size = typeof ResizeObserver === "function" ? new ResizeObserver(forgeScheduleScrollableTabs) : null;
+    size?.observe(wrapper);
+    size?.observe(measure);
+    forgeTabObservers.set(wrapper, {measure, nav, selection, size});
+}
 let forgeTabScrollScheduled = false;
 let forgeTabResizeScheduled = false;
 function forgeRequestTabRemeasure() {
@@ -656,6 +673,7 @@ function forgeSyncScrollableTabs() {
         const nav = wrapper.querySelector(":scope > .tab-container[role='tablist']");
         if (!measure || !nav || !wrapper.getClientRects().length) continue;
         wrapper.classList.add("forge-scroll-tabs");
+        forgeObserveScrollableTab(wrapper, measure, nav);
         const buttons = Array.from(measure.children).filter(button => button.matches("button"));
         // Make the real row wide enough for Gradio's own overflow
         // calculation (it uses a strict less-than boundary). All real

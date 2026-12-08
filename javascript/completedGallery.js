@@ -36,6 +36,10 @@ class ForgeCompletedPageState {
         if (retry && wanted !== -1) return false;
         this.page = page;
         this.revision = page.revision;
+        // Retention can shrink the page count while a workspace is away.
+        // The server clamps an explicit request; persist the actual page,
+        // but preserve -1 as the independent follow-latest sentinel.
+        if (wanted >= 0) this.wanted = page.page;
         return true;
     }
 
@@ -66,7 +70,8 @@ class ForgeCompletedGallery {
         this.viewURL = null;
         this.viewerNavigation = null;
         this.selectedId = null;
-        this.selectNewest = false;
+        this.selectNewest = true;
+        this.retryThumbnails = false;
         this.pageError = "";
         this.pageRetryTimer = null;
     }
@@ -168,9 +173,10 @@ class ForgeCompletedGallery {
         this.panel?.remove();
         this.panel = null;
         this.state.reset(token);
-        this.selectNewest = false;
         this.pageError = "";
+        this.retryThumbnails = false;
         if (token) this.state.wanted = this.env.readPage?.(this.tab, token) ?? -1;
+        this.selectNewest = this.state.wanted === -1;
     }
 
     rememberPage() {
@@ -231,6 +237,7 @@ class ForgeCompletedGallery {
             if (prior && prior.attempt !== this.state.summary.attempt) {
                 this.cancel();
                 this.clearCards();
+                this.selectNewest = true;
                 this.rememberPage();
             }
             this.reconcile();
@@ -242,6 +249,7 @@ class ForgeCompletedGallery {
         // Refresh even if already following, including after a failed poll.
         this.state.wanted = -1;
         this.selectNewest = true;
+        this.retryThumbnails = true;
         this.rememberPage();
         return this.refresh(true);
     }
@@ -387,6 +395,9 @@ class ForgeCompletedGallery {
         const pressed = String(following);
         if (this.nodes.latest.getAttribute("aria-pressed") !== pressed) this.nodes.latest.setAttribute("aria-pressed", pressed);
         if (this.nodes.empty.hidden !== !!page?.entries.length) this.nodes.empty.hidden = !!page?.entries.length;
+        const emptyText = this.pageError ? "No images available on this page." :
+            this.pageRequest && !page ? "Loading completed images…" : "No completed images yet.";
+        if (this.nodes.empty.textContent !== emptyText) this.nodes.empty.textContent = emptyText;
         this.updateSelection();
     }
 
@@ -414,7 +425,21 @@ class ForgeCompletedGallery {
             if (!response.ok) throw new Error("Page request failed");
             const page = await response.json();
             if (controller.signal.aborted || this.pageRequest !== controller || this.state.token !== token) return;
-            if (this.state.accept(token, wanted, page)) {
+            const previousAttempt = this.state.summary?.attempt;
+            const accepted = this.state.accept(token, wanted, page);
+            const attemptChanged = previousAttempt !== undefined && this.state.summary?.attempt !== previousAttempt;
+            if (attemptChanged) {
+                // A page response may be the first notice of a server OOM
+                // retry. Drop old-attempt images/actions before retrying.
+                if (typeof closeCompletedModal === "function") closeCompletedModal(this);
+                this.cancelViewer();
+                this.mediaRequest?.abort();
+                this.downloadRequest?.abort();
+                this.clearCards();
+                this.selectNewest = true;
+                this.rememberPage();
+            }
+            if (accepted) {
                 this.reconcile();
                 this.render(page.entries);
                 if (this.state.wanted !== wanted) this.rememberPage();
@@ -483,14 +508,27 @@ class ForgeCompletedGallery {
             const node = this.cards.get(entry.id).node;
             if (this.nodes.grid.children[i] !== node) this.nodes.grid.insertBefore(node, this.nodes.grid.children[i] || null);
         }
-        const candidates = entries.map(entry => this.cards.get(entry.id)).filter(card => this.hasCard(card));
-        if (this.selectNewest || !this.hasCard(this.cards.get(this.selectedId))) {
-            const chosen = this.state.wanted === -1 ? candidates[candidates.length - 1] : candidates[0];
-            this.selectedId = chosen?.entry.id ?? null;
-            this.selectNewest = false;
+        if (this.retryThumbnails) {
+            // Explicit Latest is also a retry for failed thumbnail fetches.
+            // Do not reset failures on every automatic progress poll.
+            for (const card of this.cards.values()) {
+                if (card.entry.available && !card.url) card.failed = false;
+            }
+            this.retryThumbnails = false;
         }
+        this.syncSelection(entries);
         this.updateSelection();
         this.pump();
+    }
+
+    syncSelection(entries) {
+        const candidates = entries.map(entry => this.cards.get(entry.id)).filter(card => this.hasCard(card));
+        if ((this.selectNewest && this.state.wanted === -1) || !this.hasCard(this.cards.get(this.selectedId))) {
+            const chosen = this.state.wanted === -1 ? candidates[candidates.length - 1] : candidates[0];
+            this.selectedId = chosen?.entry.id ?? null;
+        }
+        // Following latest keeps selecting new arrivals until the user
+        // explicitly selects an image or navigates to another page.
     }
 
     async pump() {
