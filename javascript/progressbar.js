@@ -151,39 +151,44 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
     divProgress.className = "forge-generation-progress";
     divProgress.hidden = !getUIOption("show_progressbar", true);
     function makeTrack(label) {
+        const row = document.createElement("div");
+        row.className = "forge-progress-row";
         const track = document.createElement("div");
-        track.className = "progressDiv";
+        track.className = "forge-progress-track";
         track.setAttribute("role", "progressbar");
         track.setAttribute("aria-label", label);
         track.setAttribute("aria-valuemin", "0");
         track.setAttribute("aria-valuemax", "100");
         const fill = document.createElement("div"), text = document.createElement("span");
-        fill.className = "progress";
+        fill.className = "forge-progress-fill";
         text.className = "forge-progress-label";
         text.textContent = label;
-        track.append(fill, text);
-        divProgress.append(track);
-        return {track, fill, text};
+        track.append(fill);
+        row.append(text, track);
+        divProgress.append(row);
+        return {row, track, fill, text};
     }
     const batchBar = makeTrack("Current batch");
     const overallBar = makeTrack("Overall progress");
-    batchBar.track.hidden = !getUIOption("forge_show_sampling_progress", true);
+    batchBar.row.hidden = !getUIOption("forge_show_sampling_progress", true);
     parentProgressbar.insertBefore(divProgress, progressbarContainer);
 
     function paint(bar, value, label) {
         const known = Number.isFinite(value);
         const percent = known ? Math.max(0, Math.min(1, value)) * 100 : 0;
+        if (percent === 0) bar.fill.style.transition = "none";
+        else bar.fill.style.removeProperty("transition");
         bar.fill.style.width = percent + "%";
-        bar.fill.style.background = percent ? "" : "transparent";
         if (known) bar.track.setAttribute("aria-valuenow", percent.toFixed(0));
         else bar.track.removeAttribute("aria-valuenow");
         const text = label + (known ? " · " + percent.toFixed(0) + "%" : "");
         if (bar.text.textContent !== text) bar.text.textContent = text;
+        if (bar.track.getAttribute("aria-valuetext") !== text) bar.track.setAttribute("aria-valuetext", text);
     }
 
     function updateBars(res) {
         divProgress.hidden = !getUIOption("show_progressbar", true);
-        batchBar.track.hidden = !getUIOption("forge_show_sampling_progress", true);
+        batchBar.row.hidden = !getUIOption("forge_show_sampling_progress", true);
         const elapsed = Number.isFinite(res.elapsed) ? " · " + formatTime(res.elapsed) : "";
         const batch = res.batch_no > 0 ? " " + res.batch_no + (res.batch_count > 0 ? "/" + res.batch_count : "") : "";
         const step = res.sampling_active && res.sampling_steps > 0

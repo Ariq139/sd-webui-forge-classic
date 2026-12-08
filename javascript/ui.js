@@ -178,34 +178,40 @@ function renderGalleryMode(tab) {
     if (!toolbar?.isConnected) return;
     let select = root.getElementById(tab + "_gallery_mode");
     if (!select) {
-        select = document.createElement("select");
+        select = document.createElement("div");
         select.id = tab + "_gallery_mode";
-        select.className = "forge-gallery-mode";
+        select.className = "forge-gallery-mode forge-gallery-segments";
+        select.setAttribute("role", "group");
         select.setAttribute("aria-label", "Gallery layout");
-        select.title = "Auto = paged on mobile; Paged = bounded pages; Full = all images in one gallery (higher browser memory use). Changes apply to recoverable completed results immediately, and to the next generation.";
         for (const [value, label] of Object.entries(forgeGalleryModes)) {
-            const option = document.createElement("option");
-            option.value = value;
-            option.textContent = label;
-            select.appendChild(option);
+            const button = document.createElement("button");
+            button.type = "button";
+            button.className = "forge-gallery-button";
+            button.textContent = label;
+            button.dataset.mode = value;
+            button.title = value === "auto" ? "Paged on mobile, full on desktop" :
+                value === "paged" ? "Bounded gallery pages" : "All images (higher browser memory use)";
+            button.addEventListener("click", () => {
+                forgeGalleryModePreferences[tab] = value;
+                forgeWorkspaceStore().write("gallery-mode:" + tab, value);
+                const mobile = window.matchMedia("(max-width: 700px), (pointer: coarse)").matches;
+                const layout = value === "full" || (value === "auto" && !mobile) ? "full" : "paged";
+                const controller = generationRecovery[tab];
+                if (controller?.record?.delivered) controller.changeLayout(layout);
+                else if (controller?.record?.token && !controller.record.terminal)
+                    forgeGalleryPendingLayouts[tab] = {token: controller.record.token, layout};
+                renderGalleryMode(tab);
+            });
+            select.append(button);
         }
-        select.value = forgeGalleryMode(tab);
-        select.addEventListener("change", () => {
-            if (!Object.prototype.hasOwnProperty.call(forgeGalleryModes, select.value)) return;
-            // The in-memory preference also works if storage is unavailable.
-            forgeGalleryModePreferences[tab] = select.value;
-            forgeWorkspaceStore().write("gallery-mode:" + tab, select.value);
-            const mobile = window.matchMedia("(max-width: 700px), (pointer: coarse)").matches;
-            const layout = select.value === "full" || (select.value === "auto" && !mobile) ? "full" : "paged";
-            const controller = generationRecovery[tab];
-            if (controller?.record?.delivered) controller.changeLayout(layout);
-            else if (controller?.record?.token && !controller.record.terminal)
-                forgeGalleryPendingLayouts[tab] = {token: controller.record.token, layout};
-        });
     }
     if (select.parentNode !== toolbar) toolbar.appendChild(select);
     const controller = generationRecovery[tab];
-    if (select.disabled !== !!controller?.restoring) select.disabled = !!controller?.restoring;
+    for (const button of select.children) {
+        const pressed = String(button.dataset.mode === forgeGalleryMode(tab));
+        if (button.getAttribute("aria-pressed") !== pressed) button.setAttribute("aria-pressed", pressed);
+        if (button.disabled !== !!controller?.restoring) button.disabled = !!controller?.restoring;
+    }
     let toggle = root.getElementById(tab + "_completed_gallery_toggle");
     if (!toggle) {
         toggle = document.createElement("label");
@@ -477,11 +483,17 @@ function renderMobilePager(tab, record, restoring) {
     if (!bar) {
         bar = document.createElement("div");
         bar.id = tab + "_mobile_pager";
-        bar.className = "forge-mobile-pager";
+        bar.className = "forge-mobile-pager forge-gallery-pager";
+        bar.setAttribute("role", "group");
+        bar.setAttribute("aria-label", "Result gallery pages");
         const prev = document.createElement("button"), next = document.createElement("button"), label = document.createElement("span");
         prev.type = next.type = "button";
-        prev.textContent = "Previous";
-        next.textContent = "Next";
+        prev.className = next.className = "forge-gallery-button";
+        prev.textContent = "‹";
+        next.textContent = "›";
+        prev.setAttribute("aria-label", "Previous result page");
+        next.setAttribute("aria-label", "Next result page");
+        label.className = "forge-gallery-page-label";
         prev.addEventListener("click", () => {
             const c = recoveryController(tab);
             c.changePage(c.record.page - 1);

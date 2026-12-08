@@ -136,3 +136,27 @@ test("completed viewer loads adjacent pages and selects their boundary image", a
     assert.equal(await g.navigateViewer(b,1),c);
     assert.equal(g.viewerNavigation,null);
 });
+
+
+test("Latest jumps to newest page even while already following and persists the sentinel", async () => {
+    const {ForgeCompletedGallery} = require("../javascript/completedGallery.js");
+    const writes = [], calls = [];
+    const g = new ForgeCompletedGallery("txt2img", {writePage:(...args)=>writes.push(args)});
+    g.state.reset("a");
+    g.state.wanted = 1;
+    g.refresh = async force => calls.push([force, g.state.wanted, g.selectNewest]);
+    await g.latest();
+    await g.latest();
+    assert.deepEqual(calls, [[true,-1,true],[true,-1,true]]);
+    assert.deepEqual(writes, [["txt2img","a",-1],["txt2img","a",-1]]);
+});
+
+test("Latest rejects delayed responses for a previously selected page", () => {
+    const s = new ForgeCompletedPageState();
+    s.reset("a");
+    s.accept("a",-1,page(25,2,25));
+    s.move(-1);
+    s.wanted = -1;
+    assert.equal(s.accept("a",1,page(26,1,26)),false);
+    assert.equal(s.accept("a",-1,page(26,2,26)),true);
+});

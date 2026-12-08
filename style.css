@@ -2556,39 +2556,61 @@ div.xyz_entries button.secondary {
 .forge-restore-progress { display: none !important; }
 .forge-recovery-stats { margin-top: .25rem; font-size: .9em; }
 
-/* Keep the gallery layout selector in the existing action toolbar. */
-.image-buttons > .forge-gallery-mode {
-    flex: 0 0 auto; align-self: end; width: auto; min-width: 0;
-    height: 2.4em; padding: 0 .25em; font-size: .85rem;
-    border: 1px solid var(--border-color-primary); border-radius: .35rem;
-    background: var(--input-background-fill, var(--background-fill-primary)); color: inherit;
+/* Gallery controls use the active Gradio theme; no native select popup. */
+.image-buttons > .forge-gallery-mode { flex: 0 1 auto; min-width: 0; max-width: 100%; align-self: center; }
+.forge-gallery-mode:not(.forge-gallery-segments) { display: inline-flex; gap: .35rem; align-items: center; font-size: var(--text-sm, .85rem); padding: .35rem; }
+.forge-gallery-segments { display: inline-flex; gap: 0; }
+.forge-gallery-segments > button { border-radius: 0; }
+.forge-gallery-segments > button:first-child { border-radius: var(--radius-sm, .35rem) 0 0 var(--radius-sm, .35rem); }
+.forge-gallery-segments > button:last-child { border-radius: 0 var(--radius-sm, .35rem) var(--radius-sm, .35rem) 0; }
+.forge-gallery-segments > button + button { border-left-width: 0; }
+.forge-gallery-button {
+    display: inline-flex; justify-content: center; align-items: center;
+    min-height: 36px; min-width: 36px; padding: .35rem .65rem;
+    border: var(--button-border-width, 1px) solid var(--button-secondary-border-color, var(--border-color-primary));
+    border-radius: var(--button-small-radius, var(--radius-sm, .35rem));
+    background: var(--button-secondary-background-fill); color: var(--button-secondary-text-color);
+    font: inherit; font-size: var(--text-sm, .85rem); font-weight: var(--button-small-text-weight, 500);
+    box-shadow: var(--button-shadow); cursor: pointer; white-space: nowrap;
+}
+.forge-gallery-button:hover:not(:disabled) { background: var(--button-secondary-background-fill-hover); color: var(--button-secondary-text-color-hover); }
+.forge-gallery-button[aria-pressed="true"] { border-color: var(--color-accent); color: var(--color-accent); background: var(--background-fill-secondary); }
+.forge-gallery-button:disabled { opacity: .45; cursor: default; }
+.forge-gallery-pager { display: flex; align-items: center; justify-content: center; gap: .35rem; flex-wrap: wrap; margin: .4rem 0; }
+.forge-gallery-page-label { min-width: 4ch; text-align: center; font-size: var(--text-sm, .85rem); color: var(--body-text-color); font-variant-numeric: tabular-nums; }
+.forge-gallery-pager > button:first-child, .forge-gallery-pager > button:nth-child(3) { font-size: 1.25rem; }
+@media (pointer: coarse), (max-width: 700px) {
+    .forge-gallery-button { min-height: 44px; min-width: 44px; }
+    .image-buttons > .forge-gallery-segments { justify-content: center; flex: 1 1 100%; }
 }
 
-/* Only the current page is delivered to a paginated native gallery. */
-.forge-mobile-pager { display: flex; align-items: center; justify-content: space-between; gap: .5rem; flex-wrap: wrap; margin: .4rem 0; }
-.forge-mobile-pager button { min-height: 44px; padding: .4rem .75rem; border: 1px solid var(--border-color-primary); border-radius: .4rem; }
-.forge-mobile-pager button:disabled { opacity: .45; }
-
-/* Use the original Forge blue progress track for both batch and total. */
-.forge-generation-progress { display: grid; gap: .25rem; width: 100%; margin-bottom: .25rem; }
-.forge-generation-progress[hidden], .forge-generation-progress .progressDiv[hidden] { display: none !important; }
-.forge-generation-progress .progressDiv { position: relative; top: auto; left: auto; min-height: 20px; height: auto; overflow: hidden; }
-.forge-generation-progress .progressDiv .progress { position: absolute; inset: 0 auto 0 0; height: 100%; padding: 0; }
-.forge-progress-label { position: relative; display: block; padding: 2px 6px; text-align: center; font-size: .78rem; font-weight: bold; color: #fff; text-shadow: 0 1px 2px #000, 0 0 3px #000; line-height: 1.3; overflow-wrap: anywhere; }
+/* Match Gradio 5.29's status tracker, with two full-width tracks. */
+.forge-generation-progress { display: grid; gap: var(--size-2, .5rem); width: 100%; margin-bottom: var(--size-2, .5rem); }
+.forge-generation-progress[hidden], .forge-generation-progress [hidden] { display: none !important; }
+.forge-progress-row { min-width: 0; display: grid; gap: var(--size-1, .25rem); }
+.forge-progress-label { color: var(--body-text-color); text-align: center; font-size: var(--text-sm, .85rem); font-family: var(--font-mono, monospace); overflow-wrap: anywhere; }
+.forge-progress-track { width: 100%; height: var(--size-4, 16px); border: 1px solid var(--border-color-primary); background: var(--background-fill-primary); overflow: hidden; box-sizing: border-box; }
+.forge-progress-fill { height: 100%; width: 0; background-color: var(--loader-color, var(--color-accent, #f97316)); transition: width 150ms ease-out; }
+@media (prefers-reduced-motion: reduce) { .forge-progress-fill { transition: none; } }
 .forge-completed-gallery { margin: .5rem 0; border: 1px solid var(--border-color-primary); padding: .5rem; border-radius: .5rem; }
 .forge-completed-gallery > summary { font-weight: 600; cursor: pointer; }
-.forge-completed-nav { display: flex; gap: .35rem; justify-content: space-between; margin: .4rem 0; }
-.forge-completed-gallery button { min-height: 40px; padding: .25rem .5rem; border: 1px solid var(--border-color-primary); border-radius: .35rem; }
 .forge-completed-gallery button:disabled { opacity: .45; }
-.forge-completed-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(140px, 48%), 1fr)); gap: .45rem; }
-.forge-completed-grid article { min-width: 0; border: 1px solid var(--border-color-primary); padding: .3rem; border-radius: .35rem; font-size: .8rem; overflow-wrap: anywhere; }
-.forge-completed-grid img { width: 100%; aspect-ratio: 1; object-fit: contain; }
-.forge-completed-grid pre { white-space: pre-wrap; max-height: 12rem; overflow: auto; font-size: .75rem; }
-.forge-completed-grid button { width: 100%; margin-top: .3rem; }
-.forge-completed-grid .forge-completed-preview { display: block; border: 0; padding: 0; margin: 0; background: transparent; }
-.forge-completed-preview img { display: block; cursor: zoom-in; }
-.forge-completed-image-actions { display: flex; flex-wrap: wrap; gap: .25rem; }
-.forge-completed-image-actions button { width: auto; flex: 1 1 auto; min-height: 44px; }
+.forge-completed-panel { background: var(--block-background-fill, var(--background-fill-primary)); border: var(--block-border-width, 1px) solid var(--block-border-color, var(--border-color-primary)); border-radius: var(--block-radius, var(--radius-md, .5rem)); padding: var(--size-2, .5rem); min-width: 0; color: var(--body-text-color); }
+.forge-completed-panel > summary { font-size: var(--section-header-text-size, 1rem); font-weight: var(--section-header-text-weight, 600); }
+.forge-completed-status, .forge-completed-selection, .forge-completed-empty { margin: .25rem 0; font-size: var(--text-sm, .85rem); overflow-wrap: anywhere; color: var(--body-text-color-subdued, var(--body-text-color)); }
+.forge-completed-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--size-1, .25rem); padding: var(--size-1, .25rem); border: 1px solid var(--border-color-primary); border-radius: var(--radius-sm, .35rem); background: var(--input-background-fill); }
+.forge-completed-grid article { min-width: 0; }
+.forge-completed-grid .forge-completed-preview { display: block; position: relative; width: 100%; aspect-ratio: 1; border: 2px solid transparent; border-radius: var(--radius-sm, .35rem); padding: 0; margin: 0; background: var(--background-fill-secondary); overflow: hidden; }
+.forge-completed-grid .forge-completed-preview[aria-pressed="true"] { border-color: var(--color-accent); }
+.forge-completed-preview img { display: block; width: 100%; height: 100%; object-fit: contain; cursor: zoom-in; }
+.forge-completed-ordinal { position: absolute; bottom: .2rem; right: .2rem; color: white; background: rgba(0,0,0,.65); padding: .1rem .3rem; font-size: .75rem; border-radius: var(--radius-sm, .25rem); pointer-events: none; }
+.forge-completed-image-actions { display: flex; flex-wrap: wrap; gap: .35rem; }
+.forge-completed-image-actions button { flex: 1 1 auto; min-height: 44px; padding: .35rem .5rem; border: 1px solid var(--button-secondary-border-color, var(--border-color-primary)); border-radius: var(--radius-sm, .35rem); background: var(--button-secondary-background-fill); color: var(--button-secondary-text-color); }
+.forge-completed-toolbar { margin: .35rem 0; }
+.forge-completed-parameters { font-size: var(--text-sm, .85rem); padding: .35rem; border-top: 1px solid var(--border-color-primary); }
+.forge-completed-parameters pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 12rem; overflow: auto; font-size: var(--text-sm, .8rem); }
+@media (max-width: 700px) { .forge-completed-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (max-width: 380px) { .forge-completed-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 #modal_completed_status, #modal_completed_actions { position: fixed; z-index: 2; color: white; background: rgba(0,0,0,.7); border-radius: .4rem; padding: .35rem; max-width: calc(100% - 1rem); }
 #modal_completed_status { left: .5rem; bottom: 5.5rem; font-size: .85rem; pointer-events: none; }
 #modal_completed_actions { bottom: max(.5rem, env(safe-area-inset-bottom)); left: 50%; transform: translateX(-50%); display: flex; flex-wrap: wrap; gap: .25rem; justify-content: center; }

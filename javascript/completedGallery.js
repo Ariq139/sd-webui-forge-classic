@@ -65,6 +65,10 @@ class ForgeCompletedGallery {
         this.viewRequest = null;
         this.viewURL = null;
         this.viewerNavigation = null;
+        this.selectedId = null;
+        this.selectNewest = false;
+        this.pageError = "";
+        this.pageRetryTimer = null;
     }
 
     hasCard(card) {
@@ -106,7 +110,10 @@ class ForgeCompletedGallery {
     action(card, action) {
         if (this.viewerNavigation || !this.hasCard(card)) return false;
         const sent = this.env.action?.(this.tab, action, this.state.token, card.entry.id) === true;
-        if (!sent && this.nodes?.label) this.nodes.label.textContent = "Image action unavailable; try again.";
+        if (!sent) {
+            this.pageError = "Image action unavailable; try again.";
+            if (this.nodes?.label) this.nodes.label.textContent = this.pageError;
+        }
         return sent;
     }
 
@@ -157,6 +164,8 @@ class ForgeCompletedGallery {
         this.panel?.remove();
         this.panel = null;
         this.state.reset(token);
+        this.selectNewest = false;
+        this.pageError = "";
         if (token) this.state.wanted = this.env.readPage?.(this.tab, token) ?? -1;
     }
 
@@ -176,11 +185,14 @@ class ForgeCompletedGallery {
         this.downloadURL = this.downloadTimer = null;
         if (this.retryTimer !== null) clearTimeout(this.retryTimer);
         this.retryTimer = null;
+        if (this.pageRetryTimer !== null) clearTimeout(this.pageRetryTimer);
+        this.pageRetryTimer = null;
     }
 
     clearCards() {
         for (const card of this.cards.values()) this.releaseCard(card);
         this.cards.clear();
+        this.selectedId = null;
     }
 
     releaseCard(card) {
@@ -222,9 +234,17 @@ class ForgeCompletedGallery {
         }
     }
 
+    async latest() {
+        // Refresh even if already following, including after a failed poll.
+        this.state.wanted = -1;
+        this.selectNewest = true;
+        this.rememberPage();
+        return this.refresh(true);
+    }
+
     makePanel() {
         const panel = document.createElement("details");
-        panel.className = "forge-completed-gallery";
+        panel.className = "forge-completed-gallery forge-completed-panel";
         panel.open = true;
         const title = document.createElement("summary");
         title.textContent = "Completed images";
@@ -232,22 +252,98 @@ class ForgeCompletedGallery {
         label.className = "forge-completed-status";
         label.setAttribute("role", "status");
         const nav = document.createElement("div");
-        nav.className = "forge-completed-nav";
-        const prev = document.createElement("button"), next = document.createElement("button"), latest = document.createElement("button");
-        for (const button of [prev, next, latest]) button.type = "button";
-        prev.textContent = "Previous";
-        next.textContent = "Next";
-        latest.textContent = "Latest";
-        prev.addEventListener("click", () => { if (this.state.move(-1)) { this.rememberPage(); this.refresh(true); } });
-        next.addEventListener("click", () => { if (this.state.move(1)) { this.rememberPage(); this.refresh(true); } });
-        latest.addEventListener("click", () => { this.state.wanted = -1; this.rememberPage(); this.refresh(true); });
-        nav.append(prev, latest, next);
+        nav.className = "forge-completed-nav forge-gallery-pager";
+        nav.setAttribute("role", "group");
+        nav.setAttribute("aria-label", "Completed image pages");
+        const button = (text, description, callback) => {
+            const el = document.createElement("button");
+            el.type = "button";
+            el.className = "forge-gallery-button";
+            el.textContent = text;
+            el.title = description;
+            el.setAttribute("aria-label", description);
+            el.addEventListener("click", callback);
+            return el;
+        };
+        const prev = button("‹", "Previous completed-image page", () => {
+            if (this.state.move(-1)) { this.selectNewest = false; this.rememberPage(); this.refresh(true); }
+        });
+        const next = button("›", "Next completed-image page", () => {
+            if (this.state.move(1)) { this.selectNewest = false; this.rememberPage(); this.refresh(true); }
+        });
+        const latest = button("Latest", "Jump to newest image and follow new results", () => this.latest());
+        const pageLabel = document.createElement("span");
+        pageLabel.className = "forge-gallery-page-label";
+        nav.append(prev, pageLabel, next, latest);
         const grid = document.createElement("div");
         grid.className = "forge-completed-grid";
+        const selection = document.createElement("p");
+        selection.className = "forge-completed-selection";
+        const actions = document.createElement("div");
+        actions.className = "forge-completed-image-actions forge-completed-toolbar";
+        actions.setAttribute("role", "group");
+        actions.setAttribute("aria-label", "Selected completed image actions");
+        const act = action => {
+            const card = this.cards.get(this.selectedId);
+            if (this.hasCard(card)) {
+                if (action === "download") this.download(card);
+                else this.action(card, action);
+            }
+        };
+        const actionButtons = [];
+        for (const [action, text, description] of [
+            ["download","Download","Download original"], ["save","Save","Save selected image"],
+            ["zip","ZIP","Save selected image as ZIP"], ["img2img","img2img","Send to img2img"],
+            ["inpaint","Inpaint","Send to inpaint"], ["extras","Extras","Send to Extras"]]) {
+            const el = button(text, description, () => act(action));
+            el.disabled = true;
+            actions.append(el);
+            actionButtons.push(el);
+        }
+        const parameters = document.createElement("details");
+        parameters.className = "forge-completed-parameters";
+        const paramsTitle = document.createElement("summary"), info = document.createElement("pre");
+        paramsTitle.textContent = "Generation parameters";
+        parameters.append(paramsTitle, info);
+        const empty = document.createElement("p");
+        empty.className = "forge-completed-empty";
+        empty.textContent = "No completed images yet.";
         panel.addEventListener("toggle", () => { if (panel.open) this.pump(); });
-        panel.append(title, label, nav, grid);
+        panel.append(title, nav, label, grid, empty, selection, actions, parameters);
         this.panel = panel;
-        this.nodes = {title, label, prev, next, latest, grid};
+        this.nodes = {title, label, prev, next, latest, pageLabel, grid, empty, selection,
+            actionButtons, download:actionButtons[0], parameters, info};
+        this.updateSelection();
+    }
+
+    selectCard(card) {
+        if (!this.hasCard(card)) return false;
+        this.selectedId = card.entry.id;
+        this.selectNewest = false;
+        this.updateSelection();
+        return true;
+    }
+
+    updateSelection() {
+        if (!this.panel || !this.nodes) return;
+        const card = this.cards.get(this.selectedId);
+        const available = this.hasCard(card);
+        for (const item of this.cards.values()) {
+            const selected = item === card && available;
+            if (item.preview.getAttribute("aria-pressed") !== String(selected))
+                item.preview.setAttribute("aria-pressed", String(selected));
+        }
+        const {selection, info, parameters, actionButtons, download} = this.nodes;
+        const text = available ? "#" + card.entry.ordinal + " · Seed " + card.entry.seed +
+            " · " + card.entry.width + "×" + card.entry.height : "";
+        if (selection.textContent !== text) selection.textContent = text;
+        const metadata = available ? card.entry.infotext : "";
+        if (info.textContent !== metadata) info.textContent = metadata;
+        if (parameters.hidden !== !available) parameters.hidden = !available;
+        for (const el of actionButtons) {
+            const disabled = !available || !!this.viewerNavigation || (el === download && !!this.downloadRequest);
+            if (el.disabled !== disabled) el.disabled = disabled;
+        }
     }
 
     reconcile() {
@@ -266,21 +362,28 @@ class ForgeCompletedGallery {
         const created = !this.panel;
         if (created) this.makePanel();
         if (this.panel.previousElementSibling !== anchor) anchor.after(this.panel);
-        // Re-enabling a hidden gallery restores the retained page even if
-        // the server revision did not change while it was hidden.
         if (created && this.state.page) this.render(this.state.page.entries);
         const summary = this.state.summary, page = this.state.page;
         const count = summary.expected === null ? String(summary.completed) : summary.completed + "/" + summary.expected;
-        const title = "Completed images — " + count + (summary.finished ? " (finished)" : "");
+        const title = "Completed images · " + count + (summary.finished ? " · Finished" : "");
         if (this.nodes.title.textContent !== title) this.nodes.title.textContent = title;
-        let message = page ? "Page " + (page.page + 1) + " / " + page.pages : "Loading completed images…";
+        const following = this.state.wanted === -1;
+        let message = this.pageError || (this.pageRequest ? "Updating…" :
+            following ? (summary.finished ? "Latest results" : "Following latest") : "Browsing earlier results");
         if (summary.attempt > 1) message += " · Attempt " + summary.attempt;
-        if (summary.retained < summary.completed) message += " · " + summary.retained + " recent results retained; check output files for earlier saved images.";
+        if (summary.retained < summary.completed) message += " · " + summary.retained + " recent results retained; check saved output files.";
         if (this.nodes.label.textContent !== message) this.nodes.label.textContent = message;
-        const disabled = [!page || page.page === 0, !page || page.page + 1 >= page.pages, this.state.wanted === -1];
+        const pageText = page ? (page.page + 1) + " / " + page.pages : "— / —";
+        if (this.nodes.pageLabel.textContent !== pageText) this.nodes.pageLabel.textContent = pageText;
+        const disabled = [!page || !!this.pageRequest || page.page === 0,
+            !page || !!this.pageRequest || page.page + 1 >= page.pages, false];
         for (const [i, button] of [this.nodes.prev, this.nodes.next, this.nodes.latest].entries()) {
             if (button.disabled !== disabled[i]) button.disabled = disabled[i];
         }
+        const pressed = String(following);
+        if (this.nodes.latest.getAttribute("aria-pressed") !== pressed) this.nodes.latest.setAttribute("aria-pressed", pressed);
+        if (this.nodes.empty.hidden !== !!page?.entries.length) this.nodes.empty.hidden = !!page?.entries.length;
+        this.updateSelection();
     }
 
     async post(path, data, signal) {
@@ -293,9 +396,13 @@ class ForgeCompletedGallery {
         if (this.paused || !this.state.token || !this.env.visible() || !this.env.enabled()) return;
         if (this.pageRequest && !force) return;
         this.pageRequest?.abort();
+        if (this.pageRetryTimer !== null) clearTimeout(this.pageRetryTimer);
+        this.pageRetryTimer = null;
         const controller = new AbortController();
         this.pageRequest = controller;
+        this.pageError = "";
         const token = this.state.token, wanted = this.state.wanted;
+        this.reconcile();
         const timeout = setTimeout(() => controller.abort(), 15000);
         let again = false;
         try {
@@ -306,23 +413,25 @@ class ForgeCompletedGallery {
             if (this.state.accept(token, wanted, page)) {
                 this.reconcile();
                 this.render(page.entries);
+                if (this.state.wanted !== wanted) this.rememberPage();
             } else if (page) {
                 again = true;
             } else if (!page && this.state.summary) {
                 // Expired recovery must not leave controls showing an old page.
                 this.clearCards();
-                this.state.reset(token);
-                this.panel?.remove();
-                this.panel = null;
+                this.state.page = null;
+                this.pageError = "Completed results are no longer available. Check saved output files.";
             }
         } catch (_) {
-            // The next progress poll or explicit navigation retries.
+            if (this.pageRequest === controller && this.state.token === token)
+                this.pageError = "Could not refresh completed images. Tap Latest to retry.";
         } finally {
             clearTimeout(timeout);
             if (this.pageRequest === controller) {
                 this.pageRequest = null;
-                if (again && !this.paused && this.retryTimer === null) {
-                    this.retryTimer = setTimeout(() => { this.retryTimer = null; this.refresh(); }, 500);
+                this.reconcile();
+                if (again && !this.paused && this.pageRetryTimer === null) {
+                    this.pageRetryTimer = setTimeout(() => { this.pageRetryTimer = null; this.refresh(); }, 500);
                 }
             }
         }
@@ -344,43 +453,23 @@ class ForgeCompletedGallery {
             image.alt = "Completed image " + entry.ordinal;
             image.loading = "lazy";
             image.decoding = "async";
-            const caption = document.createElement("div");
-            caption.textContent = "#" + entry.ordinal + " · Seed " + entry.seed + " · " + entry.width + "×" + entry.height;
-            const details = document.createElement("details"), label = document.createElement("summary"), info = document.createElement("pre");
-            label.textContent = "Parameters";
-            info.textContent = entry.infotext;
-            details.append(label, info);
-            const download = document.createElement("button");
-            download.type = "button";
-            download.textContent = entry.available ? "Download original" : "Original unavailable";
-            download.disabled = !entry.available;
             const preview = document.createElement("button");
             preview.type = "button";
             preview.className = "forge-completed-preview";
             preview.setAttribute("aria-label", "View completed image " + entry.ordinal);
+            preview.setAttribute("aria-pressed", "false");
             preview.disabled = !entry.available;
-            preview.append(image);
-            const card = {node, image, entry, preview, download, url: null, failed: !entry.available};
+            preview.title = entry.available ? "View image " + entry.ordinal : "Original unavailable";
+            const caption = document.createElement("span");
+            caption.className = "forge-completed-ordinal";
+            caption.textContent = "#" + entry.ordinal;
+            preview.append(image, caption);
+            const card = {node, image, entry, preview, url: null, failed: !entry.available};
             preview.addEventListener("click", () => {
+                this.selectCard(card);
                 if (typeof openCompletedModal === "function") openCompletedModal(this, card);
             });
-            download.addEventListener("click", () => this.download(card));
-            const actions = document.createElement("div");
-            actions.className = "forge-completed-image-actions";
-            for (const [action, text] of [["save","Save"],["zip","Save ZIP"],["img2img","img2img"],
-                ["inpaint","Inpaint"],["extras","Extras"]]) {
-                const button = document.createElement("button");
-                button.type = "button";
-                button.textContent = text;
-                button.disabled = !entry.available;
-                button.addEventListener("click", () => this.action(card, action));
-                actions.append(button);
-            }
-            const actionMenu = document.createElement("details");
-            const actionLabel = document.createElement("summary");
-            actionLabel.textContent = "Image actions";
-            actionMenu.append(actionLabel, actions);
-            node.append(preview, caption, details, download, actionMenu);
+            node.append(preview);
             this.cards.set(entry.id, card);
             this.nodes.grid.append(node);
         }
@@ -390,6 +479,13 @@ class ForgeCompletedGallery {
             const node = this.cards.get(entry.id).node;
             if (this.nodes.grid.children[i] !== node) this.nodes.grid.insertBefore(node, this.nodes.grid.children[i] || null);
         }
+        const candidates = entries.map(entry => this.cards.get(entry.id)).filter(card => this.hasCard(card));
+        if (this.selectNewest || !this.hasCard(this.cards.get(this.selectedId))) {
+            const chosen = this.state.wanted === -1 ? candidates[candidates.length - 1] : candidates[0];
+            this.selectedId = chosen?.entry.id ?? null;
+            this.selectNewest = false;
+        }
+        this.updateSelection();
         this.pump();
     }
 
@@ -430,7 +526,7 @@ class ForgeCompletedGallery {
         if (this.viewerNavigation || this.downloadRequest || !this.hasCard(card)) return;
         const controller = new AbortController();
         this.downloadRequest = controller;
-        card.download.disabled = true;
+        this.updateSelection();
         const token = this.state.token;
         const timeout = setTimeout(() => controller.abort(), 120000);
         try {
@@ -454,11 +550,14 @@ class ForgeCompletedGallery {
                 if (this.downloadURL === url) this.downloadURL = this.downloadTimer = null;
             }, 30000);
         } catch (_) {
-            if (!controller.signal.aborted) card.download.textContent = "Original unavailable — retry";
+            if (!controller.signal.aborted) {
+                this.pageError = "Original unavailable — retry download.";
+                this.reconcile();
+            }
         } finally {
             clearTimeout(timeout);
             if (this.downloadRequest === controller) this.downloadRequest = null;
-            if (this.cards.get(card.entry.id) === card) card.download.disabled = false;
+            this.updateSelection();
         }
     }
 }
