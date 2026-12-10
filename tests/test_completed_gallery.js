@@ -119,3 +119,150 @@ test("closing viewer aborts in-flight full-resolution request and ignores late r
     assert.equal(shown,0);
     assert.equal(gallery.viewURL,null);
 });
+
+test("completed viewer loads adjacent pages and selects their boundary image", async () => {
+    const {ForgeCompletedGallery} = require("../javascript/completedGallery.js");
+    const g = new ForgeCompletedGallery("txt2img", {});
+    const a={entry:{id:1,available:true}}, b={entry:{id:2,available:true}}, c={entry:{id:3,available:true}};
+    g.state.reset("a");
+    g.state.page={page:0,pages:2,attempt:1,entries:[a.entry,b.entry]};
+    g.cards.set(1,a);g.cards.set(2,b);
+    g.refresh=async()=>{
+        assert.equal(g.state.wanted,1);
+        g.state.page={page:1,pages:2,attempt:1,entries:[c.entry]};
+        g.cards.clear();g.cards.set(3,c);
+    };
+    assert.equal(await g.navigateViewer(a,1),b);
+    assert.equal(await g.navigateViewer(b,1),c);
+    assert.equal(g.viewerNavigation,null);
+});
+
+
+test("Latest jumps to newest page even while already following and persists the sentinel", async () => {
+    const {ForgeCompletedGallery} = require("../javascript/completedGallery.js");
+    const writes = [], calls = [];
+    const g = new ForgeCompletedGallery("txt2img", {writePage:(...args)=>writes.push(args)});
+    g.state.reset("a");
+    g.state.wanted = 1;
+    g.refresh = async force => calls.push([force, g.state.wanted, g.selectNewest]);
+    await g.latest();
+    await g.latest();
+    assert.deepEqual(calls, [[true,-1,true],[true,-1,true]]);
+    assert.deepEqual(writes, [["txt2img","a",-1],["txt2img","a",-1]]);
+});
+
+test("Latest rejects delayed responses for a previously selected page", () => {
+    const s = new ForgeCompletedPageState();
+    s.reset("a");
+    s.accept("a",-1,page(25,2,25));
+    s.move(-1);
+    s.wanted = -1;
+    assert.equal(s.accept("a",1,page(26,1,26)),false);
+    assert.equal(s.accept("a",-1,page(26,2,26)),true);
+});
+
+
+test("Latest aborts an older page request and only renders the fresh response", async () => {
+    const {ForgeCompletedGallery} = require("../javascript/completedGallery.js");
+    const g = new ForgeCompletedGallery("txt2img",{enabled:()=>true,visible:()=>true});
+    g.state.reset("a");
+    g.state.accept("a",-1,page(25,2,25));
+    g.state.move(-1);
+    const pending=[], rendered=[];
+    g.reconcile=()=>{};
+    g.render=()=>rendered.push(g.state.page.page);
+    g.post=(_,data,signal)=>new Promise(resolve=>pending.push({data,signal,resolve}));
+    const old=g.refresh(), latest=g.latest();
+    assert.equal(pending[0].data.page,1);
+    assert.equal(pending[0].signal.aborted,true);
+    assert.equal(pending[1].data.page,-1);
+    pending[1].resolve({ok:true,json:async()=>page(38,3,38)});
+    await latest;
+    pending[0].resolve({ok:true,json:async()=>page(26,1,26)});
+    await old;
+    assert.deepEqual(rendered,[3]);
+    assert.equal(g.state.wanted,-1);
+});
+
+test("failed follow-latest request remains retryable without another generation poll", async () => {
+    const {ForgeCompletedGallery} = require("../javascript/completedGallery.js");
+    const g = new ForgeCompletedGallery("txt2img",{enabled:()=>true,visible:()=>true});
+    g.state.reset("a");
+    g.reconcile=()=>{};
+    g.render=()=>{};
+    g.post=async()=>({ok:false});
+    await g.latest();
+    assert.ok(g.pageError.includes("Tap Latest"));
+    g.post=async()=>({ok:true,json:async()=>page(38,3,38)});
+    await g.latest();
+    assert.equal(g.pageError,"");
+    assert.equal(g.state.page.page,3);
+});
+
+
+test("Latest follows selection until a user chooses another image", () => {
+    const {ForgeCompletedGallery} = require("../javascript/completedGallery.js");
+    const g = new ForgeCompletedGallery("txt2img", {});
+    g.state.reset("a");
+    const a={entry:{id:1,available:true}}, b={entry:{id:2,available:true}}, c={entry:{id:3,available:true}};
+    g.cards.set(1,a); g.syncSelection([a.entry]);
+    assert.equal(g.selectedId,1);
+    g.cards.set(2,b); g.syncSelection([a.entry,b.entry]);
+    assert.equal(g.selectedId,2);
+    assert.equal(g.selectCard(a),true);
+    g.cards.set(3,c); g.syncSelection([a.entry,b.entry,c.entry]);
+    assert.equal(g.selectedId,1);
+    g.selectNewest=true; g.syncSelection([a.entry,b.entry,c.entry]);
+    assert.equal(g.selectedId,3);
+});
+
+test("retention clamps a manual page without losing the follow sentinel", () => {
+    const s = new ForgeCompletedPageState();
+    s.reset("a");
+    s.wanted=10;
+    assert.equal(s.accept("a",10,page(25,2,25)),true);
+    assert.equal(s.wanted,2);
+    s.wanted=-1;
+    assert.equal(s.accept("a",-1,page(38,3,38)),true);
+    assert.equal(s.wanted,-1);
+});
+
+test("Latest retries a failed thumbnail, but does not retry on each poll", async () => {
+    const {ForgeCompletedGallery} = require("../javascript/completedGallery.js");
+    const g = new ForgeCompletedGallery("txt2img", {});
+    g.state.reset("a");
+    const card={entry:{id:1,available:true},node:{},url:null,failed:true};
+    g.cards.set(1,card);
+    g.panel={};
+    g.nodes={grid:{children:[card.node]}};
+    g.updateSelection=()=>{}; g.pump=()=>{};
+    g.refresh=async()=>g.render([card.entry]);
+    g.render([card.entry]);
+    assert.equal(card.failed,true);
+    await g.latest();
+    assert.equal(card.failed,false);
+    assert.equal(g.retryThumbnails,false);
+    card.failed=true;
+    g.render([card.entry]);
+    assert.equal(card.failed,true);
+});
+
+test("OOM retry first reported by a page response discards old-attempt cards", async () => {
+    const {ForgeCompletedGallery} = require("../javascript/completedGallery.js");
+    const g = new ForgeCompletedGallery("txt2img", {enabled:()=>true,visible:()=>true});
+    g.state.reset("a");
+    g.state.accept("a",-1,page(25,2,25));
+    g.state.move(-1);
+    g.cards.set(1,{entry:{id:1,available:true}});
+    g.releaseCard=()=>{};
+    g.reconcile=()=>{};
+    g.post=async()=>({ok:true,json:async()=>page(26,0,0,2)});
+    // Do not schedule a follow-up test timer; assert the immediate reset.
+    g.paused=false;
+    const clear=g.clearCards.bind(g);
+    g.clearCards=()=>{clear();g.paused=true;};
+    await g.refresh();
+    assert.equal(g.cards.size,0);
+    assert.equal(g.state.page,null);
+    assert.equal(g.state.wanted,-1);
+});

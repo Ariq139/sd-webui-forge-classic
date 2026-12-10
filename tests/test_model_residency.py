@@ -32,6 +32,37 @@ class ModelResidencyTests(unittest.TestCase):
         self.assertEqual(mm.current_loaded_models, [loaded])
         self.assertIs(loaded.model_finalizer, finalizer)
 
+    def test_resident_encoder_skips_only_when_driver_headroom_is_sufficient(self):
+        from backend.patcher.clip import JointTextEncoder
+        from modules import batch_resources
+        from backend import prefetch_runtime
+        p = ModelPatcher(JointTextEncoder({"encoder": torch.nn.Linear(4, 4)}),
+                         torch.device("cpu"), torch.device("cpu"))
+        mm.load_models_gpu([p])
+        loaded = mm.current_loaded_models[0]
+        # Simulate CUDA residency bookkeeping; no real CUDA allocation.
+        loaded.device = torch.device("cuda:0")
+        p.load_device = loaded.device
+        p.current_device = loaded.device
+        with mock.patch.object(mm, "signal_empty_cache", False), \
+                mock.patch.object(loaded, "resident_unchanged", return_value=True), \
+                mock.patch.object(mm, "DISABLE_SMART_MEMORY", False), \
+                mock.patch.object(mm, "host_pressure_level", return_value=0), \
+                mock.patch.object(batch_resources, "current_bulk", return_value=None), \
+                mock.patch.object(prefetch_runtime, "release_idle_prefetch"), \
+                mock.patch.object(torch.cuda, "mem_get_info", return_value=(10**12, 10**12)) as probe, \
+                mock.patch.object(mm, "free_memory") as free, \
+                mock.patch.object(loaded, "model_load") as load, \
+                mock.patch.object(mm, "get_free_memory", return_value=10**12):
+            mm.load_models_gpu([p])
+            probe.assert_called()
+            free.assert_not_called()
+            load.assert_not_called()
+            probe.return_value = (0, 10**12)
+            mm.load_models_gpu([p])
+            free.assert_called()
+            load.assert_called()
+
     def test_partially_resident_model_can_load_remaining_weights(self):
         p = patcher()
         p.model.extend([torch.nn.Linear(4, 4), torch.nn.Linear(4, 4)])

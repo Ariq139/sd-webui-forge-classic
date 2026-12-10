@@ -159,13 +159,13 @@ class SelfCrossAttention(nn.Module):
 
     def compute_qkv(self, x: torch.Tensor, context: Optional[torch.Tensor] = None, rope_emb: Optional[torch.Tensor] = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if context is None:
-            with shared_activation_scope(x, (self.q_proj, self.k_proj, self.v_proj)):
-                packed = try_packed_projection_group(x, self.q_proj, self.k_proj, self.v_proj) if type(self) is SelfCrossAttention else None
+            with shared_activation_scope(x, (self.q_proj, self.k_proj, self.v_proj), allow_lora=type(self) is SelfCrossAttention):
+                packed = try_packed_projection_group(x, self.q_proj, self.k_proj, self.v_proj, allow_lora=True) if type(self) is SelfCrossAttention else None
                 q, k, v = (self.q_proj(x), self.k_proj(x), self.v_proj(x)) if packed is None else packed
         else:
             q = self.q_proj(x)
-            with shared_activation_scope(context, (self.k_proj, self.v_proj)):
-                packed = try_packed_projection_group(context, self.k_proj, self.v_proj) if type(self) is SelfCrossAttention else None
+            with shared_activation_scope(context, (self.k_proj, self.v_proj), allow_lora=type(self) is SelfCrossAttention):
+                packed = try_packed_projection_group(context, self.k_proj, self.v_proj, allow_lora=True) if type(self) is SelfCrossAttention else None
                 k, v = (self.k_proj(context), self.v_proj(context)) if packed is None else packed
         q, k, v = map(
             lambda t: rearrange(t, "b ... (h d) -> b ... h d", h=self.n_heads, d=self.head_dim),
@@ -205,8 +205,8 @@ class SelfCrossAttention(nn.Module):
                 return rearrange(value, "b ... (h d) -> b ... h d", h=self.n_heads, d=self.head_dim)
 
             def compute_kv():
-                with shared_activation_scope(context, (self.k_proj, self.v_proj)):
-                    packed = try_packed_projection_group(context, self.k_proj, self.v_proj) if type(self) is SelfCrossAttention else None
+                with shared_activation_scope(context, (self.k_proj, self.v_proj), allow_lora=type(self) is SelfCrossAttention):
+                    packed = try_packed_projection_group(context, self.k_proj, self.v_proj, allow_lora=True) if type(self) is SelfCrossAttention else None
                     k, v = (self.k_proj(context), self.v_proj(context)) if packed is None else packed
                     k, v = project(k), project(v)
                 return self.k_norm(k), self.v_norm(v)

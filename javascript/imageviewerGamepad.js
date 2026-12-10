@@ -36,7 +36,7 @@ I use the wheel event because there's currently no way to do it properly with we
  */
 let isScrolling = false;
 window.addEventListener("wheel", (e) => {
-    if (!opts.js_modal_lightbox_gamepad || isScrolling) return;
+    if (e.defaultPrevented || !opts.js_modal_lightbox_gamepad || isScrolling) return;
     isScrolling = true;
 
     if (e.deltaX <= -0.6) {

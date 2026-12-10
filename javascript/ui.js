@@ -161,6 +161,7 @@ const generationRecovery = {};
 const completedGalleries = {};
 const forgeGalleryModes = {auto: "Auto", paged: "Paged", full: "Full"};
 const forgeGalleryModePreferences = Object.create(null);
+const forgeGalleryPendingLayouts = Object.create(null);
 
 function forgeGalleryMode(tab) {
     if (!(tab in forgeGalleryModePreferences)) {
@@ -177,26 +178,72 @@ function renderGalleryMode(tab) {
     if (!toolbar?.isConnected) return;
     let select = root.getElementById(tab + "_gallery_mode");
     if (!select) {
-        select = document.createElement("select");
+        select = document.createElement("div");
         select.id = tab + "_gallery_mode";
-        select.className = "forge-gallery-mode";
-        select.setAttribute("aria-label", "Gallery layout for next generation");
-        select.title = "Gallery layout (next generation): Auto = paged on mobile; Paged = pages on any device; Full = all images at once (higher browser memory use).";
+        select.className = "forge-gallery-mode forge-gallery-segments";
+        select.setAttribute("role", "group");
+        select.setAttribute("aria-label", "Gallery layout");
         for (const [value, label] of Object.entries(forgeGalleryModes)) {
-            const option = document.createElement("option");
-            option.value = value;
-            option.textContent = label;
-            select.appendChild(option);
+            const button = document.createElement("button");
+            button.type = "button";
+            button.className = "forge-gallery-button";
+            button.textContent = label;
+            button.dataset.mode = value;
+            button.title = value === "auto" ? "Paged on mobile, full on desktop" :
+                value === "paged" ? "Bounded gallery pages" : "All images (higher browser memory use)";
+            button.addEventListener("click", () => {
+                forgeGalleryModePreferences[tab] = value;
+                forgeWorkspaceStore().write("gallery-mode:" + tab, value);
+                const mobile = window.matchMedia("(max-width: 700px), (pointer: coarse)").matches;
+                const layout = value === "full" || (value === "auto" && !mobile) ? "full" : "paged";
+                const controller = generationRecovery[tab];
+                if (controller?.record?.delivered) controller.changeLayout(layout);
+                else if (controller?.record?.token && !controller.record.terminal)
+                    forgeGalleryPendingLayouts[tab] = {token: controller.record.token, layout};
+                renderGalleryMode(tab);
+            });
+            select.append(button);
         }
-        select.value = forgeGalleryMode(tab);
-        select.addEventListener("change", () => {
-            if (!Object.prototype.hasOwnProperty.call(forgeGalleryModes, select.value)) return;
-            // The in-memory preference also works if storage is unavailable.
-            forgeGalleryModePreferences[tab] = select.value;
-            forgeWorkspaceStore().write("gallery-mode:" + tab, select.value);
-        });
     }
     if (select.parentNode !== toolbar) toolbar.appendChild(select);
+    const controller = generationRecovery[tab];
+    for (const button of select.children) {
+        const pressed = String(button.dataset.mode === forgeGalleryMode(tab));
+        if (button.getAttribute("aria-pressed") !== pressed) button.setAttribute("aria-pressed", pressed);
+        if (button.disabled !== !!controller?.restoring) button.disabled = !!controller?.restoring;
+    }
+    let toggle = root.getElementById(tab + "_completed_gallery_toggle");
+    if (!toggle) {
+        toggle = document.createElement("label");
+        toggle.id = tab + "_completed_gallery_toggle";
+        toggle.className = "forge-gallery-mode";
+        const checkbox = document.createElement("input");
+        checkbox.type = "checkbox";
+        checkbox.checked = forgeCompletedVisible(tab);
+        checkbox.addEventListener("change", () => {
+            forgeCompletedPreferences[tab] = checkbox.checked;
+            forgeWorkspaceStore().write("completed-visible:" + tab, checkbox.checked);
+            completedGallery(tab).reconcile();
+            if (checkbox.checked) completedGallery(tab).refresh(true);
+        });
+        toggle.append(checkbox, " Completed images");
+        toggle.title = "Show or hide the separate current-generation gallery. The global completed-image setting controls collection for new jobs.";
+    }
+    const checkbox = toggle.querySelector("input");
+    const enabled = !!getUIOption("forge_show_completed_images", true) && !getUIOption("do_not_show_images", false);
+    if (checkbox.disabled !== !enabled) checkbox.disabled = !enabled;
+    const checked = enabled && forgeCompletedVisible(tab);
+    if (checkbox.checked !== checked) checkbox.checked = checked;
+    if (toggle.parentNode !== toolbar) toolbar.appendChild(toggle);
+}
+
+const forgeCompletedPreferences = Object.create(null);
+function forgeCompletedVisible(tab) {
+    if (!(tab in forgeCompletedPreferences)) {
+        const saved = forgeWorkspaceStore().read("completed-visible:" + tab);
+        forgeCompletedPreferences[tab] = typeof saved === "boolean" ? saved : true;
+    }
+    return forgeCompletedPreferences[tab];
 }
 
 const forgeCompletedActions = new Map();
@@ -230,7 +277,7 @@ function forgeDispatchCompletedAction(tab, action, token, imageId) {
 function completedGallery(tab) {
     if (!completedGalleries[tab]) completedGalleries[tab] = new ForgeCompletedGallery(tab, {
         visible: () => document.visibilityState !== "hidden" && navigator.onLine !== false,
-        enabled: () => getUIOption("forge_show_completed_images", true) && !getUIOption("do_not_show_images", false),
+        enabled: () => getUIOption("forge_show_completed_images", true) && !getUIOption("do_not_show_images", false) && forgeCompletedVisible(tab),
         anchor: name => gradioApp().getElementById(name + "_gallery_container"),
         action: forgeDispatchCompletedAction,
         readPage: (name, token) => {
@@ -428,7 +475,7 @@ function renderMobilePager(tab, record, restoring) {
     const gallery = root.getElementById(tab + "_gallery");
     if (!gallery) return;
     let bar = root.getElementById(tab + "_mobile_pager");
-    const show = record?.pages > 1;
+    const show = record?.pages > 1 && record.layoutOverride !== "full";
     if (!show) {
         bar?.remove();
         return;
@@ -436,11 +483,17 @@ function renderMobilePager(tab, record, restoring) {
     if (!bar) {
         bar = document.createElement("div");
         bar.id = tab + "_mobile_pager";
-        bar.className = "forge-mobile-pager";
+        bar.className = "forge-mobile-pager forge-gallery-pager";
+        bar.setAttribute("role", "group");
+        bar.setAttribute("aria-label", "Result gallery pages");
         const prev = document.createElement("button"), next = document.createElement("button"), label = document.createElement("span");
         prev.type = next.type = "button";
-        prev.textContent = "Previous";
-        next.textContent = "Next";
+        prev.className = next.className = "forge-gallery-button";
+        prev.textContent = "‹";
+        next.textContent = "›";
+        prev.setAttribute("aria-label", "Previous result page");
+        next.setAttribute("aria-label", "Next result page");
+        label.className = "forge-gallery-page-label";
         prev.addEventListener("click", () => {
             const c = recoveryController(tab);
             c.changePage(c.record.page - 1);
@@ -470,7 +523,15 @@ function observeGenerationReceipts() {
                 page: Number(marker.dataset.forgePage), pages: Number(marker.dataset.forgePages),
                 total: Number(marker.dataset.forgeTotal)
             } : null;
-            recoveryController(tab).receive(marker.getAttribute("data-forge-result"), page);
+            const c = recoveryController(tab);
+            c.receive(marker.getAttribute("data-forge-result"), page, marker.dataset.forgeLayout || null);
+            const pending = forgeGalleryPendingLayouts[tab];
+            if (pending && pending.token !== c.record?.token) delete forgeGalleryPendingLayouts[tab];
+            else if (pending && c.record?.delivered && c.record.serverDone && !c.restoring && !c.record.terminal) {
+                delete forgeGalleryPendingLayouts[tab];
+                c.changeLayout(pending.layout);
+            }
+            if (typeof forgeCompleteModalPage === "function") forgeCompleteModalPage(tab);
         }
         const controller = generationRecovery[tab];
         controller?.refreshStats();
@@ -478,7 +539,7 @@ function observeGenerationReceipts() {
         completedGalleries[tab]?.reconcile();
         const gallery = gradioApp().getElementById(tab + "_gallery");
         if (recoveryOptionsReady && typeof forgeGalleryTokenSuffix === "function") renderGalleryMode(tab);
-        if (typeof forgeMobileToken === "function" && forgeMobileToken(controller?.record?.token)) {
+        if (gallery) {
             for (const img of gallery?.querySelectorAll(".thumbnail-item img") || []) {
                 if (img.loading !== "lazy") img.loading = "lazy";
                 if (img.decoding !== "async") img.decoding = "async";
@@ -541,6 +602,15 @@ function reconcileRecoveryMounts() {
 
 onUiUpdate(reconcileRecoveryMounts);
 onAfterUiUpdate(observeGenerationReceipts);
+onOptionsChanged(() => {
+    for (const tab of ["txt2img", "img2img"]) {
+        const gallery = completedGalleries[tab];
+        if (!gallery) continue;
+        gallery.reconcile();
+        if (gallery.env.enabled()) gallery.refresh();
+        if (recoveryOptionsReady) renderGalleryMode(tab);
+    }
+});
 onOptionsAvailable(() => {
     recoveryOptionsReady = true;
     restoreProgressAfterPageResume();
@@ -563,74 +633,107 @@ window.addEventListener("pagehide", () => {
     for (const gallery of Object.values(completedGalleries)) gallery.pause();
 });
 
-function syncPresetTabOverflow() {
-    // Use the browser document here because this helper also runs while the
-    // compact overflow menu is being rebuilt by Gradio.
-    const root = document;
-    const tabs = root.querySelector("#tabs");
-    const overflow = tabs?.querySelector(":scope > .tab-wrapper > .overflow-menu");
-    if (!overflow) return;
+const forgeTabWidths = new WeakMap();
+const forgeTabSelections = new WeakMap();
+const forgeTabObservers = new WeakMap();
 
-    const preset = root.querySelector("#forge_ui_preset input")?.value?.trim().toLowerCase();
-    const presetTabs = {
-        "LTX Video": { id: "tab_ltx_video", preset: "ltx2" },
-        "Ideogram 4": { id: "tab_ideogram", preset: "ideogram" },
-    };
-
-    overflow.querySelectorAll(":scope > .overflow-dropdown > button").forEach((button) => {
-        const entry = presetTabs[button.textContent.trim()];
-        if (!entry) return;
-
-        const tab = root.getElementById(entry.id);
-        const display = preset
-            ? (preset === entry.preset ? "" : "none")
-            : (tab && getComputedStyle(tab).display === "none" ? "none" : "");
-        if (button.style.display !== display) button.style.display = display;
+function forgeObserveScrollableTab(wrapper, measure, nav) {
+    const previous = forgeTabObservers.get(wrapper);
+    if (previous?.measure === measure && previous.nav === nav) return;
+    previous?.selection.disconnect();
+    previous?.size?.disconnect();
+    // Svelte can update the selected tab using attributes only. Legacy
+    // onUiUpdate observes childList, so a programmatic selection otherwise
+    // remains offscreen until the next click or resize.
+    const selection = new MutationObserver(forgeScheduleScrollableTabs);
+    selection.observe(nav, {subtree:true, attributes:true, attributeFilter:["aria-selected"]});
+    const size = typeof ResizeObserver === "function" ? new ResizeObserver(forgeScheduleScrollableTabs) : null;
+    size?.observe(wrapper);
+    size?.observe(measure);
+    forgeTabObservers.set(wrapper, {measure, nav, selection, size});
+}
+let forgeTabScrollScheduled = false;
+let forgeTabResizeScheduled = false;
+function forgeRequestTabRemeasure() {
+    if (forgeTabResizeScheduled) return;
+    forgeTabResizeScheduled = true;
+    requestAnimationFrame(() => {
+        forgeTabResizeScheduled = false;
+        window.dispatchEvent(new Event("resize"));
     });
 }
 
-let presetTabOverflowSyncPending = false;
-
-function schedulePresetTabOverflowSync() {
-    if (presetTabOverflowSyncPending) return;
-    presetTabOverflowSyncPending = true;
-
-    const run = () => {
-        presetTabOverflowSyncPending = false;
-        syncPresetTabOverflow();
-    };
-    if (typeof window.requestAnimationFrame === "function") window.requestAnimationFrame(run);
-    else window.setTimeout(run, 0);
+function forgeSyncScrollableTabs() {
+    const root = gradioApp();
+    // Ordinary Gradio tabs only; the Settings sidebar and extra-network
+    // filter/search toolbar have their own layouts and must not be moved.
+    for (const wrapper of root.querySelectorAll(".tabs > .tab-wrapper")) {
+        if (wrapper.closest("#settings, .extra-networks, #txt2img_extra_tabs, #img2img_extra_tabs")) continue;
+        const measure = wrapper.querySelector(":scope > .tab-container.visually-hidden");
+        const nav = wrapper.querySelector(":scope > .tab-container[role='tablist']");
+        if (!measure || !nav || !wrapper.getClientRects().length) continue;
+        wrapper.classList.add("forge-scroll-tabs");
+        forgeObserveScrollableTab(wrapper, measure, nav);
+        const buttons = Array.from(measure.children).filter(button => button.matches("button"));
+        // Make the real row wide enough for Gradio's own overflow
+        // calculation (it uses a strict less-than boundary). All real
+        // buttons retain native click handlers, IDs, disabled states and ARIA.
+        const measured = Math.ceil(measure.getBoundingClientRect().width) + 4;
+        if (measured > 4 && forgeTabWidths.get(wrapper) !== measured) {
+            forgeTabWidths.set(wrapper, measured);
+            wrapper.style.setProperty("--forge-tab-content-width", measured + "px");
+            forgeRequestTabRemeasure();
+        }
+        const actual = nav.querySelectorAll(":scope > button[role='tab']");
+        const ready = actual.length >= buttons.length;
+        wrapper.classList.toggle("forge-scroll-tabs-ready", ready);
+        if (!ready) {
+            // Preserve preset visibility in Gradio's fallback menu.
+            if (wrapper.parentElement.id === "tabs") {
+                const preset = root.querySelector("#forge_ui_preset input")?.value?.trim().toLowerCase();
+                const presets = {"LTX Video":"ltx2", "Ideogram 4":"ideogram"};
+                for (const button of wrapper.querySelectorAll(":scope > .overflow-menu > .overflow-dropdown > button")) {
+                    const required = presets[button.textContent.trim()];
+                    if (required && preset) {
+                        const display = required === preset ? "" : "none";
+                        if (button.style.display !== display) button.style.display = display;
+                    }
+                }
+            }
+            continue;
+        }
+        const selected = nav.querySelector(":scope > button[aria-selected='true']");
+        const previous = forgeTabSelections.get(wrapper);
+        if (selected && (previous?.selected !== selected || previous?.width !== wrapper.clientWidth)) {
+            forgeTabSelections.set(wrapper, {selected, width:wrapper.clientWidth});
+            const bounds = wrapper.getBoundingClientRect(), rect = selected.getBoundingClientRect();
+            if (rect.left < bounds.left) wrapper.scrollLeft -= bounds.left-rect.left;
+            else if (rect.right > bounds.right) wrapper.scrollLeft += rect.right-bounds.right;
+        }
+    }
 }
 
-window.setTimeout(schedulePresetTabOverflowSync, 1000);
-window.setTimeout(schedulePresetTabOverflowSync, 2500);
-document.addEventListener("change", (event) => {
-    if (event.target?.closest?.("#forge_ui_preset")) schedulePresetTabOverflowSync();
+function forgeScheduleScrollableTabs() {
+    if (forgeTabScrollScheduled) return;
+    forgeTabScrollScheduled = true;
+    requestAnimationFrame(() => {
+        forgeTabScrollScheduled = false;
+        forgeSyncScrollableTabs();
+    });
+}
+
+window.addEventListener("resize", forgeScheduleScrollableTabs);
+window.addEventListener("forge-scripts-ready", forgeScheduleScrollableTabs);
+if (typeof onUiUpdate === "function") onUiUpdate(forgeScheduleScrollableTabs);
+if (typeof onUiLoaded === "function") onUiLoaded(forgeScheduleScrollableTabs);
+if (typeof onUiTabChange === "function") onUiTabChange(forgeScheduleScrollableTabs);
+document.addEventListener("click", event => {
+    if (event.target?.closest?.(".tab-wrapper button")) forgeScheduleScrollableTabs();
 }, true);
-document.addEventListener("input", (event) => {
-    if (event.target?.closest?.("#forge_ui_preset")) schedulePresetTabOverflowSync();
+document.addEventListener("change", event => {
+    if (event.target?.closest?.("#forge_ui_preset")) forgeScheduleScrollableTabs();
 }, true);
-if (typeof onUiUpdate === "function") onUiUpdate(schedulePresetTabOverflowSync);
-
-if (typeof onUiLoaded === "function") onUiLoaded(function () {
-    const attachPresetTabOverflowObserver = () => {
-        const tabs = gradioApp().querySelector("#tabs");
-        if (!tabs) {
-            window.setTimeout(attachPresetTabOverflowObserver, 100);
-            return;
-        }
-
-        syncPresetTabOverflow();
-        if (tabs.dataset.presetOverflowObserver) return;
-
-        const observer = new MutationObserver(schedulePresetTabOverflowSync);
-        observer.observe(tabs, { attributes: true, childList: true, subtree: true, attributeFilter: ["aria-hidden", "class", "style"] });
-        tabs.dataset.presetOverflowObserver = "true";
-    };
-
-    attachPresetTabOverflowObserver();
-});
+document.fonts?.ready.then(forgeScheduleScrollableTabs);
 
 /**
  * Configure the width and height elements on `tabname` to accept
@@ -731,7 +834,15 @@ function load_webui_settings() {
             valueProp.set.call(textarea, newValue);
 
             if (oldValue != newValue) {
-                opts = JSON.parse(textarea.value);
+                try {
+                    const next = JSON.parse(textarea.value);
+                    if (!next || typeof next !== "object" || Array.isArray(next) || !Object.keys(next).length) return;
+                    opts = next;
+                } catch (_) {
+                    // Gradio can temporarily replace the settings value with
+                    // an empty or incomplete payload while remounting.
+                    return;
+                }
             }
 
             executeCallbacks(optionsChangedCallbacks);

@@ -21,45 +21,101 @@ def _bytes(value):
 
 
 class InvariantCache:
-    def __init__(self, max_bytes):
+    def __init__(self, max_bytes, *, adapter_reserve=0, adaptive_adapters=False):
         self.max_bytes = max(0, int(max_bytes))
+        self.adaptive_adapters = bool(adaptive_adapters)
+        self.adapter_reserve = min(self.max_bytes, max(0, int(adapter_reserve)))
         self.bytes_used = 0
+        self.adapter_bytes = 0
         self.entries = {}
         self.sources = {}
         self.revision = None
+        self.adapter_hits = self.adapter_misses = self.adapter_bypasses = 0
+        self.peak_adapter_bytes = 0
+        self.adapter_limit = None
+        self.adapter_reclaims = 0
 
-    def put(self, key, value):
+    def put(self, key, value, *, adapter=False):
         size = _bytes(value)
         # Admission rather than LRU eviction avoids thrashing when all layers
         # are visited in the same order on each denoising evaluation.
-        if key in self.entries or not size or self.bytes_used + size > self.max_bytes:
+        if key in self.entries or not size:
             return False
-        # Avoid retaining additional GPU storage under pressure. The reserved
-        # allocator pool may be reusable, but the driver-only check is deliberately
-        # conservative for an experimental cache on an 8 GB GPU.
+        if not adapter and self.bytes_used - self.adapter_bytes + size > self.max_bytes - self.adapter_reserve:
+            return False
         sample = value[0] if isinstance(value, tuple) and value else value
+        limit = self.max_bytes
         if isinstance(sample, torch.Tensor) and sample.is_cuda:
+            # A bigger adapter cache borrows from the existing request
+            # workspace, not from the model placement/activation reserve.
+            if self.adaptive_adapters:
+                from backend.prefetch_runtime import request_workspace_cap, retained_transfer_bytes
+                from backend.activation_quantization import retained_activation_bytes
+                from backend.krea_batch_policy import batch_guard_active, batch_optional_allowance
+                capacity = request_workspace_cap()
+                available = max(0, capacity - retained_transfer_bytes() - retained_activation_bytes())
+                limit = min(available, capacity if adapter else self.adapter_bytes + self.max_bytes - self.adapter_reserve)
+                if batch_guard_active() and batch_optional_allowance(sample.device, size) < size:
+                    return False
             free, _ = torch.cuda.mem_get_info(sample.device)
-            if free < 256 * 1024 * 1024 + size:
+            if free < (384 if adapter else 256) * 1024 * 1024 + size:
                 return False
+        if (self.bytes_used + size > limit
+                or adapter and self.adapter_limit is not None and self.adapter_bytes + size > self.adapter_limit):
+            return False
         self.entries[key] = value
         self.bytes_used += size
+        if adapter:
+            self.adapter_bytes += size
+            self.peak_adapter_bytes = max(self.peak_adapter_bytes, self.adapter_bytes)
         return True
+
+    def reclaim_adapters(self, required):
+        """Yield cache storage to an eligible base transfer; do not thrash."""
+        if not self.adaptive_adapters or required <= 0 or required > self.adapter_bytes:
+            return 0
+        released = 0
+        # Reverse admission order protects the earliest stable cache entries.
+        for key in reversed(tuple(self.entries)):
+            if not isinstance(key, tuple) or not key or key[0] != "adapter":
+                continue
+            value = self.entries.pop(key)
+            size = _bytes(value)
+            self.adapter_bytes -= size
+            self.bytes_used -= size
+            released += size
+            # Other device/dtype revisions can still refer to this source.
+            if not any(isinstance(k, tuple) and len(k) > 1 and k[0] == "adapter" and k[1] == key[1]
+                       for k in self.entries):
+                self.sources.pop(key[1], None)
+            if released >= required:
+                break
+        if released:
+            self.adapter_limit = self.adapter_bytes
+            self.adapter_reclaims += 1
+        return released
 
     def clear(self):
         self.entries.clear()
         self.sources.clear()
         self.bytes_used = 0
+        self.adapter_bytes = 0
 
 
 @contextmanager
-def sampling_invariant_scope(max_bytes):
-    cache = InvariantCache(max_bytes) if max_bytes > 0 else None
+def sampling_invariant_scope(max_bytes, *, adapter_reserve=0, adaptive_adapters=False):
+    cache = InvariantCache(max_bytes, adapter_reserve=adapter_reserve,
+                           adaptive_adapters=adaptive_adapters) if max_bytes > 0 else None
     token = _CACHE.set(cache)
     try:
         yield cache
     finally:
         if cache is not None:
+            if cache.adaptive_adapters and (cache.adapter_hits or cache.adapter_misses or cache.adapter_bypasses):
+                print(f"LoRA sampling cache: {cache.adapter_hits} hits, {cache.adapter_misses} misses, "
+                      f"{cache.adapter_bypasses} unversioned bypasses, "
+                      f"{cache.peak_adapter_bytes / 1024**2:.1f} MiB peak retained, "
+                      f"{cache.adapter_reclaims} transfer-priority reclaims", flush=True)
             cache.clear()
         _CACHE.reset(token)
 
@@ -84,6 +140,26 @@ def invariant_condition(key):
         yield
     finally:
         _CONDITION.reset(token)
+
+
+def retained_invariant_bytes():
+    cache = _CACHE.get()
+    return cache.bytes_used if cache is not None else 0
+
+
+def reclaim_adapters_for_transfer(required):
+    cache = _CACHE.get()
+    return cache.reclaim_adapters(required) if cache is not None else 0
+
+
+def reclaimable_adapter_bytes():
+    cache = _CACHE.get()
+    return cache.adapter_bytes if cache is not None and cache.adaptive_adapters else 0
+
+
+def retained_adaptive_invariant_bytes():
+    cache = _CACHE.get()
+    return cache.bytes_used if cache is not None and cache.adaptive_adapters else 0
 
 
 def invariant_scope_active():
@@ -180,18 +256,28 @@ def cached_invariant(module, kind, tensor, options, compute, *, geometry=(), clo
 def cached_adapter_cast(source, inputs, cast):
     """Reuse a converted adapter only while its source/version is unchanged."""
     cache = _CACHE.get()
-    if (cache is None or torch.is_grad_enabled() or not isinstance(source, torch.Tensor)
+    if (cache is None or torch.is_grad_enabled() or torch.compiler.is_compiling()
+            or (inputs.is_cuda and torch.cuda.is_current_stream_capturing())
+            or type(source) not in (torch.Tensor, torch.nn.Parameter)
+            or source.layout != torch.strided or not source.is_floating_point()
+            or source.device.type == "meta"
             or (source.device == inputs.device and source.dtype == inputs.dtype)):
         return cast(source, inputs.device, inputs.dtype)
     try:
         version = source._version
     except RuntimeError:
+        cache.adapter_bypasses += 1
         return cast(source, inputs.device, inputs.dtype)
-    key = ("adapter", id(source), version, inputs.device, inputs.dtype)
+    key = ("adapter", id(source), version, source.device, source.dtype,
+           tuple(source.shape), tuple(source.stride()), source.data_ptr(), inputs.device, inputs.dtype)
     value = cache.entries.get(key)
     if value is not None and cache.sources.get(id(source)) is source:
-        return value
-    value = cast(source, inputs.device, inputs.dtype)
-    if cache.put(key, value):
+        cache.adapter_hits += 1
+        with record_region("forge::adapter_cache_hit"):
+            return value
+    cache.adapter_misses += 1
+    with record_region("forge::adapter_cache_miss"):
+        value = cast(source, inputs.device, inputs.dtype)
+    if cache.put(key, value, adapter=True):
         cache.sources[id(source)] = source
     return value

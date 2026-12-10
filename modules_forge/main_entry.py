@@ -159,6 +159,14 @@ def make_checkpoint_manager_ui():
 
     ckpt_list, vae_list = refresh_models()
     preset = getattr(shared.opts, "forge_preset", "sd")
+    allowed_presets = [p for p in PresetArch.choices() if p not in shared.cmd_opts.disable_preset]
+    if not allowed_presets:
+        raise ValueError("Forge requires at least one enabled UI preset")
+    if preset not in allowed_presets:
+        fallback = "sd" if "sd" in allowed_presets else allowed_presets[0]
+        logger.warning("Invalid or disabled saved preset %r; selecting %s", preset, fallback)
+        shared.opts.set("forge_preset", fallback)
+        preset = fallback
     ckpt_list = checkpoint_choices(preset, ckpt_list)
     checkpoint_value = checkpoint_value_for_preset(preset, ckpt_list)
     module_choices_value = module_choices()
@@ -634,11 +642,21 @@ def forge_main_entry():
                                   elem_classes=["forge-workspace-hidden"])
 
     def hydrate_preset():
-        # Fold the independent startup model refresh into the hydration
-        # response so a late refresh cannot overwrite model selections.
-        refresh_models()
-        preset = shared.opts.forge_preset
-        return [preset, *on_preset_change(preset, apply_global=False), "<span data-forge-preset-ready='1'></span>"]
+        # Use the existing model list and initialize only this browser's
+        # component schema; explicit Refresh remains responsible for rescans.
+        try:
+            # Model choices were populated when the UI was constructed.
+            # Avoid repeating a potentially slow disk scan for every browser
+            # reconnect. The explicit model refresh control still rescans.
+            preset = shared.opts.forge_preset
+            if preset not in PresetArch.choices() or preset in shared.cmd_opts.disable_preset:
+                raise ValueError("Saved UI preset is invalid or disabled")
+            return [preset, *on_preset_change(preset, apply_global=False), "<span data-forge-preset-ready='1'></span>"]
+        except Exception:
+            logger.exception("Forge preset initialization failed")
+            # Keep the ready marker absent. The browser must not restore
+            # generation drafts against an uninitialized component schema.
+            return [gr.skip(), *[gr.skip() for _ in output_targets], "<span data-forge-preset-error='1'></span>"]
 
     # Let Gradio run first-session hydration after its client is mounted. Keep
     # the explicit event for an in-document remount after the initial load.

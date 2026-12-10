@@ -54,15 +54,27 @@ def paginated_token(token):
     return isinstance(token, str) and token.endswith((".m)", ".p)"))
 
 
-def split_restore_request(value):
+def decode_restore_request(value):
+    """Explicit layout override is independent of the immutable task token."""
     if not isinstance(value, str):
-        return None, 0
+        return None, 0, None
     token, separator, page = value.partition("#")
     if not separator:
-        return token, 0
-    if not paginated_token(token) or not page.isascii() or not page.isdecimal() or len(page) > 7:
-        return None, 0
-    return token, int(page)
+        return token, 0, None
+    if page == "full":
+        return token, 0, "full"
+    layout = None
+    if page.startswith("paged:"):
+        page = page[6:]
+        layout = "paged"
+    if (layout is None and not paginated_token(token)) or not page.isascii() or not page.isdecimal() or len(page) > 7:
+        return None, 0, None
+    return token, int(page), layout
+
+
+def split_restore_request(value):
+    token, page, _ = decode_restore_request(value)
+    return token, page
 
 
 def page_result(result, page=0, *, retained=True):

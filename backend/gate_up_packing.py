@@ -6,18 +6,22 @@ import torch
 from backend.projection_packing import coalesce_rows_many, joined_rows_many, MAX_PACK_BYTES
 
 
-def _operand(layer):
+def _operand(layer, *, allow_lora=False):
     from backend.quant_ops import QUANT_ALGOS, QuantizedTensor, TensorWiseINT8Layout
     from backend.sampling.invariant_cache import cache_dependencies_safe
     from backend.operations_mixed_precision import is_native_mixed_linear
     if (not is_native_mixed_linear(layer)
             or getattr(layer, "layout_type", None) != "TensorWiseINT8Layout"
             or not cache_dependencies_safe(layer)
-            or layer.weight_function or layer.bias_function or layer._full_precision_mm
+            or layer.bias_function or layer._full_precision_mm
             or getattr(layer, "forge_force_cast_weights", False)
             or getattr(layer, "input_scale", None) is not None
             or QUANT_ALGOS.get(getattr(layer, "quant_format", None), {}).get("quantize_input", True)):
         return None
+    if layer.weight_function:
+        from backend.operations_lora import mixed_int8_activation_lora
+        if not allow_lora or mixed_int8_activation_lora(layer) is None:
+            return None
     w = layer.weight
     if (type(w) is not QuantizedTensor or w.device.type != "cpu"
             or w._layout_cls != "TensorWiseINT8Layout" or type(w._params) is not TensorWiseINT8Layout.Params):
@@ -39,8 +43,8 @@ def _operand(layer):
     return w, q, s, bias
 
 
-def _group(layers, *, equal_width=False):
-    group = tuple(_operand(layer) for layer in layers)
+def _group(layers, *, equal_width=False, allow_lora=False):
+    group = tuple(_operand(layer, allow_lora=allow_lora) for layer in layers)
     if len(group) < 2 or any(item is None for item in group):
         return None
     first = group[0]
@@ -63,8 +67,12 @@ def pack_offloaded_gate_up(patcher, offloaded):
     pack_mlp = single_gpu_flag("pack_int8_gate_up")
     pack_attention = single_gpu_flag("pack_int8_qkv")
     if (not (pack_mlp or pack_attention)
-            or patcher.force_cast_weights or patcher.object_patches or patcher.weight_wrapper_patches):
+            or patcher.force_cast_weights or patcher.object_patches):
         return
+    if patcher.weight_wrapper_patches:
+        from backend.operations_lora import native_lora_residency_eligible
+        if not native_lora_residency_eligible(patcher):
+            return
     from backend.nn.lumina import FeedForward, NextDiT
     from backend.nn.flux import YakMLP, IntegratedFluxTransformer2DModel
     from backend.nn.krea import Attention as KreaAttention, SwiGLU, SingleStreamDiT
@@ -79,6 +87,13 @@ def pack_offloaded_gate_up(patcher, offloaded):
     from backend.nn.llm.llama import Qwen3_06B, Qwen3_4B, Qwen3_8B, Attention as TextAttention, MLP as TextMLP
     from backend.nn.t5 import IntegratedT5, T5Attention, T5DenseGatedActDense
     text = type(patcher.model) is JointTextEncoder
+    from backend.krea_batch_policy import batch_guard_active
+    if batch_guard_active():
+        from backend import memory_management
+        if (text or type(patcher.model) is not KModel
+                or type(patcher.model.diffusion_model) is not SingleStreamDiT
+                or memory_management.host_pressure_level() > 0):
+            return
     allowed_parents = None
     if text:
         if not single_gpu_flag("remaining_experiments") or not offloaded:
@@ -120,11 +135,25 @@ def pack_offloaded_gate_up(patcher, offloaded):
         full_names = [f"{name}.{n}" if name else n for n in names]
         keys = [f"{n}.{key}" for n in full_names for key in ("weight", "bias")]
         if (not all(n in offloaded_names for n in full_names)
-                or any(key in patcher.pinned or key in patcher.patches or key in patcher.backup for key in keys)):
+                or any(key in patcher.pinned or key in patcher.backup for key in keys)):
             continue
         layers = tuple(getattr(parent, n) for n in names)
+        allow_lora = (not text and type(parent) in (KreaAttention, SwiGLU, FeedForward, YakMLP, SelfCrossAttention)
+                      and not patcher.weight_inplace_update)
+        # Coalesce only unchanged offloaded bases with their exact deferred
+        # additive callback. Bias, resident and custom patches stay excluded.
+        if any(key in patcher.patches for key in keys):
+            from backend.patcher.base import LowVramPatch
+            if not allow_lora or any(f"{name}.bias" in patcher.patches for name in full_names):
+                continue
+            if any(f"{name}.weight" in patcher.patches and not any(
+                    type(callback) is LowVramPatch and callback.key == f"{name}.weight"
+                    and callback.patches is patcher.patches for callback in getattr(layer, "weight_function", ()))
+                    for name, layer in zip(full_names, layers)):
+                continue
         group = _group(layers, equal_width=not is_anima_attention
-                       and type(parent) not in (KreaAttention, TextAttention, T5Attention))
+                       and type(parent) not in (KreaAttention, TextAttention, T5Attention),
+                       allow_lora=allow_lora)
         if group is None:
             continue
         raw_parts = tuple(item[1] for item in group)
@@ -155,15 +184,17 @@ def pack_offloaded_gate_up(patcher, offloaded):
             patcher.pin_projection_group(weight_keys, joined_rows_many(*(w._qdata for w in new)))
 
 
-def try_packed_gate_up(source, first, second):
-    return _try_packed(source, (first, second), "pack_int8_gate_up", equal_width=True)
+def try_packed_gate_up(source, first, second, *, allow_lora=False):
+    from backend.krea_batch_policy import try_batch_optional
+    return try_batch_optional(lambda: _try_packed(source, (first, second), "pack_int8_gate_up", equal_width=True, allow_lora=allow_lora))
 
 
-def try_packed_projection_group(source, *layers):
-    return _try_packed(source, layers, "pack_int8_qkv", contiguous_outputs=True)
+def try_packed_projection_group(source, *layers, allow_lora=False):
+    from backend.krea_batch_policy import try_batch_optional
+    return try_batch_optional(lambda: _try_packed(source, layers, "pack_int8_qkv", contiguous_outputs=True, allow_lora=allow_lora))
 
 
-def _try_packed(source, layers, flag, *, equal_width=False, contiguous_outputs=False):
+def _try_packed(source, layers, flag, *, equal_width=False, contiguous_outputs=False, allow_lora=False):
     from backend.single_gpu_fastpaths import single_gpu_flag
     from backend.args import args
     if (not single_gpu_flag(flag)
@@ -172,9 +203,25 @@ def _try_packed(source, layers, flag, *, equal_width=False, contiguous_outputs=F
             or torch.is_autocast_enabled(source.device.type) or torch.compiler.is_compiling()
             or torch.cuda.get_device_capability(source.device) < (8, 0)):
         return None
-    group = _group(layers, equal_width=equal_width)
+    group = _group(layers, equal_width=equal_width, allow_lora=allow_lora)
     if group is None:
         return None
+    from backend.krea_batch_policy import batch_guard_active, batch_optional_allowance
+    guarded = batch_guard_active()
+    if guarded:
+        from backend.weight_prefetch import has_prefetched_weights
+        if not allow_lora or has_prefetched_weights(layers):
+            return None
+    loras = None
+    if any(layer.weight_function for layer in layers):
+        from backend.operations_lora import mixed_int8_activation_lora
+        from backend.weight_prefetch import has_prefetched_weights
+        # Prefer staged projections to duplicate packed H2D transfers.
+        if has_prefetched_weights(layers):
+            return None
+        loras = [mixed_int8_activation_lora(layer) if layer.weight_function else [] for layer in layers]
+        if any(patches is None for patches in loras):
+            return None
     first = group[0]
     raw = joined_rows_many(*(item[1] for item in group))
     m = source.numel() // source.shape[-1]
@@ -184,6 +231,28 @@ def _try_packed(source, layers, flag, *, equal_width=False, contiguous_outputs=F
     # contiguous Q/K/V destinations. No permanently duplicated GPU weights.
     output_bytes = m * n * source.element_size() * (2 if contiguous_outputs else 1)
     required = n * k + m * (k + 4) + output_bytes + n * (4 + source.element_size())
+    if loras is not None:
+        elem = source.element_size()
+        # Charge all adapter casts and resulting projection outputs, plus the
+        # largest sequential residual scratch. Retain the original headroom.
+        required += sum((up.numel() + down.numel()) * elem for patches in loras for up, down, _ in patches)
+        required += sum(m * width * elem for width, patches in zip(widths, loras) if patches)
+        required += max((m * (3 * up.shape[0] + down.shape[0]) * elem
+                         for patches in loras for up, down, _ in patches), default=0)
+    if guarded:
+        from backend.prefetch_runtime import request_workspace_cap, retained_transfer_bytes, remaining_workspace_budget
+        from backend.activation_quantization import retained_activation_bytes
+        from backend.sampling.invariant_cache import retained_invariant_bytes
+        # Bound additional transferred/retained operands separately from
+        # temporary outputs, which also must fit the actual live headroom.
+        operands = n * k + m * (k + 4) + n * (4 + source.element_size())
+        if loras is not None:
+            operands += sum((up.numel() + down.numel()) * source.element_size()
+                            for patches in loras for up, down, _ in patches)
+        available = remaining_workspace_budget(request_workspace_cap(), retained_transfer_bytes(),
+                                               retained_activation_bytes(), retained_invariant_bytes())
+        if operands > available or batch_optional_allowance(source.device, required) < required:
+            return None
     if (raw is None or raw.numel() > MAX_PACK_BYTES or source.shape[-1] != k or m <= 2
             or source.dtype != first[0]._params.orig_dtype
             or torch.cuda.mem_get_info(source.device)[0] < 512 * 1024**2 + required):
@@ -223,4 +292,9 @@ def _try_packed(source, layers, flag, *, equal_width=False, contiguous_outputs=F
     if out is None:
         return None
     parts = out.split(widths, dim=-1)
+    if loras is not None:
+        from backend.operations_lora import apply_activation_space_lora
+        return tuple(apply_activation_space_lora(part.contiguous(), source, patches) if patches
+                     else part.contiguous() if contiguous_outputs else part
+                     for part, patches in zip(parts, loras))
     return tuple(part.contiguous() for part in parts) if contiguous_outputs else parts

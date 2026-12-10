@@ -32,6 +32,7 @@ import torch
 from backend import memory_management, utils
 from backend.float import stochastic_rounding
 from backend.logging import setup_logger
+from backend.preparation_timing import phase, timed
 from backend.patcher.lora import merge_lora_to_weight, string_to_seed
 from backend.quant_ops import QuantizedTensor
 
@@ -561,6 +562,7 @@ class ModelPatcher:
         for key in list(self.pinned):
             self.unpin_weight(key)
 
+    @timed("placement/build module list")
     def _load_list(self):
         loading = []
         for n, m in self.model.named_modules():
@@ -591,6 +593,7 @@ class ModelPatcher:
                 loading.append((module_offload_mem, module_mem, n, m, params))
         return loading
 
+    @timed("placement/patch and transfer")
     def load(self, device_to=None, lowvram_model_memory=0, force_patch_weights=False, full_load=False):
         from modules.batch_resources import evict_bulk_graph
         evict_bulk_graph(self.model)
@@ -608,14 +611,16 @@ class ModelPatcher:
         placement_owner = None
         placement_prefixes = ()
         placement_samples = []
-        # Fresh, unpatched single-device loads only. The measured planner
-        # replays the original scratch-reserve arithmetic and admission order.
+        # Fresh, single-device loads only. Standard additive native patches
+        # may use revision-specific evidence, with unchanged scratch reserves.
         from backend.single_gpu_fastpaths import single_gpu_flag
         if ((single_gpu_flag("residency_plan") or single_gpu_flag("krea_hot_residency"))
                 and not full_load and not force_patch_weights
                 and getattr(device_to, "type", None) == "cuda"
-                and not self.force_cast_weights and not self.patches and not self.object_patches
-                and not self.weight_wrapper_patches and not self.backup
+                and not self.force_cast_weights and not self.object_patches
+                and (not self.patches and not self.weight_wrapper_patches
+                     or getattr(self, "_forge_lora_residency_revision", None) == self.patches_uuid)
+                and not self.backup
                 and not getattr(self, "extra_model_patchers_during_sampling", None)):
             from backend.args import args
             from backend.modules.k_model import KModel
@@ -624,7 +629,8 @@ class ModelPatcher:
             if (type(self.model) is KModel
                     and not getattr(self.model.diffusion_model, "_anima_shard_devices", None)
                     and cache_dependencies_safe(self.model.diffusion_model)):
-                evidence = load_plan(args.residency_plan, self.model.diffusion_model) if args.residency_plan else None
+                evidence = (load_plan(args.residency_plan, self.model.diffusion_model)
+                            if args.residency_plan and not self.patches and not self.weight_wrapper_patches else None)
                 ordered = loading
                 if evidence:
                     ordered = fresh_load_order(loading, evidence)
@@ -767,13 +773,14 @@ class ModelPatcher:
                 module.to(device_to)
 
         from backend.gate_up_packing import pack_offloaded_gate_up
-        pack_offloaded_gate_up(self, offloaded)
+        with phase("placement/coalesce and pin offloaded weights"):
+            pack_offloaded_gate_up(self, offloaded)
 
-        for x in offloaded:
-            n = x[1]
-            params = x[3]
-            for param in params:
-                self.pin_weight_to_device(key_param_name_to_key(n, param))
+            for x in offloaded:
+                n = x[1]
+                params = x[3]
+                for param in params:
+                    self.pin_weight_to_device(key_param_name_to_key(n, param))
 
         usable_stat = "{:.2f} MB usable, ".format(lowvram_model_memory / (1024 * 1024)) if lowvram_model_memory < 1e32 else ""
         if lowvram_counter > 0:

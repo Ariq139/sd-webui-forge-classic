@@ -11,7 +11,7 @@ from backend.nn.flux import EmbedND
 from backend.nn.krea import _imgids
 from backend.operations_lora import activation_space_lora_patches
 from backend.operations_mixed_precision import mixed_precision_ops
-from backend.patcher.base import OnlineLoRAPatch
+from backend.patcher.base import LowVramPatch, OnlineLoRAPatch
 from backend.quant_ops import ck
 from backend.sampling.condition import ConditionCrossAttn
 from backend.sampling.sampling_function import (
@@ -54,6 +54,23 @@ class PerformanceOptimizationTests(unittest.TestCase):
         expected = torch.nn.functional.linear(inputs, merged_weight)
         torch.testing.assert_close(result, expected, rtol=1e-5, atol=1e-6)
 
+    def test_low_vram_activation_chain_matches_dense_merge(self):
+        up = torch.tensor([[1.0, -2.0], [0.5, 3.0]])
+        down = torch.tensor([[2.0, 1.0, -1.0], [-1.0, 0.25, 2.0]])
+        first = online_lora(up, down, strength=0.5, alpha=2.0)
+        second = online_lora(up, down, strength=-0.125)
+        low = LowVramPatch("weight", {"weight": first.patch + second.patch})
+        self.assertIsNone(activation_space_lora_patches([low], [], 3, 2))
+        patches = activation_space_lora_patches([low, second], [], 3, 2, allow_low_vram=True)
+        self.assertEqual(len(patches), 3)
+        weight = torch.randn(2, 3)
+        inputs = torch.randn(2, 4, 3)
+        merged = second(low(weight.clone()))
+        actual = operations.apply_activation_space_lora(torch.nn.functional.linear(inputs, weight), inputs, patches)
+        torch.testing.assert_close(actual, torch.nn.functional.linear(inputs, merged), rtol=1e-5, atol=1e-6)
+        low.patches["weight"].append(online_lora(up, down, offset=(0, 0, 1)).patch[0])
+        self.assertIsNone(activation_space_lora_patches([low, second], [], 3, 2, allow_low_vram=True))
+
     def test_unit_strength_lora_weight_merge_keeps_expected_delta(self):
         up = torch.tensor([[1.0, -2.0], [0.5, 3.0]])
         down = torch.tensor([[2.0, 1.0, -1.0], [-1.0, 0.25, 2.0]])
@@ -91,6 +108,38 @@ class PerformanceOptimizationTests(unittest.TestCase):
         result = layer(inputs)
         merged = layer.weight + 0.5 * (up @ down)
         torch.testing.assert_close(result, torch.nn.functional.linear(inputs, merged), rtol=1e-5, atol=1e-6)
+
+    def test_low_vram_dense_and_mixed_linear_skip_legacy_merging(self):
+        up = torch.randn(2, 2)
+        down = torch.randn(2, 3)
+        x = torch.randn(2, 4, 3)
+        weight = torch.randn(2, 3)
+        patch = online_lora(up, down, strength=0.5)
+        with operations.using_forge_operations(device=torch.device("cpu"), dtype=torch.float32):
+            dense = torch.nn.Linear(3, 2, bias=False)
+        mixed = mixed_precision_ops(compute_dtype=torch.float32).Linear(3, 2, bias=False, device="cpu")
+        for layer in (dense, mixed):
+            layer.eval()
+            layer.weight = torch.nn.Parameter(weight.clone(), requires_grad=False)
+            layer.weight_function = [LowVramPatch("weight", {"weight": patch.patch})]
+            with torch.no_grad(), mock.patch.object(LowVramPatch, "__call__", side_effect=AssertionError("dense merge")):
+                result = layer(x)
+            torch.testing.assert_close(result, torch.nn.functional.linear(x, weight + 0.5 * (up @ down)),
+                                       rtol=1e-5, atol=1e-6)
+
+    def test_owned_residual_does_not_change_input_or_adapter(self):
+        from backend.operations_lora import apply_activation_space_lora
+        x = torch.randn(2, 4, 3)
+        up, down = torch.randn(2, 2), torch.randn(2, 3)
+        base = torch.randn(2, 4, 2)
+        x_before, up_before, down_before = x.clone(), up.clone(), down.clone()
+        with torch.no_grad():
+            expected = apply_activation_space_lora(base, x, [(up, down, 0.25)])
+            owned = base.clone()
+            actual = apply_activation_space_lora(owned, x, [(up, down, 0.25)], owned_output=True)
+            self.assertIs(actual, owned)
+        torch.testing.assert_close(actual, expected)
+        self.assertTrue(torch.equal(x, x_before) and torch.equal(up, up_before) and torch.equal(down, down_before))
 
     def test_unsupported_online_lora_uses_legacy_path(self):
         up = torch.ones((2, 2))
@@ -201,8 +250,8 @@ class PerformanceOptimizationTests(unittest.TestCase):
     def test_offloaded_manual_cast_keeps_transfer_stream_dependencies(self):
         source_device = torch.device("cpu")
         target_device = torch.device("cuda", 0)
-        weight = SimpleNamespace(device=source_device)
-        bias = SimpleNamespace(device=source_device)
+        weight = torch.empty((1, 1), device=source_device)
+        bias = torch.empty(1, device=source_device)
         layer = SimpleNamespace(weight=weight, bias=bias, weight_function=[], bias_function=[])
         offload_stream = object()
         input_tensor = SimpleNamespace(device=target_device, dtype=torch.float32)

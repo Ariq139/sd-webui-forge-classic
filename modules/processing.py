@@ -27,6 +27,7 @@ import modules.shared as shared
 from backend import args, memory_management
 from backend.logging import setup_logger
 from backend.performance import record_region
+from backend.preparation_timing import phase, preparation_request
 from backend.image_postprocessing import can_decode_direct_pixels, chw_to_uint8
 from backend.modules.k_prediction import rescale_zero_terminal_snr_sigmas
 from backend.utils import hash_tensor
@@ -472,7 +473,8 @@ class StableDiffusionProcessing:
 
         shared.sd_model.set_clip_skip(int(opts.CLIP_stop_at_last_layers))
 
-        cache[1] = function(shared.sd_model, required_prompts, steps, hires_steps)
+        with phase("conditioning/text encode and scheduling"):
+            cache[1] = function(shared.sd_model, required_prompts, steps, hires_steps)
 
         last_extra_generation_params = args.dynamic_args.last_extra_generation_params
 
@@ -981,6 +983,7 @@ def apply_model_capabilities(p: StableDiffusionProcessing):
 _overridden_modules: Optional[list[str]] = None
 
 
+@preparation_request
 def process_images(p: StableDiffusionProcessing) -> Processed:
     """applies settings overrides (if any) before processing images, then restores settings as applicable."""
     if p.scripts is not None:
@@ -1321,7 +1324,8 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
     with torch.inference_mode():
         with devices.autocast():
             if not grouped_img2img:
-                p.init(p.all_prompts, p.all_seeds, p.all_subseeds)
+                with phase("request/latent and sampler init"):
+                    p.init(p.all_prompts, p.all_seeds, p.all_subseeds)
 
             # for OSX, loading the model during sampling changes the generated picture, so it is loaded here
             if shared.opts.live_previews_enable and opts.show_progress_type == "Approx NN":
@@ -1337,6 +1341,12 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
             p.iteration = n
             if state.interrupted or state.stopping_generation:
                 break
+            # Track actual processing batches independently of the legacy
+            # sampler-pass counter (hires fix increments that twice).
+            hires = bool(getattr(p, "enable_hr", False))
+            skipped_first = hires and getattr(p, "firstpass_image", None) is not None
+            state.forge_batch_progress = (n + 1, None if p.infinite_generation else p.n_iter,
+                                          state.job_no + int(skipped_first), 2 if hires and not skipped_first else 1)
             if n and not p._retain_all_pixels:
                 p.pixels_after_sampling.clear()
 
@@ -1418,14 +1428,16 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
             p.parse_extra_network_prompts()
 
             if not p.disable_extra_networks:
-                extra_networks.activate(p, p.extra_network_data)
+                with phase("request/extra networks and LoRA"):
+                    extra_networks.activate(p, p.extra_network_data)
 
             p.sd_model.forge_objects = p.sd_model.forge_objects_after_applying_lora.shallow_copy()
 
             if p.scripts is not None:
                 p.scripts.process_batch(p, batch_number=n, prompts=p.prompts, seeds=p.seeds, subseeds=p.subseeds)
 
-            p.setup_conds()
+            with phase("request/conditioning"):
+                p.setup_conds()
             if n == 0:
                 _bulk_keep_models(p, _shape)
             p.extra_generation_params.update(p.sd_model.extra_generation_params)
@@ -1459,7 +1471,12 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
             invariant_mib = getattr(backend_args, "invariant_cache_mib", 0)
             if any(getattr(backend_args, key, None) is not None for key in ("multi_gpu_anima", "parallel_cfg", "parallel_batch")):
                 invariant_mib = 0
-            with sampling_krea_cache_scope(cache_namespace, position_embedder=position_embedder), sampling_invariant_scope(invariant_mib * 1024 * 1024):
+            invariant_bytes = invariant_mib * 1024 * 1024
+            adaptive_adapters = bool(invariant_bytes and getattr(backend_args, "activation_space_lora", False)
+                    and (getattr(unet_patcher, "patches", None) or getattr(unet_patcher, "weight_wrapper_patches", None)))
+            adapter_reserve = invariant_bytes // 2 if adaptive_adapters else 0
+            with sampling_krea_cache_scope(cache_namespace, position_embedder=position_embedder), sampling_invariant_scope(
+                    invariant_bytes, adapter_reserve=adapter_reserve, adaptive_adapters=adaptive_adapters):
                 samples_ddim = p.sample(conditioning=p.c, unconditional_conditioning=p.uc, seeds=p.seeds, subseeds=p.subseeds, subseed_strength=p.subseed_strength, prompts=p.prompts)
 
             for sample_index, x_sample in enumerate(samples_ddim):

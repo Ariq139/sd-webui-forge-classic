@@ -36,9 +36,9 @@ function forgeRestartedTaskMissing(previous, response) {
 }
 
 function forgeRecoveryGrace(record, now = Date.now()) {
-    // Keep the original grace for new submissions, which may not have been
-    // registered yet. Old records from before server IDs need not wait 90s.
-    return record && !record.serverInstance && Number.isFinite(record.startedAt) &&
+    // Old saved jobs have already had time to register. An unknown task
+    // must still be confirmed by an authoritative response, not a timeout.
+    return record && Number.isFinite(record.startedAt) &&
         now - record.startedAt > 90000 ? 5 : 90;
 }
 
@@ -250,20 +250,38 @@ class ForgeGenerationRecovery {
             if (this.attempts < 3 && this.env.visible()) this.watch();
             else this.setBusy(false);
         }, 15000);
+        if (this.record.layoutOverride === "full") return token + "#full";
+        if (this.record.layoutOverride === "paged") return token + "#paged:" + (this.record.page || 0);
         return forgePaginatedToken(token) ? token + "#" + (this.record.page || 0) : token;
     }
 
     changePage(page) {
         if (!this.record || this.restoring || !this.record.delivered || this.record.terminal
-                || !Number.isInteger(page) || page < 0 || page >= this.record.pages || page === this.record.page) return;
+                || this.record.layoutOverride === "full"
+                || !Number.isInteger(page) || page < 0 || page >= this.record.pages || page === this.record.page) return false;
         this.record.page = page;
         this.record.recover = true;
         this.persist(true);
         this.attempts = 0;
         if (!this.env.restore(this.tab)) this.watch();
+        return true;
     }
 
-    receive(raw, page = null) {
+    changeLayout(layout) {
+        if (!["full", "paged"].includes(layout) || !this.record?.delivered || !this.record.serverDone
+                || this.restoring || this.record.terminal) return false;
+        const current = this.record.layoutOverride || (forgePaginatedToken(this.record.token) ? "paged" : "full");
+        if (layout === current) return false;
+        this.record.layoutOverride = layout;
+        this.record.page = 0;
+        this.record.recover = true;
+        this.persist(true);
+        this.attempts = 0;
+        if (!this.env.restore(this.tab)) this.watch();
+        return true;
+    }
+
+    receive(raw, page = null, layout = null) {
         const match = forgeReceiptPattern.exec(raw || "");
         if (!match || !this.record || this.lastReceipt === raw) return;
         this.lastReceipt = raw;
@@ -280,7 +298,9 @@ class ForgeGenerationRecovery {
             return;
         }
         const full = kind === "normal" || kind === "restore";
-        if (full && page && page.page !== (this.record.page || 0)) {
+        if (full && ((this.record.layoutOverride && layout !== this.record.layoutOverride)
+                || (!this.record.layoutOverride && layout)
+                || (page && page.page !== (this.record.page || 0)))) {
             // An older page's Gradio output arrived out of order. Reapply the
             // requested page without acknowledging this delivery.
             this.record.recover = true;
@@ -323,6 +343,13 @@ class ForgeGenerationRecovery {
 
     resume(reload = false) {
         if (!this.record || !this.env.visible()) return;
+        const saved = this.env.read(this.tab);
+        if (saved?.token === this.record.token && saved.serverDone && !this.record.serverDone) {
+            this.stop();
+            this.record = {...saved};
+            this.persistedRecord = {...saved};
+            this.restoring = false;
+        }
         this.refreshStats();
         // A terminal record remains terminal across subsequent page reloads.
         // Only an explicit Restore action may request it again.

@@ -29,6 +29,7 @@ class State:
     sampling_step: int = 0
     sampling_steps: int = 0
     sampling_active: bool = False
+    forge_batch_progress = None
     current_latent = None
     current_image = None
     current_image_sampling_step = 0
@@ -128,6 +129,7 @@ class State:
         self.sampling_step = 0
         self.sampling_steps = 0
         self.sampling_active = False
+        self.forge_batch_progress = None
         self.preview_step = 0
         self.time_start = time.time()
         self.job_count = -1

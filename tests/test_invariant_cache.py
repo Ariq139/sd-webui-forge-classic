@@ -76,3 +76,66 @@ def test_adapter_version_and_inference_tensor_bypass():
             cached_adapter_cast(t, inputs, cast)
             cached_adapter_cast(t, inputs, cast)
         assert len(calls) == 4
+
+def test_adapter_reservation_shares_existing_cache_budget():
+    from backend.sampling.invariant_cache import InvariantCache
+    cache = InvariantCache(64, adapter_reserve=32)
+    value = torch.zeros(4, dtype=torch.float32)
+    assert cache.put(("invariant", 1), value.clone())
+    assert cache.put(("invariant", 2), value.clone())
+    assert not cache.put(("invariant", 3), value.clone())
+    assert cache.put(("adapter", 1), value.clone(), adapter=True)
+    assert cache.put(("adapter", 2), value.clone(), adapter=True)
+    assert not cache.put(("adapter", 3), value.clone(), adapter=True)
+    assert cache.bytes_used == 64 and cache.adapter_bytes == 32
+    cache.clear()
+    assert cache.bytes_used == cache.adapter_bytes == 0
+
+
+def test_builtin_adapter_load_keeps_version_counter_inside_inference_mode(tmp_path):
+    from safetensors.torch import save_file, load_file
+    from backend.adapter_key_maps import read_versioned_adapter
+    path = str(tmp_path / "adapter.safetensors")
+    save_file({"down": torch.ones(2, 3)}, path)
+    calls = []
+    def cast(t, device, dtype):
+        calls.append(t)
+        return t.to(device=device, dtype=dtype)
+    with torch.inference_mode(), sampling_invariant_scope(1024):
+        source = read_versioned_adapter(load_file, path)["down"]
+        assert not source.is_inference()
+        inputs = torch.ones(1, 3, dtype=torch.float64)
+        first = cached_adapter_cast(source, inputs, cast)
+        assert cached_adapter_cast(source, inputs, cast) is first
+        source.add_(1)
+        second = cached_adapter_cast(source, inputs, cast)
+        assert second is not first and len(calls) == 2
+        torch.testing.assert_close(second, torch.full_like(second, 2))
+
+
+def test_adaptive_cache_yields_to_base_transfer_without_readmission(capsys):
+    from backend.sampling.invariant_cache import InvariantCache
+    cache = InvariantCache(128, adapter_reserve=32, adaptive_adapters=True)
+    value = torch.ones(8, dtype=torch.float32)
+    assert cache.put(("invariant", 1), value.clone())
+    assert cache.put(("adapter", 1), value.clone(), adapter=True)
+    assert cache.put(("adapter", 2), value.clone(), adapter=True)
+    cache.sources[1], cache.sources[2] = object(), object()
+    assert cache.reclaim_adapters(1) == 32
+    assert cache.bytes_used == 64 and cache.adapter_bytes == 32
+    assert ("adapter", 1) in cache.entries and 2 not in cache.sources
+    assert not cache.put(("adapter", 3), value.clone(), adapter=True)
+    assert cache.reclaim_adapters(33) == 0
+    cache.clear()
+    assert cache.bytes_used == cache.adapter_bytes == 0
+
+
+def test_adaptive_workspace_charge_only_for_active_adapter_scope():
+    from backend.sampling.invariant_cache import retained_adaptive_invariant_bytes
+    with sampling_invariant_scope(128) as cache:
+        assert cache.put(("invariant", 1), torch.ones(4))
+        assert retained_adaptive_invariant_bytes() == 0
+    with sampling_invariant_scope(128, adaptive_adapters=True) as cache:
+        assert cache.put(("invariant", 1), torch.ones(4))
+        assert retained_adaptive_invariant_bytes() == 16
+    assert retained_adaptive_invariant_bytes() == 0

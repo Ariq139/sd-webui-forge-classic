@@ -104,7 +104,7 @@ def ordinary_pool(device):
     return session.ordinary
 
 
-def try_pooled_dense_linear(layer, x):
+def try_pooled_dense_linear(layer, x, *, allow_lora=False):
     from backend import memory_management
     from backend.operations import ForgeOperations, _NATIVE_TORCH_LINEAR, _NATIVE_WEIGHTS_MANUAL_CAST, weights_manual_cast
     from backend.sampling.invariant_cache import cache_dependencies_safe
@@ -117,7 +117,7 @@ def try_pooled_dense_linear(layer, x):
             or w.dtype != x.dtype or w.ndim != 2 or not w.is_contiguous()
             or b is not None and (type(b) is not torch.nn.Parameter or b.dtype != x.dtype
                                  or b.device.type != "cpu" and b.device != x.device or not b.is_contiguous())
-            or layer.weight_function or layer.bias_function or getattr(layer, "weight_scale", None) is not None
+            or (layer.weight_function and not allow_lora) or layer.bias_function or getattr(layer, "weight_scale", None) is not None
             or getattr(layer, "forge_force_cast_weights", False)
             or torch.is_grad_enabled() or torch.is_autocast_enabled(x.device.type)
             or torch.nn.functional.linear is not _NATIVE_TORCH_LINEAR

@@ -35,6 +35,7 @@ import torch
 
 from backend.args import args, use_single_gpu_if_secondary_unavailable
 from backend.logging import setup_logger
+from backend.preparation_timing import timed
 from backend.quant_ops import QuantizedTensor, ck
 
 if TYPE_CHECKING:
@@ -596,13 +597,11 @@ class LoadedModel:
     def uses_device(self, device):
         return device in self.model.resident_devices() if hasattr(self.model, "resident_devices") else self.device == device
 
-    def model_load(self, lowvram_model_memory=0, force_patch_weights=False, force_full_load=False):
+    def resident_unchanged(self):
         model = self.model
         resident_state = (self.device, model.current_device, model.model_dtype(), model.loaded_size(), model.patches_uuid, model.force_cast_weights, vram_state)
-        if (
-            not force_patch_weights and not force_full_load
-            and lowvram_model_memory >= 0
-            and vram_state is not VRAMState.NO_VRAM
+        return (
+            vram_state is not VRAMState.NO_VRAM
             and self.real_model is not None and self.real_model() is model.model
             and self._resident_state == resident_state
             and model.current_device == self.device
@@ -611,7 +610,11 @@ class LoadedModel:
             and model.model.current_weight_patches_uuid == model.patches_uuid
             and not model.object_patches and not model.weight_wrapper_patches
             and model.model_options == {"transformer_options": {}}
-        ):
+        )
+
+    def model_load(self, lowvram_model_memory=0, force_patch_weights=False, force_full_load=False):
+        model = self.model
+        if not force_patch_weights and not force_full_load and lowvram_model_memory >= 0 and self.resident_unchanged():
             return model.model
 
         with torch.cuda.device(self.device) if is_device_cuda(self.device) else nullcontext():
@@ -734,6 +737,7 @@ def minimum_inference_memory() -> float:
     return (1024 * 1024 * 1024) * 0.8 + extra_reserved_memory()
 
 
+@timed("placement/reclaim VRAM")
 def free_memory(memory_required: float, device: torch.device, keep_loaded: list["LoadedModel"] = []):
     from backend.prefetch_runtime import release_idle_prefetch
     from modules.batch_resources import current_bulk, evict_bulk_graph
@@ -790,6 +794,7 @@ def free_memory(memory_required: float, device: torch.device, keep_loaded: list[
     return unloaded_models
 
 
+@timed("placement/models")
 def load_models_gpu(models: list["ModelPatcher"], memory_required: float = 0, force_patch_weights: bool = False, minimum_memory_required: float = None, force_full_load: bool = False):
     execution_start_time = time.perf_counter()
     reclaim_host_pins()
@@ -858,6 +863,28 @@ def load_models_gpu(models: list["ModelPatcher"], memory_required: float = 0, fo
                 model_to_unload.model.detach(unpatch_all=False)
                 if model_to_unload.model_finalizer is not None:
                     model_to_unload.model_finalizer.detach()
+
+    # Repeated positive/negative conditioning often requests an already
+    # fully resident encoder. Skip redundant eviction/allocator passes only
+    # when driver-free memory alone meets the complete original reserve.
+    if (len(models_to_load) == 1 and not force_patch_weights and not force_full_load
+            and not DISABLE_SMART_MEMORY and not signal_empty_cache):
+        loaded = models_to_load[0]
+        if loaded in current_loaded_models and is_device_cuda(loaded.device):
+            from backend.patcher.clip import JointTextEncoder
+            from backend.patcher.base import ModelPatcher
+            from modules.batch_resources import current_bulk
+            if (type(loaded.model) is ModelPatcher and type(loaded.model.model) is JointTextEncoder
+                    and current_bulk() is None and not loaded.model.patches
+                    and not loaded.model.force_cast_weights and loaded.resident_unchanged()
+                    and loaded.model_memory_required(loaded.device) == 0
+                    and host_pressure_level() == 0):
+                from backend.prefetch_runtime import release_idle_prefetch
+                release_idle_prefetch()
+                if torch.cuda.mem_get_info(loaded.device)[0] > max(extra_mem, minimum_memory_required):
+                    current_loaded_models.remove(loaded)
+                    current_loaded_models.insert(0, loaded)
+                    return
 
     total_memory_required = {}
     sharded_devices = set()
@@ -1678,6 +1705,7 @@ def synchronize():
 signal_empty_cache = False
 
 
+@timed("placement/allocator cleanup")
 def soft_empty_cache(force=True):
     global signal_empty_cache
 
@@ -1695,7 +1723,8 @@ def soft_empty_cache(force=True):
     elif is_intel_xpu():
         torch.xpu.synchronize()
         torch.xpu.empty_cache()
-    elif torch.cuda.is_available():
+    elif torch.cuda.is_initialized():
+        # No PyTorch CUDA cache or pending transfer exists before initialization.
         torch.cuda.synchronize()
         # Transfers still pending at the first trim are complete now.
         release_idle_prefetch()

@@ -837,8 +837,43 @@ table.popup-table .link {
     padding: 1em;
 }
 
+/* Give native tab navigation its full measured width, then scroll the
+   wrapper instead of exposing Gradio's overflow dropdown. */
+.tab-wrapper.forge-scroll-tabs {
+    width: 100%; max-width: 100%; min-width: 0;
+    justify-content: flex-start; overflow-x: auto; overflow-y: hidden;
+    height: auto !important; min-height: var(--size-8, 2rem);
+    scrollbar-width: thin; scrollbar-color: var(--border-color-primary) transparent;
+    padding-bottom: var(--size-2, .5rem);
+    box-sizing: border-box; -webkit-overflow-scrolling: touch;
+}
+.tab-wrapper.forge-scroll-tabs > .tab-container.visually-hidden {
+    width: max-content !important; min-width: max-content !important;
+    max-width: none !important; display: flex !important; flex-wrap: nowrap !important;
+    position: absolute !important; left: 0; top: 0; visibility: hidden; pointer-events: none;
+    height: 1px !important; padding: 0 !important; margin: 0 !important;
+    overflow: hidden !important; clip: rect(0,0,0,0);
+}
+.tab-wrapper.forge-scroll-tabs > .tab-container[role="tablist"] {
+    width: max(100%, var(--forge-tab-content-width, 0px)) !important;
+    min-width: max(100%, var(--forge-tab-content-width, 0px)) !important;
+    flex: 0 0 auto !important; justify-content: flex-start !important;
+    min-height: var(--size-8, 2rem);
+    flex-wrap: nowrap !important; overflow: visible !important;
+}
+.tab-wrapper.forge-scroll-tabs > .tab-container > button {
+    flex: 0 0 auto !important; white-space: nowrap;
+}
+/* Keep native overflow as a fallback until Gradio has rendered every
+   visible tab. Unhide the original menu without clipping its popup. */
+.tab-wrapper.forge-scroll-tabs:not(.forge-scroll-tabs-ready) { overflow: visible; }
+.tab-wrapper.forge-scroll-tabs-ready > .overflow-menu { display: none !important; }
+@media (max-width: 700px) {
+    .tab-wrapper.forge-scroll-tabs > .tab-container[role="tablist"] { overflow: visible !important; }
+}
+
 /* Gradio 5.29 can leave an orphan tab button in the visible tab list. */
-.tab-wrapper > .tab-container[role="tablist"] > button:not([id]):not([aria-controls]) {
+.tab-wrapper > .tab-container[role="tablist"] > button:not([id]):not([aria-controls]):not([data-tab-id]) {
     display: none !important;
 }
 
@@ -2548,45 +2583,80 @@ div.xyz_entries button.secondary {
     touch-action: none;
 }
 
-#lightboxModal > img.modalImageFullscreen {
-    touch-action: pan-y pinch-zoom;
+/* The lightbox handles focal-point zoom, pinch and pan locally. */
+#lightboxModal { overflow: hidden; }
+#lightboxModal > #modalImage {
+    position: absolute; inset: 0; width: 100%; height: 100%; min-height: 0;
+    max-width: none; max-height: none; object-fit: contain; margin: 0;
+    transform-origin: center; touch-action: none; z-index: 0;
 }
+#lightboxModal > #modalImage.forge-image-pannable { cursor: grab; }
+#lightboxModal > #modalImage.forge-image-pannable:active { cursor: grabbing; }
+#lightboxModal > .modalControls, #lightboxModal > .modalPrev, #lightboxModal > .modalNext { z-index: 2; }
+#lightboxModal > #modal_completed_status, #lightboxModal > #modal_completed_actions { z-index: 3; }
 
 /* Render the actual button for mobile recovery; visibility is controlled by JS. */
 .forge-restore-progress { display: none !important; }
 .forge-recovery-stats { margin-top: .25rem; font-size: .9em; }
 
-/* Keep the gallery layout selector in the existing action toolbar. */
-.image-buttons > .forge-gallery-mode {
-    flex: 0 0 auto; align-self: end; width: auto; min-width: 0;
-    height: 2.4em; padding: 0 .25em; font-size: .85rem;
-    border: 1px solid var(--border-color-primary); border-radius: .35rem;
-    background: var(--input-background-fill, var(--background-fill-primary)); color: inherit;
+/* Gallery controls use the active Gradio theme; no native select popup. */
+.image-buttons > .forge-gallery-mode { flex: 0 1 auto; min-width: 0; max-width: 100%; align-self: center; }
+.forge-gallery-mode:not(.forge-gallery-segments) { display: inline-flex; gap: .35rem; align-items: center; font-size: var(--text-sm, .85rem); padding: .35rem; }
+.forge-gallery-segments { display: inline-flex; gap: 0; }
+.forge-gallery-segments > button { border-radius: 0; }
+.forge-gallery-segments > button:first-child { border-radius: var(--radius-sm, .35rem) 0 0 var(--radius-sm, .35rem); }
+.forge-gallery-segments > button:last-child { border-radius: 0 var(--radius-sm, .35rem) var(--radius-sm, .35rem) 0; }
+.forge-gallery-segments > button + button { border-left-width: 0; }
+.forge-gallery-button {
+    display: inline-flex; justify-content: center; align-items: center;
+    min-height: 36px; min-width: 36px; padding: .35rem .65rem;
+    border: var(--button-border-width, 1px) solid var(--button-secondary-border-color, var(--border-color-primary));
+    border-radius: var(--button-small-radius, var(--radius-sm, .35rem));
+    background: var(--button-secondary-background-fill); color: var(--button-secondary-text-color);
+    font: inherit; font-size: var(--text-sm, .85rem); font-weight: var(--button-small-text-weight, 500);
+    box-shadow: var(--button-shadow); cursor: pointer; white-space: nowrap;
+}
+.forge-gallery-button:hover:not(:disabled) { background: var(--button-secondary-background-fill-hover); color: var(--button-secondary-text-color-hover); }
+.forge-gallery-button[aria-pressed="true"] { border-color: var(--color-accent); color: var(--color-accent); background: var(--background-fill-secondary); }
+.forge-gallery-button:disabled { opacity: .45; cursor: default; }
+.forge-gallery-pager { display: flex; align-items: center; justify-content: center; gap: .35rem; flex-wrap: wrap; margin: .4rem 0; }
+.forge-gallery-page-label { min-width: 4ch; text-align: center; font-size: var(--text-sm, .85rem); color: var(--body-text-color); font-variant-numeric: tabular-nums; }
+.forge-gallery-pager > button:first-child, .forge-gallery-pager > button:nth-child(3) { font-size: 1.25rem; }
+@media (pointer: coarse), (max-width: 700px) {
+    .forge-gallery-button { min-height: 44px; min-width: 44px; }
+    .image-buttons > .forge-gallery-segments { justify-content: center; flex: 1 1 100%; }
 }
 
-/* Only the current page is delivered to a paginated native gallery. */
-.forge-mobile-pager { display: flex; align-items: center; justify-content: space-between; gap: .5rem; flex-wrap: wrap; margin: .4rem 0; }
-.forge-mobile-pager button { min-height: 44px; padding: .4rem .75rem; border: 1px solid var(--border-color-primary); border-radius: .4rem; }
-.forge-mobile-pager button:disabled { opacity: .45; }
-
-/* Current sampler pass and independently paged completed-image gallery. */
-.forge-sampling-progress { margin: .25rem 0 .5rem; font-size: .85rem; }
-.forge-sampling-progress progress { display: block; width: 100%; height: .65rem; margin-top: .2rem; accent-color: var(--primary-500, #16a34a); }
-.forge-sampling-progress[hidden] { display: none !important; }
+/* Match Gradio 5.29's status tracker, with two full-width tracks. */
+.forge-generation-progress { display: grid; gap: var(--size-2, .5rem); width: 100%; margin-bottom: var(--size-2, .5rem); }
+.forge-generation-progress[hidden], .forge-generation-progress [hidden] { display: none !important; }
+.forge-progress-row { min-width: 0; display: grid; gap: var(--size-1, .25rem); }
+.forge-progress-label { color: var(--body-text-color); text-align: center; font-size: var(--text-sm, .85rem); font-family: var(--font-mono, monospace); overflow-wrap: anywhere; }
+.forge-progress-track { width: 100%; height: var(--size-4, 16px); border: 1px solid var(--border-color-primary); background: var(--background-fill-primary); overflow: hidden; box-sizing: border-box; }
+.forge-progress-fill { height: 100%; width: 0; background-color: var(--loader-color, var(--color-accent, #f97316)); transition: width 150ms ease-out; }
+@media (prefers-reduced-motion: reduce) { .forge-progress-fill { transition: none; } }
 .forge-completed-gallery { margin: .5rem 0; border: 1px solid var(--border-color-primary); padding: .5rem; border-radius: .5rem; }
 .forge-completed-gallery > summary { font-weight: 600; cursor: pointer; }
-.forge-completed-nav { display: flex; gap: .35rem; justify-content: space-between; margin: .4rem 0; }
-.forge-completed-gallery button { min-height: 40px; padding: .25rem .5rem; border: 1px solid var(--border-color-primary); border-radius: .35rem; }
 .forge-completed-gallery button:disabled { opacity: .45; }
-.forge-completed-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(140px, 48%), 1fr)); gap: .45rem; }
-.forge-completed-grid article { min-width: 0; border: 1px solid var(--border-color-primary); padding: .3rem; border-radius: .35rem; font-size: .8rem; overflow-wrap: anywhere; }
-.forge-completed-grid img { width: 100%; aspect-ratio: 1; object-fit: contain; }
-.forge-completed-grid pre { white-space: pre-wrap; max-height: 12rem; overflow: auto; font-size: .75rem; }
-.forge-completed-grid button { width: 100%; margin-top: .3rem; }
-.forge-completed-grid .forge-completed-preview { display: block; border: 0; padding: 0; margin: 0; background: transparent; }
-.forge-completed-preview img { display: block; cursor: zoom-in; }
-.forge-completed-image-actions { display: flex; flex-wrap: wrap; gap: .25rem; }
-.forge-completed-image-actions button { width: auto; flex: 1 1 auto; min-height: 44px; }
+.forge-completed-panel { container-type: inline-size; width: 100%; box-sizing: border-box; background: var(--block-background-fill, var(--background-fill-primary)); border: var(--block-border-width, 1px) solid var(--block-border-color, var(--border-color-primary)); border-radius: var(--block-radius, var(--radius-md, .5rem)); padding: var(--size-2, .5rem); min-width: 0; color: var(--body-text-color); }
+.forge-completed-panel > summary { font-size: var(--section-header-text-size, 1rem); font-weight: var(--section-header-text-weight, 600); }
+.forge-completed-status, .forge-completed-selection, .forge-completed-empty { margin: .25rem 0; font-size: var(--text-sm, .85rem); overflow-wrap: anywhere; color: var(--body-text-color-subdued, var(--body-text-color)); }
+.forge-completed-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--size-1, .25rem); padding: var(--size-1, .25rem); border: 1px solid var(--border-color-primary); border-radius: var(--radius-sm, .35rem); background: var(--input-background-fill); }
+.forge-completed-grid article { min-width: 0; }
+.forge-completed-grid .forge-completed-preview { display: block; position: relative; width: 100%; aspect-ratio: 1; border: 2px solid transparent; border-radius: var(--radius-sm, .35rem); padding: 0; margin: 0; background: var(--background-fill-secondary); overflow: hidden; }
+.forge-completed-grid .forge-completed-preview[aria-pressed="true"] { border-color: var(--color-accent); }
+.forge-completed-preview img { display: block; width: 100%; height: 100%; object-fit: contain; cursor: zoom-in; }
+.forge-completed-ordinal { position: absolute; bottom: .2rem; right: .2rem; color: white; background: rgba(0,0,0,.65); padding: .1rem .3rem; font-size: .75rem; border-radius: var(--radius-sm, .25rem); pointer-events: none; }
+.forge-completed-image-actions { display: flex; flex-wrap: wrap; gap: .35rem; }
+.forge-completed-image-actions button { flex: 1 1 auto; min-height: 44px; padding: .35rem .5rem; border: 1px solid var(--button-secondary-border-color, var(--border-color-primary)); border-radius: var(--radius-sm, .35rem); background: var(--button-secondary-background-fill); color: var(--button-secondary-text-color); }
+.forge-completed-toolbar { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin: .35rem 0; }
+.forge-completed-toolbar button, .forge-workspace-manager .forge-completed-image-actions button { min-width: 0; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+@container (min-width: 600px) { .forge-completed-toolbar { grid-template-columns: repeat(6, minmax(0, 1fr)); } }
+.forge-gallery-mode input[type="checkbox"] { accent-color: var(--checkbox-background-color-selected, var(--color-accent)); }
+.forge-completed-parameters { font-size: var(--text-sm, .85rem); padding: .35rem; border-top: 1px solid var(--border-color-primary); }
+.forge-completed-parameters pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 12rem; overflow: auto; font-size: var(--text-sm, .8rem); }
+@media (max-width: 700px) { .forge-completed-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (max-width: 380px) { .forge-completed-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 #modal_completed_status, #modal_completed_actions { position: fixed; z-index: 2; color: white; background: rgba(0,0,0,.7); border-radius: .4rem; padding: .35rem; max-width: calc(100% - 1rem); }
 #modal_completed_status { left: .5rem; bottom: 5.5rem; font-size: .85rem; pointer-events: none; }
 #modal_completed_actions { bottom: max(.5rem, env(safe-area-inset-bottom)); left: 50%; transform: translateX(-50%); display: flex; flex-wrap: wrap; gap: .25rem; justify-content: center; }
@@ -2603,3 +2673,21 @@ div.xyz_entries button.secondary {
 
 /* Render real Gradio event targets without occupying the mobile layout. */
 .forge-workspace-hidden { display: none !important; }
+
+/* Prompt style editors open locally; do not detach live Gradio components. */
+.forge-style-dialog:not([data-forge-style-open]) { display: none !important; }
+.forge-style-dialog[data-forge-style-open] {
+    display: flex !important; position: fixed !important; inset: 0; margin: auto !important;
+    z-index: 1002; width: min(60rem, calc(100vw - 1.5rem)) !important;
+    max-width: calc(100vw - 1.5rem); height: fit-content;
+    max-height: calc(100vh - 1.5rem); max-height: calc(100dvh - 1.5rem);
+    box-sizing: border-box; overflow: auto !important; padding: var(--size-4, 1rem) !important;
+    border: 1px solid var(--border-color-primary); border-radius: var(--block-radius, .5rem);
+    color: var(--body-text-color); background: var(--body-background-fill) !important;
+    box-shadow: 0 0 0 100vmax rgba(20,20,20,.85);
+    overscroll-behavior: contain;
+}
+.forge-style-dialog[data-forge-style-open] > .styler { overflow: visible !important; flex: 0 0 auto; min-width: 0; }
+.forge-style-dialog[popover] { box-shadow: var(--block-shadow); }
+.forge-style-dialog::backdrop { background: rgba(20,20,20,.85); }
+.forge-style-dialog-status { font-size: var(--text-sm, .85rem); color: var(--body-text-color); }

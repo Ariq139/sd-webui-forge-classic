@@ -53,7 +53,7 @@ def dequantize_packed_rows(weight, start, stop, device):
         yield type(weight)(qdata, weight._layout_cls, tile_params).dequantize()
 
 
-def try_bounded_mixed_linear(layer, x):
+def try_bounded_mixed_linear(layer, x, *, allow_lora=False):
     from backend import memory_management
     from backend.single_gpu_fastpaths import single_gpu_flag
     from backend.quantized_storage import rowwise_storage_supported
@@ -64,7 +64,7 @@ def try_bounded_mixed_linear(layer, x):
             or x.dtype not in (torch.float16, torch.bfloat16, torch.float32)
             or torch.is_grad_enabled() or torch.compiler.is_compiling()
             or torch.cuda.is_current_stream_capturing() or torch.is_autocast_enabled(x.device.type)
-            or layer.weight_function or layer.bias_function or getattr(layer, "forge_force_cast_weights", False)
+            or (layer.weight_function and not allow_lora) or layer.bias_function or getattr(layer, "forge_force_cast_weights", False)
             or not cache_dependencies_safe(layer)):
         return None
     w, b = layer.weight, layer.bias

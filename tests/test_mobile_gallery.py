@@ -85,3 +85,21 @@ def test_layout_token_modes_and_restore_contract():
         assert len(value[0]["value"]) == (7 if paged else 31)
         assert cache.replay(token, "img2img")[1] is None
     assert public_task(prefix + ".x)") is None
+
+def test_explicit_gallery_layout_switch_preserves_private_token():
+    from modules.mobile_gallery import decode_restore_request
+    token = "task(" + "a"*32 + "." + "b"*32 + ".m)"
+    full_token = token.replace(".m)", ")")
+    assert decode_restore_request(token + "#full") == (token, 0, "full")
+    assert decode_restore_request(full_token + "#paged:2") == (full_token, 2, "paged")
+    assert decode_restore_request(full_token + "#2") == (None, 0, None)
+    assert decode_restore_request(token + "#paged:-1") == (None, 0, None)
+    cache = ResultCache()
+    assert cache.begin(token, "txt2img")
+    cache.finish(token, "txt2img", make_result())
+    status, result = cache.replay(token, "txt2img", None)
+    assert status == "ready" and len(result[0]["value"]) == 31
+    assert 'data-forge-layout="full"' in receipt(result, token, "restore", layout="full")[-1]
+    status, result = cache.replay(token, "txt2img", 1)
+    assert status == "ready" and len(result[0]["value"]) == 12
+    assert cache.replay(token, "img2img", None)[1] is None

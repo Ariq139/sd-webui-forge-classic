@@ -148,41 +148,62 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
     };
 
     let divProgress = document.createElement("div");
-    divProgress.className = "progressDiv";
-    divProgress.style.display = getUIOption("show_progressbar", true) ? "block" : "none";
-    let divInner = document.createElement("div");
-    divInner.className = "progress";
-
-    divProgress.appendChild(divInner);
+    divProgress.className = "forge-generation-progress";
+    divProgress.hidden = !getUIOption("show_progressbar", true);
+    function makeTrack(label) {
+        const row = document.createElement("div");
+        row.className = "forge-progress-row";
+        const track = document.createElement("div");
+        track.className = "forge-progress-track";
+        track.setAttribute("role", "progressbar");
+        track.setAttribute("aria-label", label);
+        track.setAttribute("aria-valuemin", "0");
+        track.setAttribute("aria-valuemax", "100");
+        const fill = document.createElement("div"), text = document.createElement("span");
+        fill.className = "forge-progress-fill";
+        text.className = "forge-progress-label";
+        text.textContent = label;
+        track.append(fill);
+        row.append(text, track);
+        divProgress.append(row);
+        return {row, track, fill, text};
+    }
+    const batchBar = makeTrack("Current batch");
+    const overallBar = makeTrack("Overall progress");
+    const batchTask = !!recovery || ["txt2img_gallery_container", "img2img_gallery_container"].includes(progressbarContainer.id);
+    batchBar.row.hidden = !batchTask || !getUIOption("forge_show_sampling_progress", true);
     parentProgressbar.insertBefore(divProgress, progressbarContainer);
-    let samplingPanel = null, samplingLabel = null, samplingBar = null;
-    if (recovery && getUIOption("show_progressbar", true) && getUIOption("forge_show_sampling_progress", true)) {
-        samplingPanel = document.createElement("div");
-        samplingPanel.className = "forge-sampling-progress";
-        samplingPanel.hidden = true;
-        samplingLabel = document.createElement("div");
-        samplingBar = document.createElement("progress");
-        samplingBar.max = 1;
-        samplingBar.setAttribute("aria-label", "Current sampling pass");
-        samplingPanel.append(samplingLabel, samplingBar);
-        parentProgressbar.insertBefore(samplingPanel, progressbarContainer);
+
+    function paint(bar, value, label) {
+        const known = Number.isFinite(value);
+        const percent = known ? Math.max(0, Math.min(1, value)) * 100 : 0;
+        if (percent === 0) bar.fill.style.transition = "none";
+        else bar.fill.style.removeProperty("transition");
+        bar.fill.style.width = percent + "%";
+        if (known) bar.track.setAttribute("aria-valuenow", percent.toFixed(0));
+        else bar.track.removeAttribute("aria-valuenow");
+        const text = label + (known ? " · " + percent.toFixed(0) + "%" : "");
+        if (bar.text.textContent !== text) bar.text.textContent = text;
+        if (bar.track.getAttribute("aria-valuetext") !== text) bar.track.setAttribute("aria-valuetext", text);
     }
 
-    function updateSampling(res) {
-        if (!samplingPanel) return;
-        samplingPanel.hidden = !res.active;
-        if (!res.active) return;
-        const elapsed = Number.isFinite(res.elapsed) ? " · Elapsed " + formatTime(res.elapsed) : "";
-        const completed = res.completed_gallery;
-        const count = completed ? " · " + completed.completed + (completed.expected === null ? "" : "/" + completed.expected) + " images completed" : "";
-        if (res.sampling_active && res.sampling_steps > 0) {
-            const step = Math.max(0, Math.min(res.sampling_steps, res.sampling_step || 0));
-            samplingBar.value = step / res.sampling_steps;
-            samplingLabel.textContent = "Current sampling pass: step " + step + "/" + res.sampling_steps + count + elapsed;
-        } else {
-            samplingBar.removeAttribute("value");
-            samplingLabel.textContent = "Preparing, decoding or postprocessing" + count + elapsed;
-        }
+    function updateBars(res) {
+        divProgress.hidden = !getUIOption("show_progressbar", true);
+        batchBar.row.hidden = !getUIOption("forge_show_sampling_progress", true) ||
+            !(batchTask || res.batch_no > 0 || res.sampling_active);
+        const elapsed = Number.isFinite(res.elapsed) ? " · " + formatTime(res.elapsed) : "";
+        const batch = res.batch_no > 0 ? " " + res.batch_no + (res.batch_count > 0 ? "/" + res.batch_count : "") : "";
+        const step = res.sampling_active && res.sampling_steps > 0
+            ? " · Step " + res.sampling_step + "/" + res.sampling_steps : "";
+        const count = res.completed_gallery ? " · " + res.completed_gallery.completed + " images completed" : "";
+        const phase = res.active && !res.sampling_active ? " · Preparing/processing" : "";
+        const current = Number.isFinite(res.batch_progress) ? res.batch_progress
+            : res.sampling_active && res.sampling_steps > 0 ? res.sampling_step / res.sampling_steps : null;
+        paint(batchBar, res.active ? current : null, "Batch" + batch + step + phase);
+        const eta = Number.isFinite(res.eta) && res.eta > 0 ? " · ETA " + formatTime(res.eta) : "";
+        const status = !res.active ? (res.textinfo || "Waiting") : res.infinite ? "Overall · Infinite" + count + elapsed
+            : "Overall" + count + eta + elapsed;
+        paint(overallBar, res.active && !res.infinite && Number.isFinite(res.progress) ? res.progress : null, status);
     }
 
     let livePreview = null;
@@ -192,7 +213,6 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
         releaseWakeLock();
         setTitle("");
         divProgress.remove();
-        samplingPanel?.remove();
         if (livePreview) livePreview.remove();
         if (decodingImage) {
             decodingImage.onload = decodingImage.onerror = null;
@@ -232,10 +252,7 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
 
                 let progressText = "";
 
-                divInner.style.width = (res.progress || 0) * 100.0 + "%";
-                divInner.style.background = res.progress ? "" : "transparent";
-
-                if (res.progress > 0) {
+                if (res.progress > 0 && !res.infinite) {
                     progressText = ((res.progress || 0) * 100.0).toFixed(0) + "%";
                 }
 
@@ -249,8 +266,7 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
                     progressText = res.textinfo + " " + progressText;
                 }
 
-                divInner.textContent = progressText;
-                updateSampling(res);
+                updateBars(res);
 
                 let elapsedFromStart = (new Date() - dateStart) / 1000;
 

@@ -182,7 +182,7 @@ def resolve_delivery_gallery(result):
         return (partial if partial is not None else result), "partial"
 
 
-def receipt(result, token, kind, page=None):
+def receipt(result, token, kind, page=None, *, layout=None):
     """Keep the existing five-component Gradio output contract."""
     if public_task(token) is None or kind not in ("normal", "restore", "partial", "unavailable"):
         raise ValueError("Invalid result receipt")
@@ -193,6 +193,8 @@ def receipt(result, token, kind, page=None):
     attrs = ""
     if page is not None:
         attrs = f' data-forge-page="{page["page"]}" data-forge-pages="{page["pages"]}" data-forge-total="{page["total"]}"'
+    if layout in ("full", "paged"):
+        attrs += f' data-forge-layout="{layout}"'
     return (*result[:-1], log + f'<span hidden data-forge-result="{kind}:{token}:{token_hex(4)}"{attrs}></span>')
 
 

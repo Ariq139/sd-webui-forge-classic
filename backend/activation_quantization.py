@@ -31,8 +31,13 @@ def _storage_bytes(value):
     return None
 
 
+_LORA_PLANS = object()
+_LORA_REPEATED_DOWN = object()
+
+
 def _retained_bytes(cache, *, include_native=True):
-    values = [value for key, value in cache.items() if key not in (_NATIVE_CACHE, _DESTINATIONS, _FP8_ALLOWED)]
+    values = [value for key, value in cache.items()
+              if key not in (_NATIVE_CACHE, _DESTINATIONS, _FP8_ALLOWED, _LORA_PLANS, _LORA_REPEATED_DOWN)]
     if include_native:
         values.extend(cache.get(_NATIVE_CACHE, {}).values())
     sizes = [_storage_bytes(value) for value in values]
@@ -52,9 +57,19 @@ def retained_activation_bytes():
 
 
 def _activation_budget(source):
+    from backend.krea_batch_policy import batch_guard_active, batch_workspace_ready
+    if batch_guard_active():
+        if not batch_workspace_ready(source.device):
+            return 0
+        from backend.prefetch_runtime import request_workspace_cap, retained_transfer_bytes, remaining_workspace_budget
+        from backend.sampling.invariant_cache import retained_invariant_bytes
+        return min(64 * 1024**2, remaining_workspace_budget(request_workspace_cap(), retained_transfer_bytes(),
+                                                            retained_invariant_bytes()))
     if source.is_cuda and feature_value(args, "remaining_experiments"):
         from backend.prefetch_runtime import request_workspace_cap, retained_transfer_bytes, remaining_workspace_budget
-        return min(MAX_SHARED_BYTES, remaining_workspace_budget(request_workspace_cap(), retained_transfer_bytes()))
+        from backend.sampling.invariant_cache import retained_adaptive_invariant_bytes
+        return min(MAX_SHARED_BYTES, remaining_workspace_budget(request_workspace_cap(), retained_transfer_bytes(),
+                                                                 retained_adaptive_invariant_bytes()))
     return MAX_SHARED_BYTES
 
 
@@ -70,7 +85,7 @@ def _retain(cache, source, key, value):
 
 
 @contextmanager
-def shared_activation_scope(source, modules=()):
+def shared_activation_scope(source, modules=(), *, allow_lora=False):
     enabled = (feature_value(args, "shared_activation_quantization")
                and type(source) is torch.Tensor and source.is_cuda
                and not torch.is_grad_enabled()
@@ -81,20 +96,48 @@ def shared_activation_scope(source, modules=()):
                and not torch.nn.modules.module._global_forward_pre_hooks
                and not any(m.training or m._forward_hooks or m._forward_pre_hooks
                            or any(name in vars(m) for name in ("forward", "_forward", "_call_impl"))
-                           or getattr(m, "weight_function", None) or getattr(m, "bias_function", None)
+                           or getattr(m, "bias_function", None)
                            for m in modules)
                and not any(getattr(args, key, None) is not None
                            for key in ("multi_gpu_anima", "parallel_cfg", "parallel_batch")))
+    from backend.krea_batch_policy import batch_guard_active, batch_workspace_ready
+    guarded = batch_guard_active()
+    if enabled and guarded:
+        from backend.operations_mixed_precision import is_native_mixed_linear
+        from backend.operations_lora import native_weight_only_int8
+        enabled = (allow_lora and batch_workspace_ready(source.device) and bool(modules)
+                   and feature_value(args, "native_shared_int8_rows")
+                   and all(is_native_mixed_linear(m) and native_weight_only_int8(m) for m in modules))
+    patched = tuple(m for m in modules if getattr(m, "weight_function", None))
+    plans = {}
+    if enabled and patched:
+        from backend.operations_mixed_precision import is_native_mixed_linear
+        from backend.operations_lora import mixed_int8_activation_lora
+        if allow_lora and all(is_native_mixed_linear(m) for m in patched):
+            plans = {m: mixed_int8_activation_lora(m) for m in patched}
+            enabled = all(plan is not None for plan in plans.values())
+        else:
+            enabled = False
     # Native row reuse is narrower than the original eager experiment: every
     # projection must be the audited mixed-precision Linear implementation.
     cache = {}
+    if enabled and plans:
+        counts = {}
+        for plan in plans.values():
+            for _, down, scale in plan:
+                if scale != 0:
+                    counts[id(down)] = counts.get(id(down), 0) + 1
+        cache[_LORA_PLANS] = plans
+        cache[_LORA_REPEATED_DOWN] = {key for key, count in counts.items() if count > 1}
     if (enabled and getattr(args, "native_shared_int8_rows", False) and modules
             and all(type(m).__module__ == "backend.operations_mixed_precision"
                     and type(m).__qualname__ == "mixed_precision_ops.<locals>.MixedPrecisionOps.Linear"
                     and "forward" not in vars(m) and "_forward" not in vars(m)
                     for m in modules)):
         cache[_NATIVE_CACHE] = {}
-        if (getattr(args, "shared_qkv_output", False) and len(modules) >= 3
+        # Adapter residuals own new outputs; do not retain packed output
+        # destinations in addition to those outputs.
+        if (not guarded and not patched and feature_value(args, "shared_qkv_output") and len(modules) >= 3
                 and source.ndim >= 2 and source.shape[-1] and source.is_contiguous()):
             from backend.projection_packing import ProjectionDestinations
             cache[_DESTINATIONS] = ProjectionDestinations(source, [(m, m.out_features) for m in modules],
@@ -111,6 +154,37 @@ def shared_activation_scope(source, modules=()):
         yield
     finally:
         _ACTIVE.reset(token)
+
+
+def active_lora_plan(layer):
+    active = _ACTIVE.get()
+    plans = active[1].get(_LORA_PLANS, {}) if active is not None else {}
+    return (True, plans[layer]) if layer in plans else (False, None)
+
+
+def shared_lora_hidden(inputs, down, compute):
+    """Only reuse an identical down factor on the same read-only group input."""
+    active = _ACTIVE.get()
+    if (active is None or active[0] is not inputs or id(down) not in active[1].get(_LORA_REPEATED_DOWN, ())
+            or type(down) not in (torch.Tensor, torch.nn.Parameter)):
+        return compute()
+    try:
+        version = down._version
+    except RuntimeError:
+        return compute()
+    key = ("lora_hidden", down, version, tuple(down.shape), tuple(down.stride()),
+           down.data_ptr(), down.dtype, down.device)
+    cache = active[1]
+    if key in cache:
+        from backend.performance import record_region
+        with record_region("forge::lora_shared_down_hit"):
+            return cache[key]
+    value = compute()
+    # Cache only genuinely repeated factors, with the same shared workspace
+    # accounting as quantized activation rows; never across a denoising step.
+    if _storage_bytes(value) is not None and _storage_bytes(value) <= 4 * 1024**2:
+        return _retain(cache, inputs, key, value)
+    return value
 
 
 def _source_version(source):
@@ -270,6 +344,10 @@ def try_shared_int8_linear(source, weight, weight_scale, bias, *, convrot=False,
             return None
     except NoCapableBackendError:
         return None
+    from backend.krea_batch_policy import batch_guard_active, batch_optional_allowance, try_batch_optional
+    guarded = batch_guard_active()
+    if guarded and selected != "cuda":
+        return None
     if selected == "cuda" and native_cache is not None:
         from backend.native_int8_rows import _cuda_backend, try_native_cutlass
         cuda = _cuda_backend()
@@ -282,10 +360,21 @@ def try_shared_int8_linear(source, weight, weight_scale, bias, *, convrot=False,
                 if destinations.buffer is None and not _can_retain(active[1], source, destinations.total * source.element_size()):
                     return None
                 return destinations.take(module)
-            output = try_native_cutlass(source, weight, weight_scale, bias, convrot, native_cache, cuda,
-                                        destination_factory=None if destinations is None else destination,
-                                        budget=max(0, _activation_budget(source) - _retained_bytes(active[1], include_native=False)
-                                                   - _destination_bytes(active[1])))
+            budget = max(0, _activation_budget(source) - _retained_bytes(active[1], include_native=False)
+                         - _destination_bytes(active[1]))
+            if guarded:
+                rows = source.numel() // source.shape[-1]
+                # A new row buffer plus the native output must fit even
+                # when the allocator's reusable cache is fragmented.
+                row_bytes = source.numel() + 4 * rows
+                needed = row_bytes + rows * weight.shape[0] * source.element_size() + weight.shape[0] * 8
+                if row_bytes > budget or batch_optional_allowance(source.device, needed) < needed:
+                    native_cache.clear()
+                    return None
+            output = try_batch_optional(
+                lambda: try_native_cutlass(source, weight, weight_scale, bias, convrot, native_cache, cuda,
+                                           destination_factory=None if destinations is None else destination, budget=budget),
+                cleanup=native_cache.clear)
             if output is not None and getattr(args, "reuse_prefetch_buffers", False):
                 from backend.weight_prefetch import mark_native_int8_prefetch_consumed
                 mark_native_int8_prefetch_consumed(module, weight, weight_scale, torch.cuda.current_stream(source.device))

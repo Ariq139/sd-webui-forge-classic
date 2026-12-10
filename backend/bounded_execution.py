@@ -165,9 +165,9 @@ def try_owned_intermediate_norm(value, norm):
     return normalize_owned_tiles(value, norm, rows)
 
 
-def lora_residual_tiles(output, hidden, up, scale, rows):
-    """Own a new output; preserve separate GEMM, scale, cast and addition."""
-    out = output.clone()
+def lora_residual_tiles(output, hidden, up, scale, rows, *, owned_output=False):
+    """Preserve GEMM, scale, cast and addition; write only an owned output."""
+    out = output if owned_output else output.clone()
     flat = out.reshape(-1, out.shape[-1])
     source = hidden.reshape(-1, hidden.shape[-1])
     for start in range(0, flat.shape[0], rows):
@@ -179,9 +179,12 @@ def lora_residual_tiles(output, hidden, up, scale, rows):
     return out
 
 
-def try_bounded_lora(output, hidden, up, scale):
+def try_bounded_lora(output, hidden, up, scale, *, owned_output=False):
     from backend.single_gpu_fastpaths import single_gpu_flag
-    if (not single_gpu_flag("remaining_experiments") or not output.is_cuda
+    from backend.krea_batch_policy import batch_guard_active
+    enabled = (single_gpu_flag("remaining_experiments")
+               or batch_guard_active() and single_gpu_flag("memory_safeguards"))
+    if (not enabled or not output.is_cuda
             or not all(type(t) in (torch.Tensor, torch.nn.Parameter) and t.is_contiguous()
                        and t.device == output.device and t.dtype == output.dtype for t in (output, hidden, up))
             or output.ndim < 2 or hidden.shape[:-1] != output.shape[:-1] or up.ndim != 2
@@ -190,10 +193,21 @@ def try_bounded_lora(output, hidden, up, scale):
             or torch.cuda.is_current_stream_capturing() or torch.is_autocast_enabled(output.device.type)):
         return None
     count = output.numel() // output.shape[-1]
-    rows = max(1, 16 * 1024**2 // max(1, output.shape[-1] * output.element_size() * 2))
+    row_bytes = max(1, output.shape[-1] * output.element_size() * 2)
+    rows = max(1, 16 * 1024**2 // row_bytes)
     if count <= rows:
         return None
-    return lora_residual_tiles(output, hidden, up, scale, rows)
+    # Tile size depends on actual activation geometry and live headroom;
+    # the owned path does not need a full output clone. Preserve the
+    # conservative tile when constrained or low on memory.
+    if owned_output:
+        if batch_guard_active():
+            from backend.krea_batch_policy import batch_optional_allowance
+            budget = batch_optional_allowance(output.device, 64 * 1024**2)
+        else:
+            budget = max(0, min(64 * 1024**2, torch.cuda.mem_get_info(output.device)[0] - 512 * 1024**2))
+        rows = max(rows, budget // row_bytes)
+    return lora_residual_tiles(output, hidden, up, scale, min(count, rows), owned_output=owned_output)
 
 
 def torch_chunk_gated_delta_rule(query, key, value, g, beta, chunk_size=64, initial_state=None, output_final_state=False, *, triangular=False):

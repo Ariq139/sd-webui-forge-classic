@@ -7,13 +7,15 @@ import torch
 from backend import memory_management
 from backend.args import args as cli_args
 from backend.memory_management import cast_to_device, logger
-from backend.operations_lora import activation_space_lora_patches, apply_activation_space_lora
+from backend.operations_lora import activation_space_lora_patches, apply_activation_space_lora, native_mixed_activation_lora, mixed_int8_activation_lora
 from backend.activation_quantization import quantize_shared_activation, try_shared_int8_linear
 from backend.performance import record_region, record_module_region
 
 from .operations import (
     ForgeOperations,
     ForgeWeights,
+    _NATIVE_TORCH_LINEAR,
+    _NATIVE_WEIGHTS_MANUAL_CAST,
     main_stream_worker,
     weights_manual_cast,
 )
@@ -371,7 +373,13 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                 input_shape = input.shape
                 reshaped_nd = False
 
-                activation_loras = activation_space_lora_patches(self.weight_function, self.bias_function, self.in_features, self.out_features) if cli_args.activation_space_lora else None
+                activation_loras = None
+                if self.weight_function and cli_args.activation_space_lora:
+                    if type(input) is torch.Tensor:
+                        activation_loras = native_mixed_activation_lora(self)
+                    if activation_loras is None:
+                        activation_loras = activation_space_lora_patches(self.weight_function, self.bias_function,
+                                                                       self.in_features, self.out_features)
                 full_precision = self._full_precision_mm
                 if (full_precision and device_quant_formats and cli_args.experimental_performance
                         and not cli_args.disable_auto_performance and not cli_args.deterministic
@@ -414,9 +422,9 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
 
                 if full_precision and isinstance(self.weight, QuantizedTensor):
                     from backend.bounded_mixed_linear import try_bounded_mixed_linear
-                    bounded = try_bounded_mixed_linear(self, input)
+                    bounded = try_bounded_mixed_linear(self, input, allow_lora=activation_loras is not None)
                     if bounded is not None:
-                        return bounded
+                        return apply_activation_space_lora(bounded, input, activation_loras, owned_output=True)
 
                 if weight_only_quant:
                     weight, bias, signal = weights_manual_cast(self, x=None, dtype=self.weight.dtype, device=input.device, bias_dtype=input.dtype, skip_weight_functions=activation_loras is not None)
@@ -446,7 +454,10 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                     output = output.reshape((*input_shape[:-1], self.weight.shape[0]))
 
                 if activation_loras is not None:
-                    output = apply_activation_space_lora(output, lora_input, activation_loras)
+                    output = apply_activation_space_lora(output, lora_input, activation_loras,
+                                                         owned_output=is_native_mixed_linear(self)
+                                                         and torch.nn.functional.linear is _NATIVE_TORCH_LINEAR
+                                                         and weights_manual_cast is _NATIVE_WEIGHTS_MANUAL_CAST)
                 return output
 
             def convert_weight(self, weight, inplace=False, **kwargs):
@@ -761,7 +772,10 @@ def try_native_int8_input_act(linear, x, input_act):
     """Opt-in activation fusion only for the pinned native ConvRot implementation.
 
     Unlike linear_input_act, this helper deliberately does not bypass the
-    ordinary module forward for patched, offloaded or unsupported weights.
+    ordinary module forward for unsupported patches or offloaded weights.
+    For a small admitted additive projection, fuse the base and apply the
+    residual to the original eager activation. Larger cases retain the normal
+    path rather than duplicate a large activation buffer.
     A tuple is a pair of separate gate/up outputs, packed only after eligibility.
     """
     from backend.single_gpu_fastpaths import single_gpu_flag
@@ -775,10 +789,13 @@ def try_native_int8_input_act(linear, x, input_act):
             or torch.is_autocast_enabled(sample.device.type)
             or not is_native_mixed_linear(linear)
             or not cache_dependencies_safe(linear)
-            or linear.weight_function or linear.bias_function
+            or linear.bias_function
             or linear._full_precision_mm or getattr(linear, "forge_force_cast_weights", False)
             or getattr(linear, "input_scale", None) is not None
             or QUANT_ALGOS.get(getattr(linear, "quant_format", None), {}).get("quantize_input", True)):
+        return None
+    loras = mixed_int8_activation_lora(linear) if linear.weight_function else None
+    if linear.weight_function and loras is None:
         return None
     weight = linear.weight
     if (not isinstance(weight, QuantizedTensor) or weight._layout_cls != "TensorWiseINT8Layout"
@@ -802,6 +819,19 @@ def try_native_int8_input_act(linear, x, input_act):
         k = sample.shape[-1] // (2 if input_act == "swiglu" else 1)
     if not k or k != linear.in_features or k % 256:
         return None
+    original = x
+    if loras is not None:
+        rows = sample.numel() // sample.shape[-1]
+        element = sample.element_size()
+        hidden_bytes = rows * k * element
+        adapter_bytes = sum((up.numel() + down.numel()) * element for up, down, _ in loras)
+        output_bytes = rows * linear.out_features * element
+        # No speculative fusion when a large duplicated activation would
+        # defeat its purpose or exhaust live headroom.
+        if (hidden_bytes > 16 * 1024**2
+                or torch.cuda.mem_get_info(sample.device)[0] < 512 * 1024**2 + 3 * hidden_bytes
+                   + 2 * output_bytes + adapter_bytes):
+            return None
     raw, scale = TensorWiseINT8Layout.get_plain_tensors(weight)
     bias = linear.bias
     if (raw.device != sample.device or scale.device != sample.device or raw.dtype != torch.int8
@@ -840,4 +870,8 @@ def try_native_int8_input_act(linear, x, input_act):
     except NoCapableBackendError:
         return None
     with record_region("forge::native_int8_mlp_activation"):
-        return ck.int8_linear(**kwargs)
+        output = ck.int8_linear(**kwargs)
+    if loras is None:
+        return output
+    hidden = F.silu(original[0]).mul_(original[1]) if isinstance(original, tuple) else _eager_input_act(original, input_act)
+    return apply_activation_space_lora(output, hidden, loras, owned_output=True)

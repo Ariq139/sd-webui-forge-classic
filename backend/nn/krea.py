@@ -146,8 +146,8 @@ class SwiGLU(nn.Module):
         self.down = nn.Linear(mlpdim, features, bias=bias)
 
     def forward(self, x):
-        with shared_activation_scope(x, (self.gate, self.up)):
-            pair = try_packed_gate_up(x, self.gate, self.up)
+        with shared_activation_scope(x, (self.gate, self.up), allow_lora=type(self) is SwiGLU):
+            pair = try_packed_gate_up(x, self.gate, self.up, allow_lora=type(self) is SwiGLU)
             gate = self.gate(x) if pair is None else pair[0]
             def up_projection():
                 return self.up(x) if pair is None else pair[1]
@@ -180,8 +180,8 @@ class Attention(nn.Module):
         self.wo = nn.Linear(dim, dim, bias=bias)
 
     def forward(self, x, freqs=None, mask=None, transformer_options={}):
-        with shared_activation_scope(x, (self.wq, self.wk, self.wv, self.gate)):
-            packed = try_packed_projection_group(x, self.wq, self.wk, self.wv, self.gate) if type(self) is Attention else None
+        with shared_activation_scope(x, (self.wq, self.wk, self.wv, self.gate), allow_lora=type(self) is Attention):
+            packed = try_packed_projection_group(x, self.wq, self.wk, self.wv, self.gate, allow_lora=True) if type(self) is Attention else None
             q, k, v, gate = (self.wq(x), self.wk(x), self.wv(x), self.gate(x)) if packed is None else packed
         q = q.unflatten(-1, (self.heads, self.headdim))
         k = k.unflatten(-1, (self.kvheads, self.headdim))
@@ -369,7 +369,23 @@ class SingleStreamDiT(nn.Module):
         guarded = (not torch.is_grad_enabled() and not self.training
                    and not torch.compiler.is_compiling() and not torch.cuda.is_current_stream_capturing()
                    and limited_krea_batch(self, x.shape, x.device)) if x.is_cuda else False
-        with batch_guard(guarded), record_region("forge::krea_native_batch" if guarded else "forge::krea_forward"):
+        from backend.args import args
+        from backend.performance_profile import feature_value
+        bounded = (guarded and x.dtype in (torch.float16, torch.bfloat16)
+                   and any(feature_value(args, name) for name in ("weight_prefetch_mib", "shared_activation_quantization",
+                                                                    "pack_int8_qkv", "pack_int8_gate_up"))
+                   and not dynamic_args.ref_latents and dynamic_args.context_handler is None
+                   and not getattr(self, "_anima_shard_devices", None)
+                   and kwargs.get("control") is None and kwargs.keys() <= {"control", "y", "guidance"}
+                   and not torch.is_autocast_enabled(x.device.type)
+                   and type(transformer_options) is dict
+                   and transformer_options.keys() <= {"cond_or_uncond", "sigmas", "cond_mark", "cond_indices",
+                                                       "uncond_indices", "sampling_sigmas"}
+                   and len(self.blocks) > 0
+                   and all(type(block) is SingleStreamBlock and type(block.attn) is Attention
+                           and type(block.mlp) is SwiGLU for block in self.blocks)
+                   and cache_dependencies_safe(self))
+        with batch_guard(guarded, mode="bounded" if bounded else "strict"), record_region("forge::krea_native_batch" if guarded else "forge::krea_forward"):
             return SingleStreamDiT._forge_forward(self, x, timesteps, context, attention_mask, transformer_options, **kwargs)
 
     def _forge_forward(self, x, timesteps, context, attention_mask=None, transformer_options={}, **kwargs):
@@ -462,9 +478,16 @@ class SingleStreamDiT(nn.Module):
         # Reference edits are admitted only on the audited immutable native path.
         edit_prefetch = (_edit and ref_key is not None and type(self) is SingleStreamDiT
                          and single_gpu_flag("krea_edit_prefetch") and cache_dependencies_safe(self))
-        with weight_prefetch_scope(combined.device, transformer_options,
-                                   enabled=not shard and (not _edit or edit_prefetch) and not self.training,
-                                   owner=self, signature=(tuple(combined.shape), combined.dtype)) as prefetch:
+        from backend.krea_batch_policy import batch_workspace, bounded_batch_active
+        workspace = nullcontext()
+        if bounded_batch_active() and not shard and not _edit and len(self.blocks):
+            rows = combined.numel() // combined.shape[-1]
+            workspace = batch_workspace(combined.device, rows, combined.shape[-1],
+                                        max(block.mlp.gate.out_features for block in self.blocks),
+                                        combined.element_size())
+        with workspace, weight_prefetch_scope(combined.device, transformer_options,
+                                               enabled=not shard and (not _edit or edit_prefetch) and not self.training,
+                                               owner=self, signature=(tuple(combined.shape), combined.dtype)) as prefetch:
             for index, block in enumerate(self.blocks):
                 if prefetch is not None:
                     prefetch.stage_ahead(self.blocks, index, combined.dtype)

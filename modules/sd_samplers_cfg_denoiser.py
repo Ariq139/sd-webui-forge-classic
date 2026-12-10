@@ -1,6 +1,7 @@
 import torch
 
 from backend.performance import record_region
+from backend.preparation_timing import phase, finish_preparation
 from backend.sampling.reconstruction_cache import ReconstructionCache, condition_source_key
 from backend.single_gpu_fastpaths import schedule_options_safe, single_gpu_flag
 from backend.sampling.sampling_function import sampling_function, should_skip_unconditional
@@ -226,7 +227,7 @@ class CFGDenoiser(torch.nn.Module):
         condition_cache = None
         if not script_callbacks.callback_map["callbacks_cfg_denoiser"]:
             condition_cache = self._conditioning_device_cache
-        with record_region("forge::denoiser_eval"):
+        with phase("denoiser/first evaluation"), record_region("forge::denoiser_eval"):
             denoised = sampling_function(
                 self,
                 denoiser_params=denoiser_params,
@@ -238,6 +239,7 @@ class CFGDenoiser(torch.nn.Module):
                 uncond_cache_key=uncond_cache_key,
                 return_full=False,
             )
+        finish_preparation()
 
         if self.mask is not None:
             blended_latent = denoised * self.nmask + self.init_latent * self.mask

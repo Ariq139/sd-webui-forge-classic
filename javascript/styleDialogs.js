@@ -1,0 +1,128 @@
+// Prompt-style editors stay mounted in their original Gradio component tree.
+// Opening/closing is a DOM operation, not a queued Gradio event.
+let forgeActiveStyleDialog = null;
+
+function forgeStyleDialogElement(id) {
+    return gradioApp().getElementById(id) || document.getElementById(id);
+}
+
+function forgeCloseStyleDialog(id, restoreFocus = true) {
+    const active = forgeActiveStyleDialog;
+    if (!active || (id && active.dialog.id !== id)) return;
+    forgeActiveStyleDialog = null;
+    active.mountObserver?.disconnect();
+    if (active.dialog.hasAttribute("popover")) {
+        try { active.dialog.hidePopover(); } catch (_) {}
+        active.dialog.removeAttribute("popover");
+    }
+    active.dialog.removeAttribute("data-forge-style-open");
+    active.trigger.setAttribute("aria-expanded", "false");
+    if (restoreFocus && active.trigger.isConnected && active.trigger.getClientRects().length)
+        active.trigger.focus({preventScroll:true});
+}
+
+function forgeOpenStyleDialog(trigger, id) {
+    const dialog = forgeStyleDialogElement(id);
+    if (!dialog?.isConnected || !dialog.classList.contains("forge-style-dialog")) return false;
+    if (forgeActiveStyleDialog?.dialog === dialog) return true;
+    forgeCloseStyleDialog(null, false);
+    dialog.setAttribute("role", "dialog");
+    dialog.setAttribute("aria-label", "Prompt styles");
+    dialog.setAttribute("aria-modal", "true");
+    dialog.tabIndex = -1;
+    trigger.setAttribute("aria-haspopup", "dialog");
+    trigger.setAttribute("aria-controls", id);
+    trigger.setAttribute("aria-expanded", "true");
+    dialog.setAttribute("data-forge-style-open", "");
+    // The browser top layer avoids clipping by Gradio's overflow containers.
+    // Older browsers use the fixed-position CSS fallback.
+    if (typeof dialog.showPopover === "function") {
+        dialog.setAttribute("popover", "manual");
+        try { dialog.showPopover(); }
+        catch (_) { dialog.removeAttribute("popover"); }
+    }
+    const mountObserver = new MutationObserver(forgeCheckStyleDialogMount);
+    // Programmatic tab switches can hide an ancestor without a child-list
+    // mutation. Watch just this trigger's ancestry while the editor is open.
+    for (let node = trigger; node; node = node.parentElement)
+        mountObserver.observe(node, {attributes:true, attributeFilter:["class", "style", "hidden"]});
+    forgeActiveStyleDialog = {dialog, trigger, mountObserver};
+    trigger.parentElement?.querySelector(".forge-style-dialog-status")?.remove();
+    // Do not focus a text input automatically (opens the mobile keyboard).
+    dialog.focus({preventScroll:true});
+    return true;
+}
+
+function forgeStyleDialogClick(event) {
+    const path = event.composedPath();
+    const trigger = path.find(node => node.matches?.(".forge-style-dialog-trigger"));
+    if (trigger) {
+        if (trigger.disabled || trigger.querySelector?.("button:disabled")) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        const id = trigger.id.replace(/_styles_edit_button$/, "_styles_dialog");
+        if (forgeOpenStyleDialog(trigger, id)) return;
+        // A tab can be mounting when the first click arrives. Report a
+        // retryable local error; never enqueue a deferred popup.
+        const status = document.createElement("span");
+        status.setAttribute("role", "status");
+        status.className = "forge-style-dialog-status";
+        status.textContent = "Style editor is still loading. Tap the brush again.";
+        trigger.parentElement?.querySelector(".forge-style-dialog-status")?.remove();
+        trigger.after(status);
+        setTimeout(() => status.remove(), 4000);
+        return;
+    }
+    const active = forgeActiveStyleDialog;
+    if (!active) return;
+    const close = path.find(node => node.matches?.(".forge-style-dialog-close"));
+    if (close && path.includes(active.dialog)) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        forgeCloseStyleDialog(active.dialog.id);
+        return;
+    }
+    const bounds = active.dialog.getBoundingClientRect();
+    // Native popover backdrop clicks may be retargeted to the dialog.
+    const outside = !path.includes(active.dialog) || (event.detail > 0 &&
+        (event.clientX < bounds.left || event.clientX > bounds.right ||
+         event.clientY < bounds.top || event.clientY > bounds.bottom));
+    if (outside) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        forgeCloseStyleDialog(active.dialog.id);
+    }
+}
+
+function forgeStyleDialogKey(event) {
+    const active = forgeActiveStyleDialog;
+    if (!active) return;
+    if (event.key === "Escape") {
+        // Gradio's dropdown gets the first Escape when its list is open.
+        if (active.dialog.querySelector('[aria-expanded="true"][role="listbox"]')) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        forgeCloseStyleDialog(active.dialog.id);
+    } else if (event.key === "Tab") {
+        const focusable = [...active.dialog.querySelectorAll('button, input, textarea, select, a[href], [tabindex]')]
+            .filter(node => !node.disabled && node.tabIndex >= 0 && node.getClientRects().length);
+        const index = focusable.indexOf(event.composedPath()[0]);
+        if (!focusable.length || index < 0 || (!event.shiftKey && index === focusable.length - 1) || (event.shiftKey && index === 0)) {
+            event.preventDefault();
+            (focusable[event.shiftKey ? focusable.length - 1 : 0] || active.dialog).focus();
+        }
+    }
+}
+
+function forgeCheckStyleDialogMount() {
+    const active = forgeActiveStyleDialog;
+    if (active && (!active.dialog.isConnected || !active.trigger.isConnected ||
+        forgeStyleDialogElement(active.dialog.id) !== active.dialog || !active.trigger.getClientRects().length))
+        forgeCloseStyleDialog(active.dialog.id, false);
+}
+
+document.addEventListener("click", forgeStyleDialogClick, true);
+document.addEventListener("keydown", forgeStyleDialogKey, true);
+window.addEventListener("pagehide", () => forgeCloseStyleDialog(null, false));
+onUiUpdate(forgeCheckStyleDialogMount);
+onUiTabChange(forgeCheckStyleDialogMount);

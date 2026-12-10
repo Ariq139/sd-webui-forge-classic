@@ -8,12 +8,14 @@ from functools import lru_cache
 from importlib.metadata import PackageNotFoundError, version
 
 import torch
+from backend.preparation_timing import timed
 
 
 MAX_ROW_BYTES = 32 * 1024**2
 
 
 @lru_cache(maxsize=1)
+@timed("kernel/native INT8 backend discovery")
 def _cuda_backend():
     try:
         if version("comfy-kitchen") != "0.2.40":
@@ -51,7 +53,11 @@ def shared_rows(source, convrot, stream, cache, quantize, *, budget=None):
         return cache[key]
     m = source.numel() // source.shape[-1]
     size = source.numel() + 4 * m
-    budget = MAX_ROW_BYTES if budget is None else min(budget, MAX_ROW_BYTES)
+    from backend.krea_batch_policy import batch_workspace_ready
+    # Larger row groups may reuse quantization only within the explicitly
+    # admitted constrained Krea workspace, never as a global cache increase.
+    ceiling = 64 * 1024**2 if batch_workspace_ready(source.device) else MAX_ROW_BYTES
+    budget = ceiling if budget is None else min(budget, ceiling)
     if size > budget or (cache and size + sum(
             q.untyped_storage().nbytes() + s.untyped_storage().nbytes()
             for q, s in cache.values()) > budget):

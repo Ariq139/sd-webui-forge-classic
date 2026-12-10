@@ -323,5 +323,24 @@ test("legacy old tasks use a short grace but new submissions retain registration
     const {forgeRecoveryGrace} = require("../javascript/generationRecovery.js");
     assert.equal(forgeRecoveryGrace({startedAt: 1000}, 100000), 5);
     assert.equal(forgeRecoveryGrace({startedAt: 1000}, 2000), 90);
-    assert.equal(forgeRecoveryGrace({startedAt: 1000, serverInstance: "a".repeat(32)}, 100000), 90);
+    assert.equal(forgeRecoveryGrace({startedAt: 1000, serverInstance: "a".repeat(32)}, 100000), 5);
+});
+
+test("current recoverable gallery can switch between full and paged layouts", () => {
+    const token = "task(" + "a".repeat(32) + "." + "b".repeat(32) + ".m)";
+    const h = harness({token, page:1, pages:4, total:40, serverDone:true, delivered:true, notified:true});
+    assert.equal(h.controller.changeLayout("full"), true);
+    assert.equal(h.record.layoutOverride, "full");
+    assert.equal(h.record.page, 0);
+    assert.equal(h.controller.restoring, true);
+    h.controller.receive("restore:" + token + ":11111111", null, "full");
+    assert.equal(h.record.pages, 0);
+    assert.equal(h.record.recover, false);
+    assert.equal(h.controller.changeLayout("paged"), true);
+    h.controller.receive("restore:" + token + ":22222222", {page:0,pages:4,total:40}, "paged");
+    assert.equal(h.record.pages, 4);
+    assert.equal(h.controller.changePage(1), true);
+    h.controller.receive("restore:" + token + ":33333333", {page:1,pages:4,total:40}, "paged");
+    assert.equal(h.record.page, 1);
+    assert.equal(h.record.recover, false);
 });

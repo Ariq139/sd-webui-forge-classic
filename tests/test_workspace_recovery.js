@@ -2,8 +2,8 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const {ForgeWorkspaceStore, forgeWithWorkspaceSubmitLock} = require("../javascript/workspaceRecovery.js");
 
-function browser() {
-    let n = 0, time = 0, href = "http://host:7860/proxy/?x=1#old";
+function browser(seed = 0) {
+    let n = seed, time = 0, href = "http://host:7860/proxy/?x=1#old";
     const local = new Map();
     let session = new Map(), enabled = true;
     const storage = map => ({
@@ -43,9 +43,47 @@ test("new workspace URL and different origin storage are isolated", () => {
     const second = new ForgeWorkspaceStore(b.env);
     assert.notEqual(first.id, second.id);
     assert.equal(second.read("result:txt2img"), null);
-    const other = browser();
+    const other = browser(100);
     other.open(b.href);
-    assert.equal(new ForgeWorkspaceStore(other.env).read("result:txt2img"), null);
+    const foreign = new ForgeWorkspaceStore(other.env);
+    assert.notEqual(foreign.id, second.id);
+    assert.match(other.href, new RegExp(foreign.id));
+    assert.equal(foreign.read("result:txt2img"), null);
+    assert.equal(new ForgeWorkspaceStore(other.env).id, foreign.id);
+});
+
+test("clearing a workspace revokes stale tabs and copied URLs", () => {
+    const b = browser(), current = new ForgeWorkspaceStore(b.env);
+    current.write("draft:txt2img", {prompt:"private"});
+    const oldURL = b.href, oldSession = b.env.storage("session");
+    b.reload();
+    const another = new ForgeWorkspaceStore(b.env);
+    assert.equal(another.id, current.id);
+    assert.equal(another.deleteWorkspace(), true);
+    assert.equal(current.write("draft:txt2img", {prompt:"late"}), false);
+    assert.equal(current.read("draft:txt2img"), null);
+    b.open(oldURL);
+    const replacement = new ForgeWorkspaceStore({...b.env, storage: kind => kind === "session" ? oldSession : b.env.storage(kind)});
+    assert.notEqual(replacement.id, current.id);
+    assert.equal(replacement.read("draft:txt2img"), null);
+    assert.equal(replacement.recent().length, 0);
+});
+
+test("clear all workspaces is scoped to this origin and Forge path", () => {
+    const b = browser(), a = new ForgeWorkspaceStore(b.env);
+    a.write("draft:txt2img", {prompt:"a"});
+    b.open("http://host:7860/other/");
+    const other = new ForgeWorkspaceStore(b.env);
+    other.write("draft:txt2img", {prompt:"other"});
+    b.open("http://host:7860/proxy/");
+    const current = new ForgeWorkspaceStore(b.env);
+    current.write("draft:img2img", {prompt:"b"});
+    b.local.set("unrelated", "keep");
+    assert.equal(current.deleteAllWorkspaces(), true);
+    assert.equal(a.write("view", {}), false);
+    assert.equal(current.recent().length, 0);
+    assert.equal(other.read("draft:txt2img").prompt, "other");
+    assert.equal(b.local.get("unrelated"), "keep");
 });
 
 test("storage failure and disabled durable storage preserve session-only recovery", () => {
@@ -306,4 +344,43 @@ test("missing initialization control also times out, and remounts reinitialize",
     ready = true;
     startup.ensure();
     assert.deepEqual(successes, [false, true]);
+});
+
+test("workspace status reconciliation never treats connection loss or a young unknown task as completion", () => {
+    const {forgeSavedTaskStatus} = require("../javascript/workspaceRecovery.js");
+    const server = "a".repeat(32), record = {startedAt:1000, serverInstance:server};
+    const unknown = {server_instance:server, result_status:"unknown", active:false, queued:false};
+    assert.equal(forgeSavedTaskStatus(record, null, 200000).done, undefined);
+    assert.equal(forgeSavedTaskStatus(record, unknown, 2000).done, undefined);
+    assert.equal(forgeSavedTaskStatus(record, {...unknown, active:true}, 200000).label, "Generating");
+    assert.equal(forgeSavedTaskStatus(record, {...unknown, queued:true}, 200000).label, "Queued");
+    assert.equal(forgeSavedTaskStatus(record, unknown, 200000).terminal, true);
+    assert.equal(forgeSavedTaskStatus(record, {...unknown, server_instance:"b".repeat(32)}, 2000).terminal, true);
+    assert.equal(forgeSavedTaskStatus(record, {...unknown, result_status:"ready"}, 2000).terminal, false);
+    assert.equal(forgeSavedTaskStatus(record, {...unknown, result_status:"pending"}, 200000).done, undefined);
+});
+
+test("authoritative stale workspace reconciliation cannot replace another generation", () => {
+    const b = browser(), store = new ForgeWorkspaceStore(b.env);
+    const token = "private", server = "a".repeat(32);
+    store.writeResult("txt2img", {token, startedAt:1, serverInstance:server, serverDone:false});
+    const response = {server_instance:server, result_status:"unknown", active:false, queued:false};
+    assert.equal(store.reconcileSavedTask(store.id, "txt2img", "old", response, 100000), false);
+    assert.equal(store.reconcileSavedTask(store.id, "txt2img", token, response, 100000), true);
+    assert.equal(store.read("result:txt2img").serverDone, true);
+    assert.equal(store.read("result:txt2img").terminal, true);
+    assert.equal(store.recent()[0].active, false);
+});
+
+test("preset startup waits for enabled control and reports explicit backend failure", () => {
+    const {ForgePresetStartup} = require("../javascript/workspaceRecovery.js");
+    let disabled = true, clicks = 0, failed = 0, ready = false, error = false, delay;
+    const startup = new ForgePresetStartup({ready:()=>ready, error:()=>error,
+        button:()=>({disabled, click:()=>clicks++}), later:(_, ms)=>{delay=ms;return 1;},
+        cancel:()=>{}, success:()=>{}, status:value=>{if(value)failed++;}, reloadOnce:()=>false});
+    startup.ensure(); assert.equal(clicks, 0); assert.equal(delay, 45000);
+    ready = true; startup.ensure();
+    ready = false; startup.ensure(); assert.equal(clicks, 0); assert.equal(delay, 45000);
+    disabled=false; startup.ensure(); assert.equal(clicks, 1); assert.equal(delay, 90000);
+    error=true; startup.ensure(); assert.equal(failed, 1); assert.equal(clicks, 1);
 });

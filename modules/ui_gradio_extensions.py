@@ -74,15 +74,34 @@ def javascript_js():
     {localization_js};
     const scripts = {scripts_json};
     try {{
+        const failed = [];
         for (const item of scripts) {{
-            await new Promise((resolve, reject) => {{
+            const load = () => new Promise(resolve => {{
                 const script = document.createElement("script");
                 script.type = item.module ? "module" : "text/javascript";
                 script.src = item.src;
-                script.onload = resolve;
-                script.onerror = reject;
+                script.onload = () => resolve(true);
+                script.onerror = () => {{ script.remove(); resolve(false); }};
                 document.head.appendChild(script);
             }});
+            // A failed download must not suppress unrelated built-in scripts.
+            // Retry only load failures; never execute a successfully loaded
+            // script twice in the same document.
+            if (!await load() && !await load()) {{
+                failed.push(item.src);
+                console.error("Forge script download failed:", item.src);
+            }}
+        }}
+        if (failed.length) {{
+            const notice = document.createElement("div");
+            notice.setAttribute("role", "alert");
+            notice.style.cssText = "padding:8px;background:var(--background-fill-primary, white);color:var(--body-text-color, black);position:relative;z-index:1000";
+            notice.textContent = "Forge could not load " + failed.length + " UI script(s). Some features may be unavailable. ";
+            const retry = document.createElement("button");
+            retry.textContent = "Reload UI";
+            retry.onclick = () => location.reload();
+            notice.append(retry);
+            document.body.prepend(notice);
         }}
         {theme_js}
     }} finally {{

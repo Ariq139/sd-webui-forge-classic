@@ -58,6 +58,10 @@ def read_arbitrary_config(directory: os.PathLike) -> dict:
     return config_data
 
 
+from backend.preparation_timing import timed as _preparation_timed
+
+
+@_preparation_timed("checkpoint/file read")
 def load_torch_file(ckpt: str, *, safe_load=True, device=None, return_metadata=False) -> dict[str, torch.Tensor]:
     """https://github.com/Comfy-Org/ComfyUI/blob/v0.10.0/comfy/utils.py#L59"""
 

@@ -400,7 +400,7 @@ def create_ui():
                 trigger_mode="multiple",
                 inputs=txt2img_inputs,
                 outputs=txt2img_outputs,
-                show_progress=False,
+                show_progress="hidden",
             )
 
             toprow.prompt.submit(**txt2img_args)
@@ -413,7 +413,7 @@ def create_ui():
                 trigger_mode="multiple",
                 inputs=txt2img_upscale_inputs,
                 outputs=txt2img_outputs,
-                show_progress=False,
+                show_progress="hidden",
             )
 
             res_switch_btn.click(lambda w, h: (h, w), inputs=[width, height], outputs=[width, height], show_progress=False)
@@ -432,7 +432,7 @@ def create_ui():
                     output_panel.infotext,
                     output_panel.html_log,
                 ],
-                show_progress=False,
+                show_progress="hidden",
             )
 
             txt2img_paste_fields = [
@@ -766,7 +766,7 @@ def create_ui():
                     output_panel.infotext,
                     output_panel.html_log,
                 ],
-                show_progress=False,
+                show_progress="hidden",
             )
 
             toprow.prompt.submit(**img2img_args)
@@ -796,7 +796,7 @@ def create_ui():
                     output_panel.infotext,
                     output_panel.html_log,
                 ],
-                show_progress=False,
+                show_progress="hidden",
             )
 
             img2img_paste_fields = [

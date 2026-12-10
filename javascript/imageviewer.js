@@ -2,17 +2,101 @@
 let modalGallery = null;
 let modalCompleted = null;
 let modalTrigger = null;
+let modalPageTransition = null;
+let modalZoomState = {scale:1, x:0, y:0, native:false};
+let modalZoomFocus = null;
+
+// Coordinates are relative to the viewer's center, not the center of
+// the image file. Clamp offsets to the actual contained image dimensions.
+function modalZoomGeometry(viewport, width, height) {
+    if (!(viewport.width > 0 && viewport.height > 0 && width > 0 && height > 0)) return null;
+    const fit = Math.min(viewport.width / width, viewport.height / height);
+    return {width:width * fit, height:height * fit, viewportWidth:viewport.width,
+        viewportHeight:viewport.height, nativeScale:1 / fit};
+}
+
+function modalClampZoom(state, geometry) {
+    const scale = Math.max(.05, Math.min(12, state.scale));
+    const maxX = Math.max(0, (geometry.width * scale - geometry.viewportWidth) / 2);
+    const maxY = Math.max(0, (geometry.height * scale - geometry.viewportHeight) / 2);
+    return {...state, scale, x:Math.max(-maxX, Math.min(maxX, state.x)),
+        y:Math.max(-maxY, Math.min(maxY, state.y))};
+}
+
+function modalFocalZoom(state, scale, from, to, geometry) {
+    const next = Math.max(.05, Math.min(12, scale)), ratio = next / state.scale;
+    return modalClampZoom({...state, scale:next, native:false,
+        x:to.x - (from.x - state.x) * ratio,
+        y:to.y - (from.y - state.y) * ratio}, geometry);
+}
+
+function modalGeometry(image) {
+    const viewport = image.parentElement?.getBoundingClientRect();
+    return viewport && modalZoomGeometry(viewport, image.naturalWidth, image.naturalHeight);
+}
+
+function modalApplyZoom(image, useNative = false) {
+    const geometry = modalGeometry(image);
+    if (!geometry) return;
+    if (useNative && modalZoomState.native) {
+        const focus = modalZoomFocus || {x:0,y:0};
+        modalZoomState = {...modalFocalZoom(modalZoomState, geometry.nativeScale, focus, focus, geometry), native:true};
+    }
+    modalZoomState = modalClampZoom(modalZoomState, geometry);
+    const {x,y,scale} = modalZoomState;
+    image.style.transform = `translate(${x}px, ${y}px) scale(${scale})`;
+    image.classList.toggle("forge-image-pannable", geometry.width * scale > geometry.viewportWidth + 1 ||
+        geometry.height * scale > geometry.viewportHeight + 1);
+}
+
+function modalCenterPoint(image, clientX, clientY) {
+    const rect = image.parentElement.getBoundingClientRect();
+    return {x:clientX - rect.left - rect.width / 2, y:clientY - rect.top - rect.height / 2};
+}
+
+function modalGestureScale(scale, geometry) {
+    // Preserve native-size mode for originals smaller than the viewport.
+    // A wheel/pinch zoom-out must never snap a small original up to fit.
+    return Math.max(Math.min(1, geometry.nativeScale), Math.min(12, scale));
+}
+
+function modalZoomAt(image, scale, from, to = from) {
+    const geometry = modalGeometry(image);
+    if (!geometry) return;
+    modalZoomState = modalFocalZoom(modalZoomState, modalGestureScale(scale, geometry), from, to, geometry);
+    image.classList.add("modalImageFullscreen");
+    modalApplyZoom(image);
+}
+
+function modalPan(image, dx, dy) {
+    modalZoomState = {...modalZoomState, native:false, x:modalZoomState.x + dx, y:modalZoomState.y + dy};
+    modalApplyZoom(image);
+}
+
+function modalCanPan(image) {
+    return image.classList.contains("forge-image-pannable");
+}
+
+function modalResetForImage(image) {
+    if (image) modalZoomSet(image, !modalZoomState.native);
+}
 
 function closeModal(restoreFocus = true) {
     const root = gradioApp(), modal = root.getElementById("lightboxModal");
     if (!modal) return;
+    if (modalPageTransition) clearTimeout(modalPageTransition.timer);
+    modalPageTransition = null;
     modal.style.display = "none";
     const image = root.getElementById("modalImage");
     if (image) {
         image.onerror = null;
         image.removeAttribute("src");
         image.style.display = "block";
+        image.style.removeProperty("transform");
+        image.classList.remove("forge-image-pannable");
     }
+    modalZoomState = {scale:1,x:0,y:0,native:false};
+    modalZoomFocus = null;
     modal.style.setProperty("background-image", "none");
     const completed = modalCompleted, trigger = modalTrigger;
     modalCompleted = modalGallery = modalTrigger = null;
@@ -60,7 +144,9 @@ function openCompletedModal(owner, card, navigate = false) {
     }
     image.onerror = null;
     modalGallery = null;
+    if (sameViewer && modalCompleted.card !== card) modalResetForImage(image);
     modalCompleted = {owner, card};
+    owner.selectCard?.(card);
     modalTrigger = card.preview;
     image.alt = "Completed image " + card.entry.ordinal;
     modalSource(card.url);
@@ -74,6 +160,7 @@ function openCompletedModal(owner, card, navigate = false) {
     save.title = "Save selected completed image";
     save.setAttribute("aria-label", save.title);
     modal.style.display = "flex";
+    modalApplyZoom(image, true);
     modal.focus({preventScroll:true});
     owner.loadViewer(card, (url, message) => {
         if (modalCompleted?.owner !== owner || modalCompleted.card !== card) return;
@@ -116,7 +203,7 @@ function isModalLivePreviewEnabled() {
 
 function showModal(event) {
     const source = event.target || event.srcElement;
-    if (modalCompleted) closeModal(false);
+    if (modalCompleted || modalPageTransition) closeModal(false);
     modalGallery = source.closest("[id$='_gallery'].gradio-gallery") ||
         source.closest(".gradio-gallery") || active_gallery();
     modalTrigger = source.closest("button") || source;
@@ -135,6 +222,7 @@ function showModal(event) {
         lb.style.setProperty("background-image", "url(" + source.src + ")");
     }
     lb.style.display = "flex";
+    modalApplyZoom(modalImage, true);
     lb.focus();
 
     const tabTxt2Img = gradioApp().getElementById("tab_txt2img");
@@ -155,6 +243,10 @@ function negmod(n, m) {
 function updateOnBackgroundChange() {
     const modalImage = gradioApp().getElementById("modalImage");
     if (modalCompleted) return;
+    if (modalPageTransition) {
+        forgeCompleteModalPage(modalPageTransition.tab);
+        return;
+    }
     if (modalImage && modalImage.offsetParent) {
         if (modalGallery && !modalGallery.isConnected) {
             closeModal(false);
@@ -166,6 +258,7 @@ function updateOnBackgroundChange() {
             // show preview image if available
             modalImage.src = preview[preview.length - 1].src;
         } else if (currentButton?.children?.length > 0 && modalImage.src != currentButton.children[0].src) {
+            modalResetForImage(modalImage);
             modalImage.src = currentButton.children[0].src;
             if (modalImage.style.display === "none") {
                 const modal = gradioApp().getElementById("lightboxModal");
@@ -175,36 +268,92 @@ function updateOnBackgroundChange() {
     }
 }
 
+function forgePageTarget(page, pages, index, length, offset) {
+    if (!Number.isInteger(page) || !Number.isInteger(pages) || pages < 2 || length < 1 || index < 0) return null;
+    if (index + offset >= 0 && index + offset < length) return null;
+    return negmod(page + (offset > 0 ? 1 : -1), pages);
+}
+
+function forgeCompleteModalPage(tab) {
+    const pending = modalPageTransition;
+    if (!pending || pending.tab !== tab || typeof recoveryController !== "function") return false;
+    const root = gradioApp(), controller = recoveryController(tab);
+    if (controller.record?.token !== pending.token || controller.record.terminal) {
+        closeModal(false);
+        return false;
+    }
+    if (controller.restoring || controller.record.page !== pending.page) return false;
+    const marker = root.getElementById("html_log_" + tab)?.querySelector("[data-forge-result]");
+    const raw = marker?.getAttribute("data-forge-result");
+    if (!raw || raw === pending.receipt || !raw.includes(":" + pending.token + ":")
+            || Number(marker.dataset.forgePage) !== pending.page) return false;
+    const gallery = root.getElementById(tab + "_gallery");
+    if (!gallery?.isConnected) return false;
+    const buttons = Array.from(gallery.querySelectorAll(".thumbnails > .thumbnail-item.thumbnail-small"));
+    const button = buttons[pending.last ? buttons.length - 1 : 0];
+    const source = button?.querySelector("img") || (!buttons.length ? gallery.querySelector("img[data-testid='detailed-image']") : null);
+    if (!source?.src) return false;
+    clearTimeout(pending.timer);
+    modalPageTransition = null;
+    modalGallery = gallery;
+    modalTrigger = button || source;
+    modalResetForImage(root.getElementById("modalImage"));
+    button?.click();
+    modalSource(source.src);
+    root.getElementById("lightboxModal")?.focus({preventScroll:true});
+    return true;
+}
+
 function modalImageSwitch(offset) {
+    if (modalPageTransition) return;
     if (modalCompleted) {
         const {owner, card} = modalCompleted;
-        const next = owner.adjacent(card, offset);
-        if (next && next !== card) openCompletedModal(owner, next, true);
+        if (owner.viewerNavigation) return;
+        owner.navigateViewer(card, offset).then(next => {
+            if (modalCompleted?.owner !== owner || modalCompleted.card !== card) return;
+            if (next && next !== card) openCompletedModal(owner, next, true);
+            else if (!owner.hasCard(card)) closeModal(false);
+        });
         return;
     }
     let galleryButtons = modalGalleryButtons();
-
-    if (galleryButtons.length > 1) {
-        let result = galleryButtons.findIndex(button => button.classList.contains("selected"));
-
-        if (result != -1) {
-            let nextButton = galleryButtons[negmod(result + offset, galleryButtons.length)];
-            if (!nextButton?.querySelector("img")) return;
-            nextButton.click();
-            const modalImage = gradioApp().getElementById("modalImage");
-            const modal = gradioApp().getElementById("lightboxModal");
-            modalImage.src = nextButton.querySelector("img").src;
-            if (modalImage.style.display === "none") {
-                modal.style.setProperty("background-image", `url(${modalImage.src})`);
+    let index = galleryButtons.findIndex(button => button.classList.contains("selected"));
+    if (index < 0 && galleryButtons.length === 1) index = 0;
+    const tab = modalGallery?.id === "txt2img_gallery" ? "txt2img" : modalGallery?.id === "img2img_gallery" ? "img2img" : null;
+    if (tab && typeof recoveryController === "function") {
+        const c = recoveryController(tab);
+        const record = c.record;
+        if (record?.delivered && !c.restoring && !record.terminal && record.pages > 1 && record.layoutOverride !== "full") {
+            const target = forgePageTarget(record.page, record.pages, galleryButtons.length ? index : 0, galleryButtons.length || 1, offset);
+            if (target !== null) {
+                const marker = gradioApp().getElementById("html_log_" + tab)?.querySelector("[data-forge-result]");
+                const transition = {tab, token: record.token, page: target, last: offset < 0,
+                    receipt: marker?.getAttribute("data-forge-result"), timer: null};
+                modalPageTransition = transition;
+                transition.timer = setTimeout(() => {
+                    if (modalPageTransition === transition) closeModal(false);
+                }, 60000);
+                if (!c.changePage(target)) {
+                    clearTimeout(transition.timer);
+                    modalPageTransition = null;
+                }
+                return;
             }
-            setTimeout(function () {
-                modal.focus();
-            }, 10);
         }
+    }
+    if (galleryButtons.length > 1 && index >= 0) {
+        const nextButton = galleryButtons[negmod(index + offset, galleryButtons.length)];
+        const source = nextButton?.querySelector("img");
+        if (!source) return;
+        modalResetForImage(gradioApp().getElementById("modalImage"));
+        nextButton.click();
+        modalSource(source.src);
+        setTimeout(() => gradioApp().getElementById("lightboxModal")?.focus(), 10);
     }
 }
 
 function saveImage() {
+    if (modalPageTransition || modalCompleted?.owner.viewerNavigation) return;
     if (modalCompleted) {
         const {owner, card} = modalCompleted;
         if (owner.action(card, "save")) closeModal(false);
@@ -299,12 +448,28 @@ function setupImageForLightbox(e) {
 }
 
 function modalZoomSet(modalImage, enable) {
-    if (modalImage) modalImage.classList.toggle("modalImageFullscreen", !!enable);
+    if (!modalImage) return;
+    modalZoomState = {scale:1, x:0, y:0, native:!enable};
+    modalZoomFocus = null;
+    modalImage.classList.toggle("modalImageFullscreen", !!enable);
+    modalImage.classList.remove("forge-image-pannable");
+    modalImage.style.removeProperty("transform");
+    modalApplyZoom(modalImage, true);
 }
 
 function modalZoomToggle(event) {
-    let modalImage = gradioApp().getElementById("modalImage");
-    modalZoomSet(modalImage, !modalImage.classList.contains("modalImageFullscreen"));
+    const image = gradioApp().getElementById("modalImage");
+    if (!image || image.style.display === "none") return;
+    const geometry = modalGeometry(image);
+    if (geometry) {
+        if (modalZoomState.native || Math.abs(modalZoomState.scale - 1) > .01) {
+            modalZoomSet(image, true);
+        } else {
+            const focus = modalZoomFocus || {x:0,y:0};
+            modalZoomAt(image, geometry.nativeScale > 1.05 ? geometry.nativeScale : 2, focus);
+            modalZoomState.native = geometry.nativeScale > 1.05;
+        }
+    }
     event.stopPropagation();
 }
 
@@ -322,6 +487,7 @@ function modalTileImageToggle(event) {
     if (isTiling) {
         modalImage.style.display = "block";
         modal.style.setProperty("background-image", "none");
+        modalApplyZoom(modalImage, true);
     } else {
         modalImage.style.display = "none";
         modal.style.setProperty("background-image", `url(${modalImage.src})`);
@@ -361,7 +527,7 @@ function createLightboxModal() {
     modalZoom.className = "modalZoom cursor";
     modalZoom.innerHTML = "&#10529;";
     modalZoom.addEventListener("click", modalZoomToggle, true);
-    modalZoom.title = "Toggle zoomed view";
+    modalZoom.title = "Toggle fit / zoomed view (pinch or scroll to zoom at a point)";
     modalControls.appendChild(modalZoom);
 
     const modalTileImage = document.createElement("span");
@@ -396,43 +562,126 @@ function createLightboxModal() {
 
     const modalImage = document.createElement("img");
     modalImage.id = "modalImage";
+    modalImage.draggable = false;
+    modalImage.addEventListener("load", () => modalApplyZoom(modalImage, true));
+    window.addEventListener("resize", () => {
+        if (modal.style.display === "flex") modalApplyZoom(modalImage, true);
+    });
     modalImage.onclick = event => {
         const touch = event.pointerType === "touch" || event.pointerType === "pen" ||
             (!event.pointerType && matchMedia("(pointer: coarse)").matches);
+        // Keep zoomed pixels interactive for panning; blank space still closes.
+        const pan = modalCanPan(modalImage) || Math.abs(modalZoomState.scale - 1) > .01;
         if (modalImageTapCloses(modalImage.getBoundingClientRect(), modalImage.naturalWidth,
-            modalImage.naturalHeight, event.clientX, event.clientY,
-            modalImage.classList.contains("modalImageFullscreen"), touch, gestureRecent())) closeModal();
+            modalImage.naturalHeight, event.clientX, event.clientY, true, touch || pan, gestureRecent())) closeModal();
     };
-    let gesture = null;
+    modalImage.addEventListener("wheel", event => {
+        if (modal.style.display !== "flex" || modalImage.style.display === "none" ||
+                (!event.ctrlKey && Math.abs(event.deltaX) > Math.abs(event.deltaY))) return;
+        event.preventDefault();
+        event.stopPropagation();
+        const focus = modalCenterPoint(modalImage, event.clientX, event.clientY);
+        const delta = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? modal.clientHeight : 1);
+        modalZoomFocus = focus;
+        modalZoomAt(modalImage, modalZoomState.scale * Math.exp(-delta * .002), focus);
+        suppressDismissUntil = Date.now() + 500;
+    }, {passive:false});
+    let drag = null;
+    modalImage.addEventListener("pointerdown", event => {
+        if (event.pointerType !== "mouse" || event.button !== 0) return;
+        modalZoomFocus = modalCenterPoint(modalImage, event.clientX, event.clientY);
+        if (!modalCanPan(modalImage)) return;
+        drag = {id:event.pointerId, x:event.clientX, y:event.clientY, moved:false};
+        modalImage.setPointerCapture(event.pointerId);
+    });
+    modalImage.addEventListener("pointermove", event => {
+        if (event.pointerType === "mouse") modalZoomFocus = modalCenterPoint(modalImage, event.clientX, event.clientY);
+        if (drag?.id !== event.pointerId) return;
+        const dx = event.clientX - drag.x, dy = event.clientY - drag.y;
+        if (dx || dy) {
+            modalPan(modalImage, dx, dy);
+            drag.x = event.clientX; drag.y = event.clientY;
+            drag.moved = true;
+            suppressDismissUntil = Date.now() + 500;
+        }
+    });
+    const endDrag = event => {
+        if (drag?.id !== event.pointerId) return;
+        if (drag.moved) suppressDismissUntil = Date.now() + 500;
+        drag = null;
+    };
+    modalImage.addEventListener("pointerup", endDrag);
+    modalImage.addEventListener("pointercancel", endDrag);
+    modalImage.addEventListener("lostpointercapture", endDrag);
+    const pinch = touches => {
+        const a = touches[0], b = touches[1];
+        return {distance:Math.hypot(b.clientX-a.clientX, b.clientY-a.clientY),
+            point:modalCenterPoint(modalImage, (a.clientX+b.clientX)/2, (a.clientY+b.clientY)/2)};
+    };
+    let gesture = null, lastTap = null;
     modal.addEventListener("touchstart", event => {
-        if (event.touches.length !== 1) {
-            if (gesture) gesture.multi = gesture.moved = true;
-            else gesture = {multi:true, moved:true, swipe:false};
+        if (event.target !== modalImage && !gesture) return;
+        if (event.touches.length > 1) {
+            gesture = {multi:true, moved:true, pinch:pinch(event.touches)};
+            lastTap = null;
             return;
         }
         const point = event.touches[0];
-        gesture = {x:point.clientX, y:point.clientY, multi:false, moved:false,
-            swipe:event.target === modalImage && modalImage.classList.contains("modalImageFullscreen") &&
-                modalPointInsideImage(modalImage.getBoundingClientRect(), modalImage.naturalWidth,
-                    modalImage.naturalHeight, point.clientX, point.clientY)};
+        modalZoomFocus = modalCenterPoint(modalImage, point.clientX, point.clientY);
+        const inside = modalPointInsideImage(modalImage.getBoundingClientRect(), modalImage.naturalWidth,
+            modalImage.naturalHeight, point.clientX, point.clientY, true);
+        gesture = {x:point.clientX, y:point.clientY, lastX:point.clientX, lastY:point.clientY,
+            multi:false, moved:false, pan:inside && modalCanPan(modalImage),
+            swipe:inside && Math.abs(modalZoomState.scale - 1) < .01};
     }, {passive:true});
     modal.addEventListener("touchmove", event => {
         if (!gesture) return;
-        if (event.touches.length !== 1) gesture.multi = gesture.moved = true;
-        else if (Math.hypot(event.touches[0].clientX - gesture.x, event.touches[0].clientY - gesture.y) > 10) gesture.moved = true;
-    }, {passive:true});
+        if (event.touches.length > 1) {
+            const now = pinch(event.touches), before = gesture.pinch;
+            if (before?.distance > 0 && now.distance > 0) {
+                modalZoomAt(modalImage, modalZoomState.scale * now.distance / before.distance,
+                    before.point, now.point);
+                modalZoomFocus = now.point;
+            }
+            gesture.multi = gesture.moved = true;
+            gesture.pinch = now;
+            if (event.cancelable) event.preventDefault();
+        } else if (event.touches.length === 1 && !gesture.multi) {
+            const point = event.touches[0];
+            if (Math.hypot(point.clientX-gesture.x, point.clientY-gesture.y) > 10) gesture.moved = true;
+            if (gesture.pan && gesture.moved) {
+                modalPan(modalImage, point.clientX-gesture.lastX, point.clientY-gesture.lastY);
+                if (event.cancelable) event.preventDefault();
+            }
+            gesture.lastX = point.clientX; gesture.lastY = point.clientY;
+        }
+    }, {passive:false});
     modal.addEventListener("touchcancel", () => {
         suppressDismissUntil = Date.now() + 500;
-        gesture = null;
+        gesture = lastTap = null;
     }, {passive:true});
     modal.addEventListener("touchend", event => {
         if (!gesture || event.touches.length) return;
         if (event.changedTouches.length === 1 && !gesture.multi) {
-            const point = event.changedTouches[0], dx = point.clientX - gesture.x, dy = point.clientY - gesture.y;
-            if (Math.hypot(dx, dy) > 10) gesture.moved = true;
-            if (gesture.swipe && Math.abs(dx) >= 60 && Math.abs(dx) > 1.5 * Math.abs(dy)) modalImageSwitch(dx < 0 ? 1 : -1);
+            const point = event.changedTouches[0], dx = point.clientX-gesture.x, dy = point.clientY-gesture.y;
+            if (Math.hypot(dx,dy) > 10) gesture.moved = true;
+            if (gesture.swipe && Math.abs(dx) >= 60 && Math.abs(dx) > 1.5 * Math.abs(dy)) {
+                modalImageSwitch(dx < 0 ? 1 : -1);
+            } else if (!gesture.moved && modalPointInsideImage(modalImage.getBoundingClientRect(), modalImage.naturalWidth,
+                    modalImage.naturalHeight, point.clientX, point.clientY, true)) {
+                const now = Date.now();
+                if (lastTap && now-lastTap.time < 350 && Math.hypot(point.clientX-lastTap.x,point.clientY-lastTap.y) < 32) {
+                    const focus = modalCenterPoint(modalImage,point.clientX,point.clientY);
+                    modalZoomAt(modalImage, modalZoomState.scale > 1.01 ? 1 : 2.5, focus);
+                    gesture.moved = true;
+                    lastTap = null;
+                } else lastTap = {time:now,x:point.clientX,y:point.clientY};
+            }
         }
-        if (gesture.multi || gesture.moved) suppressDismissUntil = Date.now() + 500;
+        if (gesture.multi || gesture.moved) {
+            suppressDismissUntil = Date.now() + 500;
+            lastTap = null;
+        }
         gesture = null;
     }, {passive:true});
     modalImage.tabIndex = 0;
@@ -500,5 +749,5 @@ if (typeof document !== "undefined") {
     else createLightboxModal();
 }
 if (typeof module !== "undefined" && module.exports) {
-    module.exports = {modalPointInsideImage, modalImageTapCloses};
+    module.exports = {modalPointInsideImage, modalImageTapCloses, forgePageTarget, modalZoomGeometry, modalClampZoom, modalFocalZoom, modalGestureScale};
 }
