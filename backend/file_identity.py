@@ -18,6 +18,10 @@ def stat_identity(stat):
 
 def file_identity(filename):
     path = canonical_path(filename)
+    if os.name == "nt":
+        # Windows path stat and handle stat can report different ctimes.
+        with open(path, "rb", buffering=0) as handle:
+            return (path, *stat_identity(os.fstat(handle.fileno())))
     return (path, *stat_identity(os.stat(path)))
 
 
