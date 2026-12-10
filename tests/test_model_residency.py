@@ -44,7 +44,8 @@ class ModelResidencyTests(unittest.TestCase):
         loaded.device = torch.device("cuda:0")
         p.load_device = loaded.device
         p.current_device = loaded.device
-        with mock.patch.object(loaded, "resident_unchanged", return_value=True), \
+        with mock.patch.object(mm, "signal_empty_cache", False), \
+                mock.patch.object(loaded, "resident_unchanged", return_value=True), \
                 mock.patch.object(mm, "DISABLE_SMART_MEMORY", False), \
                 mock.patch.object(mm, "host_pressure_level", return_value=0), \
                 mock.patch.object(batch_resources, "current_bulk", return_value=None), \

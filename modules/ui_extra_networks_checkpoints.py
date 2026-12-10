@@ -15,12 +15,13 @@ class ExtraNetworksPageCheckpoints(ui_extra_networks.ExtraNetworksPage):
         shared.refresh_checkpoints()
 
     def create_item(self, name, index=None, enable_filter=True):
-        # Prefer the canonical list; aliases may not be rebuilt yet.
-        checkpoint: sd_models.CheckpointInfo = sd_models.checkpoints_list.get(name) or sd_models.checkpoint_aliases.get(name)
-        if checkpoint is None:
-            return
+        with sd_models.checkpoints_lock:
+            checkpoint = sd_models.checkpoints_list.get(name) or sd_models.checkpoint_aliases.get(name)
+        if checkpoint is not None:
+            return self._create_item(name, checkpoint, index)
 
-        path, _ = os.path.splitext(checkpoint.filename)
+    def _create_item(self, name, checkpoint: sd_models.CheckpointInfo, index):
+        path = os.path.splitext(checkpoint.filename)[0]
         search_terms = [self.search_terms_from_path(checkpoint.filename)]
         if checkpoint.sha256:
             search_terms.append(checkpoint.sha256)
@@ -42,12 +43,10 @@ class ExtraNetworksPageCheckpoints(ui_extra_networks.ExtraNetworksPage):
         }
 
     def list_items(self):
-        # Snapshot the mapping before iterating.
-        checkpoints = list(sd_models.checkpoints_list.values())
-        for index, checkpoint in enumerate(checkpoints):
-            item = self.create_item(checkpoint.title, index)
-            if item is not None:
-                yield item
+        with sd_models.checkpoints_lock:
+            checkpoints = list(sd_models.checkpoints_list.items())
+        for index, (name, checkpoint) in enumerate(checkpoints):
+            yield self._create_item(name, checkpoint, index)
 
     def allowed_directories_for_previews(self):
         return [v for v in (*shared.cmd_opts.ckpt_dirs, sd_models.model_path) if os.path.isdir(str(v))]

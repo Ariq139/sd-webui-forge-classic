@@ -336,10 +336,9 @@ def find_files_with_extensions(base_path: os.PathLike, extensions: list[str]) ->
     return found_files
 
 
-def refresh_models() -> tuple[list[os.PathLike], list[os.PathLike]]:
+def refresh_models() -> tuple[list[str], list[str]]:
     shared_items.refresh_checkpoints()
     shared_items.refresh_vae_list()
-    ckpt_list = shared_items.list_checkpoint_tiles(shared.opts.sd_checkpoint_dropdown_use_short)
 
     file_extensions = ("ckpt", "pt", "pth", "bin", "safetensors", "sft", "gguf")
 
@@ -368,7 +367,7 @@ def refresh_models() -> tuple[list[os.PathLike], list[os.PathLike]]:
     module_list.update({name: refreshed_modules[name] for name in sorted(refreshed_modules, key=shared.natural_sort_key)})
     module_categories.update({name: refreshed_categories[name] for name in module_list})
 
-    return sorted(ckpt_list, key=shared.natural_sort_key), sorted(module_list.keys(), key=shared.natural_sort_key)
+    return shared_items.list_checkpoint_tiles(shared.opts.sd_checkpoint_dropdown_use_short), list(module_list)
 
 
 def refresh_model_loading_parameters(*, refresh: bool = True, disable_log: bool = False):
@@ -659,12 +658,12 @@ def forge_main_entry():
             # generation drafts against an uninitialized component schema.
             return [gr.skip(), *[gr.skip() for _ in output_targets], "<span data-forge-preset-error='1'></span>"]
 
-    # Explicitly initialize once the new browser's Gradio controls are mounted.
-    # Keep native backend outputs: they also update server-side session ranges
-    # and choices used by workspace validation. A failed request is retried in
-    # a fresh document, never concurrently with an old hydration response.
+    # Let Gradio run first-session hydration after its client is mounted. Keep
+    # the explicit event for an in-document remount after the initial load.
     preset_initialize.click(hydrate_preset, inputs=[], outputs=[ui_forge_preset, *output_targets, preset_hydrated],
-                            queue=False, show_progress=False, api_name=False, trigger_mode="once")
+                            queue=False, show_progress=False, api_name="forge_initialize_preset", trigger_mode="once")
+    Context.root_block.load(hydrate_preset, outputs=[ui_forge_preset, *output_targets, preset_hydrated],
+                            queue=False, show_progress=False, api_name=False)
 
     for tab_id in PRESET_TAB_IDS:
         tab = native_tabs.get(tab_id)

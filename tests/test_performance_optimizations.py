@@ -250,8 +250,8 @@ class PerformanceOptimizationTests(unittest.TestCase):
     def test_offloaded_manual_cast_keeps_transfer_stream_dependencies(self):
         source_device = torch.device("cpu")
         target_device = torch.device("cuda", 0)
-        weight = SimpleNamespace(device=source_device)
-        bias = SimpleNamespace(device=source_device)
+        weight = torch.empty((1, 1), device=source_device)
+        bias = torch.empty(1, device=source_device)
         layer = SimpleNamespace(weight=weight, bias=bias, weight_function=[], bias_function=[])
         offload_stream = object()
         input_tensor = SimpleNamespace(device=target_device, dtype=torch.float32)

@@ -1,3 +1,4 @@
+import argparse
 import inspect
 from typing import Any, Literal, Optional
 
@@ -189,6 +190,7 @@ class ProgressResponse(BaseModel):
     state: dict = Field(title="State", description="The current state snapshot")
     current_image: str | None = Field(default=None, title="Current image", description="The current image in base64 format. opts.show_progress_every_n_steps is required for this to work.")
     textinfo: str | None = Field(default=None, title="Info text", description="Info text used by WebUI.")
+    current_task: str | None = Field(default=None, title="Current task", description="Identifier of the active generation task.")
 
 
 fields = {}
@@ -204,14 +206,18 @@ for key, metadata in opts.data_labels.items():
 OptionsModel = create_model("Options", **fields)
 
 flags = {}
-_options = vars(parser)["_option_string_actions"]
-for key in _options:
-    if _options[key].dest != "help":
-        flag = _options[key]
-        _type = str | None
-        if _options[key].default is not None:
-            _type = type(_options[key].default)
-        flags.update({flag.dest: (_type, Field(default=flag.default, description=flag.help))})
+for flag in vars(parser)["_option_string_actions"].values():
+    if flag.dest == "help" or flag.dest.startswith("_"):
+        continue
+    if flag.default is not None:
+        flag_type = type(flag.default)
+    elif isinstance(flag, (argparse.BooleanOptionalAction, argparse._StoreTrueAction, argparse._StoreFalseAction)):
+        flag_type = bool | None
+    elif flag.type in (int, float):
+        flag_type = flag.type | None
+    else:
+        flag_type = str | None
+    flags[flag.dest] = (flag_type, Field(default=flag.default, description=flag.help))
 
 FlagsModel = create_model("Flags", **flags)
 

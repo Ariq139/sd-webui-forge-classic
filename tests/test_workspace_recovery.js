@@ -292,15 +292,22 @@ test("preset startup is single flight and retries only in a fresh document", () 
     mounted = true;
     startup.ensure();
     startup.ensure();
-    assert.equal(clicks, 1);
+    assert.equal(clicks, 0, "native load owns first-session hydration");
     callback();
     assert.equal(reloaded, 1);
     assert.equal(failed, 1);
     startup.ensure();
-    assert.equal(clicks, 1);
+    assert.equal(clicks, 0);
     ready = true;
     assert.equal(startup.ensure(), true);
     assert.equal(success, 1);
+    ready = false;
+    startup.ensure();
+    startup.ensure();
+    assert.equal(clicks, 1, "remount uses one explicit initialization request");
+    ready = true;
+    assert.equal(startup.ensure(), true);
+    assert.equal(success, 2);
     const url = "http://localhost:7860/?forge_workspace=" + "a".repeat(32) + "#txt2img";
     const retry = forgePresetRetryURL(url);
     assert.equal(new URL(retry).searchParams.get("forge_workspace"), "a".repeat(32));
@@ -324,6 +331,7 @@ test("missing initialization control also times out, and remounts reinitialize",
         reloadOnce: () => { reloads++; return false; },
     });
     startup.ensure();
+    assert.equal(clicks, 0);
     callback();
     assert.equal(reloads, 1);
     assert.equal(clicks, 0);
@@ -366,11 +374,13 @@ test("authoritative stale workspace reconciliation cannot replace another genera
 
 test("preset startup waits for enabled control and reports explicit backend failure", () => {
     const {ForgePresetStartup} = require("../javascript/workspaceRecovery.js");
-    let disabled = true, clicks = 0, failed = 0, error = false, delay;
-    const startup = new ForgePresetStartup({ready:()=>false, error:()=>error,
+    let disabled = true, clicks = 0, failed = 0, ready = false, error = false, delay;
+    const startup = new ForgePresetStartup({ready:()=>ready, error:()=>error,
         button:()=>({disabled, click:()=>clicks++}), later:(_, ms)=>{delay=ms;return 1;},
-        cancel:()=>{}, status:value=>{if(value)failed++;}, reloadOnce:()=>false});
+        cancel:()=>{}, success:()=>{}, status:value=>{if(value)failed++;}, reloadOnce:()=>false});
     startup.ensure(); assert.equal(clicks, 0); assert.equal(delay, 45000);
+    ready = true; startup.ensure();
+    ready = false; startup.ensure(); assert.equal(clicks, 0); assert.equal(delay, 45000);
     disabled=false; startup.ensure(); assert.equal(clicks, 1); assert.equal(delay, 90000);
     error=true; startup.ensure(); assert.equal(failed, 1); assert.equal(clicks, 1);
 });

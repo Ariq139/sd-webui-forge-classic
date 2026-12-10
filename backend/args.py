@@ -56,7 +56,7 @@ fpte_group.add_argument("--fp8_e5m2-text-enc", action="store_true", help="Store 
 parser.add_argument("--cpu-text-enc", action="store_true", help="Run the text encoder on the CPU")
 
 parser.add_argument("--use-ck-attention", action="store_true", help="use Comfy-Kitchen attention")
-parser.add_argument("--use-pytorch-cross-attention", action="store_true", help="Use the PyTorch cross attention (override sageattention/flash_attn/xformers)")
+parser.add_argument("--use-pytorch-cross-attention", action=argparse.BooleanOptionalAction, default=None, help="Use the PyTorch cross attention (override sageattention/flash_attn/xformers)")
 parser.add_argument("--force-xformers-vae", action="store_true", help="Force VAE to use xformers attention (meant to be used with --use-pytorch-cross-attention)")
 parser.add_argument("--force-upcast-attention", action="store_true", help="Always upcast to fp32 during attention")
 parser.add_argument("--force-w4a8", action="store_true", help="Always use w4a8 when loading convrot_w4a4 models")
@@ -166,9 +166,9 @@ def configure_legacy_performance(parsed):
                       FutureWarning, stacklevel=1)
     return parsed
 
-
 parser.add_argument("--fast-fp8", action="store_true", help="torch._scaled_mm")
 parser.add_argument("--fast-fp16", action="store_true", help="torch.backends.cuda.matmul.allow_fp16_accumulation")
+parser.add_argument("--fast-fp16-excl-bf16", action="store_true", help="allow_fp16_accumulation (prevent RAM spike by not casting bf16 models)")
 parser.add_argument("--autotune", action="store_true", help="torch.backends.cudnn.benchmark")
 
 parser.add_argument("--mmap-torch-files", action="store_true", help="Use mmap when loading ckpt/pt files")
@@ -204,6 +204,24 @@ def configure_multi_gpu(parsed):
     elif parsed.multi_gpu_sharding:
         parsed.multi_gpu_auto = False
     return parsed
+
+
+def use_single_gpu_if_secondary_unavailable(parsed, primary, device_count):
+    """Drop the automatic second device when it cannot be used."""
+    secondary = parsed.multi_gpu_anima
+    if not parsed.multi_gpu_auto or secondary is None:
+        return False
+    if primary is not None and 0 <= secondary < device_count and secondary != primary:
+        return False
+    parsed.multi_gpu_auto = False
+    parsed.multi_gpu_anima = None
+    for name in ("parallel_cfg", "parallel_batch"):
+        if getattr(parsed, name) == secondary:
+            setattr(parsed, name, None)
+    if parsed.parallel_cfg is None and parsed.parallel_batch is None:
+        parsed.parallel_batch_adaptive = False
+        parsed.parallel_cfg_keep_resident = False
+    return True
 
 
 args, _ = parser.parse_known_args()
