@@ -424,16 +424,16 @@ class ForgePresetStartup {
             return false;
         }
         const button = this.env.button();
-        // Bound the wait for the hidden control as well as the request.
-        if (this.timer === null && !this.requested) {
+        // The root Gradio load event handles first-session hydration. Keep the
+        // button only for a later in-document remount, after a marker existed.
+        if (this.timer === null) {
             this.env.status(false);
             this.arm();
         }
-        if (!button || this.requested) return false;
-        this.requested = true;
-        this.env.status(false);
-        this.arm();
-        button.click();
+        if (this.completed > 0 && button && !this.requested) {
+            this.requested = true;
+            button.click();
+        }
         return false;
     }
 }

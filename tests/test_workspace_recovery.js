@@ -254,15 +254,22 @@ test("preset startup is single flight and retries only in a fresh document", () 
     mounted = true;
     startup.ensure();
     startup.ensure();
-    assert.equal(clicks, 1);
+    assert.equal(clicks, 0, "native load owns first-session hydration");
     callback();
     assert.equal(reloaded, 1);
     assert.equal(failed, 1);
     startup.ensure();
-    assert.equal(clicks, 1);
+    assert.equal(clicks, 0);
     ready = true;
     assert.equal(startup.ensure(), true);
     assert.equal(success, 1);
+    ready = false;
+    startup.ensure();
+    startup.ensure();
+    assert.equal(clicks, 1, "remount uses one explicit initialization request");
+    ready = true;
+    assert.equal(startup.ensure(), true);
+    assert.equal(success, 2);
     const url = "http://localhost:7860/?forge_workspace=" + "a".repeat(32) + "#txt2img";
     const retry = forgePresetRetryURL(url);
     assert.equal(new URL(retry).searchParams.get("forge_workspace"), "a".repeat(32));
@@ -286,6 +293,7 @@ test("missing initialization control also times out, and remounts reinitialize",
         reloadOnce: () => { reloads++; return false; },
     });
     startup.ensure();
+    assert.equal(clicks, 0);
     callback();
     assert.equal(reloads, 1);
     assert.equal(clicks, 0);

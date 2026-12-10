@@ -641,12 +641,12 @@ def forge_main_entry():
         preset = shared.opts.forge_preset
         return [preset, *on_preset_change(preset, apply_global=False), "<span data-forge-preset-ready='1'></span>"]
 
-    # Explicitly initialize once the new browser's Gradio controls are mounted.
-    # Keep native backend outputs: they also update server-side session ranges
-    # and choices used by workspace validation. A failed request is retried in
-    # a fresh document, never concurrently with an old hydration response.
+    # Let Gradio run first-session hydration after its client is mounted. Keep
+    # the explicit event for an in-document remount after the initial load.
     preset_initialize.click(hydrate_preset, inputs=[], outputs=[ui_forge_preset, *output_targets, preset_hydrated],
-                            queue=False, show_progress=False, api_name=False, trigger_mode="once")
+                            queue=False, show_progress=False, api_name="forge_initialize_preset", trigger_mode="once")
+    Context.root_block.load(hydrate_preset, outputs=[ui_forge_preset, *output_targets, preset_hydrated],
+                            queue=False, show_progress=False, api_name=False)
 
     for tab_id in PRESET_TAB_IDS:
         tab = native_tabs.get(tab_id)

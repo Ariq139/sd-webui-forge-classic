@@ -33,7 +33,7 @@ from typing import TYPE_CHECKING
 import psutil
 import torch
 
-from backend.args import args
+from backend.args import args, use_single_gpu_if_secondary_unavailable
 from backend.logging import setup_logger
 from backend.quant_ops import QuantizedTensor, ck
 
@@ -227,7 +227,13 @@ def get_total_memory(dev: torch.device = None, torch_total_too: bool = False):
         return mem_total
 
 
-total_vram = get_total_memory(get_torch_device()) / (1024 * 1024)
+_primary_device = get_torch_device()
+if args.multi_gpu_auto:
+    primary_index = _primary_device.index if _primary_device.type == "cuda" else None
+    cuda_devices = torch.cuda.device_count() if primary_index is not None else 0
+    if use_single_gpu_if_secondary_unavailable(args, primary_index, cuda_devices):
+        logger.info("Automatic multi-GPU found no usable second CUDA device. Using one device.")
+total_vram = get_total_memory(_primary_device) / (1024 * 1024)
 total_ram = psutil.virtual_memory().total / (1024 * 1024)
 logger.info("Total VRAM {:0.0f} MB, total RAM {:0.0f} MB".format(total_vram, total_ram))
 
