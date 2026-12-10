@@ -328,10 +328,9 @@ def find_files_with_extensions(base_path: os.PathLike, extensions: list[str]) ->
     return found_files
 
 
-def refresh_models() -> tuple[list[os.PathLike], list[os.PathLike]]:
+def refresh_models() -> tuple[list[str], list[str]]:
     shared_items.refresh_checkpoints()
     shared_items.refresh_vae_list()
-    ckpt_list = shared_items.list_checkpoint_tiles(shared.opts.sd_checkpoint_dropdown_use_short)
 
     file_extensions = ("ckpt", "pt", "pth", "bin", "safetensors", "sft", "gguf")
 
@@ -360,7 +359,7 @@ def refresh_models() -> tuple[list[os.PathLike], list[os.PathLike]]:
     module_list.update({name: refreshed_modules[name] for name in sorted(refreshed_modules, key=shared.natural_sort_key)})
     module_categories.update({name: refreshed_categories[name] for name in module_list})
 
-    return sorted(ckpt_list, key=shared.natural_sort_key), sorted(module_list.keys(), key=shared.natural_sort_key)
+    return shared_items.list_checkpoint_tiles(shared.opts.sd_checkpoint_dropdown_use_short), list(module_list)
 
 
 def refresh_model_loading_parameters(*, refresh: bool = True, disable_log: bool = False):

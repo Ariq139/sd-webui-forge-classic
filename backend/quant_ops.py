@@ -191,6 +191,12 @@ QUANT_ALGOS = {
         "comfy_tensor_layout": "TensorCoreConvRotW4A4Layout",
         "quantize_input": False,
     },
+    "w3a8_int8": {
+        "storage_t": torch.int8,
+        "parameters": {"weight_scale"},
+        "comfy_tensor_layout": "AsymW4A8Int8Layout",
+        "quantize_input": False,
+    },
     "asym_w4a8_int8": {
         "storage_t": torch.int8,
         "parameters": {"weight_scale"},
@@ -203,6 +209,12 @@ QUANT_ALGOS = {
         "comfy_tensor_layout": "TensorCoreAWQW4A16Layout",
         "quantize_input": False,
         "group_size": 64,
+    },
+    "w5a8_int8": {
+        "storage_t": torch.int8,
+        "parameters": {"weight_scale"},
+        "comfy_tensor_layout": "AsymW4A8Int8Layout",
+        "quantize_input": False,
     },
     "w6a8_int8": {
         "storage_t": torch.int8,

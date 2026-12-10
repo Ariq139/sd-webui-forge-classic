@@ -431,7 +431,7 @@ if ENABLE_PYTORCH_ATTENTION:
 PRIORITIZE_FP16 = False
 
 try:
-    if args.fast_fp16 and (is_nvidia() or is_amd()):
+    if (args.fast_fp16 or args.fast_fp16_excl_bf16) and (is_nvidia() or is_amd()):
         torch.backends.cuda.matmul.allow_fp16_accumulation = True
         logger.info("allow_fp16_accumulation: {}".format(torch.backends.cuda.matmul.allow_fp16_accumulation))
         PRIORITIZE_FP16 = True
@@ -1088,8 +1088,10 @@ def unet_dtype(device: torch.device = None, model_params: int = 0, supported_dty
         if model_params * 2 > free_model_memory:
             return weight_dtype
 
-    if PRIORITIZE_FP16 or weight_dtype == torch.float16:
-        if torch.float16 in supported_dtypes and should_use_fp16(device=device, model_params=model_params):
+    if torch.float16 in supported_dtypes and should_use_fp16(device=device, model_params=model_params):
+        if weight_dtype is torch.float16:
+            return torch.float16
+        elif PRIORITIZE_FP16 and not (args.fast_fp16_excl_bf16 and weight_dtype is torch.bfloat16):
             return torch.float16
 
     for dt in supported_dtypes:
@@ -1171,7 +1173,7 @@ def text_encoder_initial_device(load_device: torch.device, offload_device: torch
         return offload_device
 
 
-def text_encoder_dtype(device=None) -> torch.dtype:
+def text_encoder_dtype(device: torch.device = None, weight_dtype: torch.dtype = None) -> torch.dtype:
     if args.fp8_e4m3fn_text_enc:
         return torch.float8_e4m3fn
     if args.fp8_e5m2_text_enc:
@@ -1182,6 +1184,11 @@ def text_encoder_dtype(device=None) -> torch.dtype:
         return torch.bfloat16
     if args.fp32_text_enc:
         return torch.float32
+
+    if device is None:
+        device = text_encoder_device()
+    if weight_dtype is torch.bfloat16 and should_use_bf16(device):
+        return torch.bfloat16
 
     return torch.float16
 
@@ -1655,6 +1662,17 @@ def lora_compute_dtype(device: torch.device) -> torch.dtype:
 
     LORA_COMPUTE_DTYPES[device] = dtype
     return dtype
+
+
+def synchronize():
+    if cpu_mode():
+        return
+    if is_intel_xpu():
+        torch.xpu.synchronize()
+    elif mps_mode():
+        torch.mps.synchronize()
+    elif torch.cuda.is_available():
+        torch.cuda.synchronize()
 
 
 signal_empty_cache = False
