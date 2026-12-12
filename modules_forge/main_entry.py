@@ -641,7 +641,7 @@ def forge_main_entry():
     preset_initialize = gr.Button("Initialize preset", elem_id="forge_preset_initialize",
                                   elem_classes=["forge-workspace-hidden"])
 
-    def hydrate_preset():
+    def hydrate_preset(browser_preset):
         # Use the existing model list and initialize only this browser's
         # component schema; explicit Refresh remains responsible for rescans.
         try:
@@ -651,7 +651,11 @@ def forge_main_entry():
             preset = shared.opts.forge_preset
             if preset not in PresetArch.choices() or preset in shared.cmd_opts.disable_preset:
                 raise ValueError("Saved UI preset is invalid or disabled")
-            return [preset, *on_preset_change(preset, apply_global=False), "<span data-forge-preset-ready='1'></span>"]
+            # A redundant Dropdown output can reset its open/filter state
+            # during hydration. Only synchronize when the server's preset
+            # actually differs from the browser's component value.
+            preset_value = gr.skip() if browser_preset == preset else preset
+            return [preset_value, *on_preset_change(preset, apply_global=False), "<span data-forge-preset-ready='1'></span>"]
         except Exception:
             logger.exception("Forge preset initialization failed")
             # Keep the ready marker absent. The browser must not restore
@@ -660,9 +664,9 @@ def forge_main_entry():
 
     # Let Gradio run first-session hydration after its client is mounted. Keep
     # the explicit event for an in-document remount after the initial load.
-    preset_initialize.click(hydrate_preset, inputs=[], outputs=[ui_forge_preset, *output_targets, preset_hydrated],
+    preset_initialize.click(hydrate_preset, inputs=[ui_forge_preset], outputs=[ui_forge_preset, *output_targets, preset_hydrated],
                             queue=False, show_progress=False, api_name="forge_initialize_preset", trigger_mode="once")
-    Context.root_block.load(hydrate_preset, outputs=[ui_forge_preset, *output_targets, preset_hydrated],
+    Context.root_block.load(hydrate_preset, inputs=[ui_forge_preset], outputs=[ui_forge_preset, *output_targets, preset_hydrated],
                             queue=False, show_progress=False, api_name=False)
 
     for tab_id in PRESET_TAB_IDS:

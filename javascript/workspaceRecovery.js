@@ -514,12 +514,14 @@ function forgeRenderWorkspaceChooser(refresh = false) {
     const store = forgeWorkspaceStore();
     const root = gradioApp();
     for (const tab of ["txt2img", "img2img"]) {
-        const anchor = root.getElementById(tab + "_gallery_container");
+        // Place workspace management after the entire output panel, not
+        // above the main image or between it and the completed gallery.
+        const anchor = root.getElementById(tab + "_results_panel");
         if (!anchor?.isConnected) continue;
         const id = tab === "txt2img" ? "forge_workspace_chooser" : "forge_workspace_chooser_img2img";
         let box = root.getElementById(id);
         if (box && !refresh) {
-            if (box.parentNode !== anchor.parentNode) anchor.before(box);
+            if (box.previousElementSibling !== anchor) anchor.after(box);
             continue;
         }
         if (!box) {
@@ -562,7 +564,7 @@ function forgeRenderWorkspaceChooser(refresh = false) {
         const note = document.createElement("p");
         note.textContent = "Current workspace: " + store.id.slice(0, 8) + ". Workspaces are local to this browser profile. Clearing does not remove images saved on the server.";
         box.replaceChildren(summary, controls, note, list);
-        if (box.parentNode !== anchor.parentNode) anchor.before(box);
+        if (box.previousElementSibling !== anchor) anchor.after(box);
     }
 }
 
@@ -944,21 +946,32 @@ if (typeof document !== "undefined") {
     const pathMatches = (event, selector) => event.composedPath().some(node => node?.matches?.(selector));
     // Protect keyboard and accessibility interactions as well as pointer
     // clicks while startup's native Gradio output can still replace values.
-    for (const type of ["pointerdown", "click", "keydown", "beforeinput", "input", "change"]) {
+    for (const type of ["pointerdown", "mousedown", "click", "keydown", "beforeinput", "input", "change"]) {
         document.addEventListener(type, event => {
             if (!event.isTrusted || (type === "keydown" && event.key === "Tab")) return;
             const preset = pathMatches(event, presetControls);
             const generating = pathMatches(event, generateControls);
             const tabs = Object.keys(generationInputs).filter(tab => pathMatches(event, generationInputs[tab]));
-            if (!forgePresetReady() && (preset || generating || tabs.length)) {
-                if (event.cancelable) event.preventDefault();
-                event.stopImmediatePropagation();
-                return;
+            const presetList = pathMatches(event, "#forge_ui_preset");
+            // Gradio 5 selects options on mousedown or Enter. Let users
+            // focus, open, filter, scroll and dismiss the list during startup,
+            // but do not commit a model/preset while hydration owns the schema.
+            const presetCommit = presetList && (
+                (["mousedown", "click"].includes(type) && pathMatches(event, "[role=option]")) ||
+                (type === "keydown" && event.key === "Enter")
+            );
+            if (!forgePresetReady()) {
+                if (presetList && !presetCommit) return;
+                if (preset || generating || tabs.length) {
+                    if (event.cancelable) event.preventDefault();
+                    event.stopImmediatePropagation();
+                    return;
+                }
             }
             // A real edit or preset selection invalidates the restore epoch.
             // Do not treat scrolling, focus or a Generate click as an edit.
-            if (!generating && ["click", "beforeinput", "input", "change"].includes(type) &&
-                    (type !== "click" || pathMatches(event, "button, input[type=checkbox], input[type=radio], input[type=range], select, [role=option], [role=combobox], [role=checkbox], [role=slider]"))) {
+            if (!generating && (presetCommit || (["click", "beforeinput", "input", "change"].includes(type) &&
+                    (type !== "click" || pathMatches(event, "button, input[type=checkbox], input[type=radio], input[type=range], select, [role=option], [role=combobox], [role=checkbox], [role=slider]"))))) {
                 for (const tab of preset ? Object.keys(generationInputs) : tabs) {
                     forgeCancelDraft(tab, "Saved settings restore canceled by user input. Check the displayed fields before generating.");
                 }
