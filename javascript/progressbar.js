@@ -102,6 +102,31 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
     const mobile = !!recovery && forgeMobileToken(recovery.token);
     let mobileFrame = -1, previewURL = null, decodingImage = null, previewFailures = 0;
     let mobileActive = false;
+    let completedPreviewKey = null, previewRefreshPending = false;
+
+    function nextPreviewDelay(delay, failed = false) {
+        const refresh = previewRefreshPending;
+        previewRefreshPending = false;
+        return refresh && !failed ? 0 : delay;
+    }
+
+    function refreshCompletedPreview(res) {
+        const summary = res.completed_gallery;
+        if (!res.active || !gallery || !getUIOption("live_previews_enable", true)
+                || !summary || !(summary.completed > 0)) return;
+        const key = summary.attempt + ":" + summary.completed;
+        if (completedPreviewKey === key) return;
+        completedPreviewKey = key;
+        // A completed batch has published a real preview frame. Refresh
+        // promptly, but never start a second request or decode concurrently.
+        if (previewRequest) {
+            previewRefreshPending = true;
+            return;
+        }
+        clearTimeout(previewTimer);
+        previewTimer = setTimeout(mobile ? pollMobilePreview :
+            () => funLivePreview(id_task, newestPreview), 0);
+    }
     let recoveryServer = recovery?.serverInstance || null;
 
     function mobilePolicy() {
@@ -154,17 +179,17 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
         const row = document.createElement("div");
         row.className = "forge-progress-row";
         const track = document.createElement("div");
-        track.className = "forge-progress-track";
+        track.className = "progressDiv forge-progress-track";
         track.setAttribute("role", "progressbar");
         track.setAttribute("aria-label", label);
         track.setAttribute("aria-valuemin", "0");
         track.setAttribute("aria-valuemax", "100");
         const fill = document.createElement("div"), text = document.createElement("span");
-        fill.className = "forge-progress-fill";
+        fill.className = "progress forge-progress-fill";
         text.className = "forge-progress-label";
         text.textContent = label;
-        track.append(fill);
-        row.append(text, track);
+        track.append(fill, text);
+        row.append(track);
         divProgress.append(row);
         return {row, track, fill, text};
     }
@@ -183,7 +208,10 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
         if (known) bar.track.setAttribute("aria-valuenow", percent.toFixed(0));
         else bar.track.removeAttribute("aria-valuenow");
         const text = label + (known ? " · " + percent.toFixed(0) + "%" : "");
-        if (bar.text.textContent !== text) bar.text.textContent = text;
+        if (bar.text.textContent !== text) {
+            bar.text.textContent = text;
+            bar.track.title = text;
+        }
         if (bar.track.getAttribute("aria-valuetext") !== text) bar.track.setAttribute("aria-valuetext", text);
     }
 
@@ -272,6 +300,7 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
 
                 if (res.active) wasEverActive = true;
                 mobileActive = res.active;
+                refreshCompletedPreview(res);
 
                 if (!recovery && !res.active && wasEverActive) {
                     removeProgressBar();
@@ -358,7 +387,9 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
             if (url) URL.revokeObjectURL(url);
             decodingImage = null;
             if (previewRequest === controller) previewRequest = null;
-            schedule(Math.min(12000, Math.max(policy.delay, progressDelay(true)) * 2 ** previewFailures));
+            schedule(nextPreviewDelay(
+                Math.min(12000, Math.max(policy.delay, progressDelay(true)) * 2 ** previewFailures),
+                previewFailures > 0));
         }
     }
 
@@ -369,6 +400,7 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
             "./internal/progress",
             { id_task: id_task, id_live_preview: id_live_preview, ...(recovery ? {recovery_token: recovery.token, recovery_tab: recovery.tab} : {}) },
             function (res) {
+                previewRequest = null;
                 if (!divProgress) {
                     return;
                 }
@@ -395,9 +427,11 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
 
                 previewTimer = setTimeout(() => {
                     funLivePreview(id_task, res.id_live_preview);
-                }, getUIOption("live_preview_refresh_period", 500) || 500);
+                }, nextPreviewDelay(getUIOption("live_preview_refresh_period", 500) || 500));
             },
             function () {
+                previewRequest = null;
+                previewRefreshPending = false;
                 if (!divProgress) return;
                 // Preview transport is optional; it must not terminate the
                 // authoritative generation-status poll.

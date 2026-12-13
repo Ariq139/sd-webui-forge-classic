@@ -1239,32 +1239,16 @@ footer {
     margin-bottom: 1em;
 }
 
-.extra-networks > .tab-wrapper > .tab-container[role="tablist"] {
-    min-height: 2.7rem;
-    min-width: 0;
-    justify-content: flex-start;
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    overflow-y: hidden;
-}
-
-.extra-networks-controls-div {
-    align-self: center;
-    flex: 0 1 auto;
+.extra-networks > .extra-networks-controls-div {
+    align-self: stretch;
     min-width: 0;
     max-width: 100%;
-    margin-left: auto;
+    margin: 0;
 }
-
-.extra-networks > .tab-wrapper > .tab-container[role="tablist"] > [role="tab"] {
-    flex: 0 0 auto !important;
-    min-width: max-content;
-    white-space: nowrap;
-    margin-left: 0 !important;
-}
-
-.extra-networks > .tab-wrapper > .tab-container[role="tablist"] > .extra-networks-controls-div {
-    margin-left: auto !important;
+.extra-networks-controls-div[hidden] { display: none !important; }
+.extra-networks > .extra-networks-controls-div > .extra-network-control {
+    min-width: 0;
+    max-width: 100%;
 }
 
 .extra-networks>div>[id*="_extra_"] {
@@ -2415,60 +2399,19 @@ body.resizing .resize-handle {
         box-sizing: border-box;
     }
 
-    #tabs > .tab-wrapper > .tab-container,
-    .extra-networks > .tab-wrapper > .tab-container,
-    #txt2img_extra_tabs > .tab-wrapper > .tab-container,
-    #img2img_extra_tabs > .tab-wrapper > .tab-container {
-        justify-content: flex-start !important;
-        flex-wrap: nowrap !important;
-        overflow-x: auto !important;
-        overflow-y: hidden !important;
-    }
-
-    /* Keep the Extra Networks tabs usable, then give their view controls a
-       full row. Without this, the controls remain a shrinking flex item in
-       the tab list and their search/sort buttons collapse on mobile. */
-    #txt2img_extra_tabs > .tab-wrapper > .tab-container[role="tablist"],
-    #img2img_extra_tabs > .tab-wrapper > .tab-container[role="tablist"],
-    .extra-networks > .tab-wrapper > .tab-container[role="tablist"] {
-        height: auto !important;
-        min-height: 43.2px !important;
-        align-content: flex-start !important;
-        flex-wrap: wrap !important;
-        overflow-x: visible !important;
-        overflow-y: visible !important;
-    }
-
-    #txt2img_extra_tabs > .tab-wrapper,
-    #img2img_extra_tabs > .tab-wrapper,
-    .extra-networks > .tab-wrapper {
-        height: auto !important;
-        min-height: 0 !important;
-    }
-
-    #txt2img_extra_tabs > .tab-wrapper > .tab-container[role="tablist"] > .extra-networks-controls-div,
-    #img2img_extra_tabs > .tab-wrapper > .tab-container[role="tablist"] > .extra-networks-controls-div,
-    .extra-networks > .tab-wrapper > .tab-container[role="tablist"] > .extra-networks-controls-div {
-        flex: 0 0 100% !important;
-        width: 100% !important;
-        max-width: 100% !important;
-        min-width: 0 !important;
-        margin-left: 0 !important;
-        margin-top: 0.25rem !important;
-        order: 100;
+    /* The scrollable tab strip and the Extra Networks controls have
+       independent widths. Both native tab buttons and their measuring
+       counterparts must use the same mobile padding. */
+    .tab-wrapper.forge-scroll-tabs > .tab-container > button {
+        flex: 0 0 auto !important;
+        padding-left: 8px !important;
+        padding-right: 8px !important;
+        white-space: nowrap;
     }
 
     .extra-networks-controls-div > .extra-network-control {
         width: 100% !important;
         min-width: 0 !important;
-    }
-
-    #tabs > .tab-wrapper > .tab-container > button,
-    .extra-networks > .tab-wrapper > .tab-container > button {
-        flex: 0 0 auto !important;
-        padding-left: 8px !important;
-        padding-right: 8px !important;
-        white-space: nowrap;
     }
 
     #txt2img_toprow > *,
@@ -2627,14 +2570,15 @@ div.xyz_entries button.secondary {
     .image-buttons > .forge-gallery-segments { justify-content: center; flex: 1 1 100%; }
 }
 
-/* Match Gradio 5.29's status tracker, with two full-width tracks. */
-.forge-generation-progress { display: grid; gap: var(--size-2, .5rem); width: 100%; margin-bottom: var(--size-2, .5rem); }
+/* Reuse Forge's original progressDiv/progress colors, height and corners.
+   The two tracks stay in normal flow so they never cover the gallery. */
+.forge-generation-progress { display: grid; gap: .25rem; width: 100%; margin-bottom: var(--size-2, .5rem); }
 .forge-generation-progress[hidden], .forge-generation-progress [hidden] { display: none !important; }
-.forge-progress-row { min-width: 0; display: grid; gap: var(--size-1, .25rem); }
-.forge-progress-label { color: var(--body-text-color); text-align: center; font-size: var(--text-sm, .85rem); font-family: var(--font-mono, monospace); overflow-wrap: anywhere; }
-.forge-progress-track { width: 100%; height: var(--size-4, 16px); border: 1px solid var(--border-color-primary); background: var(--background-fill-primary); overflow: hidden; box-sizing: border-box; }
-.forge-progress-fill { height: 100%; width: 0; background-color: var(--loader-color, var(--color-accent, #f97316)); transition: width 150ms ease-out; }
-@media (prefers-reduced-motion: reduce) { .forge-progress-fill { transition: none; } }
+.forge-progress-row { min-width: 0; }
+.forge-progress-track.progressDiv { position: relative; top: auto; left: auto; overflow: hidden; box-sizing: border-box; }
+.forge-progress-track .forge-progress-fill.progress { padding: 0; box-sizing: border-box; transition: width 150ms ease-out; }
+.forge-progress-label { position: absolute; inset: 0; padding: 0 .5em; line-height: 20px; text-align: right; font-size: var(--text-sm, .85rem); font-weight: bold; color: white; text-shadow: 0 1px 2px #000, 0 0 2px #000; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; pointer-events: none; }
+@media (prefers-reduced-motion: reduce) { .forge-progress-fill { transition: none !important; } }
 .forge-completed-gallery { margin: .5rem 0; border: 1px solid var(--border-color-primary); padding: .5rem; border-radius: .5rem; }
 .forge-completed-gallery > summary { font-weight: 600; cursor: pointer; }
 .forge-completed-gallery button:disabled { opacity: .45; }
@@ -2665,11 +2609,12 @@ div.xyz_entries button.secondary {
 
 /* Block interaction before startup preset hydration reaches its marker. */
 .gradio-container:not(:has(#forge_preset_hydrated [data-forge-preset-ready])) :is(
-    #forge_ui_preset, #setting_sd_model_checkpoint, #setting_sd_modules, #forge_refresh_checkpoint,
+    #setting_sd_model_checkpoint, #setting_sd_modules, #forge_refresh_checkpoint,
     #forge_ui_dtype, #forge_vram_mode, #txt2img_settings, #img2img_settings,
     #txt2img_prompt, #txt2img_neg_prompt, #img2img_prompt, #img2img_neg_prompt,
     #txt2img_generate, #img2img_generate, #txt2img_upscale
 ) { pointer-events: none; }
+.gradio-container:not(:has(#forge_preset_hydrated [data-forge-preset-ready])) #forge_ui_preset [role="option"] { cursor: wait; }
 
 /* Render real Gradio event targets without occupying the mobile layout. */
 .forge-workspace-hidden { display: none !important; }
@@ -2691,3 +2636,51 @@ div.xyz_entries button.secondary {
 .forge-style-dialog[popover] { box-shadow: var(--block-shadow); }
 .forge-style-dialog::backdrop { background: rgba(20,20,20,.85); }
 .forge-style-dialog-status { font-size: var(--text-sm, .85rem); color: var(--body-text-color); }
+
+
+/* LoRA simple-list density: retain full-card sizing and other Extra Networks
+   panes, but avoid the old 52rem minimum and stacked action rows on phones. */
+:is(#txt2img_lora_pane, #img2img_lora_pane) {
+    height: clamp(20rem, calc(100vh - 24rem), 52rem);
+    min-height: 20rem;
+}
+:is(#txt2img_lora_pane, #img2img_lora_pane) .extra-network-cards-simple,
+:is(#txt2img_lora_pane, #img2img_lora_pane) .extra-network-cards-simple .extra-network-category-cards {
+    gap: .2rem;
+    padding: .2rem;
+}
+:is(#txt2img_lora_pane, #img2img_lora_pane) .extra-network-category > summary { padding: .3rem .5rem; }
+:is(#txt2img_lora_pane, #img2img_lora_pane) .card.extra-network-simple-card {
+    min-height: 2.25rem;
+    flex-direction: row;
+    align-items: center;
+}
+:is(#txt2img_lora_pane, #img2img_lora_pane) .card.extra-network-simple-card .actions {
+    width: auto;
+    gap: .35rem;
+    padding: .25rem .5rem;
+}
+:is(#txt2img_lora_pane, #img2img_lora_pane) .card.extra-network-simple-card .button-row {
+    width: auto;
+    flex: 0 0 auto;
+    gap: 0;
+    padding: 0 .25rem 0 0;
+}
+:is(#txt2img_lora_pane, #img2img_lora_pane) .card.extra-network-simple-card .card-button {
+    font-size: 1rem;
+    text-shadow: none;
+}
+@media (max-width: 700px) {
+    :is(#txt2img_lora_pane, #img2img_lora_pane) {
+        height: clamp(18rem, 60vh, 36rem);
+        height: clamp(18rem, 60dvh, 36rem);
+        min-height: 18rem;
+    }
+    :is(#txt2img_lora_pane, #img2img_lora_pane) .card.extra-network-simple-card .card-button {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-width: 32px;
+        min-height: 36px;
+    }
+}

@@ -46,12 +46,17 @@ function setupExtraNetworksForTab(tabname) {
         return;
     }
 
-    let controlsDiv = tabnav.querySelector(":scope > .extra-networks-controls-div");
+    // The search/sort controls are not tabs. Keep them in a separate row
+    // outside Gradio's measured tab strip, so they cannot force overflow.
+    const wrapper = tabnav.closest(".tab-wrapper");
+    let controlsDiv = extraTabs.querySelector(":scope > .extra-networks-controls-div") ||
+        tabnav.querySelector(":scope > .extra-networks-controls-div");
     if (!controlsDiv) {
         controlsDiv = document.createElement("DIV");
         controlsDiv.classList.add("extra-networks-controls-div");
-        tabnav.appendChild(controlsDiv);
+        controlsDiv.hidden = true;
     }
+    if (wrapper && wrapper.nextElementSibling !== controlsDiv) wrapper.after(controlsDiv);
 
     // Resolve panes by class/id because Gradio nests them differently by version.
     extraTabs.querySelectorAll(".extra-network-pane[id$='_pane']").forEach(function (pane) {
@@ -239,11 +244,10 @@ function extraNetworksNormalizeTabNav(tabname) {
 
     let extraTabs = gradioApp().getElementById(tabname + "_extra_tabs");
     let tabnav = extraTabs?.querySelector(":scope > .tab-wrapper > [role='tablist']") || extraTabs?.querySelector("[role='tablist']");
-    let controls = tabnav?.querySelector(":scope > .extra-networks-controls-div");
-    if (tabnav && controls) {
-        // Keep custom controls after the page tabs after responsive reflow.
-        tabnav.appendChild(controls);
-    }
+    let controls = extraTabs?.querySelector(":scope > .extra-networks-controls-div") ||
+        tabnav?.querySelector(":scope > .extra-networks-controls-div");
+    const wrapper = tabnav?.closest(".tab-wrapper");
+    if (wrapper && controls && wrapper.nextElementSibling !== controls) wrapper.after(controls);
 }
 
 function extraNetworksShowControlsForPage(tabname, tabname_full) {
@@ -253,10 +257,14 @@ function extraNetworksShowControlsForPage(tabname, tabname_full) {
         return;
     }
 
+    let active = false;
     controls.querySelectorAll(":scope > div").forEach(function (elem) {
-        let targetId = tabname_full + "_controls";
-        elem.style.display = elem.id == targetId ? "" : "none";
+        const selected = !!tabname_full && elem.id === tabname_full + "_controls";
+        active ||= selected;
+        const display = selected ? "" : "none";
+        if (elem.style.display !== display) elem.style.display = display;
     });
+    if (controls.hidden !== !active) controls.hidden = !active;
 }
 
 function extraNetworksUnrelatedTabSelected(tabname) {

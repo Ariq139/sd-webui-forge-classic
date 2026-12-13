@@ -46,8 +46,8 @@ class GalleryBrowserTests(unittest.TestCase):
         page = self.page(390)
         page.set_content("""<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
             <div class="forge-generation-progress">
-              <div class="forge-progress-track"><div class="forge-progress-fill" style="width:40%"></div></div>
-              <div class="forge-progress-track"><div class="forge-progress-fill" style="width:60%"></div></div>
+              <div class="forge-progress-track progressDiv"><div class="forge-progress-fill progress" style="width:40%"></div><span class="forge-progress-label">Batch 1 · 40%</span></div>
+              <div class="forge-progress-track progressDiv"><div class="forge-progress-fill progress" style="width:60%"></div><span class="forge-progress-label">Overall · 60%</span></div>
             </div>
             <details class="forge-completed-gallery forge-completed-panel" open>
               <summary>Completed images</summary>
@@ -64,6 +64,7 @@ class GalleryBrowserTests(unittest.TestCase):
               --background-fill-secondary:#333;--button-secondary-background-fill:#333;
               --button-secondary-text-color:#eee}
             """)
+        page.add_style_tag(content=CSS[CSS.index(".progressDiv {"):CSS.index(".livePreview {")])
         start = CSS.index(".forge-gallery-mode")
         end = CSS.index("/* Block interaction before startup preset hydration", start)
         page.add_style_tag(content=CSS[start:end])
@@ -95,6 +96,8 @@ class GalleryBrowserTests(unittest.TestCase):
                             widths:buttons.map(b=>b.getBoundingClientRect().width),
                             heights:buttons.map(b=>b.getBoundingClientRect().height),
                             fills:tracks.map(t=>getComputedStyle(t.firstElementChild).backgroundColor),
+                            backgrounds:tracks.map(t=>getComputedStyle(t).backgroundColor),
+                            radii:tracks.map(t=>getComputedStyle(t).borderRadius),
                             tracks:tracks.map(t=>t.getBoundingClientRect().height)};
                     }""")
                     self.assertFalse(result["overflow"])
@@ -102,17 +105,19 @@ class GalleryBrowserTests(unittest.TestCase):
                     self.assertEqual(result["cols"], 3 if width < 600 else 6)
                     self.assertLessEqual(max(result["widths"]) - min(result["widths"]), 1)
                     self.assertGreaterEqual(min(result["heights"]), 44)
-                    self.assertEqual(result["fills"], ["rgb(249, 115, 22)"] * 2)
-                    self.assertEqual(result["tracks"], [16, 16])
+                    self.assertEqual(result["fills"], ["rgb(0, 96, 223)"] * 2)
+                    self.assertEqual(result["backgrounds"], ["rgb(66, 76, 91)" if dark else "rgb(180, 192, 204)"] * 2)
+                    self.assertEqual(result["radii"], ["3px"] * 2)
+                    self.assertEqual(result["tracks"], [20, 20])
 
     def test_programmatic_tab_selection_and_width_changes(self):
         page = self.page(320)
         page.set_content("""<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
-            <div id="tabs" class="tabs"><div class="tab-wrapper">
+            <div id="txt2img_extra_tabs" class="tabs extra-networks"><div class="tab-wrapper">
               <div class="tab-container visually-hidden"></div>
               <div class="tab-container" role="tablist"></div>
               <div class="overflow-menu"><button>More</button></div>
-            </div></div>""")
+            </div><div class="extra-networks-controls-div"><input type="search"></div></div>""")
         page.add_style_tag(content="""* {box-sizing:border-box}
             body {margin:8px;font:16px sans-serif}
             .tab-wrapper {display:flex;max-width:100%;overflow:hidden;position:relative}
@@ -130,9 +135,23 @@ class GalleryBrowserTests(unittest.TestCase):
                 const b=document.createElement('button');
                 b.textContent='Tab '+i; measure.append(b);
                 const n=b.cloneNode(true); n.setAttribute('role','tab');
-                n.setAttribute('aria-selected',String(i===0)); nav.append(n);
+                n.setAttribute('aria-selected',String(i===0));
+                if (i < 2) nav.append(n);
             }
+            // Simulate Gradio 5.29's measured-width overflow recalculation,
+            // not a pre-populated native tab strip.
+            window.addEventListener('resize', () => {
+                const width=nav.getBoundingClientRect().width;
+                const offset=nav.getBoundingClientRect().left;
+                const count=[...measure.children].filter(b => b.getBoundingClientRect().right-offset < width).length;
+                if (nav.children.length === count) return;
+                nav.replaceChildren(...[...measure.children].slice(0,count).map((b,i) => {
+                    const n=b.cloneNode(true); n.setAttribute('role','tab');
+                    n.setAttribute('aria-selected',String(i===0)); return n;
+                }));
+            });
             window.gradioApp=()=>document;
+            window.onUiUpdate=fn=>new MutationObserver(fn).observe(document.body,{childList:true,subtree:true});
         }""")
         ui = (ROOT / "javascript" / "ui.js").read_text()
         start = ui.index("const forgeTabWidths")
@@ -143,6 +162,7 @@ class GalleryBrowserTests(unittest.TestCase):
         page.wait_for_function("document.querySelector('.tab-wrapper').classList.contains('forge-scroll-tabs-ready')")
         for width in (320, 390, 700, 1024, 1440):
             page.set_viewport_size({"width": width, "height": 844})
+            page.wait_for_function("document.querySelector('[role=tablist]').children.length === 8")
             self.assertEqual(page.locator('[role=tablist] > button').count(), 8)
             self.assertFalse(page.locator(".overflow-menu").is_visible())
             self.assertTrue(wrapper.evaluate("e => e.getBoundingClientRect().right <= innerWidth + 1"))
@@ -158,6 +178,54 @@ class GalleryBrowserTests(unittest.TestCase):
             return b.left >= w.left-1 && b.right <= w.right+1;
         }""")
         self.assertGreater(wrapper.evaluate("e => e.scrollLeft"), 0)
+
+
+    def test_workspace_chooser_after_gallery_panel(self):
+        page = self.page(390)
+        page.set_content("""<div id="txt2img_results"><div id="txt2img_results_panel">
+            <div id="txt2img_gallery_container"></div><div class="forge-completed-panel"></div>
+            <div id="image_buttons_txt2img"></div></div></div>""")
+        page.evaluate("""() => {
+            window.gradioApp=()=>document;
+            window.forgeWorkspaceStore=()=>({id:'123456789',recent:()=>[]});
+            window.forgeWorkspaceEnabled=()=>true;
+        }""")
+        source = (ROOT / "javascript" / "workspaceRecovery.js").read_text()
+        start = source.index("function forgeRenderWorkspaceChooser(")
+        end = source.index('if (typeof window !== "undefined")', start)
+        page.add_script_tag(content=source[start:end])
+        page.evaluate("forgeRenderWorkspaceChooser()")
+        self.assertTrue(page.locator("#txt2img_results_panel + #forge_workspace_chooser").count())
+        page.evaluate("forgeRenderWorkspaceChooser(true)")
+        self.assertEqual(page.locator("#forge_workspace_chooser").count(), 1)
+        self.assertTrue(page.locator("#txt2img_results_panel + #forge_workspace_chooser").count())
+
+
+    def test_lora_compact_rows_on_mobile(self):
+        page = self.page(390)
+        page.set_content("""<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
+            <div id="txt2img_lora_pane" class="extra-network-pane">
+              <div class="extra-network-cards extra-network-cards-simple">
+                <div class="card extra-network-simple-card"><div class="button-row">
+                  <span class="card-button">i</span><span class="card-button">e</span><span class="card-button">c</span>
+                </div><div class="actions"><span class="name">Short LoRA name</span></div></div>
+              </div>
+            </div>""")
+        page.add_style_tag(content=CSS)
+        for width in (320, 390, 700, 1024):
+            page.set_viewport_size({"width": width, "height": 844})
+            result = page.evaluate("""() => {
+                const card=document.querySelector('.extra-network-simple-card');
+                const pane=document.querySelector('#txt2img_lora_pane');
+                return {row:getComputedStyle(card).flexDirection,
+                    cardHeight:card.getBoundingClientRect().height,
+                    paneHeight:pane.getBoundingClientRect().height,
+                    overflow:document.documentElement.scrollWidth > innerWidth};
+            }""")
+            self.assertEqual(result["row"], "row")
+            self.assertLess(result["cardHeight"], 75)
+            self.assertLess(result["paneHeight"], 52 * 16)
+            self.assertFalse(result["overflow"])
 
 
 if __name__ == "__main__":

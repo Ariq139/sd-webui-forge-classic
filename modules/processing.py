@@ -1264,6 +1264,14 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
         and (p.scripts is None or not scripts_require_latents(p.scripts, p.script_args, "requires_all_results"))
         and completed_gallery.enable(progress.current_task, grid_requested_images, p.infinite_generation)
     )
+    # Feed the native main gallery the actual postprocessed image as well as
+    # the approximate sampler frames. Keep this independent of the optional
+    # completed-image ledger, and never expose images for an API/video request.
+    preview_completed = (
+        progress.current_recovery_owner is not None and not p.is_api
+        and not _is_video and not opts.do_not_show_images
+        and opts.live_previews_enable
+    )
     grouped_img2img = isinstance(p, StableDiffusionProcessingImg2Img) and (batch_plan is not None or p.infinite_generation)
     if grouped_img2img:
         if _is_video or args.dynamic_args.pid or getattr(p, "init_latent", None) is not None:
@@ -1573,6 +1581,7 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
 
             save_samples = p.save_samples(is_video=_is_video)
             completed_batch = [] if stream_completed else None
+            last_completed_image = None
             if _is_video:
                 frames = []
 
@@ -1668,6 +1677,8 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
                 if opts.enable_pnginfo:
                     image.info["parameters"] = text
                 output_images.append(image)
+                if preview_completed:
+                    last_completed_image = image
                 if completed_batch is not None:
                     completed_batch.append((image, p.seeds[sample_index], text))
 
@@ -1698,6 +1709,19 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
                     output_order_records.append((original_index, len(output_order_records), output_start, len(output_images)))
 
             p._current_output_index = None
+
+            # Publish the completed batch's latest image to the same bounded
+            # live-preview stream used by the main gallery, before the
+            # secondary ledger announces the batch. Do not change gallery
+            # contents, generation_info, output ordering, or saved images.
+            if last_completed_image is not None and not state.interrupted and not state.skipped:
+                try:
+                    preview = last_completed_image.copy()
+                    preview.thumbnail((1024, 1024), Image.Resampling.BILINEAR)
+                    state.assign_current_image(preview)
+                except Exception:
+                    logger.warning("Unable to update completed batch preview", exc_info=True)
+            last_completed_image = None
 
             if completed_batch is not None:
                 # Publish only after all per-image postprocessing and saving.

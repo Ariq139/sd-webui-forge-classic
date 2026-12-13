@@ -665,16 +665,17 @@ function forgeRequestTabRemeasure() {
 
 function forgeSyncScrollableTabs() {
     const root = gradioApp();
-    // Ordinary Gradio tabs only; the Settings sidebar and extra-network
-    // filter/search toolbar have their own layouts and must not be moved.
-    for (const wrapper of root.querySelectorAll(".tabs > .tab-wrapper")) {
-        if (wrapper.closest("#settings, .extra-networks, #txt2img_extra_tabs, #img2img_extra_tabs")) continue;
+    // Every native Gradio tab bar, including nested generation/Extra
+    // Networks tabs. Only the Settings page's custom sidebar is exempt.
+    for (const wrapper of root.querySelectorAll(".tab-wrapper")) {
+        if (wrapper.parentElement?.id === "settings") continue;
         const measure = wrapper.querySelector(":scope > .tab-container.visually-hidden");
         const nav = wrapper.querySelector(":scope > .tab-container[role='tablist']");
         if (!measure || !nav || !wrapper.getClientRects().length) continue;
         wrapper.classList.add("forge-scroll-tabs");
         forgeObserveScrollableTab(wrapper, measure, nav);
-        const buttons = Array.from(measure.children).filter(button => button.matches("button"));
+        const buttons = Array.from(measure.children).filter(button =>
+            button.matches("button") && button.getClientRects().length);
         // Make the real row wide enough for Gradio's own overflow
         // calculation (it uses a strict less-than boundary). All real
         // buttons retain native click handlers, IDs, disabled states and ARIA.
@@ -684,8 +685,9 @@ function forgeSyncScrollableTabs() {
             wrapper.style.setProperty("--forge-tab-content-width", measured + "px");
             forgeRequestTabRemeasure();
         }
-        const actual = nav.querySelectorAll(":scope > button[role='tab']");
-        const ready = actual.length >= buttons.length;
+        const actual = Array.from(nav.querySelectorAll(":scope > button[role='tab']"))
+            .filter(button => button.getClientRects().length);
+        const ready = buttons.length > 0 && actual.length >= buttons.length;
         wrapper.classList.toggle("forge-scroll-tabs-ready", ready);
         if (!ready) {
             // Preserve preset visibility in Gradio's fallback menu.
