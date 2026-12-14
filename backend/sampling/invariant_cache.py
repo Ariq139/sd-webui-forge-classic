@@ -253,6 +253,37 @@ def cached_invariant(module, kind, tensor, options, compute, *, geometry=(), clo
     return value
 
 
+def cached_krea_norm_weight(module, inputs, compute):
+    """Reuse the exact native FP32 scale-plus-one, within the existing cache."""
+    cache = _CACHE.get()
+    if (cache is None or _REVISION.get() is None or cache.revision != _REVISION.get()
+            or type(inputs) is not torch.Tensor or not inputs.is_cuda
+            or inputs.dtype not in (torch.float16, torch.bfloat16)
+            or torch.is_grad_enabled() or torch.compiler.is_compiling()
+            or torch.is_autocast_enabled(inputs.device.type)):
+        return compute()
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    from backend.krea_txt2img import current_text_sampling
+    from backend.krea_batch_policy import batch_guard_active
+    if not single_gpu_flag("krea_norm_weight_cache") or batch_guard_active():
+        return compute()
+    state = current_text_sampling()
+    if state is None or not state.immutable() or not cache_dependencies_safe(module):
+        return compute()
+    from backend.krea_norm_cache import reuse_norm_weight
+
+    def on_hit():
+        with record_region("forge::krea_norm_weight_cache_hit"):
+            pass
+
+    with torch.cuda.device(inputs.device):
+        if torch.cuda.is_current_stream_capturing():
+            return compute()
+        return reuse_norm_weight(cache, module.scale, inputs.device,
+                                 torch.cuda.current_stream(inputs.device).cuda_stream,
+                                 compute, on_hit=on_hit)
+
+
 def cached_adapter_cast(source, inputs, cast):
     """Reuse a converted adapter only while its source/version is unchanged."""
     cache = _CACHE.get()

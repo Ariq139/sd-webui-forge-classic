@@ -5,13 +5,10 @@ from contextvars import ContextVar
 import torch
 import torch.nn.functional as F
 
+from backend.wan_decoder_placement import (decoder_scope, scope_sources_on_cpu,
+                                           single_frame_temporal_prefixes)
+
 _SINGLE_FRAME = ContextVar("forge_wan_single_frame_decode", default=False)
-
-
-def decoder_scope(root, size_of):
-    from backend.placement_scope import build_scope
-    # WanVAE.decode uses conv2 and decoder; encode uses encoder and conv1.
-    return build_scope(root, ("encoder", "conv1"), size_of)
 
 
 def native_wan_decode(vae, samples, flag):
@@ -47,13 +44,19 @@ def requested_decoder_scope(vae, samples):
     if not native_wan_decode(vae, samples, "wan_decoder_residency"):
         return ()
     model = vae.first_stage_model
+    from backend.nn.wan_vae import (Decoder3d, Resample, _NATIVE_WAN_DECODER_FORWARD,
+                                    _NATIVE_WAN_RUN_UP, _NATIVE_WAN_RESAMPLE_FORWARD)
+    extra = single_frame_temporal_prefixes(
+        model.decoder, decoder_type=Decoder3d, resample_type=Resample,
+        decoder_forward=_NATIVE_WAN_DECODER_FORWARD, run_up=_NATIVE_WAN_RUN_UP,
+        resample_forward=_NATIVE_WAN_RESAMPLE_FORWARD)
+    scope = decoder_scope(model, mm.module_size, extra)
     # A model placed externally, outside Forge's accounting, must not have
     # GPU weights silently subtracted from the placement estimate.
     if not applied_scope(model) and not getattr(model, "model_loaded_weight_memory", 0):
-        if any(t.device.type != "cpu" for module in (model.encoder, model.conv1)
-               for t in (*module.parameters(), *module.buffers())):
+        if not scope_sources_on_cpu(model, scope):
             return ()
-    return decoder_scope(model, mm.module_size)
+    return scope
 
 
 @contextmanager

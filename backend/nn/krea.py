@@ -111,6 +111,10 @@ class RMSNorm(nn.Module):
         self.scale = nn.Parameter(torch.empty(features))
 
     def fp32_weight(self, x):
+        if type(self) is RMSNorm and x.is_cuda and self.scale.device.type == "cpu":
+            from backend.sampling.invariant_cache import cached_krea_norm_weight
+            return cached_krea_norm_weight(
+                self, x, lambda: cast_to(self.scale, dtype=torch.float32, device=x.device) + 1.0)
         return cast_to(self.scale, dtype=torch.float32, device=x.device) + 1.0
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
