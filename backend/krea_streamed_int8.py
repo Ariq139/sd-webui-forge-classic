@@ -188,13 +188,19 @@ def try_streamed_int8(layer, x):
                 for value in (*buffers, *scales):
                     value.record_stream(compute)
 
+    result = None
+    oom = False
     try:
         with record_region("forge::krea_streamed_int8"):
-            return run()
+            result = run()
     except torch.OutOfMemoryError:
-        pass
-    if session is not None:
-        session.streamed_scratch = None
-    clear_streamed_native_rows(x)
-    mm.soft_empty_cache(force=True)
-    return None
+        oom = True
+    finally:
+        # An unsupported registry/geometry can decline after allocation.
+        # Do not hold that workspace while the ordinary linear retries.
+        if result is None and session is not None:
+            session.streamed_scratch = None
+    if oom:
+        clear_streamed_native_rows(x)
+        mm.soft_empty_cache(force=True)
+    return result

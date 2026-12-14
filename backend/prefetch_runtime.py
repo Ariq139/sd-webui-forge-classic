@@ -223,6 +223,8 @@ def release_idle_prefetch():
     session = _SESSION.get()
     if session is not None:
         session.release_idle()
+    from backend.krea_txt2img import clear_activation_scratch
+    clear_activation_scratch()
 
 
 def reset_sampling_prefetch():

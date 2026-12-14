@@ -50,13 +50,17 @@ def _destination_bytes(cache):
 
 
 def retained_activation_bytes():
+    from backend.krea_txt2img import retained_txt2img_scratch_bytes
+    scratch = retained_txt2img_scratch_bytes()
     active = _ACTIVE.get()
     if active is None:
-        return 0
-    return _retained_bytes(active[1]) + _destination_bytes(active[1])
+        return scratch
+    return scratch + _retained_bytes(active[1]) + _destination_bytes(active[1])
 
 
 def _activation_budget(source):
+    from backend.krea_txt2img import retained_txt2img_scratch_bytes
+    scratch = retained_txt2img_scratch_bytes()
     from backend.krea_batch_policy import batch_guard_active, batch_workspace_ready
     if batch_guard_active():
         if not batch_workspace_ready(source.device):
@@ -64,13 +68,13 @@ def _activation_budget(source):
         from backend.prefetch_runtime import request_workspace_cap, retained_transfer_bytes, remaining_workspace_budget
         from backend.sampling.invariant_cache import retained_invariant_bytes
         return min(64 * 1024**2, remaining_workspace_budget(request_workspace_cap(), retained_transfer_bytes(),
-                                                            retained_invariant_bytes()))
+                                                            retained_invariant_bytes(), scratch))
     if source.is_cuda and feature_value(args, "remaining_experiments"):
         from backend.prefetch_runtime import request_workspace_cap, retained_transfer_bytes, remaining_workspace_budget
         from backend.sampling.invariant_cache import retained_adaptive_invariant_bytes
         return min(MAX_SHARED_BYTES, remaining_workspace_budget(request_workspace_cap(), retained_transfer_bytes(),
-                                                                 retained_adaptive_invariant_bytes()))
-    return MAX_SHARED_BYTES
+                                                                 retained_adaptive_invariant_bytes(), scratch))
+    return max(0, MAX_SHARED_BYTES - scratch)
 
 
 def _can_retain(cache, source, size):

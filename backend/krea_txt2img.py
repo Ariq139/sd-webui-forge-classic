@@ -151,32 +151,7 @@ def prefetch_targets(offloaded, index, deep, *, distance=3):
     return targets[:2 if deep else 1]
 
 
-class ActivationScratch:
-    """At most one reusable contiguous hidden buffer, borrowed on one stream."""
-    def __init__(self, cap=32 * MIB):
-        self.cap = cap
-        self.buffer = None
-        self.busy = False
-
-    @contextmanager
-    def borrow(self, like, shape):
-        count = shape[0] * shape[1]
-        if self.busy or count * like.element_size() > self.cap:
-            yield like.new_empty(shape)
-            return
-        if (self.buffer is None or self.buffer.device != like.device or self.buffer.dtype != like.dtype
-                or self.buffer.numel() < count):
-            self.buffer = None
-            self.buffer = like.new_empty(count)
-        self.busy = True
-        try:
-            yield self.buffer[:count].view(shape)
-        finally:
-            self.busy = False
-
-    def clear(self):
-        if not self.busy:
-            self.buffer = None
+from backend.activation_workspace import ActivationScratch
 
 
 @contextmanager
@@ -192,6 +167,11 @@ def clear_activation_scratch():
     scratch = _SCRATCH.get()
     if scratch is not None:
         scratch.clear()
+
+
+def retained_txt2img_scratch_bytes():
+    scratch = _SCRATCH.get()
+    return scratch.bytes if scratch is not None else 0
 
 
 def staged_swiglu(x, hidden_width, out_width, rows, project, scratch):
@@ -277,6 +257,12 @@ def try_bounded_swiglu(module, x):
     scratch = _SCRATCH.get()
     if scratch is None:
         scratch = ActivationScratch(0)
+    else:
+        from backend.prefetch_runtime import request_workspace_cap, retained_transfer_bytes
+        from backend.sampling.invariant_cache import retained_invariant_bytes
+        from backend.activation_quantization import retained_activation_bytes
+        other = retained_transfer_bytes() + retained_invariant_bytes() + retained_activation_bytes() - scratch.bytes
+        scratch.trim(min(32 * MIB, max(0, request_workspace_cap() - other)))
 
     def project(name, source, tile, consume):
         layer = getattr(module, name)

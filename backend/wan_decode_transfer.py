@@ -100,7 +100,8 @@ def try_single_frame_conv(layer, x):
     w, b = layer.weight, layer.bias
     if (type(w) not in (torch.Tensor, torch.nn.Parameter) or w.layout != torch.strided
             or w.ndim != 5 or w.dtype != x.dtype
-            or w.device.type != "cpu" and w.device != x.device
+            or w.device.type != "cpu"
+            or "_conv_forward" in vars(layer)
             or b is not None and (type(b) not in (torch.Tensor, torch.nn.Parameter)
                                   or b.dtype != x.dtype or b.device.type != "cpu" and b.device != x.device)):
         return None
@@ -110,6 +111,12 @@ def try_single_frame_conv(layer, x):
     with record_region("forge::wan_temporal_slice_prepare"):
         weight = last_temporal_kernel(w).to(device=x.device)
         bias = None if b is None else b.to(device=x.device)
+    from backend import memory_management as mm
+    # Keep the original cuDNN workaround and its bias/TF32 contract.
+    # Resident weights also stay on the original path (no GPU repacking).
+    if mm.NVIDIA_CONV3D_WORKAROUND and weight.dtype in (torch.float16, torch.bfloat16):
+        with record_region("forge::wan_single_frame_conv3d_slice"):
+            return layer._conv_forward(x, weight.unsqueeze(2), bias, autopad="causal_zero")
     with record_region("forge::wan_single_frame_conv2d"):
         return spatial_conv(x, weight, bias, layer.stride[1:], layer.padding[1:],
                             layer.dilation[1:], layer.groups)
