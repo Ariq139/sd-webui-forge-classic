@@ -123,9 +123,9 @@ def remember_timing(owner, key, timing, headroom):
 
 def segment_width(n, k, m, element, budget, retained, *, row_scale=True):
     # Double-buffered packed tiles plus activation quantization and one
-    # tile's output. Charge retained staging rather than treating it as free.
-    remaining = min(64 * MIB, budget - retained) - m * (k + 4)
-    per_row = 2 * (k + (4 if row_scale else 0)) + m * element
+    # tile's output. A scalar weight scale is expanded by CUTLASS to N rows.
+    remaining = min(64 * MIB, budget - retained) - m * (k + 4) - (0 if row_scale else 8)
+    per_row = 2 * k + (8 if row_scale else 4) + m * element
     rows = min(n, remaining // max(1, per_row)) // 128 * 128
     return rows if 128 <= rows < n else 0
 

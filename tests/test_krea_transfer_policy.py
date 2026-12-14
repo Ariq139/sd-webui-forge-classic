@@ -52,6 +52,18 @@ def test_stream_tiles_respect_remaining_budget(budget, retained):
         assert m*(k+4) + width*(2*(k+4)+m*element) <= min(64*MIB, budget-retained)
 
 
+@pytest.mark.parametrize("budget", [32*MIB, 64*MIB, 128*MIB])
+@pytest.mark.parametrize("retained", [0, 12*MIB, 64*MIB])
+@pytest.mark.parametrize("row_scale", [True, False])
+def test_stream_scale_expansion_is_charged(budget, retained, row_scale):
+    n, k, m, element = 16384, 6144, 1400, 2
+    width = segment_width(n, k, m, element, budget, retained, row_scale=row_scale)
+    if width:
+        assert width % 128 == 0 and 0 < width < n
+        actual = m*(k+4) + width*(2*k + (8 if row_scale else 4) + m*element) + (0 if row_scale else 8)
+        assert actual <= min(64*MIB, budget-retained)
+
+
 def test_transfer_profile_is_bounded_revision_specific_and_clamps_margin():
     _TIMING.clear()
     owner = torch.nn.Linear(2, 2)

@@ -84,7 +84,7 @@ def try_streamed_int8(layer, x):
     session = current_prefetch_session()
     if not feature_value(args, "weight_prefetch_mib") or mm.host_pressure_level() != 0:
         if session is not None:
-            session.streamed_prefix = None
+            session.streamed_scratch = session.streamed_prefix = None
         return None
     n, k = q.shape
     m = x.numel() // k
@@ -119,6 +119,10 @@ def try_streamed_int8(layer, x):
         return None
     width = choose_width(retained)
     if not width or n % 16 or m <= 2:
+        if session is not None:
+            session.streamed_scratch = None
+            if not width:
+                session.streamed_prefix = None
         return None
     from backend.native_int8_rows import _cuda_backend, cutlass_eligible, cutlass_rows
     cuda = _cuda_backend()
@@ -127,17 +131,20 @@ def try_streamed_int8(layer, x):
             or not all(cutlass_eligible(x, m, min(width, n-start), k, cuda) for start in range(0, n, width))
             or w._params.convrot and (k < 256 or k % 256 or k > cuda._CONVROT_FUSED_MAX_K
                                      or not cuda._convrot_fused_shared_memory_fits(flat, k, 256))):
+        if session is not None:
+            session.streamed_scratch = None
         return None
     required = 2 * width * (k+4) + m * (k+4) + m * (n+width) * x.element_size()
     free = torch.cuda.mem_get_info(x.device)[0]
     if free < required + 512 * MIB:
         if session is not None:
-            session.streamed_prefix = None
+            session.streamed_scratch = session.streamed_prefix = None
         return None
     stamp = source_stamp(q, scale, x.device, compute.cuda_stream, width) if prefix_enabled else None
     cached = prefix if prefix is not None and prefix.matches(q, scale, stamp) else None
     size = prefix_bytes(width, k, width if scale.numel() != 1 else 1)
-    working = 2 * size + m * (k + 4) + m * width * x.element_size()
+    working = (2 * size + m * (k + 4) + m * width * x.element_size()
+               + (4 * width if scale.numel() == 1 else 0))
     may_keep = (prefix_enabled and prefix is None and stamp is not None
                 and choose_width(retained + size) == width
                 and can_keep_prefix(size, budget, retained, working, free, required))

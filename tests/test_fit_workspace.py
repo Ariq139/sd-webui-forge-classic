@@ -15,7 +15,6 @@ def test_workspace_reuse_and_pressure_trim():
             assert b.data_ptr() != address
         scratch.trim(0)
         assert torch.all(a == 7)
-    scratch.trim(0)
     assert scratch.bytes == 0 and scratch.buffer is None
     with scratch.borrow(x, (4, 4)) as b:
         assert scratch.bytes == 0

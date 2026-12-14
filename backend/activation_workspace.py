@@ -37,6 +37,8 @@ class ActivationScratch:
             yield self.buffer[:count].view(shape)
         finally:
             self.busy = False
+            if self.bytes > self.cap:
+                self.clear()
 
     def clear(self):
         if not self.busy:
