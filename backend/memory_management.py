@@ -744,7 +744,7 @@ def reconcile_placement_scope(patcher, *, force_full_load=False):
     previous = applied_scope(root)
     if desired == previous:
         return
-    # Drain only the encoder whose placement contract changed. Do not evict
+    # Drain only the model whose placement contract changed. Do not evict
     # the denoiser, nor leave a stale LoadedModel pointing at old accounting.
     for loaded in list(current_loaded_models):
         owner = loaded.model
@@ -756,7 +756,7 @@ def reconcile_placement_scope(patcher, *, force_full_load=False):
         patcher.detach()
     root._forge_placement_scope = desired
     if desired:
-        logger.info("Text-only placement: %.0f MiB of unused weights remain on CPU",
+        logger.info("Scoped placement: %.0f MiB of unused weights remain on CPU",
                     sum(size for _, size in desired) / 1024**2)
 
 

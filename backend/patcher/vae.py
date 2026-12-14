@@ -314,6 +314,20 @@ class VAE:
         n.is_wan = self.is_wan
         return n
 
+    def _load_for_decode(self, samples, memory_used):
+        from backend.placement_scope import placement_scope
+        from backend.wan_decode_transfer import requested_decoder_scope
+        scope = requested_decoder_scope(self, samples) if self.is_wan else ()
+        with placement_scope(self.patcher.model, scope):
+            memory_management.load_models_gpu([self.patcher], memory_required=memory_used)
+
+    def _decode_model(self, samples):
+        if not self.is_wan:
+            return self.first_stage_model.decode(samples)
+        from backend.wan_decode_transfer import single_frame_decode
+        with single_frame_decode(self, samples):
+            return self.first_stage_model.decode(samples)
+
     def _tile_estimate(self, samples, output_device, *, encode, tile_t=None):
         if (self.device.type not in ("cuda", "xpu")
                 or getattr(forge_args, "disable_auto_performance", False)):
@@ -382,7 +396,7 @@ class VAE:
 
     def decode_tiled_3d(self, samples, tile_t=999, tile_x=32, tile_y=32, overlap=(1, 8, 8), output_device=None):
         output_device = self.output_device if output_device is None else output_device
-        decode_fn = lambda a: self.first_stage_model.decode(a.to(self.vae_dtype).to(self.device)).float()
+        decode_fn = lambda a: self._decode_model(a.to(device=self.device, dtype=self.vae_dtype)).float()
         return self.process_output(tiled_scale_multidim(samples, decode_fn, tile=(tile_t, tile_x, tile_y), overlap=overlap, upscale_amount=self.upscale_ratio, out_channels=self.output_channels, index_formulas=self.upscale_index_formula, output_device=output_device))
 
     def encode_tiled_(self, pixel_samples, tile_x=512, tile_y=512, overlap=64, output_device=None):
@@ -421,14 +435,14 @@ class VAE:
 
         try:
             memory_used = self.memory_used_decode(samples_in.shape, self.vae_dtype)
-            memory_management.load_models_gpu([self.patcher], memory_required=memory_used)
+            self._load_for_decode(samples_in, memory_used)
             free_memory = memory_management.get_free_memory(self.device)
             batch_number = int(free_memory / memory_used)
             batch_number = max(1, batch_number)
 
             for x in range(0, samples_in.shape[0], batch_number):
                 samples = samples_in[x : x + batch_number].to(device=self.device, dtype=self.vae_dtype)
-                out = self.process_output(self.first_stage_model.decode(samples).to(device=output_device, dtype=torch.float32))
+                out = self.process_output(self._decode_model(samples).to(device=output_device, dtype=torch.float32))
                 out = finish(out)
                 if pixel_samples is None:
                     if out.shape[0] == samples_in.shape[0]:
@@ -460,7 +474,7 @@ class VAE:
         available = lambda: int(memory_management.get_free_memory(self.device) * 0.85)
         def prepare(x, y, o):
             memory_used = estimate(x, y) if estimate is not None else self.memory_used_decode(samples.shape, self.vae_dtype)
-            memory_management.load_models_gpu([self.patcher], memory_required=memory_used)
+            self._load_for_decode(samples, memory_used)
             return fit_tiles(x, y, o, estimate, available()) if _adaptive and estimate is not None else (x, y, o)
 
         def run(x, y, o):
