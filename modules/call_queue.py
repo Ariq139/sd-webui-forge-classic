@@ -31,8 +31,11 @@ def wrap_gradio_gpu_call(func, extra_outputs=None, *, result_tab=None):
             if recovery_owner is not None:
                 progress.prepare_private_state()
             shared.state.begin(job=id_task)
-            progress.start_task(id_task, recovery_owner)
-            result = func(*args, **kwargs)
+            if progress.start_task(id_task, recovery_owner):
+                # A cancelled queued request must never reach the model.
+                result = ([], None, "{}", "", "Generation cancelled before it started.")
+            else:
+                result = func(*args, **kwargs)
         finally:
             try:
                 shared.state.end()
@@ -41,8 +44,12 @@ def wrap_gradio_gpu_call(func, extra_outputs=None, *, result_tab=None):
                 if isinstance(result, (tuple, list)) and result and isinstance(result[-1], str):
                     result = (*result[:-1], result[-1] + f"<div class='error'>Cleanup failed: {html.escape(str(error))}</div>")
             finally:
-                _reset_job_state()
-                progress.finish_task(id_task)
+                # Retire ownership before clearing flags. A late control
+                # request must not set state for the next generation.
+                try:
+                    progress.finish_task(id_task)
+                finally:
+                    _reset_job_state()
         return result
 
     measured = wrap_gradio_call_no_job(run_job, extra_outputs=extra_outputs, add_stats=True)

@@ -18,7 +18,7 @@ function active_gallery() {
 }
 
 function all_gallery_buttons() {
-    return Array.from(active_gallery()?.querySelectorAll(".thumbnails > .thumbnail-item.thumbnail-small") || [])
+    return Array.from(active_gallery()?.querySelectorAll(".thumbnail-item.thumbnail-small, .thumbnail-item.thumbnail-lg") || [])
         .filter(el => el.getClientRects().length && getComputedStyle(el).visibility !== "hidden");
 }
 
@@ -31,7 +31,7 @@ function selected_gallery_index() {
 }
 
 function gallery_container_buttons(gallery_container) {
-    return gradioApp().querySelectorAll(`#${gallery_container} .thumbnail-item.thumbnail-small`);
+    return gradioApp().querySelectorAll(`#${gallery_container} .thumbnail-item.thumbnail-small, #${gallery_container} .thumbnail-item.thumbnail-lg`);
 }
 
 function selected_gallery_index_id(gallery_container) {
@@ -159,6 +159,86 @@ function showRestoreProgressButton(tabname, show) {
 
 const generationRecovery = {};
 const completedGalleries = {};
+const forgeControlRequests = new Map();
+
+function forgeControlMessage(tab, message) {
+    const root = gradioApp();
+    const box = root.getElementById(tab + "_generate_box");
+    if (!box) return;
+    let status = root.getElementById(tab + "_generation_control_status");
+    if (!message) { status?.remove(); return; }
+    if (!status) {
+        status = document.createElement("p");
+        status.id = tab + "_generation_control_status";
+        status.className = "forge-generation-control-status";
+        status.setAttribute("role", "status");
+        box.after(status);
+    }
+    if (status.textContent !== message) status.textContent = message;
+}
+
+async function forgeRequestGenerationControl(tab, action, controller) {
+    const token = controller.record?.token;
+    if (!token || !controller.busy || forgeControlRequests.get(tab)?.token === token) return;
+    const request = {token};
+    forgeControlRequests.set(tab, request);
+    const current = () => generationRecovery[tab] === controller &&
+        controller.record?.token === token && controller.busy;
+    const messages = {
+        stopping: "Stopping after the current batch. Click Interrupting again to stop immediately.",
+        interrupting: "Interrupt requested.",
+        skipping: "Skip requested.",
+        cancelled: "Queued generation cancellation requested.",
+        not_sampling: "Skip is available while a batch is sampling.",
+        not_active: "Generation is not active yet. Try again.",
+    };
+    try {
+        forgeControlMessage(tab, "Sending " + action + " request…");
+        // The client may have submitted before Gradio invokes the Python
+        // function. Retry only explicit not-active replies, never a lost
+        // response that could turn a graceful stop into a hard interrupt.
+        for (let attempt = 0; attempt < 20 && current(); attempt++) {
+            const abort = new AbortController();
+            const timeout = setTimeout(() => abort.abort(), 5000);
+            let result;
+            try {
+                const response = await fetch("./internal/generation-control", {
+                    method: "POST", credentials: "same-origin", cache: "no-store",
+                    headers: {"Content-Type": "application/json"}, signal: abort.signal,
+                    body: JSON.stringify({recovery_token: token, recovery_tab: tab, action})
+                });
+                if (!response.ok) throw new Error("Control request failed");
+                result = await response.json();
+            } finally { clearTimeout(timeout); }
+            if (!current()) return;
+            if (result.status === "not_active" && attempt < 19) {
+                await new Promise(resolve => setTimeout(resolve, 500));
+                continue;
+            }
+            forgeControlMessage(tab, messages[result.status] || "Control request rejected.");
+            if (["stopping", "interrupting", "cancelled"].includes(result.status))
+                showSubmitInterruptingPlaceholder(tab);
+            return;
+        }
+    } catch (_) {
+        if (current()) forgeControlMessage(tab, "Control acknowledgement unavailable. Check generation before retrying.");
+    } finally {
+        if (forgeControlRequests.get(tab) === request) forgeControlRequests.delete(tab);
+    }
+}
+
+document.addEventListener("click", event => {
+    const button = event.composedPath().find(node => node?.matches?.(
+        "#txt2img_interrupt, #txt2img_interrupting, #txt2img_skip, #img2img_interrupt, #img2img_interrupting, #img2img_skip"));
+    if (!button) return;
+    const tab = button.id.split("_")[0], controller = generationRecovery[tab];
+    if (!controller?.busy || !forgePublicTask(controller.record?.token)) return;
+    // Bypass Gradio's event queue for the task owning these controls.
+    // Keyboard-triggered button.click() uses the same path.
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    forgeRequestGenerationControl(tab, button.id.endsWith("_skip") ? "skip" : "interrupt", controller);
+}, true);
 const forgeGalleryModes = {auto: "Auto", paged: "Paged", full: "Full"};
 const forgeGalleryModePreferences = Object.create(null);
 const forgeGalleryPendingLayouts = Object.create(null);
@@ -227,7 +307,7 @@ function renderGalleryMode(tab) {
             if (checkbox.checked) completedGallery(tab).refresh(true);
         });
         toggle.append(checkbox, " Completed images");
-        toggle.title = "Show or hide the separate current-generation gallery. The global completed-image setting controls collection for new jobs.";
+        toggle.title = "Show or hide the second gallery. Live results in the main gallery are independent of this toggle.";
     }
     const checkbox = toggle.querySelector("input");
     const enabled = !!getUIOption("forge_show_completed_images", true) && !getUIOption("do_not_show_images", false);
@@ -274,10 +354,22 @@ function forgeDispatchCompletedAction(tab, action, token, imageId) {
     return true;
 }
 
+function forgePrimaryLiveWanted(tab, token) {
+    const controller = generationRecovery[tab];
+    const record = controller?.record;
+    // Retain completed live images until the native gallery has actually
+    // arrived, not merely until the sampler or server reports completion.
+    return !!record && record.token === token && (!record.delivered ||
+        (record.recover && !controller.env.hasReceipt(tab, token)));
+}
+
 function completedGallery(tab) {
     if (!completedGalleries[tab]) completedGalleries[tab] = new ForgeCompletedGallery(tab, {
         visible: () => document.visibilityState !== "hidden" && navigator.onLine !== false,
-        enabled: () => getUIOption("forge_show_completed_images", true) && !getUIOption("do_not_show_images", false) && forgeCompletedVisible(tab),
+        enabled: () => getUIOption("forge_show_completed_images", true) && !getUIOption("do_not_show_images", false) &&
+            (forgeCompletedVisible(tab) || forgePrimaryLiveWanted(tab, generationRecovery[tab]?.record?.token)),
+        primary: forgePrimaryLiveWanted,
+        secondary: () => forgeCompletedVisible(tab),
         anchor: name => gradioApp().getElementById(name + "_gallery_container"),
         action: forgeDispatchCompletedAction,
         readPage: (name, token) => {
@@ -304,6 +396,7 @@ function recoveryController(tab) {
             visible: () => document.visibilityState !== "hidden" && navigator.onLine !== false,
             buttons(name, busy, restore) {
                 showSubmitButtons(name, !busy);
+                if (!busy) forgeControlMessage(name, "");
                 showRestoreProgressButton(name, restore);
             },
             notify(name, record) {

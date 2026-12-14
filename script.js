@@ -199,32 +199,37 @@ document.addEventListener("keydown", function (e) {
     if (!((isCtrlKey && isEnter) || (isAltKey && isEnter) || isEsc)) return;
 
     const tabContent = get_uiCurrentTabContent();
+    if (!tabContent) return;
     const generateButton = tabContent.querySelector("button[id$=_generate]");
     const interruptButton = tabContent.querySelector("button[id$=_interrupt]");
+    const interruptingButton = tabContent.querySelector("button[id$=_interrupting]");
     const skipButton = tabContent.querySelector("button[id$=_skip]");
+    if (!generateButton) return;
+    const shown = button => button?.isConnected && getComputedStyle(button).display !== "none";
+    const stoppingButton = () => shown(interruptingButton) ? interruptingButton :
+        shown(interruptButton) ? interruptButton : null;
 
     if (isCtrlKey && isEnter) {
         e.preventDefault();
 
-        if (interruptButton.style.display === "block") {
-            interruptButton.click();
-            if (opts.ctrl_enter_interrupt) return;
-
+        const stop = stoppingButton();
+        if (stop) {
             if (window._interruptObserver) window._interruptObserver.disconnect();
-            window._interruptObserver = new MutationObserver((mutationList, observer) => {
-                for (const mutation of mutationList) {
-                    if (mutation.type === "attributes" && mutation.attributeName === "style") {
-                        if (interruptButton.style.display === "none") {
-                            generateButton.click();
-                            observer.disconnect();
-                            window._interruptObserver = null;
-                            break;
-                        }
+            if (!opts.ctrl_enter_interrupt) {
+                // The first interrupt hides its button in favor of the
+                // Interrupting placeholder. Wait for BOTH to disappear.
+                const observer = new MutationObserver(() => {
+                    if (!generateButton.isConnected || !stoppingButton()) {
+                        observer.disconnect();
+                        if (window._interruptObserver === observer) window._interruptObserver = null;
+                        if (generateButton.isConnected) generateButton.click();
                     }
-                }
-            });
-
-            window._interruptObserver.observe(interruptButton, { attributes: true });
+                });
+                window._interruptObserver = observer;
+                for (const button of [interruptButton, interruptingButton])
+                    if (button) observer.observe(button, {attributes:true, attributeFilter:["style", "class", "hidden"]});
+            }
+            stop.click();
         } else {
             generateButton.click();
         }
@@ -234,7 +239,7 @@ document.addEventListener("keydown", function (e) {
 
     if (isAltKey && isEnter) {
         e.preventDefault();
-        skipButton.click();
+        if (shown(skipButton)) skipButton.click();
         return;
     }
 
@@ -245,9 +250,10 @@ document.addEventListener("keydown", function (e) {
         const isPopupActive = globalPopup && globalPopup.style.display !== "none";
         const isLightboxFocused = document.activeElement === lightboxModal;
 
-        if (!isPopupActive && !isLightboxFocused && interruptButton.style.display === "block") {
+        const stop = stoppingButton();
+        if (!isPopupActive && !isLightboxFocused && stop) {
             e.preventDefault();
-            interruptButton.click();
+            stop.click();
         }
     }
 });

@@ -2684,3 +2684,23 @@ div.xyz_entries button.secondary {
         min-height: 36px;
     }
 }
+
+
+/* The main live results and second gallery share one bounded page of images. */
+.forge-completed-panel[hidden], .forge-primary-live-gallery [hidden] { display: none !important; }
+.forge-primary-live-gallery { display: flex; flex-direction: column; gap: .35rem; }
+.forge-primary-live-image { display: grid; place-items: center; width: 100%; min-height: 12rem; max-height: 65vh; padding: 0; border-radius: var(--radius-sm, .35rem); background: var(--input-background-fill); overflow: hidden; }
+.forge-primary-live-image img { display: block; width: 100%; max-height: 65vh; object-fit: contain; cursor: zoom-in; }
+.forge-primary-live-image span { padding: 1rem; color: var(--body-text-color-subdued); }
+.forge-primary-live-thumbnails { display: flex; overflow-x: auto; flex-wrap: nowrap; }
+.forge-primary-live-thumbnails .forge-completed-preview { flex: 0 0 clamp(48px, 15%, 86px); }
+.forge-primary-live-info { margin: .25rem 0; padding: .35rem; white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--text-sm, .85rem); max-height: 12rem; overflow: auto; }
+.forge-primary-live-active:not(.forge-primary-show-sampling) :is(#txt2img_gallery, #img2img_gallery),
+.forge-primary-live-active.forge-primary-show-sampling :is(#txt2img_gallery, #img2img_gallery):not(:has(.livePreview)),
+.forge-primary-live-active .forge-mobile-pager { display: none !important; }
+/* The native value still contains the previous completed job while a new
+   job streams. Hide its stale actions and infotext; the live gallery has
+   its own ID-based actions, not indices into that previous value. */
+:is(#txt2img_results_panel, #img2img_results_panel):has(.forge-primary-live-active)
+    :is(#html_info_txt2img, #html_info_img2img, .image-buttons > :not(.forge-gallery-mode)) { display: none !important; }
+.forge-generation-control-status { margin: .25rem 0; font-size: var(--text-sm, .85rem); overflow-wrap: anywhere; }

@@ -1264,13 +1264,13 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
         and (p.scripts is None or not scripts_require_latents(p.scripts, p.script_args, "requires_all_results"))
         and completed_gallery.enable(progress.current_task, grid_requested_images, p.infinite_generation)
     )
-    # Feed the native main gallery the actual postprocessed image as well as
-    # the approximate sampler frames. Keep this independent of the optional
-    # completed-image ledger, and never expose images for an API/video request.
+    # For jobs without the completed-result ledger, retain the finalized
+    # preview fallback. Ledger-backed jobs already deliver the actual image
+    # and metadata to both gallery views; don't encode it a second time.
     preview_completed = (
         progress.current_recovery_owner is not None and not p.is_api
         and not _is_video and not opts.do_not_show_images
-        and opts.live_previews_enable
+        and opts.live_previews_enable and not stream_completed
     )
     grouped_img2img = isinstance(p, StableDiffusionProcessingImg2Img) and (batch_plan is not None or p.infinite_generation)
     if grouped_img2img:

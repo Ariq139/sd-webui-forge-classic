@@ -228,5 +228,51 @@ class GalleryBrowserTests(unittest.TestCase):
             self.assertFalse(result["overflow"])
 
 
+    def test_primary_and_secondary_share_image_and_parameters(self):
+        page = self.page(390)
+        page.set_content("""<div id="txt2img_results_panel">
+            <div id="txt2img_gallery_container"><div id="txt2img_gallery">Old result</div></div>
+            <div id="html_info_txt2img">Old prompt</div>
+            <div class="image-buttons"><button>Old save</button></div></div>""")
+        page.add_style_tag(content=CSS)
+        page.add_script_tag(content=(ROOT / "javascript" / "completedGallery.js").read_text())
+        page.evaluate("""() => {
+            window.liveWanted=true;
+            window.secondaryWanted=true;
+            window.gallery=new ForgeCompletedGallery("txt2img",{
+                primary:()=>liveWanted,secondary:()=>secondaryWanted,enabled:()=>true,
+                visible:()=>true,anchor:()=>document.querySelector("#txt2img_gallery_container")});
+            gallery.pump=()=>{};
+            gallery.setTask("a");
+            const entries=[{id:1,ordinal:1,available:true,infotext:"Prompt A",seed:"1",width:64,height:64},
+                {id:2,ordinal:2,available:true,infotext:"Prompt B",seed:"2",width:64,height:64}];
+            const summary={revision:2,attempt:1,completed:2,expected:3,retained:2,finished:false,page:0,pages:1,entries};
+            gallery.state.accept("a",-1,summary);
+            gallery.reconcile();
+            for (const card of gallery.cards.values()) {
+                card.url="data:image/svg+xml,"+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="'+(card.entry.id===1?'red':'blue')+'"/></svg>');
+                card.image.src=card.url;
+            }
+            gallery.updateSelection();
+        }""")
+        primary = page.locator(".forge-primary-live-gallery")
+        self.assertEqual(primary.count(), 1)
+        self.assertEqual(primary.locator("pre").inner_text(), "Prompt B")
+        self.assertFalse(page.locator("#txt2img_gallery").is_visible())
+        self.assertFalse(page.locator("#html_info_txt2img").is_visible())
+        self.assertEqual(primary.locator(".forge-primary-live-image img").get_attribute("src"),
+                         page.locator("details.forge-completed-panel .forge-completed-preview").nth(1).locator("img").get_attribute("src"))
+        primary.locator(".forge-primary-live-thumbnails button").first.click()
+        self.assertEqual(primary.locator("pre").inner_text(), "Prompt A")
+        self.assertEqual(page.locator("details.forge-completed-panel pre").inner_text(), "Prompt A")
+        page.evaluate("secondaryWanted=false; gallery.reconcile()")
+        self.assertTrue(primary.is_visible())
+        self.assertFalse(page.locator("details.forge-completed-panel").is_visible())
+        page.evaluate("liveWanted=false; gallery.reconcile()")
+        self.assertEqual(primary.count(), 0)
+        self.assertTrue(page.locator("#txt2img_gallery").is_visible())
+        self.assertTrue(page.locator("#html_info_txt2img").is_visible())
+
+
 if __name__ == "__main__":
     unittest.main()

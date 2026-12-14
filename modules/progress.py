@@ -8,7 +8,8 @@ import string
 import time
 from uuid import uuid4
 from collections import OrderedDict
-from typing import List
+from threading import RLock
+from typing import List, Literal
 
 import gradio as gr
 from pydantic import BaseModel, Field
@@ -24,6 +25,8 @@ from modules.completed_gallery import gallery as completed_gallery, thumbnail, t
 current_task = None
 current_recovery_owner = None
 pending_recovery_owners = {}
+_task_control_lock = RLock()
+_cancelled_pending = set()
 # The state can outlive the active job. Keep global API progress redacted
 # until the next legacy job has initialized its own state.
 private_state = False
@@ -38,36 +41,43 @@ recorded_results_limit = 2
 
 def prepare_private_state():
     global private_state, task_epoch
-    private_state = True
-    task_epoch += 1
+    with _task_control_lock:
+        private_state = True
+        task_epoch += 1
 
 
 def start_task(id_task, recovery_owner=None):
     global current_task, current_recovery_owner, private_state, task_epoch
 
-    previews.clear(id_task)
-    current_recovery_owner = recovery_owner
-    private_state = recovery_owner is not None or reserved_task_id(id_task)
-    task_epoch += 1
-    current_task = id_task
-    pending_tasks.pop(id_task, None)
-    pending_recovery_owners.pop(id_task, None)
+    with _task_control_lock:
+        previews.clear(id_task)
+        current_recovery_owner = recovery_owner
+        private_state = recovery_owner is not None or reserved_task_id(id_task)
+        task_epoch += 1
+        current_task = id_task
+        cancelled = recovery_owner is not None and id_task in _cancelled_pending
+        _cancelled_pending.discard(id_task)
+        pending_tasks.pop(id_task, None)
+        pending_recovery_owners.pop(id_task, None)
+        return cancelled
 
 
 def finish_task(id_task):
     global current_task, current_recovery_owner, task_epoch
 
-    if current_task == id_task:
-        current_task = None
-        current_recovery_owner = None
-        task_epoch += 1
-        previews.clear()
+    with _task_control_lock:
+        if current_task == id_task:
+            current_task = None
+            current_recovery_owner = None
+            task_epoch += 1
+            previews.clear()
 
-    pending_tasks.pop(id_task, None)
-    pending_recovery_owners.pop(id_task, None)
-    finished_tasks.append(id_task)
-    if len(finished_tasks) > 16:
-        finished_tasks.pop(0)
+        pending_tasks.pop(id_task, None)
+        pending_recovery_owners.pop(id_task, None)
+        _cancelled_pending.discard(id_task)
+        finished_tasks.append(id_task)
+        if len(finished_tasks) > 16:
+            finished_tasks.pop(0)
 
 
 def create_task_id(task_type):
@@ -83,9 +93,60 @@ def record_results(id_task, res):
 
 
 def add_task_to_queue(id_job, recovery_owner=None):
-    if recovery_owner is not None:
-        pending_recovery_owners[id_job] = recovery_owner
-    pending_tasks[id_job] = time.time()
+    with _task_control_lock:
+        if recovery_owner is not None:
+            pending_recovery_owners[id_job] = recovery_owner
+        pending_tasks[id_job] = time.time()
+
+
+def _apply_generation_control(action, *, private=False):
+    if action == "skip":
+        # A pre-sampling skip was immediately cleared by the batch loop.
+        # Do not acknowledge it as effective until a sampler owns the batch.
+        # Native pipelines check the skip flag at their own preparation and
+        # step boundaries rather than setting the ordinary sampler flag.
+        native = getattr(opts, "forge_preset", None) in ("ideogram", "ltx2")
+        if private and not native and not getattr(shared.state, "sampling_active", False):
+            return "not_sampling"
+        shared.state.skip()
+        return "skipping"
+    from modules.infinite_generation import stop_after_current
+    if stop_after_current(shared.state, getattr(opts, "interrupt_after_current", False)):
+        shared.state.stop_generating()
+        return "stopping"
+    shared.state.interrupt()
+    return "interrupting"
+
+
+def legacy_generation_control(action):
+    # Legacy buttons remain available for ordinary jobs, but must not
+    # interrupt a private job owned by a different browser/workspace.
+    with _task_control_lock:
+        if current_recovery_owner is not None:
+            return "not_active"
+        return _apply_generation_control(action)
+
+
+class GenerationControlRequest(BaseModel):
+    recovery_token: str
+    recovery_tab: str
+    action: Literal["interrupt", "skip"]
+
+
+def generation_control(req: GenerationControlRequest):
+    owner = (req.recovery_token, req.recovery_tab)
+    task = public_task(req.recovery_token)
+    with _task_control_lock:
+        if task is None or recoverable_results.status(*owner) != "pending":
+            return {"status": "not_active"}
+        if current_task == task and current_recovery_owner == owner:
+            return {"status": _apply_generation_control(req.action, private=True)}
+        if pending_recovery_owners.get(task) == owner:
+            if req.action == "interrupt":
+                _cancelled_pending.add(task)
+                return {"status": "cancelled"}
+            return {"status": "not_sampling"}
+        return {"status": "not_active"}
 
 
 class PendingTasksResponse(BaseModel):
@@ -128,6 +189,7 @@ class ProgressResponse(BaseModel):
 
 def setup_progress_api(app):
     app.add_api_route("/internal/pending-tasks", get_pending_tasks, methods=["GET"])
+    app.add_api_route("/internal/generation-control", generation_control, methods=["POST"])
     app.add_api_route("/internal/mobile-preview", mobile_preview, methods=["POST"])
     app.add_api_route("/internal/completed-gallery", completed_gallery_page, methods=["POST"])
     app.add_api_route("/internal/completed-image", completed_gallery_media, methods=["POST"])

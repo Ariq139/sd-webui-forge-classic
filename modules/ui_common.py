@@ -30,6 +30,12 @@ def update_generation_info(generation_info, html_info, img_index):
     return html_info
 
 
+def update_selected_generation_info(generation_info, html_info, evt: gr.SelectData):
+    # The Gallery select event carries the exact index before the DOM has
+    # necessarily rendered its new selected thumbnail.
+    return update_generation_info(generation_info, html_info, evt.index)
+
+
 def plaintext_to_html(text, classname=None):
     content = "<br>\n".join(html.escape(x) for x in (text or "").split("\n"))
 
@@ -258,6 +264,7 @@ def create_output_panel(tabname, outdir, toprow=None):
 
             if tabname != "extras":
                 download_files = gr.File(None, file_count="multiple", interactive=False, show_label=False, visible=False, elem_id=f"download_files_{tabname}")
+                save_status = gr.HTML(elem_id=f"save_status_{tabname}")
 
                 with gr.Group():
                     res.infotext = gr.HTML(elem_id=f"html_info_{tabname}", elem_classes="infotext")
@@ -272,14 +279,16 @@ def create_output_panel(tabname, outdir, toprow=None):
                             _js="function(x, y, z){ return [x, y, selected_gallery_index()] }",
                             inputs=[res.generation_info, res.infotext, gallery_index],
                             outputs=[res.infotext],
-                            show_progress=False,
+                            queue=False,
+                            show_progress="hidden",
                         )
                         res.gallery.select(
-                            fn=update_generation_info,
-                            _js=f"(x, y, z) => [x, y, selected_gallery_index_id('{tabname}_gallery')]",
-                            inputs=[res.generation_info, res.infotext, gallery_index],
+                            fn=update_selected_generation_info,
+                            inputs=[res.generation_info, res.infotext],
                             outputs=[res.infotext],
-                            show_progress=False,
+                            queue=False,
+                            trigger_mode="always_last",
+                            show_progress="hidden",
                         )
 
                     save.click(
@@ -293,7 +302,7 @@ def create_output_panel(tabname, outdir, toprow=None):
                         ],
                         outputs=[
                             download_files,
-                            res.html_log,
+                            save_status,
                         ],
                         show_progress=False,
                     )
@@ -309,7 +318,7 @@ def create_output_panel(tabname, outdir, toprow=None):
                         ],
                         outputs=[
                             download_files,
-                            res.html_log,
+                            save_status,
                         ],
                     )
 

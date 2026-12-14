@@ -39,9 +39,13 @@ def isolated_queue(monkeypatch):
     gr = ModuleType("gradio")
     gr.skip = lambda: {"__type__": "update"}
     monkeypatch.setitem(sys.modules, "gradio", gr)
-    state = SimpleNamespace(job="", job_count=0, skipped=False, interrupted=False)
+    state = SimpleNamespace(job="", job_count=0, skipped=False, interrupted=False,
+                            stopping_generation=False, sampling_active=False, infinite_generation=False)
     state.begin = lambda job: setattr(state, "job", job)
     state.end = lambda: None
+    state.skip = lambda: setattr(state, "skipped", True)
+    state.interrupt = lambda: setattr(state, "interrupted", True)
+    state.stop_generating = lambda: setattr(state, "stopping_generation", True)
     monitor = SimpleNamespace(disabled=False, monitor=lambda: None,
                               stop=lambda: {"active_peak": 2**30, "reserved_peak": 2**31,
                                             "system_peak": 3 * 2**30, "total": 8 * 2**30})
@@ -49,7 +53,10 @@ def isolated_queue(monkeypatch):
                     opts=SimpleNamespace(memmon_poll_rate=10, profiling_enable=False)))
     attach("devices", SimpleNamespace(torch_gc=lambda: None))
     attach("profiling", SimpleNamespace())
-    attach("infinite_generation", SimpleNamespace(progress_text=lambda state: ""))
+    attach("infinite_generation", SimpleNamespace(
+        progress_text=lambda state: "",
+        stop_after_current=lambda state, enabled: enabled and not state.stopping_generation
+        and (state.infinite_generation or state.job_count > 1)))
     load("fifo_lock")
     forge = ModuleType("modules_forge")
     forge.main_thread = SimpleNamespace(last_exception=None)
@@ -328,3 +335,72 @@ def test_private_progress_requires_exact_capability_and_tab(isolated_queue):
     response = h.progress.progressapi(h.progress.ProgressRequest(id_task=legacy))
     assert response.active and response.live_preview and not h.progress.private_state
     h.progress.finish_task(legacy)
+
+
+def test_private_control_is_scoped_and_supports_two_stage_interrupt(isolated_queue):
+    h = isolated_queue
+    key = token(60)
+    task = recovery.public_task(key)
+    wrong = task[:-1] + "." + "f" * 32 + ")"
+    assert h.cache.begin(key, "txt2img")
+    h.progress.add_task_to_queue(task, (key, "txt2img"))
+    assert not h.progress.start_task(task, (key, "txt2img"))
+
+    def control(action, capability=key, tab="txt2img"):
+        return h.progress.generation_control(h.progress.GenerationControlRequest(
+            recovery_token=capability, recovery_tab=tab, action=action))["status"]
+
+    state = h.shared.state
+    state.job_count = 4
+    assert control("interrupt", wrong) == "not_active"
+    assert control("interrupt", key, "img2img") == "not_active"
+    assert h.progress.legacy_generation_control("interrupt") == "not_active"
+    assert not state.interrupted
+    assert control("skip") == "not_sampling"
+    h.shared.opts.forge_preset = "ideogram"
+    assert control("skip") == "skipping"
+    assert state.skipped
+    state.skipped = False
+    h.shared.opts.forge_preset = "sd"
+    state.sampling_active = True
+    assert control("skip") == "skipping"
+    assert state.skipped
+    h.shared.opts.interrupt_after_current = True
+    assert control("interrupt") == "stopping"
+    assert state.stopping_generation and not state.interrupted
+    assert control("interrupt") == "interrupting"
+    assert state.interrupted
+    h.progress.finish_task(task)
+    state.interrupted = False
+    assert control("interrupt") == "not_active"
+    assert not state.interrupted
+
+
+def test_cancel_waiting_private_job_without_interrupting_current_owner(isolated_queue):
+    h = isolated_queue
+    active, waiting = token(61), token(62)
+    assert h.cache.begin(active, "txt2img")
+    h.progress.start_task(recovery.public_task(active), (active, "txt2img"))
+    called = []
+    wrapped = h.queue.wrap_gradio_gpu_call(lambda *args: called.append(args), result_tab="img2img")
+    # Hold the real FIFO lock until the pending private job is registered.
+    result = []
+    with h.queue.queue_lock:
+        thread = threading.Thread(target=lambda: result.append(wrapped(waiting)))
+        thread.start()
+        import time
+        deadline = time.monotonic() + 2
+        while recovery.public_task(waiting) not in h.progress.pending_tasks and time.monotonic() < deadline:
+            time.sleep(.001)
+        assert recovery.public_task(waiting) in h.progress.pending_tasks
+        response = h.progress.generation_control(h.progress.GenerationControlRequest(
+            recovery_token=waiting, recovery_tab="img2img", action="interrupt"))
+        assert response["status"] == "cancelled"
+        assert not h.shared.state.interrupted
+        h.progress.finish_task(recovery.public_task(active))
+    thread.join(2)
+    assert not thread.is_alive()
+    assert not called
+    assert result and result[0][0] == []
+    assert "cancelled before it started" in result[0][-1]
+    assert h.progress.current_task is None

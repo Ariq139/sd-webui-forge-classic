@@ -266,3 +266,19 @@ test("OOM retry first reported by a page response discards old-attempt cards", a
     assert.equal(g.state.page,null);
     assert.equal(g.state.wanted,-1);
 });
+
+
+test("live selection keeps stable result identity and per-image metadata", () => {
+    const {ForgeCompletedGallery} = require("../javascript/completedGallery.js");
+    const gallery = new ForgeCompletedGallery("txt2img", {});
+    gallery.state.reset("task-a");
+    const a = {entry:{id:1,available:true,infotext:"prompt A"},url:"blob:a"};
+    const b = {entry:{id:2,available:true,infotext:"prompt B"},url:"blob:b"};
+    gallery.cards.set(1,a);
+    gallery.cards.set(2,b);
+    gallery.syncSelection([a.entry,b.entry]);
+    assert.equal(gallery.cards.get(gallery.selectedId).entry.infotext,"prompt B");
+    gallery.selectCard(a);
+    assert.equal(gallery.cards.get(gallery.selectedId).url,"blob:a");
+    assert.equal(gallery.cards.get(gallery.selectedId).entry.infotext,"prompt A");
+});
