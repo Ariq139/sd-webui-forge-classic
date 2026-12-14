@@ -77,25 +77,47 @@ def try_streamed_int8(layer, x):
     from backend.activation_quantization import retained_activation_bytes, streamed_native_rows, clear_streamed_native_rows
     from backend.sampling.invariant_cache import retained_invariant_bytes
     from backend.krea_transfer_policy import segment_width, MIB
+    from backend.streamed_prefix import StreamedPrefix, can_keep_prefix, prefix_bytes, source_stamp
     from backend.args import args
     from backend.performance_profile import feature_value
     from backend import memory_management as mm
+    session = current_prefetch_session()
     if not feature_value(args, "weight_prefetch_mib") or mm.host_pressure_level() != 0:
+        if session is not None:
+            session.streamed_prefix = None
         return None
     n, k = q.shape
     m = x.numel() // k
     budget = request_workspace_cap()
-    session = current_prefetch_session()
+    compute = torch.cuda.current_stream(x.device)
+    prefix_enabled = (session is not None and session.owner is state.model
+                      and single_gpu_flag("krea_fit_packing"))
+    prefix = getattr(session, "streamed_prefix", None)
+    if prefix is not None and (not prefix_enabled or
+            (prefix.source is q and not prefix.matches(q, scale,
+             source_stamp(q, scale, x.device, compute.cuda_stream, prefix.stamp[-1])))):
+        session.streamed_prefix = prefix = None
     old_bytes = (session.streamed_scratch.bytes if session is not None
                  and session.streamed_scratch is not None else 0)
     # Our old buffer is replaceable, not a second new allocation. Other
     # prefetch/activation/invariant storage remains fully charged.
     retained = retained_transfer_bytes() + retained_activation_bytes() + retained_invariant_bytes() - old_bytes
+    # Do not trade a full-matrix admission or a larger native tile for the
+    # optional cached rows of a different projection.
+    def choose_width(charged):
+        return segment_width(n, k, m, x.element_size(), budget, charged,
+                             row_scale=scale.numel() != 1)
+    if prefix is not None:
+        without = retained - prefix.bytes
+        if (q.numel() <= max(0, budget - without) and q.numel() > max(0, budget - retained)
+                or choose_width(without) != choose_width(retained)):
+            retained = without
+            session.streamed_prefix = prefix = None
     if q.numel() <= max(0, budget - retained):
         if session is not None:
             session.streamed_scratch = None
         return None
-    width = segment_width(n, k, m, x.element_size(), budget, retained, row_scale=scale.numel() != 1)
+    width = choose_width(retained)
     if not width or n % 16 or m <= 2:
         return None
     from backend.native_int8_rows import _cuda_backend, cutlass_eligible, cutlass_rows
@@ -107,14 +129,23 @@ def try_streamed_int8(layer, x):
                                      or not cuda._convrot_fused_shared_memory_fits(flat, k, 256))):
         return None
     required = 2 * width * (k+4) + m * (k+4) + m * (n+width) * x.element_size()
-    if torch.cuda.mem_get_info(x.device)[0] < required + 512 * MIB:
+    free = torch.cuda.mem_get_info(x.device)[0]
+    if free < required + 512 * MIB:
+        if session is not None:
+            session.streamed_prefix = None
         return None
+    stamp = source_stamp(q, scale, x.device, compute.cuda_stream, width) if prefix_enabled else None
+    cached = prefix if prefix is not None and prefix.matches(q, scale, stamp) else None
+    size = prefix_bytes(width, k, width if scale.numel() != 1 else 1)
+    working = 2 * size + m * (k + 4) + m * width * x.element_size()
+    may_keep = (prefix_enabled and prefix is None and stamp is not None
+                and choose_width(retained + size) == width
+                and can_keep_prefix(size, budget, retained, working, free, required))
     from comfy_kitchen import registry
     from comfy_kitchen.exceptions import NoCapableBackendError
     from backend.performance import record_region
 
     def run():
-        compute = torch.cuda.current_stream(x.device)
         scratch = acquire_streamed_scratch(session, x.device, compute, width, k,
                                            width if scale.numel() != 1 else 1, budget)
         copies, buffers, scales, ready, done = (scratch.copies, scratch.buffers,
@@ -159,25 +190,43 @@ def try_streamed_int8(layer, x):
                     ready[slot].record(copies)
 
             tiles = (n+width-1)//width
-            stage(0)
+            new_prefix = None
+            if cached is None:
+                stage(0)
             charged = session is not None and session.streamed_scratch is scratch
             rows = streamed_native_rows(x, convrot, cuda, compute.cuda_stream,
-                                        reserved=(0 if charged else scratch.bytes) + m * width * x.element_size())
+                                        reserved=(0 if charged else scratch.bytes) + m * width * x.element_size()
+                                        + (size if may_keep else 0))
             for i in range(tiles):
                 if i+1 < tiles:
                     stage(i+1)
                 slot, start = i%2, i*width
                 count = min(width,n-start)
-                compute.wait_event(ready[slot])
-                raw = buffers[slot][:count]
-                s = scales[slot] if scale.numel() == 1 else scales[slot][:count]
+                if i == 0 and cached is not None:
+                    raw, s = cached.raw, cached.scales
+                    with record_region("forge::krea_streamed_prefix_hit"):
+                        pass
+                else:
+                    compute.wait_event(ready[slot])
+                    raw = buffers[slot][:count]
+                    s = scales[slot] if scale.numel() == 1 else scales[slot][:count]
                 part = cutlass_rows(x, raw, s, None, rows, cuda)
                 if part is None:
                     return None
                 result[:,start:start+count].copy_(part.reshape(m,count))
                 del part
+                if i == 0 and may_keep:
+                    try:
+                        # Clone only after the producer event; the normal slot
+                        # cannot be reused until this compute event completes.
+                        new_prefix = StreamedPrefix(q, scale, stamp, raw.clone(), s.clone())
+                    except torch.OutOfMemoryError:
+                        new_prefix = None
                 done[slot].record(compute)
                 used[slot] = True
+            if (new_prefix is not None
+                    and new_prefix.matches(q, scale, source_stamp(q, scale, x.device, compute.cuda_stream, width))):
+                session.streamed_prefix = new_prefix
             return result.reshape(*x.shape[:-1], n)
         finally:
             # CPU source weights may be unpinned as soon as we return. Keep
@@ -199,7 +248,7 @@ def try_streamed_int8(layer, x):
         # An unsupported registry/geometry can decline after allocation.
         # Do not hold that workspace while the ordinary linear retries.
         if result is None and session is not None:
-            session.streamed_scratch = None
+            session.streamed_scratch = session.streamed_prefix = None
     if oom:
         clear_streamed_native_rows(x)
         mm.soft_empty_cache(force=True)

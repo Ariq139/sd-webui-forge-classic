@@ -84,6 +84,7 @@ class PrefetchSession:
         self.stage_headrooms = {}
         self.ordinary = None
         self.streamed_scratch = None
+        self.streamed_prefix = None
         # Sticky only for this sampler invocation, not subsequent requests.
         self.batch_acceleration_failed = False
 
@@ -139,6 +140,10 @@ class PrefetchSession:
                     device = self.key[1]
                     cap = optional_budget(cap, 0, torch.cuda.mem_get_info(device)[0], self.headroom.margin)
             self.pool.trim(cap)
+        if self.streamed_prefix is not None and self.key is not None:
+            import torch
+            if torch.cuda.mem_get_info(self.key[1])[0] < 512 * _MIB:
+                self.streamed_prefix = None
 
     def acquire_stage_pools(self, owner, signature, budgets):
         self.close_ordinary()
@@ -156,7 +161,7 @@ class PrefetchSession:
             pool.trim(min(cap, pool.budget // 2))
 
     def release_weight_idle(self):
-        self.streamed_scratch = None
+        self.streamed_scratch = self.streamed_prefix = None
         if self.pool is not None:
             self.pool.clear()
 
@@ -254,7 +259,10 @@ def retained_transfer_bytes():
     if active_pool is not None and not any(p is active_pool for p in pools):
         pools.append(active_pool)
     streamed = session.streamed_scratch if session is not None else None
-    return pending + active_bytes + sum(p.bytes for p in pools) + (streamed.bytes if streamed is not None else 0)
+    prefix = getattr(session, "streamed_prefix", None)
+    return (pending + active_bytes + sum(p.bytes for p in pools)
+            + (streamed.bytes if streamed is not None else 0)
+            + (prefix.bytes if prefix is not None else 0))
 
 
 def request_workspace_cap():
@@ -271,10 +279,11 @@ def transfer_budget_with_activations(budget):
     allowed = memory_management.runtime_prefetch_budget(budget)
     session = current_prefetch_session()
     streamed = session.streamed_scratch if session is not None else None
-    # The ordinary prefetch pool and the streamed projection's retained
-    # allocations share the same cap. Do not promise their bytes twice.
-    if streamed is not None:
-        allowed = max(0, allowed - streamed.bytes)
+    prefix = getattr(session, "streamed_prefix", None)
+    streamed_bytes = ((streamed.bytes if streamed is not None else 0)
+                      + (prefix.bytes if prefix is not None else 0))
+    # The ordinary prefetch pool and streamed projection storage share the cap.
+    allowed = max(0, allowed - streamed_bytes)
     from backend.krea_batch_policy import batch_guard_active, batch_workspace_ready
     if batch_guard_active():
         if not batch_workspace_ready():
@@ -283,11 +292,11 @@ def transfer_budget_with_activations(budget):
         from backend.sampling.invariant_cache import retained_invariant_bytes
         return min(allowed, remaining_workspace_budget(request_workspace_cap(),
                                                        retained_activation_bytes(), retained_invariant_bytes(),
-                                                       streamed.bytes if streamed is not None else 0))
+                                                       streamed_bytes))
     if not single_gpu_flag("remaining_experiments"):
         return allowed
     from backend.activation_quantization import retained_activation_bytes
     from backend.sampling.invariant_cache import retained_adaptive_invariant_bytes
     return min(allowed, remaining_workspace_budget(request_workspace_cap(), retained_activation_bytes(),
                                                    retained_adaptive_invariant_bytes(),
-                                                   streamed.bytes if streamed is not None else 0))
+                                                   streamed_bytes))
