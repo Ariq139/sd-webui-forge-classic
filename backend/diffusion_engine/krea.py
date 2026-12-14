@@ -46,6 +46,8 @@ class Krea2(ForgeDiffusionEngine):
 
     def clear_raw_conditioning_cache(self):
         self.text_processing_engine_qwen.prompt_cache.clear()
+        from backend.krea_txt2img_cache import clear_persistent_krea_outputs
+        clear_persistent_krea_outputs(self.forge_objects.unet.model.diffusion_model)
 
     @torch.inference_mode()
     def get_learned_conditioning(self, prompt: "SdConditioning"):

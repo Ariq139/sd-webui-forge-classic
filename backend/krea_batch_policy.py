@@ -60,9 +60,9 @@ def limited_krea_batch(model, shape, device):
                              for name in ("gpu_only", "highvram", "novram")))
 
 
-def estimate_extra(model, shape, element_size):
+def estimate_extra(model, shape, element_size, *, text_tokens=1024):
     return extra_activation_bytes(shape, model.patch, model.first.out_features,
-                                  model.blocks[0].mlp.gate.out_features, element_size)
+                                  model.blocks[0].mlp.gate.out_features, element_size, text_tokens=text_tokens)
 
 
 def batch_guard_active():

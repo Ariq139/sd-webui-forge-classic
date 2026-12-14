@@ -104,6 +104,10 @@ def clear_current_krea_cache():
         cache.clear()
 
 
+def persistent_text_candidate():
+    return _CACHE.get() is not None and _CONDITION_KEY.get() is not None
+
+
 def _safe_transformer_options(options):
     if not isinstance(options, dict):
         return False

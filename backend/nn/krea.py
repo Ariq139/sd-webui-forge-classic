@@ -146,9 +146,17 @@ class SwiGLU(nn.Module):
         self.down = nn.Linear(mlpdim, features, bias=bias)
 
     def forward(self, x):
+        from backend.krea_txt2img import current_text_sampling, try_bounded_swiglu, owned_swiglu
+        text_only = type(self) is SwiGLU and current_text_sampling() is not None
+        if text_only:
+            bounded = try_bounded_swiglu(self, x)
+            if bounded is not None:
+                return bounded
         with shared_activation_scope(x, (self.gate, self.up), allow_lora=type(self) is SwiGLU):
             pair = try_packed_gate_up(x, self.gate, self.up, allow_lora=type(self) is SwiGLU)
             gate = self.gate(x) if pair is None else pair[0]
+            up = None
+
             def up_projection():
                 return self.up(x) if pair is None else pair[1]
             if (single_gpu_flag("native_int8_mlp_activation") and gate.dtype == torch.bfloat16
@@ -160,8 +168,17 @@ class SwiGLU(nn.Module):
                 hidden = silu_gate(gate, up) if fusion_enabled(gate) else F.silu(gate).mul_(up)
             elif fusion_enabled(gate):
                 hidden = silu_gate(gate, up_projection())
+            elif text_only:
+                up = up_projection()
+                hidden = owned_swiglu(self, x, gate, up)
+                if hidden is None:
+                    hidden = F.silu(gate).mul_(up)
             else:
                 hidden = F.silu(gate).mul_(up_projection())
+        # Release wide activation owners before the next projection only
+        # for the admitted txt2img path. Image/reference execution is unchanged.
+        if text_only:
+            del pair, gate, up, up_projection
         return self.down(hidden)
 
 
@@ -207,12 +224,16 @@ class Attention(nn.Module):
             return out
 
         from backend.krea_batch_policy import batch_guard_active, native_first
-        if batch_guard_active() and type(self) is Attention and attention_function is attention_pytorch:
+        from backend.krea_txt2img import current_text_sampling, bounded_attention_after_oom
+        text_only = current_text_sampling() is not None
+        if (batch_guard_active() or text_only) and type(self) is Attention and attention_function is attention_pytorch:
             from backend.native_gqa import compatible_gqa, grouped_attention
             if compatible_gqa(q, k, v, mask, transformer_options):
                 from backend import memory_management
                 def bounded():
                     with record_region("forge::krea_grouped_gqa_after_oom"):
+                        if text_only and not batch_guard_active():
+                            return bounded_attention_after_oom(q, k, v)
                         return grouped_attention(q, k, v)
                 out = native_first(native_attention, bounded,
                                    lambda error: isinstance(error, torch.OutOfMemoryError),
@@ -446,15 +467,29 @@ class SingleStreamDiT(nn.Module):
                     refs.append(projected)
                     ref_grids.append(grid)
 
-        t = run_native_mlp(self.tmlp, timestep_embedding(timesteps, self.tdim).unsqueeze(1).to(img.dtype))
-        tvec = self.tproj(t)
+        def compute_modulation():
+            t = run_native_mlp(self.tmlp, timestep_embedding(timesteps, self.tdim).unsqueeze(1).to(img.dtype))
+            return t, self.tproj(t)
+
+        from backend.krea_txt2img_cache import persistent_outputs
+        t, tvec = persistent_outputs(self, "modulation", timesteps, transformer_options,
+                                      (self.tmlp, self.tproj), compute_modulation,
+                                      geometry=(img.dtype, self.tdim))
 
         def compute_text_features():
             with record_region("forge::krea_text_fusion"):
                 # Text fusion has in-place residuals; preserve cached input ownership.
-                source = context.clone() if type(self) is SingleStreamDiT and single_gpu_flag("direct_full_area_cfg") else context
-                fused = self.txtfusion(source, mask=None, transformer_options=transformer_options)
-                return self.txtmlp(fused)
+                def compute():
+                    source = context.clone() if type(self) is SingleStreamDiT and single_gpu_flag("direct_full_area_cfg") else context
+                    fused = self.txtfusion(source, mask=None, transformer_options=transformer_options)
+                    return (self.txtmlp(fused),)
+                # The existing sampling cache handles subsequent steps.
+                # Persistent hits require an exclusively owned input path.
+                from backend.sampling.krea_cache import persistent_text_candidate
+                if persistent_text_candidate() and type(self) is SingleStreamDiT and single_gpu_flag("direct_full_area_cfg"):
+                    return persistent_outputs(self, "text", context, transformer_options,
+                                              (self.txtfusion, self.txtmlp), compute)[0]
+                return compute()[0]
 
         if _edit and not (ref_key is not None and type(self) is SingleStreamDiT
                           and single_gpu_flag("krea_reference_cache")):
@@ -485,10 +520,30 @@ class SingleStreamDiT(nn.Module):
             workspace = batch_workspace(combined.device, rows, combined.shape[-1],
                                         max(block.mlp.gate.out_features for block in self.blocks),
                                         combined.element_size())
-        with workspace, weight_prefetch_scope(combined.device, transformer_options,
-                                               enabled=not shard and (not _edit or edit_prefetch) and not self.training,
-                                               owner=self, signature=(tuple(combined.shape), combined.dtype)) as prefetch:
+        from backend.krea_txt2img import current_text_sampling, activation_scratch_scope, experiment
+        from backend.resident_denoiser_graph import krea_graph_plan, try_krea_block_graph
+        text_state = current_text_sampling()
+        native_text = text_state is not None and text_state.model is self and not _edit and not shard
+        graph_index = krea_graph_plan(self, combined, transformer_options) if native_text else None
+        scratch_enabled = native_text and graph_index is None and experiment("krea_txt2img_bounded_swiglu")
+        with workspace, activation_scratch_scope(scratch_enabled), weight_prefetch_scope(
+                combined.device, transformer_options,
+                enabled=not shard and (not _edit or edit_prefetch) and not self.training and graph_index is None,
+                owner=self, signature=(tuple(combined.shape), combined.dtype)) as prefetch:
+            if prefetch is not None and native_text:
+                prefetch.krea_offloaded = tuple(any(isinstance(getattr(m, "weight", None), torch.Tensor)
+                                                    and m.weight.device.type == "cpu" for m in block.modules())
+                                                for block in self.blocks)
+                from backend.krea_batch_policy import workspace_margin
+                prefetch.krea_live_margin = workspace_margin(combined.numel() // combined.shape[-1],
+                    combined.shape[-1], max(block.mlp.gate.out_features for block in self.blocks),
+                    combined.element_size()) or 0
             for index, block in enumerate(self.blocks):
+                if index == graph_index:
+                    graphed = try_krea_block_graph(self, block, index, combined, tvec, freqs, transformer_options)
+                    if graphed is not None:
+                        combined = graphed
+                        continue
                 if prefetch is not None:
                     prefetch.stage_ahead(self.blocks, index, combined.dtype)
                 if shard and index == shard[2]:

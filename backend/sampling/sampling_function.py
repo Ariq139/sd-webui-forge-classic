@@ -1183,14 +1183,28 @@ def sampling_prepare(unet: "UnetPatcher", x: torch.Tensor, cfg_scale=None, cfg1_
         unet_inference_memory = unet.memory_required(mem_shape)
         from backend.krea_batch_policy import limited_krea_batch, estimate_extra, activation_reserve, batch_guard
         krea_guarded = limited_krea_batch(getattr(unet.model, "diffusion_model", None), mem_shape, unet.load_device)
+        from backend.krea_txt2img import current_text_sampling, live_reserve
+        text_state = current_text_sampling()
+        text_tokens = text_state.tokens if text_state is not None and text_state.patcher is unet else None
+        live = 0
+        if text_tokens is not None:
+            dit = unet.model.diffusion_model
+            live = live_reserve(mem_shape, dit.patch, dit.first.out_features,
+                                dit.blocks[0].mlp.gate.out_features,
+                                memory_management.dtype_size(unet.model.computation_dtype), text_tokens)
+            # Never cut the ordinary native reservation on an unmeasured GPU.
+            unet_inference_memory = max(unet_inference_memory, live)
+            memory_management.logger.debug("Krea txt2img reserve: %d text tokens, %.0f MiB working-set estimate",
+                                           text_tokens, live / 1024**2)
         if krea_guarded:
             extra = estimate_extra(unet.model.diffusion_model, mem_shape,
-                                   memory_management.dtype_size(unet.model.computation_dtype))
+                                   memory_management.dtype_size(unet.model.computation_dtype),
+                                   text_tokens=max(1024, text_tokens or 0))
             base_reserve = max(0, memory_management.minimum_inference_memory() - memory_management.extra_reserved_memory())
             unet_inference_memory = activation_reserve(unet_inference_memory, base_reserve, extra)
             memory_management.logger.info("Krea batched native plan: batch %d, activation reserve %.0f MiB (incremental %.0f MiB); speculative staging subject to live workspace limits",
                                           mem_shape[0], unet_inference_memory / 1024**2, extra / 1024**2)
-        placement_minimum = unet_inference_memory if krea_guarded else unet_inference_memory // 2
+        placement_minimum = unet_inference_memory if krea_guarded else max(live, unet_inference_memory // 2)
         memory_management.logger.debug("Sampling memory plan: CFG=%s, latent batch=%s, estimated batch=%s, inference bytes=%s", cfg_scale, shape[0], mem_shape[0], unet_inference_memory)
         if single_condition and shared.batch_cond_uncond:
             memory_management.logger.info("CFG 1 memory plan uses batch %s (single conditioning branch)", shape[0])

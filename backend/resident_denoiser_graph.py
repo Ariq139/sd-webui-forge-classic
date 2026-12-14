@@ -60,6 +60,7 @@ class ReplaySlot:
         self.disabled = False
         self.key = self.stream = self.graph = self.inputs = self.output = None
         self.owner_refs = ()
+        self.partial_krea = False
 
     def clear(self):
         try:
@@ -157,7 +158,7 @@ def sampling_graph_scope():
         raise
     else:
         if slot is not None:
-            if bulk is not None and slot.graph is not None and not slot.disabled:
+            if bulk is not None and slot.graph is not None and not slot.disabled and not slot.partial_krea:
                 # Recheck every weight stamp and input signature before replay.
                 # The loader evicts this dormant graph before weight mutation
                 # or a competing memory request.
@@ -188,7 +189,7 @@ def graph_candidate(enabled):
         _CANDIDATE.reset(token)
 
 
-def model_stamp(model, device):
+def model_stamp(model, device, *, krea=False):
     from backend.quant_ops import QuantizedTensor, TensorWiseINT8Layout
     from backend.sampling.invariant_cache import cache_dependencies_safe
     if not cache_dependencies_safe(model):
@@ -197,7 +198,7 @@ def model_stamp(model, device):
     for child in model.modules():
         namespace = type(child).__module__
         if (not (namespace in ("backend.nn.flux", "backend.nn.lumina", "backend.operations", "backend.operations_mixed_precision")
-                 or namespace.startswith("torch.nn.modules."))
+                 or krea and namespace == "backend.nn.krea" or namespace.startswith("torch.nn.modules."))
                 or any(name in vars(child) for name in ("forward", "_forward", "forward_orig", "process_img"))
                 or getattr(child, "weight_function", None) or getattr(child, "bias_function", None)
                 or getattr(child, "forge_force_cast_weights", False) or getattr(child, "weight_scale", None) is not None):
@@ -251,6 +252,12 @@ def try_resident_graph(model, x, t, context, options, extra):
     from backend.performance import profiler_enabled, record_region
     from backend.nn.flux import IntegratedFluxTransformer2DModel
     from backend.nn.lumina import NextDiT
+    from backend.nn.krea import SingleStreamDiT
+    from backend.krea_txt2img import experiment
+    if type(model) is SingleStreamDiT and experiment("krea_txt2img_partial_graph"):
+        # The whole denoiser cannot fit a typical 8 GiB device. The native
+        # Krea loop may capture one resident block instead.
+        return None
     if (type(model) not in (IntegratedFluxTransformer2DModel, NextDiT)
             or type(x) is not torch.Tensor or not x.is_cuda or x.ndim != 4 or x.shape[0] != 1
             or x.dtype not in (torch.float16, torch.bfloat16) or torch.is_grad_enabled()
@@ -286,4 +293,83 @@ def try_resident_graph(model, x, t, context, options, extra):
                          transformer_options=transformer_options, **kwargs)
 
     with record_region("forge::resident_denoiser_graph"):
+        return slot.run(key, x.device, values, invoke, owners=owners)
+
+
+def krea_graph_plan(model, x, options):
+    from backend.krea_txt2img import current_text_sampling, experiment
+    from backend.krea_batch_policy import batch_guard_active
+    from backend.nn.krea import SingleStreamBlock
+    from backend.performance import profiler_enabled
+    from backend import attention
+    slot = _SLOT.get()
+    state = current_text_sampling()
+    if (slot is None or slot.disabled or not _CANDIDATE.get()
+            or state is None or state.model is not model or not state.immutable()
+            or not experiment("krea_txt2img_partial_graph") or batch_guard_active()
+            or type(x) is not torch.Tensor or not x.is_cuda or x.ndim != 3 or x.shape[0] != 1
+            or x.dtype not in (torch.float16, torch.bfloat16) or not x.is_contiguous()
+            or torch.is_grad_enabled() or torch.compiler.is_compiling()
+            or torch.cuda.is_current_stream_capturing() or torch.is_autocast_enabled(x.device.type)
+            or torch.version.hip or torch.cuda.get_device_capability(x.device) < (8, 0)
+            or profiler_enabled() or attention.attention_function is not attention.attention_pytorch
+            or type(options) is not dict or options.keys() - _SAFE_OPTIONS):
+        if slot is not None and slot.partial_krea and slot.key is not None:
+            slot.disable()
+        return None
+    if slot.graph is None and torch.cuda.mem_get_info(x.device)[0] < slot.budget + _HEADROOM:
+        return None
+    if slot.key is not None:
+        if not slot.partial_krea:
+            slot.disable()
+            return None
+        index = slot.key[1]
+        if 0 <= index < len(model.blocks):
+            return index
+        slot.disable()
+        return None
+    # One static block only, not a graph per layer/shape. Inspect native
+    # resident storage before admitting; no model transfers for capture.
+    for index, block in enumerate(model.blocks):
+        if type(block) is SingleStreamBlock and model_stamp(block, x.device, krea=True) is not None:
+            return index
+    return None
+
+
+def try_krea_block_graph(model, block, index, x, tvec, freqs, options):
+    from backend.krea_txt2img import suspend_text_sampling
+    from backend.performance_profile import suppress_features
+    from backend.sampling.invariant_cache import sampling_invariant_scope
+    from backend.performance import record_region
+    slot = _SLOT.get()
+    if slot is None or slot.disabled:
+        return None
+    stamp = model_stamp(block, x.device, krea=True)
+    if stamp is None:
+        slot.disable()
+        return None
+    weights, owners = stamp
+    # Krea block consumes only x, modulation, rotary frequencies and no mask.
+    # Preserve native options for the already-audited scalar/list/tensor fields.
+    values = dict(x=x, tvec=tvec.contiguous(), freqs=freqs.contiguous())
+    values.update({"option:" + k: v for k, v in options.items()})
+    if any(type(v) is torch.Tensor and v.device != x.device for v in values.values()):
+        slot.disable()
+        return None
+    signature = input_signature(values)
+    if signature is None:
+        slot.disable()
+        return None
+    key = (id(model), index, weights, signature)
+    slot.partial_krea = True
+
+    def invoke(inputs):
+        transformer_options = {k: inputs["option:" + k] for k in options}
+        # SingleStreamBlock mutates its residual. Clone the static input on
+        # EVERY execution, so graph replay cannot accumulate old residuals.
+        with suppress_features((*_INCOMPATIBLE_FLAGS, "memory_safeguards")), sampling_invariant_scope(0), suspend_text_sampling():
+            return block(inputs["x"].clone(), inputs["tvec"], inputs["freqs"], None,
+                         transformer_options=transformer_options)
+
+    with record_region("forge::krea_txt2img_partial_graph"):
         return slot.run(key, x.device, values, invoke, owners=owners)

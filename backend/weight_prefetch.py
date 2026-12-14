@@ -59,6 +59,8 @@ class WeightPrefetch:
         self._reusable = set()
         self._completed_consumers = set()
         self._residency_samples = {}
+        self.krea_offloaded = None
+        self.krea_live_margin = 0
 
     def _retire(self, entry, event, *, reusable=False):
         self.retired.append((entry, event))
@@ -110,6 +112,20 @@ class WeightPrefetch:
         self._timing_copy = None
         deep = self.timing.poll() if self.timing is not None else True
         if index + 1 >= len(blocks):
+            return
+        if self.krea_offloaded is not None:
+            from backend.krea_txt2img import prefetch_targets
+            from backend.performance_profile import feature_value, should_stage_second
+            targets = prefetch_targets(self.krea_offloaded, index,
+                                       deep and feature_value(args, "adaptive_prefetch"))
+            if not targets:
+                return
+            first = blocks[targets[0]]
+            measure = self.timing is not None and index % 4 == 0 and len(self.timing.pending) < 16
+            self.stage(first, dtype, measure=measure)
+            if len(targets) == 2 and should_stage_second(self.budget, self.bytes,
+                                                       any(m in self.pending for m in first.modules())):
+                self.stage(blocks[targets[1]], dtype)
             return
         first = blocks[index + 1]
         # Sample one block in four; do not synchronize to obtain measurements.
@@ -224,7 +240,7 @@ class WeightPrefetch:
                 else:
                     free, _ = torch.cuda.mem_get_info(self.device)
                     margin = self.headroom.margin if self.headroom is not None else _MIN_HEADROOM
-                    allowance = min(allowance, max(0, free - margin))
+                    allowance = min(allowance, max(0, free - max(margin, self.krea_live_margin)))
                 checked_memory = True
                 if allowance <= 0:
                     if self.pool is not None:
@@ -236,9 +252,14 @@ class WeightPrefetch:
                 try:
                     self.stream = torch.cuda.Stream(device=self.device)
                 except torch.cuda.OutOfMemoryError:
-                    if not guarded:
+                    if not guarded and self.krea_offloaded is None:
                         raise
-                    decline_batch_acceleration()
+                    if guarded:
+                        decline_batch_acceleration()
+                    if self.headroom is not None:
+                        self.headroom.failed()
+                    if self.pool is not None:
+                        self.pool.clear()
                     break
             with torch.cuda.stream(self.stream):
                 try:

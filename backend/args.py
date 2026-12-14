@@ -16,6 +16,9 @@ parser.add_argument("--residency-plan", type=str, default=None, metavar="JSON", 
 parser.add_argument("--krea-text-pairs", action="store_true", help="Experimental Krea text-only prompt batching and shared-prefix encoding (requires --experimental-performance)")
 parser.add_argument("--krea-text-weight-only-triton", action="store_true", help="Experimental fused ConvRot weight-only text GEMM (requires --experimental-performance and Triton)")
 parser.add_argument("--krea-text-int8-activations", action="store_true", help="Experimental quality-changing INT8 activation math in late Krea text MLPs (requires --experimental-performance)")
+parser.add_argument("--krea-txt2img-bounded-swiglu", action="store_true", help="Experimental Krea native INT8 token-tiled SwiGLU, with bounded reusable scratch")
+parser.add_argument("--krea-txt2img-partial-graph", action="store_true", help="Experimental Krea CFG1 CUDA graph for one resident denoiser block")
+parser.add_argument("--krea-txt2img-modulation-cache", action="store_true", help="Experimental exact-timestep Krea modulation cache across generations")
 
 parser.add_argument("--text-enc-device", type=str, default=None, metavar="DEVICE", help='Set the device to load text encoder (e.g. "cuda:1")')
 parser.add_argument("--vae-device", type=str, default=None, metavar="DEVICE", help='Set the device to load VAE (e.g. "cuda:1")')

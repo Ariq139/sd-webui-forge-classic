@@ -119,6 +119,7 @@ class CompVisSampler(sd_samplers_common.Sampler):
         return samples
 
     @sd_samplers_common.cleanup_replica_on_error
+    @sd_samplers_common.krea_txt2img_sampling
     def sample(self, p, x, conditioning, unconditional_conditioning, steps=None, image_conditioning=None):
         unet_patcher = self.model_wrap.inner_model.forge_objects.unet
         sampling_prepare(self.model_wrap.inner_model.forge_objects.unet, x=x, cfg_scale=p.cfg_scale, cfg1_single_condition=sd_samplers_common.cfg1_single_condition_eligible(self, p, conditioning, unconditional_conditioning, x))
