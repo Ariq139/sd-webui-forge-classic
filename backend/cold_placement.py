@@ -9,11 +9,11 @@ def placement_parameters(module):
     the original iterator contract for custom implementations and parents.
     """
     params = dict(module.named_parameters(recurse=False))
-    cls = type(module)
-    if (not any(child is not None for child in module._modules.values())
-            and all(getattr(cls, name, None) is getattr(torch.nn.Module, name)
-                    and name not in vars(module)
-                    for name in ("named_parameters", "_named_members", "named_modules"))):
+    cls, base, attrs = type(module), torch.nn.Module, vars(module)
+    if (not module._modules and cls.named_parameters is base.named_parameters
+            and cls._named_members is base._named_members and cls.named_modules is base.named_modules
+            and "named_parameters" not in attrs and "_named_members" not in attrs
+            and "named_modules" not in attrs):
         return params, False
     return params, any(name not in params for name, _ in module.named_parameters(recurse=True))
 

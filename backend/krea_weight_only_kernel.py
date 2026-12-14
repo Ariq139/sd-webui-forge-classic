@@ -10,9 +10,12 @@ import triton.language as tl
 from triton.compiler.errors import CompilationError
 from triton.runtime.errors import OutOfResources
 
+from backend.krea_weight_validation import sampled_weight_matches
+from backend.preparation_timing import phase
 
-@triton.jit
-def _weight_only(A, Q, S, B, Y, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
+
+@triton.jit(do_not_specialize=["M"])
+def _weight_only(A, Q, S, B, Y, M, N: tl.constexpr, K: tl.constexpr,
                  SCALAR: tl.constexpr, HAS_BIAS: tl.constexpr,
                  BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
     row = tl.program_id(0) * BM + tl.arange(0, BM)
@@ -52,23 +55,21 @@ def launch(x, qdata, scale, bias):
         return None
     out = x.new_empty((m, n))
     try:
-        _weight_only[(triton.cdiv(m, 16), triton.cdiv(n, 64))](
-            x, qdata, scale, bias if bias is not None else scale, out,
-            m, n, k, scale.numel() == 1, bias is not None,
-            16, 64, 32, num_warps=4, enable_fp_fusion=False)
+        with phase("kernel/Krea weight-only dispatch"):
+            _weight_only[(triton.cdiv(m, 16), triton.cdiv(n, 64))](
+                x, qdata, scale, bias if bias is not None else scale, out,
+                m, n, k, scale.numel() == 1, bias is not None,
+                16, 64, 32, num_warps=4, enable_fp_fusion=False)
     except (CompilationError, OutOfResources):
         _FAILED.add(key)
         return None
     if key not in _VALIDATED:
-        # Sample the first and last output-column tiles for this geometry;
-        # avoid reconstructing the full dense weight just for the check.
-        for start in (0, n - 32):
-            local = scale if scale.numel() == 1 else scale[start:start + 32]
-            reference = torch.nn.functional.linear(x.reshape(m, k), qdata[start:start + 32].float()) * local
-            if bias is not None:
-                reference = reference + bias[start:start + 32]
-            if not torch.allclose(out[:, start:start + 32], reference, rtol=3e-3, atol=3e-4):
-                _FAILED.add(key)
-                return None
+        # Binary reuse across prompt lengths does not waive the existing
+        # numerical admission check for each actual geometry.
+        with phase("kernel/Krea weight-only validation"):
+            valid = sampled_weight_matches(out, x, qdata, scale, bias)
+        if not valid:
+            _FAILED.add(key)
+            return None
         _VALIDATED.add(key)
     return out.reshape(*x.shape[:-1], n)
