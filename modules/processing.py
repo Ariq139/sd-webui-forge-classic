@@ -249,6 +249,9 @@ class StableDiffusionProcessing:
         self.cached_uc = [None, None, None]
         StableDiffusionProcessing.cached_c = [None, None, None]
         StableDiffusionProcessing.cached_uc = [None, None, None]
+        clear_raw = getattr(sd_models.model_data.sd_model, "clear_raw_conditioning_cache", None)
+        if callable(clear_raw):
+            clear_raw()
 
     def __post_init__(self):
         assert self.sampler_index is None

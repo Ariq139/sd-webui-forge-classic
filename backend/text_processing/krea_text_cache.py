@@ -1,0 +1,117 @@
+"""Bounded, CPU-only cache of raw Krea prompt states (not scheduled CFG)."""
+from collections import OrderedDict
+
+import torch
+
+
+class KreaPromptCache:
+    def __init__(self, max_bytes=64 * 1024**2, max_entries=16):
+        self.max_bytes = max_bytes
+        self.max_entries = max_entries
+        self.entries = OrderedDict()
+        self.used = 0
+        self.signature = None
+
+    def clear(self):
+        self.entries.clear()
+        self.used = 0
+        self.signature = None
+
+    def prepare(self, signature, prompts):
+        if signature is None or signature != self.signature:
+            self.clear()
+            self.signature = signature
+        hits, missing = {}, []
+        for line in dict.fromkeys(prompts):
+            value = self.entries.get(line)
+            if value is None:
+                missing.append(line)
+            else:
+                self.entries.move_to_end(line)
+                hits[line] = value.clone()
+        return hits, missing
+
+    def remember(self, line, value):
+        if (self.signature is None or type(value) is not torch.Tensor
+                or value.layout != torch.strided or value.device.type != "cpu"
+                or value.ndim != 3 or tuple(value.shape[1:]) != (12, 2560)
+                or not value.is_floating_point()):
+            return
+        size = value.numel() * value.element_size()
+        if size <= 0 or size > self.max_bytes or self.max_entries < 1:
+            return
+        old = self.entries.pop(line, None)
+        if old is not None:
+            self.used -= old.numel() * old.element_size()
+        while self.entries and (self.used + size > self.max_bytes or len(self.entries) >= self.max_entries):
+            _, old = self.entries.popitem(last=False)
+            self.used -= old.numel() * old.element_size()
+        # Independent storage; downstream prompt assembly may mutate outputs.
+        self.entries[line] = value.detach().clone(memory_format=torch.contiguous_format)
+        self.used += size
+
+
+def native_text_path(engine, patcher):
+    from backend.nn.llm.llama import Qwen3VL, Qwen3VL_4BConfig, Llama2_
+    from backend.patcher.base import ModelPatcher
+    from backend.patcher.clip import JointTextEncoder
+    from backend.text_processing.prefix_reuse import clip_wrapper_safe
+    from backend.single_gpu_fastpaths import single_gpu_flag
+
+    encoder = engine.text_encoder
+    model = encoder.transformer
+    root = patcher.model
+    return (single_gpu_flag("memory_safeguards")
+            and type(patcher) is ModelPatcher and type(root) is JointTextEncoder
+            and type(model) is Qwen3VL and getattr(root, "qwen3vl_4b", None) is model
+            and type(model.model) is Llama2_ and type(model.model.config) is Qwen3VL_4BConfig
+            and encoder.layer == list(range(2, 36, 3)) and encoder.intermediate_only
+            and not encoder.layer_norm_hidden_state and clip_wrapper_safe(encoder)
+            and not root._forward_hooks and not root._forward_pre_hooks
+            and not any(n in vars(root) for n in ("forward", "_forward", "_call_impl"))
+            and not patcher.patches and not patcher.weight_wrapper_patches
+            and not patcher.backup and not patcher.object_patches and not patcher.object_patches_backup
+            and not patcher.force_cast_weights
+            and patcher.model_options == {"transformer_options": {}}
+            and not any(getattr(m, "weight_function", None) or getattr(m, "bias_function", None)
+                        or getattr(m, "forge_force_cast_weights", False) for m in model.modules()))
+
+
+def text_placement(engine, patcher):
+    from backend import memory_management as mm
+    from backend.single_gpu_fastpaths import device_flag
+    from backend.placement_scope import build_scope
+    from backend.args import args
+
+    if (patcher.load_device.type != "cuda" or patcher.offload_device.type != "cpu"
+            or mm.vram_state not in (mm.VRAMState.NORMAL_VRAM, mm.VRAMState.LOW_VRAM)
+            or getattr(args, "gpu_only", False) or not native_text_path(engine, patcher)):
+        return ()
+    prefixes = ["qwen3vl_4b.visual"]
+    # Krea takes pre-layer states; the last requested tap is before block 35.
+    # Only omit that block/norm when the exact early-exit path is admitted.
+    if (device_flag("qwen_intermediate_only", patcher.load_device)
+            and device_flag("qwen_intermediate_only", torch.device("cpu"))):
+        prefixes.extend(("qwen3vl_4b.model.layers.35", "qwen3vl_4b.model.norm"))
+    scope = build_scope(patcher.model, prefixes, mm.module_size)
+    return scope or (build_scope(patcher.model, prefixes[:1], mm.module_size) if len(prefixes) > 1 else ())
+
+
+def cache_signature(engine, patcher, *, image_conditioning=False, conservative=False):
+    from backend import memory_management as mm
+    from backend.args import args
+    from modules.shared import opts
+    if (not opts.persistent_cond_cache or image_conditioning or conservative or patcher.load_device.type != "cuda"
+            or getattr(args, "deterministic", False)
+            or getattr(args, "krea_text_int8_activations", False)
+            or getattr(args, "krea_text_weight_only_triton", False)
+            or getattr(args, "krea_text_pairs", False)
+            or mm.host_pressure_level() != 0 or not native_text_path(engine, patcher)
+            or mm.intermediate_device().type != "cpu"):
+        return None
+    # Standard model swaps construct a new engine; patcher revisions identify
+    # the immutable native encoder state. Never reuse through a text LoRA/hook.
+    return (patcher.patches_uuid, patcher.load_device, id(engine.tokenizer.tokenizer), engine.llama_template,
+            tuple(engine.text_encoder.layer), torch.get_float32_matmul_precision(),
+            bool(torch.backends.cuda.matmul.allow_tf32),
+            bool(getattr(args, "experimental_performance", False)))

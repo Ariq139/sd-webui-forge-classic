@@ -44,6 +44,9 @@ class Krea2(ForgeDiffusionEngine):
 
         self.is_wan = True
 
+    def clear_raw_conditioning_cache(self):
+        self.text_processing_engine_qwen.prompt_cache.clear()
+
     @torch.inference_mode()
     def get_learned_conditioning(self, prompt: "SdConditioning"):
         initial_latent = self.ini_latent
@@ -102,10 +105,48 @@ class Krea2(ForgeDiffusionEngine):
     def _get_learned_conditioning(self, prompt: "SdConditioning", *, conservative=False):
         clip_patcher = self.forge_objects.clip.patcher
         has_image_conditioning = self.ini_latent is not None or bool(self.ref_latents)
+        from backend.placement_scope import placement_scope
+        from backend.text_processing.krea_text_cache import cache_signature, text_placement, native_text_path
+        from backend.text_processing.krea_text_experiments import text_experiments
+        engine = self.text_processing_engine_qwen
+        signature = cache_signature(engine, clip_patcher, image_conditioning=has_image_conditioning,
+                                    conservative=conservative)
+        engine.note_emphasis(prompt)
+        if signature is not None:
+            hits, missing = engine.prompt_cache.prepare(signature, prompt)
+            if not missing:
+                if not prompt.is_negative_prompt:
+                    dynamic_args.ref_latents.clear()
+                memory_management.logger.info("Krea conditioning: %d cached prompt(s); encoder loading skipped", len(hits))
+                return [hits[line] for line in prompt]
+        else:
+            engine.prompt_cache.clear()
+            hits, missing = {}, prompt
+
+        scope = () if has_image_conditioning else text_placement(engine, clip_patcher)
+        with placement_scope(clip_patcher.model, scope):
+            with text_experiments(engine, enabled=not has_image_conditioning
+                                  and native_text_path(engine, clip_patcher), experiments=not conservative):
+                result = self._encode_conditioning(prompt, missing, has_image_conditioning, conservative,
+                                                   experiments=not conservative and not has_image_conditioning
+                                                   and native_text_path(engine, clip_patcher))
+        if signature is None:
+            return result
+        for line, cond in zip(missing, result):
+            if memory_management.host_pressure_level() == 0:
+                engine.prompt_cache.remember(line, cond)
+            hits[line] = cond
+        if memory_management.host_pressure_level() != 0:
+            engine.prompt_cache.clear()
+        return [hits[line] for line in prompt]
+
+    def _encode_conditioning(self, prompt, missing, has_image_conditioning, conservative, *, experiments=False):
+        clip_patcher = self.forge_objects.clip.patcher
         device = clip_patcher.load_device
         from backend.single_gpu_fastpaths import single_gpu_flag
         from backend.krea_batch_policy import conditioning_reserve
-        reserve = (conditioning_reserve(prompt, max(0, memory_management.minimum_inference_memory()
+        from backend.placement_scope import requested_scope
+        reserve = (conditioning_reserve(missing, max(0, memory_management.minimum_inference_memory()
                                                      - memory_management.extra_reserved_memory()))
                    if not conservative and not has_image_conditioning and device.type == "cuda"
                    and single_gpu_flag("memory_safeguards") else None)
@@ -115,7 +156,8 @@ class Krea2(ForgeDiffusionEngine):
             memory_management.load_models_gpu([clip_patcher], memory_required=reserve,
                                                minimum_memory_required=reserve)
         else:
-            headroom = clip_patcher.model_size() + max(4 * 1024**3, memory_management.minimum_inference_memory())
+            active_bytes = clip_patcher.model_size() - sum(size for _, size in requested_scope(clip_patcher.model))
+            headroom = active_bytes + max(4 * 1024**3, memory_management.minimum_inference_memory())
             if any(model is not clip_patcher for model in memory_management.loaded_models()) and (
                 has_image_conditioning or memory_management.get_free_memory(device) < headroom
             ):
@@ -133,7 +175,7 @@ class Krea2(ForgeDiffusionEngine):
             else:
                 dynamic_args.ref_latents.clear()
 
-        return self.text_processing_engine_qwen(prompt)
+        return self.text_processing_engine_qwen(missing, experiments=experiments)
 
     @torch.inference_mode()
     def get_learned_conditioning_with_image(self, prompt: list[str], images: list[torch.Tensor]):

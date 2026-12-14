@@ -41,19 +41,41 @@ def _convrot_rotate_input(module: torch.nn.Linear, x: torch.Tensor) -> bool:
     return module._full_precision_mm and isinstance(weight, QuantizedTensor) and weight._layout_cls == "TensorWiseINT8Layout" and getattr(weight._params, "convrot", False) and not getattr(weight._params, "transposed", False) and not isinstance(x, QuantizedTensor) and x.numel() // max(x.shape[-1], 1) < module.out_features and len(module.weight_function) == 0 and not getattr(module, "forge_force_cast_weights", False)
 
 
-def _convrot_linear(x: torch.Tensor, weight: QuantizedTensor, bias: torch.Tensor) -> torch.Tensor:
+def _convrot_linear(x: torch.Tensor, weight: QuantizedTensor, bias: torch.Tensor, module=None) -> torch.Tensor:
     qdata, scale = TensorWiseINT8Layout.get_plain_tensors(weight)
     group_size = weight._params.convrot_groupsize
     x = ck.tensor.int8_utils._rotate_activation(x, ck.tensor.int8_utils._build_hadamard(group_size, device=x.device, dtype=x.dtype), group_size)
     scale = scale.to(dtype=x.dtype).reshape(-1)
     from backend.bounded_mixed_linear import try_convrot_row_tiles
-    bounded = try_convrot_row_tiles(x, qdata, scale, bias)
+    from backend.text_processing.krea_text_experiments import active_text_linear, try_fused_convrot
+    safe_text = x.is_cuda and active_text_linear(module)
+    if safe_text:
+        fused = try_fused_convrot(module, x, qdata, scale, bias)
+        if fused is not None:
+            return fused
+    bounded = try_convrot_row_tiles(x, qdata, scale, bias, allow_safe=safe_text)
     if bounded is not None:
         return bounded
-    if x.dtype == torch.float16:
-        return torch.nn.functional.linear(x, qdata.to(dtype=x.dtype) * scale.reshape(-1, 1), bias)
-    out = torch.nn.functional.linear(x, qdata.to(dtype=x.dtype)) * scale
-    return out if bias is None else out + bias
+
+    def dense():
+        w = qdata.to(dtype=x.dtype)
+        if x.dtype == torch.float16:
+            w.mul_(scale.reshape(-1, 1))
+            return torch.nn.functional.linear(x, w, bias)
+        out = torch.nn.functional.linear(x, w) * scale
+        return out if bias is None else out + bias
+
+    try:
+        return dense()
+    except torch.OutOfMemoryError:
+        if not safe_text:
+            raise
+    # Only retry the read-only linear after unwinding its failed allocation.
+    memory_management.soft_empty_cache(force=True)
+    bounded = try_convrot_row_tiles(x, qdata, scale, bias, allow_safe=True, force=True)
+    if bounded is None:
+        raise torch.OutOfMemoryError("Krea text ConvRot linear could not allocate bounded output tiles")
+    return bounded
 
 
 @torch.compiler.disable
@@ -370,6 +392,11 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                 return self._forward(input, *args, **kwargs)
 
             def _forward(self, input, *args, **kwargs):
+                if getattr(cli_args, "krea_text_int8_activations", False):
+                    from backend.text_processing.krea_text_experiments import try_int8_activations
+                    accelerated = try_int8_activations(self, input)
+                    if accelerated is not None:
+                        return accelerated
                 input_shape = input.shape
                 reshaped_nd = False
 
@@ -417,7 +444,7 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                     weight, bias, signal = weights_manual_cast(self, x=input, dtype=self.weight.dtype)
                     with main_stream_worker(weight, bias, signal):
                         if isinstance(weight, QuantizedTensor):
-                            return _convrot_linear(input, weight, bias)
+                            return _convrot_linear(input, weight, bias, self)
                         return torch.nn.functional.linear(input, weight.to(dtype=input.dtype), bias)
 
                 if full_precision and isinstance(self.weight, QuantizedTensor):

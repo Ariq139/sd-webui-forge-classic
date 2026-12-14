@@ -131,10 +131,10 @@ def convrot_row_tiles(x, qdata, scale, bias, rows):
     return out
 
 
-def try_convrot_row_tiles(x, qdata, scale, bias):
+def try_convrot_row_tiles(x, qdata, scale, bias, *, allow_safe=False, force=False):
     from backend.single_gpu_fastpaths import single_gpu_flag
     from backend import memory_management
-    if (not single_gpu_flag("remaining_experiments") or not x.is_cuda
+    if (not (single_gpu_flag("remaining_experiments") or allow_safe) or not x.is_cuda
             or type(x) is not torch.Tensor or type(qdata) is not torch.Tensor
             or x.ndim < 2 or qdata.ndim != 2 or not qdata.is_contiguous()
             or qdata.dtype != torch.int8 or qdata.device != x.device
@@ -149,9 +149,15 @@ def try_convrot_row_tiles(x, qdata, scale, bias):
     dense = n * k * x.element_size()
     out = x.numel() // k * n * x.element_size()
     free = memory_management.get_free_memory(x.device)
-    if dense < 64 * 1024**2 or free >= dense * 2 + out + 512 * 1024**2:
+    if not force and (dense < 64 * 1024**2 or free >= dense * 2 + out + 512 * 1024**2):
         return None
-    rows = min(n, max(1, 16 * 1024**2 // max(1, 2 * k * x.element_size() + out // n)))
+    available = free - out - 128 * 1024**2
+    per_row = max(1, 2 * k * x.element_size() + out // n)
+    if available < per_row:
+        return None
+    rows = min(n, max(1, min(16 * 1024**2, int(available)) // per_row))
+    if force and rows == n and n > 1:
+        rows = max(1, n // 2)
     if rows == n:
         return None
     return retry_row_tiles(lambda count: convrot_row_tiles(x, qdata, scale, bias, count), rows,

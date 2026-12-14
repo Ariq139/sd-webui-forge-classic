@@ -8,6 +8,7 @@ from backend.args import dynamic_args
 from backend.text_processing import emphasis
 
 from ._comfy import EMBEDDINGS, INF, TOKEN_WEIGHTS, SDClipModel, SDTokenizer
+from .krea_text_cache import KreaPromptCache
 
 
 class Qwen3VL4BEngine:
@@ -21,6 +22,7 @@ class Qwen3VL4BEngine:
         self.llama_template = "<|im_start|>system\nDescribe the image by detailing the color, shape, size, texture, quantity, text, spatial relationships of the objects and background:<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n"
 
         self.vision_block = "<|vision_start|><|image_pad|><|vision_end|>"
+        self.prompt_cache = KreaPromptCache()
 
     @property
     def emphasis(self) -> "emphasis.Emphasis":
@@ -32,41 +34,49 @@ class Qwen3VL4BEngine:
         else:
             return [self.tokenizer.tokenizer(self.llama_template.format(t))["input_ids"] for t in texts]
 
-    def __call__(self, texts: list[str], images: list[torch.Tensor] = []) -> list[torch.Tensor]:
+    def note_emphasis(self, texts):
         if any(emphasis.uses_emphasis(text) for text in texts):
             dynamic_args.last_extra_generation_params["Emphasis"] = "None"
 
+    @staticmethod
+    def format_condition(cond, chunk):
+        tok_pairs = chunk[0]
+        count_im_start = 0
+        template_end = -1
+        for i, v in enumerate(tok_pairs):
+            elem = v[0]
+            if not torch.is_tensor(elem) and isinstance(elem, numbers.Integral):
+                if elem == 151644 and count_im_start < 2:
+                    template_end = i
+                    count_im_start += 1
+        if (template_end + 2 < len(tok_pairs) and cond.shape[2] > (template_end + 3)
+                and tok_pairs[template_end + 1][0] == 872
+                and tok_pairs[template_end + 2][0] == 198):
+            template_end += 3
+        cond = cond[:, :, template_end:]
+        return cond.permute(0, 2, 1, 3).reshape(-1, 12, 2560)
+
+    def __call__(self, texts: list[str], images: list[torch.Tensor] = [], *, experiments=False) -> list[torch.Tensor]:
+        self.note_emphasis(texts)
         zs: list[torch.Tensor] = []
         cache: dict[str, torch.Tensor] = {}
 
+        chunks = {}
+        from backend.text_processing.krea_text_experiments import pairs_enabled
+        if experiments and not images and pairs_enabled():
+            from backend.text_processing.krea_text_pairs import try_krea_pairs
+            chunks = {line: self._tokenize_with_weights(line, []) for line in dict.fromkeys(texts)}
+            for line, cond in try_krea_pairs(self.text_encoder, chunks).items():
+                cache[line] = self.format_condition(cond, chunks[line])
+
         for line in texts:
-            if line in cache:
-                cond = cache[line]
-            else:
-                chunk = self._tokenize_with_weights(line, images)
+            if line not in cache:
+                chunk = chunks.get(line)
+                if chunk is None:
+                    chunk = self._tokenize_with_weights(line, images)
                 cond = self.text_encoder.encode_token_weights(chunk)[0]
-                tok_pairs = chunk[0]
-
-                count_im_start = 0
-                template_end = -1
-
-                if template_end == -1:
-                    for i, v in enumerate(tok_pairs):
-                        elem = v[0]
-                        if not torch.is_tensor(elem) and isinstance(elem, numbers.Integral):
-                            if elem == 151644 and count_im_start < 2:
-                                template_end = i
-                                count_im_start += 1
-                    if cond.shape[2] > (template_end + 3):
-                        if tok_pairs[template_end + 1][0] == 872:
-                            if tok_pairs[template_end + 2][0] == 198:
-                                template_end += 3
-
-                cond = cond[:, :, template_end:]
-                cond = cond.permute(0, 2, 1, 3).reshape(-1, 12, 2560)
-                cache[line] = cond
-
-            zs.append(cond)
+                cache[line] = self.format_condition(cond, chunk)
+            zs.append(cache[line])
 
         return zs
 

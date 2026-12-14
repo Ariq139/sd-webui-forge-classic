@@ -36,6 +36,7 @@ import torch
 from backend.args import args, use_single_gpu_if_secondary_unavailable
 from backend.logging import setup_logger
 from backend.preparation_timing import timed
+from backend.placement_scope import applied_scope, requested_scope, placement_size
 from backend.quant_ops import QuantizedTensor, ck
 
 if TYPE_CHECKING:
@@ -580,13 +581,13 @@ class LoadedModel:
         return self._model()
 
     def model_memory(self):
-        return self.model.model_size()
+        return placement_size(self.model)
 
     def model_loaded_memory(self):
         return self.model.loaded_size()
 
     def model_offloaded_memory(self):
-        return self.model.model_size() - self.model.loaded_size()
+        return max(0, self.model_memory() - self.model.loaded_size())
 
     def model_memory_required(self, device):
         if device == self.model.current_device:
@@ -605,7 +606,7 @@ class LoadedModel:
             and self.real_model is not None and self.real_model() is model.model
             and self._resident_state == resident_state
             and model.current_device == self.device
-            and model.loaded_size() >= model.model_size()
+            and model.loaded_size() >= placement_size(model)
             and not model.model.model_lowvram
             and model.model.current_weight_patches_uuid == model.patches_uuid
             and not model.object_patches and not model.weight_wrapper_patches
@@ -737,6 +738,28 @@ def minimum_inference_memory() -> float:
     return (1024 * 1024 * 1024) * 0.8 + extra_reserved_memory()
 
 
+def reconcile_placement_scope(patcher, *, force_full_load=False):
+    root = patcher.model
+    desired = () if force_full_load else requested_scope(root)
+    previous = applied_scope(root)
+    if desired == previous:
+        return
+    # Drain only the encoder whose placement contract changed. Do not evict
+    # the denoiser, nor leave a stale LoadedModel pointing at old accounting.
+    for loaded in list(current_loaded_models):
+        owner = loaded.model
+        if owner is not None and owner.model is root:
+            if not loaded.model_unload():
+                raise RuntimeError("Could not release previous scoped model placement")
+            current_loaded_models.remove(loaded)
+    if getattr(root, "model_loaded_weight_memory", 0):
+        patcher.detach()
+    root._forge_placement_scope = desired
+    if desired:
+        logger.info("Text-only placement: %.0f MiB of unused weights remain on CPU",
+                    sum(size for _, size in desired) / 1024**2)
+
+
 @timed("placement/reclaim VRAM")
 def free_memory(memory_required: float, device: torch.device, keep_loaded: list["LoadedModel"] = []):
     from backend.prefetch_runtime import release_idle_prefetch
@@ -814,6 +837,8 @@ def load_models_gpu(models: list["ModelPatcher"], memory_required: float = 0, fo
             models_temp.add(mm)
 
     models = models_temp
+    for model in models:
+        reconcile_placement_scope(model, force_full_load=force_full_load or force_patch_weights)
 
     if host_pressure_level() >= 2:
         target_models = {id(patcher.model) for patcher in models}

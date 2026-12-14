@@ -33,6 +33,7 @@ from backend import memory_management, utils
 from backend.float import stochastic_rounding
 from backend.logging import setup_logger
 from backend.preparation_timing import phase, timed
+from backend.placement_scope import applied_scope, excluded, move_active_subtrees, placement_size
 from backend.patcher.lora import merge_lora_to_weight, string_to_seed
 from backend.quant_ops import QuantizedTensor
 
@@ -565,7 +566,10 @@ class ModelPatcher:
     @timed("placement/build module list")
     def _load_list(self):
         loading = []
+        scope = applied_scope(self.model)
         for n, m in self.model.named_modules():
+            if excluded(scope, n):
+                continue
             default = False
             params = {name: param for name, param in m.named_parameters(recurse=False)}
             for name, _ in m.named_parameters(recurse=True):
@@ -790,8 +794,13 @@ class ModelPatcher:
             logger.info("loaded completely; {}{:.2f} MB loaded, full load: {}".format(usable_stat, mem_counter / (1024 * 1024), full_load))
             self.model.model_lowvram = False
             if full_load:
-                self.model.to(device_to)
-                mem_counter = self.model_size()
+                scope = applied_scope(self.model)
+                if scope:
+                    move_active_subtrees(self.model, device_to, scope)
+                    mem_counter = placement_size(self)
+                else:
+                    self.model.to(device_to)
+                    mem_counter = self.model_size()
 
         # Patching copies and kernels run on the caller's current stream. Finish
         # them once before publishing residency, including transfers above.
@@ -957,7 +966,7 @@ class ModelPatcher:
         full_load = False
         if self.model.model_lowvram == False and self.model.model_loaded_weight_memory > 0:
             return 0
-        if self.model.model_loaded_weight_memory + extra_memory > self.model_size():
+        if self.model.model_loaded_weight_memory + extra_memory > placement_size(self):
             full_load = True
         current_used = self.model.model_loaded_weight_memory
 
