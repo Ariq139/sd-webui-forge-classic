@@ -8,6 +8,38 @@ with explicit copy/compute events, not a process-wide GPU synchronize.
 import torch
 
 
+class StreamedScratch:
+    """One double-buffer set, owned by a sampler session and one compute stream."""
+    def __init__(self, device, compute, width, k, scale_count):
+        self.key = (device, compute.cuda_stream, width, k, scale_count)
+        self.copies = torch.cuda.Stream(device=device)
+        self.buffers = [torch.empty((width, k), device=device, dtype=torch.int8) for _ in range(2)]
+        self.scales = [torch.empty((scale_count,), device=device, dtype=torch.float32) for _ in range(2)]
+        self.ready = [torch.cuda.Event() for _ in range(2)]
+        self.done = [torch.cuda.Event() for _ in range(2)]
+        self.bytes = sum(t.untyped_storage().nbytes() for t in (*self.buffers, *self.scales))
+        for value in (*self.buffers, *self.scales):
+            value.record_stream(self.copies)
+
+    def matches(self, device, compute, width, k, scale_count):
+        return self.key == (device, compute.cuda_stream, width, k, scale_count)
+
+
+def acquire_streamed_scratch(session, device, compute, width, k, scale_count, budget):
+    old = session.streamed_scratch if session is not None else None
+    keep = 2 * (width * k + scale_count * 4) <= min(32 * 1024**2, budget // 2)
+    if keep and old is not None and old.matches(device, compute, width, k, scale_count):
+        return old
+    if session is not None:
+        session.streamed_scratch = None
+    # Release the old owners before allocating a different geometry.
+    del old
+    value = StreamedScratch(device, compute, width, k, scale_count)
+    if session is not None and keep:
+        session.streamed_scratch = value
+    return value
+
+
 def try_streamed_int8(layer, x):
     from backend.krea_txt2img import current_text_sampling
     from backend.single_gpu_fastpaths import single_gpu_flag
@@ -41,8 +73,8 @@ def try_streamed_int8(layer, x):
             or q.shape != (layer.out_features, layer.in_features)
             or scale.numel() not in (1, q.shape[0]) or x.shape[-1] != q.shape[1]):
         return None
-    from backend.prefetch_runtime import request_workspace_cap, retained_transfer_bytes
-    from backend.activation_quantization import retained_activation_bytes
+    from backend.prefetch_runtime import request_workspace_cap, retained_transfer_bytes, current_prefetch_session
+    from backend.activation_quantization import retained_activation_bytes, streamed_native_rows, clear_streamed_native_rows
     from backend.sampling.invariant_cache import retained_invariant_bytes
     from backend.krea_transfer_policy import segment_width, MIB
     from backend.args import args
@@ -53,13 +85,20 @@ def try_streamed_int8(layer, x):
     n, k = q.shape
     m = x.numel() // k
     budget = request_workspace_cap()
-    retained = retained_transfer_bytes() + retained_activation_bytes() + retained_invariant_bytes()
+    session = current_prefetch_session()
+    old_bytes = (session.streamed_scratch.bytes if session is not None
+                 and session.streamed_scratch is not None else 0)
+    # Our old buffer is replaceable, not a second new allocation. Other
+    # prefetch/activation/invariant storage remains fully charged.
+    retained = retained_transfer_bytes() + retained_activation_bytes() + retained_invariant_bytes() - old_bytes
     if q.numel() <= max(0, budget - retained):
+        if session is not None:
+            session.streamed_scratch = None
         return None
     width = segment_width(n, k, m, x.element_size(), budget, retained, row_scale=scale.numel() != 1)
     if not width or n % 16 or m <= 2:
         return None
-    from backend.native_int8_rows import _cuda_backend, cutlass_eligible, _native_rows, cutlass_rows
+    from backend.native_int8_rows import _cuda_backend, cutlass_eligible, cutlass_rows
     cuda = _cuda_backend()
     flat = x.reshape(m, k)
     if (cuda is None or not cutlass_eligible(x, m, n, k, cuda)
@@ -76,11 +115,11 @@ def try_streamed_int8(layer, x):
 
     def run():
         compute = torch.cuda.current_stream(x.device)
-        copies = torch.cuda.Stream(device=x.device)
-        buffers = [torch.empty((width, k), device=x.device, dtype=torch.int8) for _ in range(2)]
-        scales = [torch.empty((width if scale.numel() != 1 else 1,), device=x.device, dtype=torch.float32) for _ in range(2)]
-        ready = [torch.cuda.Event() for _ in range(2)]
-        done = [None, None]
+        scratch = acquire_streamed_scratch(session, x.device, compute, width, k,
+                                           width if scale.numel() != 1 else 1, budget)
+        copies, buffers, scales, ready, done = (scratch.copies, scratch.buffers,
+                                                 scratch.scales, scratch.ready, scratch.done)
+        used = [False, False]
         convrot = w._params.convrot
         # The pinned registry dispatch must select the same CUDA backend for
         # the original geometry and each output tile. A proxy avoids a full
@@ -103,7 +142,8 @@ def try_streamed_int8(layer, x):
             except NoCapableBackendError:
                 return None
             result = x.new_empty((m, n))
-            rows = _native_rows(cuda, flat, convrot, compute.cuda_stream)
+            # Order reusable destinations after the preceding projection.
+            # CPU weight copies do not depend on activation quantization.
             copies.wait_stream(compute)
 
             def stage(i):
@@ -111,7 +151,7 @@ def try_streamed_int8(layer, x):
                 count = min(width, n-start)
                 slot = i % 2
                 with torch.cuda.stream(copies):
-                    if done[slot] is not None:
+                    if used[slot]:
                         copies.wait_event(done[slot])
                     buffers[slot][:count].copy_(q[start:start+count], non_blocking=True)
                     src = scale.reshape(-1) if scale.numel() == 1 else scale.reshape(-1)[start:start+count]
@@ -120,6 +160,9 @@ def try_streamed_int8(layer, x):
 
             tiles = (n+width-1)//width
             stage(0)
+            charged = session is not None and session.streamed_scratch is scratch
+            rows = streamed_native_rows(x, convrot, cuda, compute.cuda_stream,
+                                        reserved=(0 if charged else scratch.bytes) + m * width * x.element_size())
             for i in range(tiles):
                 if i+1 < tiles:
                     stage(i+1)
@@ -133,20 +176,25 @@ def try_streamed_int8(layer, x):
                     return None
                 result[:,start:start+count].copy_(part.reshape(m,count))
                 del part
-                done[slot] = torch.cuda.Event()
                 done[slot].record(compute)
+                used[slot] = True
             return result.reshape(*x.shape[:-1], n)
         finally:
             # CPU source weights may be unpinned as soon as we return. Keep
             # both source and destination owners alive until copies complete.
-            copies.synchronize()
-            for value in (*buffers, *scales):
-                value.record_stream(compute)
+            try:
+                copies.synchronize()
+            finally:
+                for value in (*buffers, *scales):
+                    value.record_stream(compute)
 
     try:
         with record_region("forge::krea_streamed_int8"):
             return run()
     except torch.OutOfMemoryError:
         pass
+    if session is not None:
+        session.streamed_scratch = None
+    clear_streamed_native_rows(x)
     mm.soft_empty_cache(force=True)
     return None

@@ -312,6 +312,36 @@ def _eager_linear_from_shared_rows(source, weight, weight_scale, bias, cache, qu
     return output.reshape(*source.shape[:-1], weight.shape[0])
 
 
+def streamed_native_rows(source, convrot, cuda, stream, *, reserved=0):
+    """Reuse exactly the native CUTLASS producer within the existing group.
+
+    The caller has already admitted the original geometry and every streamed
+    tile. No new cache scope, persistent activation, or backend substitution.
+    """
+    active = _ACTIVE.get()
+    cache = active[1].get(_NATIVE_CACHE) if active is not None else None
+    if active is not None and active[0] is source and cache is not None:
+        from backend.native_int8_rows import _native_rows, shared_rows
+        from backend.prefetch_runtime import request_workspace_cap, retained_transfer_bytes, remaining_workspace_budget
+        from backend.sampling.invariant_cache import retained_invariant_bytes
+        budget = min(_activation_budget(source), remaining_workspace_budget(
+            request_workspace_cap(), retained_transfer_bytes(), retained_invariant_bytes(), reserved))
+        budget = max(0, budget - _retained_bytes(active[1], include_native=False)
+                     - _destination_bytes(active[1]))
+        value = shared_rows(source, convrot, stream, cache,
+                            lambda flat, rotated: _native_rows(cuda, flat, rotated, stream), budget=budget)
+        if value is not None:
+            return value
+    from backend.native_int8_rows import _native_rows
+    return _native_rows(cuda, source.reshape(-1, source.shape[-1]), convrot, stream)
+
+
+def clear_streamed_native_rows(source):
+    active = _ACTIVE.get()
+    if active is not None and active[0] is source:
+        active[1].get(_NATIVE_CACHE, {}).clear()
+
+
 def try_shared_int8_linear(source, weight, weight_scale, bias, *, convrot=False, transposed=False, module=None):
     """Reuse rows only when the ordinary linear selects an audited backend."""
     active = _ACTIVE.get()

@@ -13,7 +13,9 @@ def tensor_key(value, max_bytes=32 * MIB):
             or value.numel() * value.element_size() > max_bytes):
         return None
     # Include dtype and geometry, not only the payload. BF16 is hashed as bytes.
-    raw = value.detach().to("cpu").contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()
+    raw = value.detach().to("cpu").contiguous().reshape(-1).view(torch.uint8).numpy()
+    # hashlib consumes the contiguous buffer directly; avoid a second
+    # full host payload allocation while retaining the exact digest.
     return (value.dtype, tuple(value.shape), sha256(raw).digest())
 
 

@@ -83,6 +83,7 @@ class PrefetchSession:
         self.stage_pools = {}
         self.stage_headrooms = {}
         self.ordinary = None
+        self.streamed_scratch = None
         # Sticky only for this sampler invocation, not subsequent requests.
         self.batch_acceleration_failed = False
 
@@ -145,6 +146,7 @@ class PrefetchSession:
             pool.trim(min(cap, pool.budget // 2))
 
     def release_weight_idle(self):
+        self.streamed_scratch = None
         if self.pool is not None:
             self.pool.clear()
 
@@ -239,7 +241,8 @@ def retained_transfer_bytes():
     active_bytes, active_pool = current_prefetch_charge()
     if active_pool is not None and not any(p is active_pool for p in pools):
         pools.append(active_pool)
-    return pending + active_bytes + sum(p.bytes for p in pools)
+    streamed = session.streamed_scratch if session is not None else None
+    return pending + active_bytes + sum(p.bytes for p in pools) + (streamed.bytes if streamed is not None else 0)
 
 
 def request_workspace_cap():
@@ -254,6 +257,12 @@ def transfer_budget_with_activations(budget):
     from backend import memory_management
     from backend.single_gpu_fastpaths import single_gpu_flag
     allowed = memory_management.runtime_prefetch_budget(budget)
+    session = current_prefetch_session()
+    streamed = session.streamed_scratch if session is not None else None
+    # The ordinary prefetch pool and the streamed projection's retained
+    # allocations share the same cap. Do not promise their bytes twice.
+    if streamed is not None:
+        allowed = max(0, allowed - streamed.bytes)
     from backend.krea_batch_policy import batch_guard_active, batch_workspace_ready
     if batch_guard_active():
         if not batch_workspace_ready():
@@ -261,10 +270,12 @@ def transfer_budget_with_activations(budget):
         from backend.activation_quantization import retained_activation_bytes
         from backend.sampling.invariant_cache import retained_invariant_bytes
         return min(allowed, remaining_workspace_budget(request_workspace_cap(),
-                                                       retained_activation_bytes(), retained_invariant_bytes()))
+                                                       retained_activation_bytes(), retained_invariant_bytes(),
+                                                       streamed.bytes if streamed is not None else 0))
     if not single_gpu_flag("remaining_experiments"):
         return allowed
     from backend.activation_quantization import retained_activation_bytes
     from backend.sampling.invariant_cache import retained_adaptive_invariant_bytes
     return min(allowed, remaining_workspace_budget(request_workspace_cap(), retained_activation_bytes(),
-                                                   retained_adaptive_invariant_bytes()))
+                                                   retained_adaptive_invariant_bytes(),
+                                                   streamed.bytes if streamed is not None else 0))
