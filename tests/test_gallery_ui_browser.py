@@ -232,15 +232,21 @@ class GalleryBrowserTests(unittest.TestCase):
         page = self.page(390)
         page.set_content("""<div id="txt2img_results_panel">
             <div id="txt2img_gallery_container"><div id="txt2img_gallery">Old result</div></div>
+            <div id="html_log_txt2img"></div>
             <div id="html_info_txt2img">Old prompt</div>
             <div class="image-buttons"><button>Old save</button></div></div>""")
         page.add_style_tag(content=CSS)
         page.add_script_tag(content=(ROOT / "javascript" / "completedGallery.js").read_text())
+        ui = (ROOT / "javascript" / "ui.js").read_text()
+        page.add_script_tag(content=ui[ui.index("function forgeNativeGalleryDelivered("):ui.index("function completedGallery(tab)")])
         page.evaluate("""() => {
             window.liveWanted=true;
             window.secondaryWanted=true;
+            window.gradioApp=()=>document;
+            window.generationRecovery={txt2img:{record:{token:"a",serverDone:false,delivered:false},lastReceipt:null,restoring:false}};
             window.gallery=new ForgeCompletedGallery("txt2img",{
-                primary:()=>liveWanted,secondary:()=>secondaryWanted,enabled:()=>true,
+                primary:()=>liveWanted,nativeDelivered:forgeNativeGalleryDelivered,
+                secondary:()=>secondaryWanted,enabled:()=>true,
                 visible:()=>true,anchor:()=>document.querySelector("#txt2img_gallery_container")});
             gallery.pump=()=>{};
             gallery.setTask("a");
@@ -268,10 +274,53 @@ class GalleryBrowserTests(unittest.TestCase):
         page.evaluate("secondaryWanted=false; gallery.reconcile()")
         self.assertTrue(primary.is_visible())
         self.assertFalse(page.locator("details.forge-completed-panel").is_visible())
-        page.evaluate("liveWanted=false; gallery.reconcile()")
+        second = page.locator("details.forge-completed-panel")
+        page.evaluate("""() => {
+            secondaryWanted=true;
+            generationRecovery.txt2img.record.serverDone=true;
+            gallery.state.observe({...gallery.state.summary, revision:3, finished:true});
+            gallery.reconcile();
+        }""")
+        self.assertTrue(second.evaluate("(el) => el.open"))
+        # A partial/stale receipt must not hide retained completed images.
+        page.evaluate("""() => {
+            const c=generationRecovery.txt2img;
+            const mark=document.createElement("span");
+            mark.setAttribute("data-forge-result","partial:a:1");
+            document.querySelector("#html_log_txt2img").append(mark);
+            c.lastReceipt="partial:a:1";
+            c.record.terminal=true;
+            gallery.reconcile();
+        }""")
+        self.assertTrue(second.evaluate("(el) => el.open"))
+        # Even a normal receipt is insufficient if the gallery is empty.
+        page.evaluate("""() => {
+            const c=generationRecovery.txt2img;
+            Object.assign(c.record,{delivered:true,terminal:false,recover:false});
+            c.lastReceipt="normal:a:2";
+            document.querySelector("[data-forge-result]").setAttribute("data-forge-result",c.lastReceipt);
+            gallery.reconcile();
+        }""")
+        self.assertTrue(second.evaluate("(el) => el.open"))
+        page.evaluate("""() => {
+            document.querySelector("#txt2img_gallery").innerHTML='<img data-testid="detailed-image" alt="New result">';
+            liveWanted=false;
+            gallery.reconcile();
+        }""")
         self.assertEqual(primary.count(), 0)
         self.assertTrue(page.locator("#txt2img_gallery").is_visible())
         self.assertTrue(page.locator("#html_info_txt2img").is_visible())
+        self.assertFalse(second.evaluate("(el) => el.open"))
+        second.locator(":scope > summary").click()
+        page.evaluate("gallery.reconcile(); gallery.reconcile()")
+        self.assertTrue(second.evaluate("(el) => el.open"))
+        page.evaluate("""() => {
+            generationRecovery.txt2img.record={token:"b",delivered:false,serverDone:false};
+            gallery.setTask("b");
+            gallery.state.accept("b",-1,{revision:1,attempt:1,completed:0,expected:2,retained:0,finished:false,page:0,pages:1,entries:[]});
+            gallery.reconcile();
+        }""")
+        self.assertTrue(second.evaluate("(el) => el.open"))
 
 
 if __name__ == "__main__":

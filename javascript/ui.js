@@ -307,7 +307,7 @@ function renderGalleryMode(tab) {
             if (checkbox.checked) completedGallery(tab).refresh(true);
         });
         toggle.append(checkbox, " Completed images");
-        toggle.title = "Show or hide the second gallery. Live results in the main gallery are independent of this toggle.";
+        toggle.title = "Show or hide the second gallery. It collapses after the final images arrive in the main gallery; click its heading to reopen.";
     }
     const checkbox = toggle.querySelector("input");
     const enabled = !!getUIOption("forge_show_completed_images", true) && !getUIOption("do_not_show_images", false);
@@ -363,12 +363,28 @@ function forgePrimaryLiveWanted(tab, token) {
         (record.recover && !controller.env.hasReceipt(tab, token)));
 }
 
+function forgeNativeGalleryDelivered(tab, token) {
+    const controller = generationRecovery[tab];
+    const record = controller?.record;
+    if (!token || record?.token !== token || !record.serverDone || !record.delivered ||
+            record.terminal || record.recover || controller.restoring) return false;
+    // Require an accepted normal/restore receipt for this exact task, and
+    // actual image content. Keep the second gallery open for partial/failed
+    // recovery or empty results so retained completed images remain visible.
+    const root = gradioApp();
+    const raw = root.getElementById("html_log_" + tab)?.querySelector("[data-forge-result]")?.getAttribute("data-forge-result");
+    if (!raw || raw !== controller.lastReceipt ||
+            !(raw.startsWith("normal:" + token + ":") || raw.startsWith("restore:" + token + ":"))) return false;
+    return !!root.getElementById(tab + "_gallery")?.querySelector(".thumbnail-item img, img[data-testid='detailed-image']");
+}
+
 function completedGallery(tab) {
     if (!completedGalleries[tab]) completedGalleries[tab] = new ForgeCompletedGallery(tab, {
         visible: () => document.visibilityState !== "hidden" && navigator.onLine !== false,
         enabled: () => getUIOption("forge_show_completed_images", true) && !getUIOption("do_not_show_images", false) &&
             (forgeCompletedVisible(tab) || forgePrimaryLiveWanted(tab, generationRecovery[tab]?.record?.token)),
         primary: forgePrimaryLiveWanted,
+        nativeDelivered: forgeNativeGalleryDelivered,
         secondary: () => forgeCompletedVisible(tab),
         anchor: name => gradioApp().getElementById(name + "_gallery_container"),
         action: forgeDispatchCompletedAction,

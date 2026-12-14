@@ -59,6 +59,8 @@ class ForgeCompletedGallery {
         this.env = env;
         this.state = new ForgeCompletedPageState();
         this.panel = null;
+        this.secondaryOpen = true;
+        this.secondaryAutoCollapsed = false;
         this.primaryPanel = null;
         this.primaryAnchor = null;
         this.primaryNodes = null;
@@ -176,6 +178,8 @@ class ForgeCompletedGallery {
         this.clearCards();
         this.panel?.remove();
         this.panel = null;
+        this.secondaryOpen = true;
+        this.secondaryAutoCollapsed = false;
         this.state.reset(token);
         this.pageError = "";
         this.retryThumbnails = false;
@@ -417,10 +421,21 @@ class ForgeCompletedGallery {
             setDisabled(el, !available || !!this.viewerNavigation || (index === 0 && !!this.downloadRequest));
     }
 
+    syncSecondaryDisclosure() {
+        // Collapse once per task only after the actual native result arrives.
+        // Server completion can precede Gradio delivery by several seconds.
+        // A manual reopen must survive subsequent polling and DOM updates.
+        if (!this.secondaryAutoCollapsed && this.env.nativeDelivered?.(this.tab, this.state.token)) {
+            this.secondaryAutoCollapsed = true;
+            this.secondaryOpen = false;
+            if (this.panel?.open) this.panel.open = false;
+        }
+    }
+
     makePanel() {
         const panel = document.createElement("details");
         panel.className = "forge-completed-gallery forge-completed-panel";
-        panel.open = true;
+        panel.open = this.secondaryOpen;
         const title = document.createElement("summary");
         title.textContent = "Completed images";
         const label = document.createElement("p");
@@ -483,7 +498,11 @@ class ForgeCompletedGallery {
         const empty = document.createElement("p");
         empty.className = "forge-completed-empty";
         empty.textContent = "No completed images yet.";
-        panel.addEventListener("toggle", () => { if (panel.open) this.pump(); });
+        panel.addEventListener("toggle", () => {
+            if (this.panel !== panel) return;
+            this.secondaryOpen = panel.open;
+            if (panel.open) this.pump();
+        });
         panel.append(title, nav, label, grid, empty, selection, actions, parameters);
         this.panel = panel;
         this.nodes = {title, label, prev, next, latest, pageLabel, grid, empty, selection,
@@ -523,8 +542,10 @@ class ForgeCompletedGallery {
     }
 
     reconcile() {
+        this.syncSecondaryDisclosure();
         if (!this.env.enabled()) {
             if (this.panel) {
+                this.secondaryOpen = this.panel.open;
                 this.cancel();
                 this.clearCards();
                 this.panel.remove();
