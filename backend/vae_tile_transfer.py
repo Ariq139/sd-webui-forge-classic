@@ -19,6 +19,12 @@ def float_tile(value, output_device, *, enabled):
     return value.float()
 
 
+def own_staged_tile(value, reused):
+    # The original per-tile H2D copy owns independent storage. A contiguous
+    # view of a staged latent must not expose the next tile to in-place edits.
+    return value.clone(memory_format=torch.contiguous_format) if reused else value
+
+
 def tile_reuses_input(shape, tiles):
     return len(tiles) > 1 or any(size > tile for size, tile in zip(shape[2:], tiles[0]))
 

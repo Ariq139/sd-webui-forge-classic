@@ -365,7 +365,7 @@ class VAE:
     def decode_tiled_(self, samples, tile_x=64, tile_y=64, overlap=16, output_device=None):
         output_device = self.output_device if output_device is None else output_device
         from backend.single_gpu_fastpaths import single_gpu_flag
-        from backend.vae_tile_transfer import float_tile, stage_decode_tiles
+        from backend.vae_tile_transfer import float_tile, own_staged_tile, stage_decode_tiles
         transfer_enabled = single_gpu_flag("vae_host_tile_transfer")
         tiles = ((tile_y * 2, tile_x // 2), (tile_y // 2, tile_x * 2), (tile_y, tile_x))
         staged = stage_decode_tiles(samples, self.device, self.vae_dtype, tiles,
@@ -375,8 +375,7 @@ class VAE:
 
         def decode_fn(a):
             value = a.to(self.vae_dtype).to(self.device)
-            if reused:
-                value = value.contiguous()
+            value = own_staged_tile(value, reused)
             return float_tile(self.first_stage_model.decode(value), output_device, enabled=transfer_enabled)
 
         allow_pair = None
@@ -413,7 +412,7 @@ class VAE:
     def decode_tiled_3d(self, samples, tile_t=999, tile_x=32, tile_y=32, overlap=(1, 8, 8), output_device=None):
         output_device = self.output_device if output_device is None else output_device
         from backend.single_gpu_fastpaths import single_gpu_flag
-        from backend.vae_tile_transfer import float_tile, stage_decode_tiles
+        from backend.vae_tile_transfer import float_tile, own_staged_tile, stage_decode_tiles
         transfer_enabled = single_gpu_flag("vae_host_tile_transfer")
         staged = stage_decode_tiles(samples, self.device, self.vae_dtype, ((tile_t, tile_y, tile_x),),
                                     self.memory_used_decode, output_device, enabled=transfer_enabled)
@@ -422,8 +421,7 @@ class VAE:
 
         def decode_fn(a):
             value = a.to(device=self.device, dtype=self.vae_dtype)
-            if reused:
-                value = value.contiguous()
+            value = own_staged_tile(value, reused)
             return float_tile(self._decode_model(value), output_device, enabled=transfer_enabled)
 
         return self.process_output(tiled_scale_multidim(samples, decode_fn, tile=(tile_t, tile_x, tile_y), overlap=overlap, upscale_amount=self.upscale_ratio, out_channels=self.output_channels, index_formulas=self.upscale_index_formula, output_device=output_device))
