@@ -20,7 +20,7 @@ _BOOLEAN_FIELDS = (
     "krea_txt2img_bounded_swiglu", "krea_txt2img_partial_graph", "krea_txt2img_modulation_cache",
     "krea_reference_preparation", "krea_streamed_int8", "krea_final_image_queries",
     "wan_decoder_residency", "wan_single_frame_conv2d", "vae_host_tile_transfer",
-    "krea_norm_weight_cache",
+    "krea_norm_weight_cache", "krea_fit_packing", "krea_fit_text_fusion",
 )
 _COMMON_EXPERIMENTS = (
     "activation_space_lora", "krea_reference_cache", "flux_reference_cache",
@@ -213,6 +213,7 @@ def configure_performance(args, *, backend, capability, vram_bytes, ram_bytes, g
         args.wan_decoder_residency = args.wan_single_frame_conv2d = bool(ampere_plus and transfer_mode and not fp32)
         args.vae_host_tile_transfer = bool(ampere_plus and transfer_mode and not fp32)
         args.krea_norm_weight_cache = bool(ampere_plus and transfer_mode and not fp32)
+        args.krea_fit_packing = args.krea_fit_text_fusion = bool(ampere_plus and transfer_mode and not fp32)
         args.static_sigma_control = backend in ("cuda", "rocm")
         args.shared_activation_quantization = bool(tensor_int8 and not fp32)
         args.native_shared_int8_rows = args.shared_qkv_output = bool(ampere_plus and cuda_kernels and not fp32)

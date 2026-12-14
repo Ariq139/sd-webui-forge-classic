@@ -302,6 +302,53 @@ def try_bounded_swiglu(module, x):
     return None
 
 
+def try_bounded_text_fusion(module, x, options):
+    """Bound independent layer taps without retransferring offloaded matrices."""
+    if (not experiment("krea_fit_text_fusion") or type(x) is not torch.Tensor
+            or not x.is_cuda or not x.is_contiguous() or x.ndim != 3
+            or x.dtype not in (torch.float16, torch.bfloat16)
+            or torch.is_grad_enabled() or torch.compiler.is_compiling()
+            or torch.cuda.is_current_stream_capturing() or torch.is_autocast_enabled(x.device.type)):
+        return None
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    from backend.krea_batch_policy import batch_guard_active
+    from backend.nn.krea import TextFusionTransformer, TextFusionBlock, Attention, SwiGLU, attention_function, attention_pytorch
+    from backend.sampling.invariant_cache import cache_dependencies_safe
+    state = current_text_sampling()
+    if (state is None or not state.immutable() or state.model.txtfusion is not module
+            or type(module) is not TextFusionTransformer or not single_gpu_flag("direct_full_area_cfg")
+            or batch_guard_active() or attention_function is not attention_pytorch
+            or type(options) is not dict or options.keys() - {"cond_or_uncond", "sigmas", "cond_mark",
+                                                               "cond_indices", "uncond_indices", "sampling_sigmas"}
+            or not module.layerwise_blocks or not cache_dependencies_safe(module)
+            or not all(type(b) is TextFusionBlock and type(b.attn) is Attention and type(b.mlp) is SwiGLU
+                       for b in module.layerwise_blocks)
+            or any(p.device != x.device for p in module.layerwise_blocks.parameters())
+            or any(p.device != x.device for p in module.layerwise_blocks.buffers())
+            or any(getattr(m, "weight_function", None) or getattr(m, "bias_function", None)
+                   for m in module.layerwise_blocks.modules())):
+        return None
+    from backend.model_fit import layerwise_chunks, text_fusion_chunk
+    hidden = max(b.mlp.gate.out_features for b in module.layerwise_blocks)
+    chunk = text_fusion_chunk(x.shape[0], x.shape[1], x.shape[2], hidden, x.element_size())
+    if not 0 < chunk < x.shape[0]:
+        return None
+    # Extra input ownership enables a safe legacy retry after an optional OOM.
+    if torch.cuda.mem_get_info(x.device)[0] < x.numel() * x.element_size() + 384 * MIB:
+        return None
+    from backend.performance import record_region
+    from backend import memory_management
+    try:
+        with record_region("forge::krea_bounded_layerwise_fusion"):
+            return layerwise_chunks(x, module.layerwise_blocks, chunk,
+                                    lambda block, part: block(part, mask=None, transformer_options=options))
+    except torch.OutOfMemoryError:
+        pass
+    clear_activation_scratch()
+    memory_management.soft_empty_cache(force=True)
+    return None
+
+
 def query_tiled_gqa(q, k, v, rows):
     """All keys remain visible; only query rows and KV head groups are tiled."""
     if rows < 1:

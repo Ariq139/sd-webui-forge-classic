@@ -309,8 +309,13 @@ class TextFusionTransformer(nn.Module):
     def forward(self, x, mask=None, transformer_options={}):
         b, l, n, d = x.shape
         x = x.reshape(b * l, n, d)
-        for block in self.layerwise_blocks:
-            x = block(x.contiguous(), mask=None, transformer_options=transformer_options)
+        from backend.krea_txt2img import try_bounded_text_fusion
+        bounded = try_bounded_text_fusion(self, x, transformer_options)
+        if bounded is None:
+            for block in self.layerwise_blocks:
+                x = block(x.contiguous(), mask=None, transformer_options=transformer_options)
+        else:
+            x = bounded
         x = self.projector(x.unflatten(0, (b, l)).transpose(2, 3)).squeeze(-1)
         for block in self.refiner_blocks:
             x = block(x, mask=mask, transformer_options=transformer_options)

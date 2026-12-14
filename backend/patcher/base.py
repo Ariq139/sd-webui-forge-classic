@@ -669,6 +669,13 @@ class ModelPatcher:
                         if phase is not None:
                             runtime_resident = phase
                             logger.info("Krea cache feedback: prefer hot block weights on fresh placement")
+                        if single_gpu_flag("krea_fit_packing"):
+                            from backend.model_fit import fit_rows
+                            fitted = fit_rows(ordered, lowvram_model_memory, memory_management.NUM_STREAMS,
+                                              selected=runtime_resident)
+                            if fitted is not None:
+                                runtime_resident = fitted
+                                logger.info("Krea model fitting: improved fresh placement within existing reserve")
                 if [item[2] for item in ordered] != [item[2] for item in loading]:
                     logger.info("Applying %s residency priority within equal-size groups", "measured" if evidence else "Krea frequency")
                     loading = ordered

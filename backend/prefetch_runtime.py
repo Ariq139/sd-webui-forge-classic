@@ -128,7 +128,17 @@ class PrefetchSession:
 
     def trim_idle(self):
         if self.pool is not None:
-            self.pool.trim(min(_MAX_IDLE, self.pool.budget // 2))
+            cap = min(_MAX_IDLE, self.pool.budget // 2)
+            from backend.single_gpu_fastpaths import single_gpu_flag
+            from backend.krea_txt2img import current_text_sampling
+            if self.pool.bytes and self.key is not None and self.headroom is not None and single_gpu_flag("krea_fit_packing"):
+                state = current_text_sampling()
+                if state is not None and state.model is self.owner and state.immutable():
+                    import torch
+                    from backend.model_fit import optional_budget
+                    device = self.key[1]
+                    cap = optional_budget(cap, 0, torch.cuda.mem_get_info(device)[0], self.headroom.margin)
+            self.pool.trim(cap)
 
     def acquire_stage_pools(self, owner, signature, budgets):
         self.close_ordinary()
