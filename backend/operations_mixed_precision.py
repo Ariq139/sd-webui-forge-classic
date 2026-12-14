@@ -392,6 +392,11 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                 return self._forward(input, *args, **kwargs)
 
             def _forward(self, input, *args, **kwargs):
+                if getattr(cli_args, "krea_streamed_int8", False):
+                    from backend.krea_streamed_int8 import try_streamed_int8
+                    streamed = try_streamed_int8(self, input)
+                    if streamed is not None:
+                        return streamed
                 if getattr(cli_args, "krea_text_int8_activations", False):
                     from backend.text_processing.krea_text_experiments import try_int8_activations
                     accelerated = try_int8_activations(self, input)

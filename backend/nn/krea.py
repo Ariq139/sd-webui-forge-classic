@@ -196,7 +196,7 @@ class Attention(nn.Module):
         self.qknorm = QKNorm(self.headdim)
         self.wo = nn.Linear(dim, dim, bias=bias)
 
-    def forward(self, x, freqs=None, mask=None, transformer_options={}):
+    def forward(self, x, freqs=None, mask=None, transformer_options={}, *, query_start=0):
         with shared_activation_scope(x, (self.wq, self.wk, self.wv, self.gate), allow_lora=type(self) is Attention):
             packed = try_packed_projection_group(x, self.wq, self.wk, self.wv, self.gate, allow_lora=True) if type(self) is Attention else None
             q, k, v, gate = (self.wq(x), self.wk(x), self.wv(x), self.gate(x)) if packed is None else packed
@@ -212,12 +212,18 @@ class Attention(nn.Module):
             if freqs is not None:
                 q, k = ck.apply_rope(q, k, freqs)
         v = v.transpose(1, 2)
+        if query_start:
+            # Keep ALL normalized/rotated keys and values, but only image
+            # queries and their gates are needed by the last native block.
+            q = q[:, :, query_start:]
+            gate = gate[:, query_start:]
         flash_gqa = device_flag("native_krea_gqa", q.device)
         def native_attention():
             out = None
             if (type(self) is Attention and (flash_gqa or single_gpu_flag("memory_safeguards"))
                     and attention_function is attention_pytorch):
-                out = try_compact_gqa(q, k, v, mask, transformer_options, flash=flash_gqa)
+                out = try_compact_gqa(q, k, v, mask, transformer_options, flash=flash_gqa,
+                                      rectangular=bool(query_start))
             if out is None:
                 keys, values = repeat_kv_for_gqa(k, v, self.heads, 1)
                 out = attention_function(q, keys, values, self.heads, mask=mask, skip_reshape=True, transformer_options=transformer_options)
@@ -228,7 +234,7 @@ class Attention(nn.Module):
         text_only = current_text_sampling() is not None
         if (batch_guard_active() or text_only) and type(self) is Attention and attention_function is attention_pytorch:
             from backend.native_gqa import compatible_gqa, grouped_attention
-            if compatible_gqa(q, k, v, mask, transformer_options):
+            if compatible_gqa(q, k, v, mask, transformer_options, rectangular=bool(query_start)):
                 from backend import memory_management
                 def bounded():
                     with record_region("forge::krea_grouped_gqa_after_oom"):
@@ -242,6 +248,11 @@ class Attention(nn.Module):
                 out = native_attention()
         else:
             out = native_attention()
+        if text_only:
+            from backend.krea_txt2img import gated_attention_output
+            gated = gated_attention_output(out, gate)
+            if gated is not None:
+                return self.wo(gated)
         return self.wo(out * F.sigmoid(gate))
 
 
@@ -312,9 +323,16 @@ class SingleStreamBlock(nn.Module):
         self.attn = Attention(features, heads, kvheads=kvheads, bias=bias)
         self.mlp = SwiGLU(features, multiplier, bias)
 
-    def forward(self, x, vec, freqs, mask=None, transformer_options={}):
+    def forward(self, x, vec, freqs, mask=None, transformer_options={}, *, image_start=0):
         prescale, preshift, pregate, postscale, postshift, postgate = self.mod(vec)
-        x.addcmul_(pregate, self.attn(self.prenorm.modulated(x, prescale, preshift), freqs, mask, transformer_options=transformer_options))
+        if image_start:
+            update = self.attn(self.prenorm.modulated(x, prescale, preshift), freqs, mask,
+                               transformer_options=transformer_options, query_start=image_start)
+            x = x[:, image_start:].contiguous()
+            x.addcmul_(pregate, update)
+            del update
+        else:
+            x.addcmul_(pregate, self.attn(self.prenorm.modulated(x, prescale, preshift), freqs, mask, transformer_options=transformer_options))
         x.addcmul_(postgate, self.mlp(self.postnorm.modulated(x, postscale, postshift)))
         return x
 
@@ -526,6 +544,8 @@ class SingleStreamDiT(nn.Module):
         native_text = text_state is not None and text_state.model is self and not _edit and not shard
         graph_index = krea_graph_plan(self, combined, transformer_options) if native_text else None
         scratch_enabled = native_text and graph_index is None and experiment("krea_txt2img_bounded_swiglu")
+        from backend.krea_txt2img import final_image_queries
+        image_only = native_text and graph_index is None and final_image_queries(self, combined, txtlen, transformer_options)
         with workspace, activation_scratch_scope(scratch_enabled), weight_prefetch_scope(
                 combined.device, transformer_options,
                 enabled=not shard and (not _edit or edit_prefetch) and not self.training and graph_index is None,
@@ -552,11 +572,16 @@ class SingleStreamDiT(nn.Module):
                     freqs = freqs.to(shard[1])
                 with torch.cuda.device(combined.device) if shard else nullcontext():
                     with prefetch.compute_scope() if prefetch is not None else nullcontext():
-                        combined = run_stage(block, combined, combined, tvec, freqs, None, transformer_options=transformer_options)
+                        if image_only and index == len(self.blocks) - 1:
+                            combined = run_stage(block, combined, combined, tvec, freqs, None,
+                                                 transformer_options=transformer_options, image_start=txtlen)
+                        else:
+                            combined = run_stage(block, combined, combined, tvec, freqs, None, transformer_options=transformer_options)
                 if prefetch is not None:
                     prefetch.discard(block)
 
-        combined = combined[:, txtlen + reflen : txtlen + reflen + imglen]
+        if not image_only:
+            combined = combined[:, txtlen + reflen : txtlen + reflen + imglen]
         if shard:
             combined = combined.to(shard[0])
 

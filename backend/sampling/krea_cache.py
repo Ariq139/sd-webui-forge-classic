@@ -120,15 +120,25 @@ def _safe_transformer_options(options):
 
 def cached_krea_text_features(module, context, transformer_options, compute, *, dependencies=()):
     """Return cached Krea text features when the semantic conditioning key is stable."""
+    from backend.krea_txt2img import current_text_sampling
+    from backend.krea_transfer_policy import record_fusion
+    state = current_text_sampling()
+
+    def observe(hit):
+        if state is not None and state.model is module and state.immutable():
+            record_fusion(module, state.revision, hit)
+
     cache = _CACHE.get()
     condition_key = _CONDITION_KEY.get()
     if (cache is None or condition_key is None or not isinstance(context, torch.Tensor)
             or torch.is_grad_enabled() or module.training or not _safe_transformer_options(transformer_options)):
+        observe(False)
         return compute()
     if (module._forward_hooks or module._forward_pre_hooks or torch.is_autocast_enabled(context.device.type)
             or any(name in vars(module) for name in ("forward", "_forward", "_call_impl"))
             or not cache_dependencies_safe(*dependencies)):
         cache.clear()
+        observe(False)
         return compute()
 
     try:
@@ -151,13 +161,16 @@ def cached_krea_text_features(module, context, transformer_options, compute, *, 
     try:
         hash(key)
     except TypeError:
+        observe(False)
         return compute()
 
     cached = cache.get(key)
     if cached is not None:
+        observe(True)
         with record_region("forge::krea_text_fusion_cache_hit"):
             return cached
 
     output = compute()
+    observe(False)
     cache.put(key, output)
     return output

@@ -342,3 +342,38 @@ def bounded_attention_after_oom(q, k, v):
                 raise
         memory_management.soft_empty_cache(force=True)
         rows = max(1, rows // 2)
+
+
+def gated_attention_output(out, gate):
+    """Reuse owned sigmoid output; never mutate the packed gate or SDPA result."""
+    if (type(out) is not torch.Tensor or type(gate) is not torch.Tensor
+            or not out.is_cuda or out.shape != gate.shape or out.dtype != gate.dtype
+            or out.device != gate.device or torch.is_grad_enabled() or torch.compiler.is_compiling()
+            or torch.cuda.is_current_stream_capturing() or torch.is_autocast_enabled(out.device.type)):
+        return None
+    from backend.fused_pointwise import fusion_enabled, sigmoid_gate
+    if fusion_enabled(out):
+        return sigmoid_gate(out, gate)
+    return torch.sigmoid(gate).mul_(out)
+
+
+def final_image_queries(model, x, text_tokens, options):
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    from backend.nn.krea import SingleStreamBlock, Attention, SwiGLU
+    from backend.attention import attention_function, attention_pytorch
+    from backend.sampling.invariant_cache import cache_dependencies_safe
+    from backend.krea_batch_policy import batch_guard_active
+    state = current_text_sampling()
+    if (state is None or state.model is not model or not state.immutable()
+            or not single_gpu_flag("krea_final_image_queries") or batch_guard_active()
+            or not 0 < text_tokens < x.shape[1] or not x.is_cuda or x.shape[0] != 1
+            or x.dtype not in (torch.float16, torch.bfloat16)
+            or torch.is_grad_enabled() or torch.compiler.is_compiling()
+            or torch.cuda.is_current_stream_capturing() or torch.is_autocast_enabled(x.device.type)
+            or attention_function is not attention_pytorch or not model.blocks
+            or type(options) is not dict or options.keys() - {"cond_or_uncond", "sigmas", "cond_mark",
+                                                              "cond_indices", "uncond_indices", "sampling_sigmas"}):
+        return False
+    block = model.blocks[-1]
+    return (type(block) is SingleStreamBlock and type(block.attn) is Attention and type(block.mlp) is SwiGLU
+            and cache_dependencies_safe(block))

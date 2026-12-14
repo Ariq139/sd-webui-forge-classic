@@ -5,19 +5,20 @@ _SAFE_OPTIONS = frozenset({"cond_or_uncond", "sigmas", "cond_mark", "cond_indice
                            "sampling_sigmas", "total_blocks", "block_type", "block_index"})
 
 
-def compatible_gqa(q, k, v, mask, options):
+def compatible_gqa(q, k, v, mask, options, *, rectangular=False):
     return (mask is None and isinstance(options, dict) and options.keys() <= _SAFE_OPTIONS
             and all(type(t) is torch.Tensor and t.ndim == 4 for t in (q, k, v))
             and q.dtype == k.dtype == v.dtype and q.dtype in (torch.float16, torch.bfloat16)
             and q.device == k.device == v.device
             and k.shape == v.shape and q.shape[0] == k.shape[0]
-            and q.shape[2:] == k.shape[2:] and 0 < k.shape[1] < q.shape[1]
+            and q.shape[-1] == k.shape[-1] and (rectangular or q.shape[2] == k.shape[2])
+            and 0 < k.shape[1] < q.shape[1]
             and q.shape[1] % k.shape[1] == 0
             and all(t.stride(-1) == 1 for t in (q, k, v)))
 
 
-def try_flash_gqa(q, k, v, mask, options):
-    if (not compatible_gqa(q, k, v, mask, options) or not q.is_cuda
+def try_flash_gqa(q, k, v, mask, options, *, rectangular=False):
+    if (not compatible_gqa(q, k, v, mask, options, rectangular=rectangular) or not q.is_cuda
             or torch.is_grad_enabled() or torch.is_autocast_enabled(q.device.type)):
         return None
     try:
@@ -59,14 +60,14 @@ def grouped_attention(q, k, v):
     return out.reshape(b, length, heads * width)
 
 
-def try_compact_gqa(q, k, v, mask, options, *, flash=True):
+def try_compact_gqa(q, k, v, mask, options, *, flash=True, rectangular=False):
     if flash:
-        out = try_flash_gqa(q, k, v, mask, options)
+        out = try_flash_gqa(q, k, v, mask, options, rectangular=rectangular)
         if out is not None:
             return out
     from backend.single_gpu_fastpaths import single_gpu_flag
     if (not single_gpu_flag("memory_safeguards") or not q.is_cuda
-            or not compatible_gqa(q, k, v, mask, options)
+            or not compatible_gqa(q, k, v, mask, options, rectangular=rectangular)
             or torch.is_grad_enabled() or torch.is_autocast_enabled(q.device.type)
             or torch.compiler.is_compiling() or torch.cuda.is_current_stream_capturing()):
         return None

@@ -26,18 +26,15 @@ Qwen prompt template and the checkpoint's original weight precision by default.
 
 ## Explicit experiments (off by default)
 
-Use with `--experimental-performance`. Enable one at a time:
+Use with `--experimental-performance`. Hardware admission selects compatible paths:
 
 | Flag | Purpose |
 | --- | --- |
-| `--krea-text-pairs` | Equal-length pairs and layerwise divergent-prefix reuse; limited to native text-only dense or full-precision INT8 linear math. Prefix reuse requires executed weights already resident. |
-| `--krea-text-weight-only-triton` | Optional FP32-activation fused INT8-weight ConvRot GEMM. No additional activation quantization. Requires compatible Triton and Ampere or newer. A sampled-column check gates each geometry. |
-| `--krea-text-int8-activations` | Changes numerical precision: uses pinned CUTLASS INT8 activation math for late language MLP down projections (layers 27–34), with BF16 input/output. Do not enable for quality-sensitive production without paired tests. |
+| Prompt pairs | Equal-length pairs and layerwise divergent-prefix reuse; limited to native text-only dense or full-precision INT8 linear math. Prefix reuse requires executed weights already resident. |
+| Weight-only Triton | Optional FP32-activation fused INT8-weight ConvRot GEMM. No additional activation quantization. Requires compatible Triton and Ampere or newer. A sampled-column check gates each geometry. |
+| Encoder activation quantization (disabled) | Changes numerical precision: uses pinned CUTLASS INT8 activation math for late language MLP down projections (layers 27–34), with BF16 input/output. Do not enable for quality-sensitive production without paired tests. |
 
-Optional paths fall back if unsupported or on allocation failure. Pair reuse
-is disabled when either of the other Krea experiments is selected, and the
-persistent raw cache is disabled for explicit experiments so stale results
-cannot conceal their effects. These flags do not change img2img reference
+Optional paths fall back if unsupported or on allocation failure. Pair reuse can coexist with weight-only Triton; the raw cache is keyed by the selected policy. These flags do not change img2img reference
 conditioning. The fused kernel is not a proven speedup on the 3060 Ti.
 
 ## Hybrid checkpoint tool (optional)
@@ -67,3 +64,12 @@ and visual comparisons. Compare all 12 hidden-state taps, not only a final
 image. Do not enable an experimental path by default before these checks.
 
 No single-GPU CUDA benchmark or image-quality result is claimed by this patch.
+
+## Unified experimental profile
+
+The Krea experiments are controlled by `--experimental-performance`.
+Hardware and request admission choose compatible implementations. Encoder activation
+quantization remains disabled to preserve conditioning precision. The hybrid tool
+remains a separate offline operation. Multimodal preparation now encodes reference
+VAE latents before loading the full text/vision encoder when admitted. Persistent
+reference latent caching remains disabled until deterministic VAE behavior is verified.

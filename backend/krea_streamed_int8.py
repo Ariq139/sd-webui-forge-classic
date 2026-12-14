@@ -1,0 +1,152 @@
+"""Experimental output-row streaming of pinned native INT8 projections.
+
+Only ordinary, unpatched txt2img linear calls can enter. All activation
+rows and complete K dimensions are preserved. Native CUTLASS row scales
+are reused across output tiles. Two bounded buffers are synchronized
+with explicit copy/compute events, not a process-wide GPU synchronize.
+"""
+import torch
+
+
+def try_streamed_int8(layer, x):
+    from backend.krea_txt2img import current_text_sampling
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    state = current_text_sampling()
+    if (state is None or not state.immutable() or not single_gpu_flag("krea_streamed_int8")
+            or type(x) is not torch.Tensor or not x.is_cuda or not x.is_contiguous()
+            or x.dtype not in (torch.float16, torch.bfloat16) or x.ndim < 2
+            or torch.is_grad_enabled() or torch.compiler.is_compiling()
+            or torch.cuda.is_current_stream_capturing() or torch.is_autocast_enabled(x.device.type)):
+        return None
+    from backend.krea_batch_policy import batch_guard_active
+    from backend.operations_lora import native_weight_only_int8
+    from backend.operations_mixed_precision import is_native_mixed_linear
+    from backend.sampling.invariant_cache import cache_dependencies_safe
+    from backend.weight_prefetch import has_prefetched_weights
+    from backend.quant_ops import QuantizedTensor, TensorWiseINT8Layout
+    if (batch_guard_active() or not is_native_mixed_linear(layer) or not native_weight_only_int8(layer)
+            or not cache_dependencies_safe(layer) or layer.weight_function or layer.bias_function
+            or layer.bias is not None or has_prefetched_weights((layer,))):
+        return None
+    w = layer.weight
+    if (type(w) is not QuantizedTensor or type(w._params) is not TensorWiseINT8Layout.Params
+            or w.device.type != "cpu" or w.dtype != x.dtype or w._params.convrot_groupsize != 256):
+        return None
+    q, scale = w._qdata, w._params.scale
+    if (type(q) is not torch.Tensor or q.dtype != torch.int8 or q.ndim != 2
+            or type(scale) is not torch.Tensor or scale.dtype != torch.float32
+            or q.device.type != "cpu" or scale.device.type != "cpu"
+            or not q.is_contiguous() or not scale.is_contiguous()
+            or not q.is_pinned() or not scale.is_pinned()
+            or q.shape != (layer.out_features, layer.in_features)
+            or scale.numel() not in (1, q.shape[0]) or x.shape[-1] != q.shape[1]):
+        return None
+    from backend.prefetch_runtime import request_workspace_cap, retained_transfer_bytes
+    from backend.activation_quantization import retained_activation_bytes
+    from backend.sampling.invariant_cache import retained_invariant_bytes
+    from backend.krea_transfer_policy import segment_width, MIB
+    from backend.args import args
+    from backend.performance_profile import feature_value
+    from backend import memory_management as mm
+    if not feature_value(args, "weight_prefetch_mib") or mm.host_pressure_level() != 0:
+        return None
+    n, k = q.shape
+    m = x.numel() // k
+    budget = request_workspace_cap()
+    retained = retained_transfer_bytes() + retained_activation_bytes() + retained_invariant_bytes()
+    if q.numel() <= max(0, budget - retained):
+        return None
+    width = segment_width(n, k, m, x.element_size(), budget, retained, row_scale=scale.numel() != 1)
+    if not width or n % 16 or m <= 2:
+        return None
+    from backend.native_int8_rows import _cuda_backend, cutlass_eligible, _native_rows, cutlass_rows
+    cuda = _cuda_backend()
+    flat = x.reshape(m, k)
+    if (cuda is None or not cutlass_eligible(x, m, n, k, cuda)
+            or not all(cutlass_eligible(x, m, min(width, n-start), k, cuda) for start in range(0, n, width))
+            or w._params.convrot and (k < 256 or k % 256 or k > cuda._CONVROT_FUSED_MAX_K
+                                     or not cuda._convrot_fused_shared_memory_fits(flat, k, 256))):
+        return None
+    required = 2 * width * (k+4) + m * (k+4) + m * (n+width) * x.element_size()
+    if torch.cuda.mem_get_info(x.device)[0] < required + 512 * MIB:
+        return None
+    from comfy_kitchen import registry
+    from comfy_kitchen.exceptions import NoCapableBackendError
+    from backend.performance import record_region
+
+    def run():
+        compute = torch.cuda.current_stream(x.device)
+        copies = torch.cuda.Stream(device=x.device)
+        buffers = [torch.empty((width, k), device=x.device, dtype=torch.int8) for _ in range(2)]
+        scales = [torch.empty((width if scale.numel() != 1 else 1,), device=x.device, dtype=torch.float32) for _ in range(2)]
+        ready = [torch.cuda.Event() for _ in range(2)]
+        done = [None, None]
+        convrot = w._params.convrot
+        # The pinned registry dispatch must select the same CUDA backend for
+        # the original geometry and each output tile. A proxy avoids a full
+        # allocation; unsupported dispatch conservatively declines.
+        def supported(raw, s):
+            for inp in (x, flat):
+                kw = dict(x=inp, weight=raw, weight_scale=s, bias=None, out_dtype=x.dtype,
+                          convrot=convrot, convrot_groupsize=256, input_act=None,
+                          input_act_weight=None, input_act_eps=0.0, residual=None, residual_scale=None)
+                if registry.get_capable_backend("int8_linear", kw) != "cuda":
+                    return False
+            return True
+        try:
+            try:
+                if not supported(buffers[0][:1].expand(n, k), scales[0][:1].expand(n) if scale.numel() != 1 else scales[0]):
+                    return None
+                if not all(supported(buffers[0][:min(width, n-i)], scales[0][:min(width,n-i)] if scale.numel()!=1 else scales[0])
+                           for i in range(0,n,width)):
+                    return None
+            except NoCapableBackendError:
+                return None
+            result = x.new_empty((m, n))
+            rows = _native_rows(cuda, flat, convrot, compute.cuda_stream)
+            copies.wait_stream(compute)
+
+            def stage(i):
+                start = i * width
+                count = min(width, n-start)
+                slot = i % 2
+                with torch.cuda.stream(copies):
+                    if done[slot] is not None:
+                        copies.wait_event(done[slot])
+                    buffers[slot][:count].copy_(q[start:start+count], non_blocking=True)
+                    src = scale.reshape(-1) if scale.numel() == 1 else scale.reshape(-1)[start:start+count]
+                    scales[slot][:src.numel()].copy_(src, non_blocking=True)
+                    ready[slot].record(copies)
+
+            tiles = (n+width-1)//width
+            stage(0)
+            for i in range(tiles):
+                if i+1 < tiles:
+                    stage(i+1)
+                slot, start = i%2, i*width
+                count = min(width,n-start)
+                compute.wait_event(ready[slot])
+                raw = buffers[slot][:count]
+                s = scales[slot] if scale.numel() == 1 else scales[slot][:count]
+                part = cutlass_rows(x, raw, s, None, rows, cuda)
+                if part is None:
+                    return None
+                result[:,start:start+count].copy_(part.reshape(m,count))
+                del part
+                done[slot] = torch.cuda.Event()
+                done[slot].record(compute)
+            return result.reshape(*x.shape[:-1], n)
+        finally:
+            # CPU source weights may be unpinned as soon as we return. Keep
+            # both source and destination owners alive until copies complete.
+            copies.synchronize()
+            for value in (*buffers, *scales):
+                value.record_stream(compute)
+
+    try:
+        with record_region("forge::krea_streamed_int8"):
+            return run()
+    except torch.OutOfMemoryError:
+        pass
+    mm.soft_empty_cache(force=True)
+    return None

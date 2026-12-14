@@ -75,6 +75,7 @@ class PrefetchSession:
     def __init__(self):
         self.key = self.owner = None
         self.bulk_key = None
+        self.profile_key = None
         self.pool = None
         self.timing = None
         self.headroom = None
@@ -113,6 +114,13 @@ class PrefetchSession:
                     self.timing.copy_ms, self.timing.compute_ms = copy_ms, compute_ms
                     self.timing.samples, self.timing.deep = samples, deep
                     self.headroom.margin = min(self.headroom.ceiling, max(self.headroom.floor, margin))
+            self.profile_key = None
+            from backend.krea_txt2img import current_text_sampling
+            state = current_text_sampling()
+            if state is not None and state.model is owner and state.immutable():
+                from backend.krea_transfer_policy import timing_key, restore_timing
+                self.profile_key = timing_key(owner, state.revision, device, signature, budget, persistent)
+                restore_timing(owner, self.profile_key, self.timing, self.headroom)
             if persistent:
                 self.pool = StagingBufferPool(budget)
         return self.timing, self.pool
@@ -156,6 +164,10 @@ class PrefetchSession:
 
     def reset(self, *, remember=False):
         try:
+            if remember and self.profile_key is not None and self.timing is not None:
+                from backend.krea_transfer_policy import remember_timing
+                self.timing.poll()
+                remember_timing(self.owner, self.profile_key, self.timing, self.headroom)
             if remember and self.bulk_key is not None and self.timing is not None:
                 from modules.batch_resources import current_bulk
                 from weakref import ref
@@ -171,7 +183,7 @@ class PrefetchSession:
         finally:
             self.release_weight_idle()
             self.key = self.owner = self.pool = self.timing = self.headroom = None
-            self.bulk_key = None
+            self.bulk_key = self.profile_key = None
             self.reset_stages()
             self.close_ordinary()
 

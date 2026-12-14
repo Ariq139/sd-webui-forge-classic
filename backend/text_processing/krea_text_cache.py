@@ -104,8 +104,6 @@ def cache_signature(engine, patcher, *, image_conditioning=False, conservative=F
     if (not opts.persistent_cond_cache or image_conditioning or conservative or patcher.load_device.type != "cuda"
             or getattr(args, "deterministic", False)
             or getattr(args, "krea_text_int8_activations", False)
-            or getattr(args, "krea_text_weight_only_triton", False)
-            or getattr(args, "krea_text_pairs", False)
             or mm.host_pressure_level() != 0 or not native_text_path(engine, patcher)
             or mm.intermediate_device().type != "cpu"):
         return None
@@ -114,4 +112,6 @@ def cache_signature(engine, patcher, *, image_conditioning=False, conservative=F
     return (patcher.patches_uuid, patcher.load_device, id(engine.tokenizer.tokenizer), engine.llama_template,
             tuple(engine.text_encoder.layer), torch.get_float32_matmul_precision(),
             bool(torch.backends.cuda.matmul.allow_tf32),
-            bool(getattr(args, "experimental_performance", False)))
+            bool(getattr(args, "experimental_performance", False)),
+            bool(getattr(args, "krea_text_weight_only_triton", False)),
+            bool(getattr(args, "krea_text_pairs", False)))

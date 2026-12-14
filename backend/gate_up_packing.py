@@ -212,6 +212,20 @@ def _try_packed(source, layers, flag, *, equal_width=False, contiguous_outputs=F
         from backend.weight_prefetch import has_prefetched_weights
         if not allow_lora or has_prefetched_weights(layers):
             return None
+    from backend.krea_txt2img import current_text_sampling
+    if current_text_sampling() is not None:
+        from backend.weight_prefetch import has_prefetched_weights
+        from backend.prefetch_runtime import request_workspace_cap, retained_transfer_bytes, remaining_workspace_budget
+        from backend.activation_quantization import retained_activation_bytes
+        from backend.sampling.invariant_cache import retained_invariant_bytes
+        if has_prefetched_weights(layers):
+            return None
+        size = sum(q.numel() + s.numel() * s.element_size()
+                   + (0 if b is None else b.numel() * b.element_size()) for _, q, s, b in group)
+        allowance = remaining_workspace_budget(request_workspace_cap(), retained_transfer_bytes(),
+                                               retained_activation_bytes(), retained_invariant_bytes())
+        if size > allowance:
+            return None
     loras = None
     if any(layer.weight_function for layer in layers):
         from backend.operations_lora import mixed_int8_activation_lora

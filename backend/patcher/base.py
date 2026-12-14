@@ -658,6 +658,17 @@ class ModelPatcher:
                             if runtime_resident is not None:
                                 logger.info("Applying runtime-measured %s residency within the original memory budget",
                                             type(self.model.diffusion_model).__name__)
+                if not evidence:
+                    from backend.krea_txt2img import current_text_sampling
+                    state = current_text_sampling()
+                    if state is not None and state.patcher is self and state.immutable():
+                        from backend.krea_transfer_policy import fusion_is_cold, phase_resident_set
+                        phase = phase_resident_set(ordered, lowvram_model_memory, memory_management.NUM_STREAMS,
+                                                   cold=fusion_is_cold(state.model, state.revision),
+                                                   selected=runtime_resident)
+                        if phase is not None:
+                            runtime_resident = phase
+                            logger.info("Krea cache feedback: prefer hot block weights on fresh placement")
                 if [item[2] for item in ordered] != [item[2] for item in loading]:
                     logger.info("Applying %s residency priority within equal-size groups", "measured" if evidence else "Krea frequency")
                     loading = ordered

@@ -36,7 +36,7 @@ def active_text_linear(module):
 
 def pairs_enabled():
     state = _ACTIVE.get()
-    return state is not None and state[4] and not state[2] and not state[3]
+    return state is not None and state[4] and not state[3]
 
 
 def _safe_input(x):

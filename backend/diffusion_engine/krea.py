@@ -125,6 +125,20 @@ class Krea2(ForgeDiffusionEngine):
             engine.prompt_cache.clear()
             hits, missing = {}, prompt
 
+        # Prepare VAE latents before requesting the complete multimodal encoder.
+        from backend.krea_reference_preparation import reference_admitted
+        if (has_image_conditioning and not conservative and not prompt.is_negative_prompt
+                and opts.krea2_do_reference and reference_admitted(self)):
+            references = [*self.ref_latents]
+            if self.ini_latent is not None:
+                references.insert(0, self.ini_latent)
+            prepared = [self.encode_vision(image) for image in references]
+            with placement_scope(clip_patcher.model, ()):
+                memory_management.load_model_gpu(clip_patcher)
+                result = self._condition_prepared_references(prompt, prepared)
+            self.ini_latent = None
+            return result
+
         scope = () if has_image_conditioning else text_placement(engine, clip_patcher)
         with placement_scope(clip_patcher.model, scope):
             with text_experiments(engine, enabled=not has_image_conditioning
@@ -181,12 +195,11 @@ class Krea2(ForgeDiffusionEngine):
 
     @torch.inference_mode()
     def get_learned_conditioning_with_image(self, prompt: list[str], images: list[torch.Tensor]):
-        images_vl, ref_latents = [], []
-        for image in images:
-            v, r = self.encode_vision(image)
-            images_vl.append(v)
-            ref_latents.append(r.squeeze(2))
+        return self._condition_prepared_references(prompt, [self.encode_vision(image) for image in images])
 
+    def _condition_prepared_references(self, prompt, prepared):
+        images_vl = [v for v, _ in prepared]
+        ref_latents = [r.squeeze(2) for _, r in prepared]
         dynamic_args.ref_latents = version_reference_latents(ref_latents, flag="krea_reference_cache")
         return self.text_processing_engine_qwen(prompt, images=images_vl)
 

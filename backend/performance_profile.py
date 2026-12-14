@@ -16,6 +16,9 @@ _BOOLEAN_FIELDS = (
     "nunchaku_rope_cache", "fused_flux_residual", "fused_flux_attention_assembly",
     "fused_flux_rms_rope_assembly", "pin_shared_memory", "adaptive_prefetch",
     "krea_hot_residency", "krea_edit_prefetch", "remaining_experiments", "memory_safeguards",
+    "krea_text_pairs", "krea_text_weight_only_triton", "krea_text_int8_activations",
+    "krea_txt2img_bounded_swiglu", "krea_txt2img_partial_graph", "krea_txt2img_modulation_cache",
+    "krea_reference_preparation", "krea_streamed_int8", "krea_final_image_queries",
 )
 _COMMON_EXPERIMENTS = (
     "activation_space_lora", "krea_reference_cache", "flux_reference_cache",
@@ -196,6 +199,15 @@ def configure_performance(args, *, backend, capability, vram_bytes, ram_bytes, g
         for name in _COMMON_EXPERIMENTS:
             setattr(args, name, True)
         args.krea_edit_prefetch = bool(args.weight_prefetch_mib)
+        # One experimental switch. Prefer quality-preserving text paths;
+        # do not automatically quantize encoder activations.
+        args.krea_text_pairs = args.krea_txt2img_modulation_cache = bool(ampere_plus and not fp32)
+        args.krea_text_weight_only_triton = bool(ampere_plus and triton_supported and not fp32)
+        args.krea_txt2img_bounded_swiglu = bool(ampere_plus and cuda_kernels and not fp32)
+        args.krea_txt2img_partial_graph = bool(ampere_plus and graph_supported and not fp32)
+        args.krea_reference_preparation = bool(ampere_plus and transfer_mode and not fp32)
+        args.krea_streamed_int8 = bool(ampere_plus and cuda_kernels and transfer_mode and not fp32)
+        args.krea_final_image_queries = bool(ampere_plus and not fp32)
         args.static_sigma_control = backend in ("cuda", "rocm")
         args.shared_activation_quantization = bool(tensor_int8 and not fp32)
         args.native_shared_int8_rows = args.shared_qkv_output = bool(ampere_plus and cuda_kernels and not fp32)

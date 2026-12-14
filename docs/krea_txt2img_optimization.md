@@ -32,13 +32,13 @@ behavior remains authoritative.
 
 ## Explicit experiments
 
-All three require `--experimental-performance`; enable one at a time.
+All three require `--experimental-performance`; hardware admission selects compatible paths.
 
 | Flag | Implementation |
 | --- | --- |
-| `--krea-txt2img-bounded-swiglu` | Stage each native INT8 gate/up/down projection once; tile token-axis computation. One request-forward reusable hidden buffer is capped at 32 MiB. Native INT8 storage/math is retained, but changing GEMM row shapes can change kernel rounding or performance. |
-| `--krea-txt2img-partial-graph` | CFG1 batch-one partial CUDA graph of a single fully GPU-resident versioned native block, using the existing budgeted replay slot. No offloaded weights are moved just to capture. The opt-in graph disables block prefetch for that forward and suppresses incompatible local features; capture errors propagate rather than silently retry an invalid CUDA stream. |
-| `--krea-txt2img-modulation-cache` | CPU LRU (16 MiB / 128 entries) for the global timestep embedding and projection, keyed by exact timestep values, output geometry, precision and dependency stamps. Per-block modulation additions remain native. |
+| Bounded SwiGLU | Stage each native INT8 gate/up/down projection once; tile token-axis computation. One request-forward reusable hidden buffer is capped at 32 MiB. Native INT8 storage/math is retained, but changing GEMM row shapes can change kernel rounding or performance. |
+| Partial graph | CFG1 batch-one partial CUDA graph of a single fully GPU-resident versioned native block, using the existing budgeted replay slot. No offloaded weights are moved just to capture. The opt-in graph disables block prefetch for that forward and suppresses incompatible local features; capture errors propagate rather than silently retry an invalid CUDA stream. |
+| Modulation cache | CPU LRU (16 MiB / 128 entries) for the global timestep embedding and projection, keyed by exact timestep values, output geometry, precision and dependency stamps. Per-block modulation additions remain native. |
 
 The persistent caches share a 64 MiB global output cap, respect Persistent
 Cond Cache and explicit cache clearing, and decline under host pressure.
@@ -59,3 +59,12 @@ and switching to/from img2img. The CPU tests exercise the helper arithmetic,
 memory bounds and scheduling rules, not the CUDA kernels or live server.
 No performance improvement or CUDA compatibility is claimed before this
 paired validation.
+
+## Unified experimental profile
+
+The Krea experiments are controlled by `--experimental-performance`.
+Hardware and request admission choose compatible implementations. Encoder activation
+quantization remains disabled to preserve conditioning precision. The hybrid tool
+remains a separate offline operation. Multimodal preparation now encodes reference
+VAE latents before loading the full text/vision encoder when admitted. Persistent
+reference latent caching remains disabled until deterministic VAE behavior is verified.

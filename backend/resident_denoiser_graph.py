@@ -317,7 +317,18 @@ def krea_graph_plan(model, x, options):
         if slot is not None and slot.partial_krea and slot.key is not None:
             slot.disable()
         return None
-    if slot.graph is None and torch.cuda.mem_get_info(x.device)[0] < slot.budget + _HEADROOM:
+    from backend.args import args
+    from backend.performance_profile import feature_value
+    from backend.krea_transfer_policy import graph_worth_trying
+    from backend.prefetch_runtime import retained_transfer_bytes
+    from backend import memory_management
+    offloaded = any(p.device != x.device for p in model.parameters())
+    budget = memory_management.runtime_prefetch_budget(feature_value(args, "weight_prefetch_mib", 0) * 1024**2)
+    if not graph_worth_trying(offloaded=offloaded, prefetch_budget=budget,
+                             staging_active=retained_transfer_bytes() > 0,
+                             enough_headroom=slot.graph is not None or torch.cuda.mem_get_info(x.device)[0] >= slot.budget + _HEADROOM):
+        if slot.partial_krea and slot.key is not None:
+            slot.disable()
         return None
     if slot.key is not None:
         if not slot.partial_krea:
