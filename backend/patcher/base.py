@@ -896,6 +896,7 @@ class ModelPatcher:
         from modules.batch_resources import evict_bulk_graph
         evict_bulk_graph(self.model)
         memory_freed = 0
+        shadow_freed = 0
         patch_counter = 0
         unload_list = self._load_list()
         unload_list.sort()
@@ -935,7 +936,9 @@ class ModelPatcher:
                 bias_key = "{}.bias".format(n)
                 if move_weight:
                     cast_weight = self.force_cast_weights
-                    if not (restore_shadows and restore_cpu_shadow(self, n, m, device_to)):
+                    if restore_shadows and restore_cpu_shadow(self, n, m, device_to):
+                        shadow_freed += module_mem
+                    else:
                         m.to(device_to)
                     if lowvram_possible:
                         if weight_key in self.patches:
@@ -970,6 +973,8 @@ class ModelPatcher:
         self.model.model_loaded_weight_memory -= memory_freed
         self.model.model_offload_buffer_memory = offload_buffer
         logger.info("Unloaded partially: {:.2f} MB freed, {:.2f} MB remains loaded, {:.2f} MB buffer reserved, lowvram patches: {}".format(memory_freed / (1024 * 1024), self.model.model_loaded_weight_memory / (1024 * 1024), offload_buffer / (1024 * 1024), self.model.lowvram_patch_counter))
+        if shadow_freed:
+            logger.info("CPU originals restored during partial eviction: %.0f MiB of resident weights", shadow_freed / 1024**2)
         return memory_freed
 
     def partially_load(self, device_to, extra_memory=0, force_patch_weights=False):

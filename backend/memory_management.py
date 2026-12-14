@@ -1829,10 +1829,16 @@ def host_pressure_level(force=False):
     if not single_gpu_flag("memory_safeguards"):
         return 0
     try:
-        return _HOST_PRESSURE.sample(force)
+        level = _HOST_PRESSURE.sample(force)
     except (OSError, RuntimeError, ValueError):
         # A failed optional probe must not make generation unusable.
         return 0
+    if level:
+        # Shadow sources are ordinary pageable owners. The placement batch
+        # independently retains in-flight copy sources until its barrier.
+        from backend.resident_shadows import reclaim_shadows
+        reclaim_shadows()
+    return level
 
 
 def runtime_prefetch_budget(budget):
@@ -1887,12 +1893,10 @@ def spill_text_encoder(patcher):
 def reclaim_host_pins():
     """Release owned registrations only at model-placement boundaries."""
     global PINNING_SUSPENDED
-    from backend.resident_shadows import has_shadows, reclaim_shadows
+    from backend.resident_shadows import has_shadows
     if not TOTAL_PINNED_MEMORY and not has_shadows():
         return 0
     pressure = host_pressure_level(force=True)
-    if pressure:
-        reclaim_shadows()
     if not TOTAL_PINNED_MEMORY or pressure < 2:
         return 0
     device = get_torch_device()

@@ -31,6 +31,9 @@ def _contract(patcher):
             and set(patcher.model_options) <= {"transformer_options"}
             and set(patcher.model_options.get("transformer_options", {})) <= {"sampling_sigmas"}
             and not patcher.model._forward_hooks and not patcher.model._forward_pre_hooks
+            and not any(getattr(torch.nn.modules.module, name, {})
+                        for name in ("_global_parameter_registration_hooks",
+                                     "_global_buffer_registration_hooks", "_global_module_registration_hooks"))
             and cache_dependencies_safe(patcher.model.diffusion_model))
 
 
@@ -54,6 +57,7 @@ def _leaf(module):
             and not module.weight_function and not module.bias_function
             and not getattr(module, "forge_force_cast_weights", False)
             and getattr(module.to, "__func__", None) is torch.nn.Module.to
+            and getattr(module.register_parameter, "__func__", None) is torch.nn.Module.register_parameter
             and getattr(module._apply, "__func__", None) is type(module).__dict__.get("_forge_native_apply")
             and not any(name in vars(module) for name in ("to", "_apply", "register_parameter")))
 
@@ -69,11 +73,16 @@ def _storage_counts(root):
                 parts = (weight._qdata, *(getattr(weight._params, f.name) for f in fields(weight._params)))
             except (AttributeError, TypeError):
                 return None
-        else:
+        elif type(weight) in (torch.Tensor, torch.nn.Parameter):
             parts = (weight,)
+        else:
+            return None
         for part in parts:
-            if type(part) in (torch.Tensor, torch.nn.Parameter) and part.device.type == "cpu":
-                counts[part.untyped_storage().data_ptr()] += 1
+            if isinstance(part, torch.Tensor):
+                if type(part) not in (torch.Tensor, torch.nn.Parameter):
+                    return None
+                if part.device.type == "cpu":
+                    counts[part.untyped_storage().data_ptr()] += 1
     return counts, identities
 
 
@@ -85,10 +94,11 @@ class PlacementTransfer:
         self.limit = 0
         self.pending = []
         self.pending_bytes = 0
+        self.queued_bytes = 0
         self.counts = None
         self.checked_counts = False
         if enabled:
-            self.pool, self.limit = pool_for(patcher.model, capacity)
+            self.pool, self.limit = pool_for(patcher.model, capacity, patcher.patches_uuid)
 
     def drain(self):
         if self.pending:
@@ -114,7 +124,8 @@ class PlacementTransfer:
             pool.drop(name)
         from backend.quantized_storage import int8_storage
         storage = int8_storage(weight)
-        if storage is None or None in storage.versions or weight_stamp(weight) is None:
+        stamp = weight_stamp(weight)
+        if storage is None or None in storage.versions or stamp is None:
             module.to(self.device)
             return
         size = sum(t.untyped_storage().nbytes() for t in storage.parts)
@@ -137,7 +148,10 @@ class PlacementTransfer:
         self.pending_bytes += size
         with torch.inference_mode(False), torch.no_grad():
             module.to(self.device, non_blocking=True)
-        if pool is not None:
+        self.queued_bytes += size
+        from backend import memory_management as mm
+        if (pool is not None and pool.bytes + size <= self.limit
+                and not mm.host_pressure_level() and stamp == weight_stamp(weight)):
             pool.put(name, weight, module.weight, size, self.limit)
 
 
@@ -158,6 +172,9 @@ def placement_transfer(patcher, device, *, full_load, force_patch_weights):
         yield transfer
     finally:
         transfer.drain()
+    if transfer.queued_bytes:
+        mm.logger.info("Native INT8 placement: queued %.0f MiB H2D; retained CPU originals %.0f / %.0f MiB",
+                       transfer.queued_bytes / MIB, transfer.pool.bytes / MIB, transfer.limit / MIB)
 
 
 def restore_cpu_shadow(patcher, name, module, device):
@@ -181,6 +198,7 @@ def shadow_restore_allowed(patcher, device, *, force_patch_weights=False):
     # Only restore across an unchanged native placement. Otherwise discard
     # optional owners and let normal device movement preserve current weights.
     allowed = (not force_patch_weights and device == patcher.offload_device and _contract(patcher)
+               and pool.revision == patcher.patches_uuid
                and patcher.model.current_weight_patches_uuid == patcher.patches_uuid
                and not torch.cuda.is_current_stream_capturing())
     if not allowed:
@@ -196,6 +214,7 @@ def restore_all_shadows(patcher, device):
     pool = existing_pool(patcher.model)
     if pool is None:
         return
+    restored = 0
     if shadow_restore_allowed(patcher, device):
         for name in tuple(pool.entries):
             try:
@@ -203,5 +222,10 @@ def restore_all_shadows(patcher, device):
             except AttributeError:
                 pool.drop(name)
                 continue
-            restore_cpu_shadow(patcher, name, module, device)
+            size = pool.entries[name][-1]
+            if restore_cpu_shadow(patcher, name, module, device):
+                restored += size
     pool.clear()
+    if restored:
+        from backend import memory_management as mm
+        mm.logger.info("CPU originals restored: %.0f MiB of D2H weight copies avoided", restored / MIB)

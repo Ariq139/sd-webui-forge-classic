@@ -41,6 +41,7 @@ class ShadowPool:
     def __init__(self):
         self.entries = {}
         self.bytes = 0
+        self.revision = None
 
     def drop(self, name):
         entry = self.entries.pop(name, None)
@@ -78,10 +79,13 @@ def existing_pool(root):
     return _POOLS.get(root)
 
 
-def pool_for(root, capacity):
+def pool_for(root, capacity, revision=None):
     pool = _POOLS.get(root)
     if pool is None:
         pool = _POOLS[root] = ShadowPool()
+    if pool.revision != revision:
+        pool.clear()
+        pool.revision = revision
     other = sum(p.bytes for owner, p in list(_POOLS.items()) if owner is not root)
     limit = max(0, capacity - other)
     if pool.bytes > limit:
