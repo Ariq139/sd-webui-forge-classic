@@ -1694,6 +1694,8 @@ body.resizing .resize-handle {
     overflow: visible;
 }
 
+.extra-network-pane .extra-network-category[hidden] { display: none !important; }
+
 .extra-network-pane .extra-network-category > summary {
     padding: 0.45rem 0.7rem;
     color: var(--body-text-color);

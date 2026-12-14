@@ -1,4 +1,5 @@
 const promptTokenCountUpdateFunctions = {};
+const forgeTokenCounterBindings = Object.create(null);
 
 function update_txt2img_tokens(...args) {
     // Called from Gradio
@@ -37,33 +38,39 @@ function recalculate_prompts_img2img() {
 }
 
 function setupTokenCounting(id, id_counter, id_button) {
-    let prompt = gradioApp().getElementById(id);
-    let counter = gradioApp().getElementById(id_counter);
-    let textarea = gradioApp().querySelector(`#${id} textarea[data-testid='textbox']`);
-
-    if (!prompt || !counter || !textarea) return;
-
-    if (counter.parentElement == prompt.parentElement) {
-        return;
+    const root = gradioApp();
+    const prompt = root.getElementById(id);
+    const counter = root.getElementById(id_counter);
+    const textarea = root.querySelector(`#${id} textarea[data-testid='textbox']`);
+    if (!prompt || !counter || !textarea || typeof onEdit !== "function") return;
+    if (counter.parentElement !== prompt.parentElement) {
+        prompt.parentElement.insertBefore(counter, prompt);
+        prompt.parentElement.style.position = "relative";
     }
-
-    prompt.parentElement.insertBefore(counter, prompt);
-    prompt.parentElement.style.position = "relative";
-
-    let func = onEdit(id, textarea, 1000, function () {
-        if (counter.classList.contains("token-counter-visible")) {
-            gradioApp().getElementById(id_button)?.click();
-        }
+    toggleTokenCountingVisibility(id, id_counter, id_button);
+    const old = forgeTokenCounterBindings[id];
+    if (old?.textarea === textarea && old.counter === counter) return;
+    if (old) old.textarea.removeEventListener("input", old.func);
+    const func = onEdit(id, textarea, 1000, () => {
+        const current = forgeTokenCounterBindings[id];
+        if (current?.textarea !== textarea || !textarea.isConnected) return;
+        const app = gradioApp();
+        if (!getUIOption("disable_token_counters", false))
+            app.getElementById(id_button)?.click();
     });
+    forgeTokenCounterBindings[id] = {textarea, counter, func};
     promptTokenCountUpdateFunctions[id] = func;
     promptTokenCountUpdateFunctions[id_button] = func;
+    func();
 }
 
 function toggleTokenCountingVisibility(id, id_counter, id_button) {
-    let counter = gradioApp().getElementById(id_counter);
-
-    counter.style.display = opts.disable_token_counters ? "none" : "block";
-    counter.classList.toggle("token-counter-visible", !opts.disable_token_counters);
+    const counter = gradioApp().getElementById(id_counter);
+    if (!counter) return;
+    const enabled = !getUIOption("disable_token_counters", false);
+    const display = enabled ? "block" : "none";
+    if (counter.style.display !== display) counter.style.display = display;
+    counter.classList.toggle("token-counter-visible", enabled);
 }
 
 function runCodeForTokenCounters(fun) {
@@ -73,10 +80,15 @@ function runCodeForTokenCounters(fun) {
     fun("img2img_neg_prompt", "img2img_negative_token_counter", "img2img_negative_token_button");
 }
 
-onUiLoaded(function () {
+function forgeSetupTokenCounters() {
     runCodeForTokenCounters(setupTokenCounting);
-});
+}
 
-onOptionsChanged(function () {
+onUiLoaded(forgeSetupTokenCounters);
+onAfterUiUpdate(forgeSetupTokenCounters);
+window.addEventListener("forge-scripts-ready", forgeSetupTokenCounters);
+onOptionsChanged(() => {
     runCodeForTokenCounters(toggleTokenCountingVisibility);
+    if (!getUIOption("disable_token_counters", false))
+        for (const {func} of Object.values(forgeTokenCounterBindings)) func();
 });

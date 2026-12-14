@@ -71,7 +71,9 @@ function switch_to_txt2img() {
 
 function switch_to_img2img_tab(no) {
     if (switch_main_tab("img2img")) {
-        gradioApp().getElementById("mode_img2img")?.querySelectorAll(".tab-wrapper > .tab-container[role='tablist'] > button[role='tab']")[no]?.click();
+        const id = forgeImg2imgModes[no];
+        const tabs = gradioApp().getElementById("mode_img2img");
+        tabs?.querySelector(`:scope > .tab-wrapper > .tab-container[role='tablist'] > button[data-tab-id="${id}"]`)?.click();
     }
 }
 
@@ -109,6 +111,40 @@ function get_tab_index(tabId) {
         }
     }
     return 0;
+}
+
+// The displayed tab is authoritative at submit time. Gradio's hidden
+// select-event outputs may still be waiting in its event queue.
+function forgeSelectedTabId(containerId) {
+    const tabs = gradioApp().getElementById(containerId);
+    const selected = tabs?.querySelector(":scope > .tab-wrapper > .tab-container[role='tablist'] > button[aria-selected='true']");
+    const id = selected?.getAttribute("data-tab-id");
+    if (id) return id;
+    // Gradio's overflow entries do not expose data-tab-id. The selected
+    // native panel still has its explicit elem_id even in that fallback.
+    const panel = tabs?.querySelector(":scope > .tabitem:not([style*='display: none'])");
+    const ids = {
+        img2img_img2img_tab:"img2img_image", img2img_img2img_sketch_tab:"img2img_sketch",
+        img2img_inpaint_tab:"inpaint", img2img_inpaint_sketch_tab:"inpaint_sketch",
+        img2img_inpaint_upload_tab:"inpaint_upload", img2img_batch_tab:"batch",
+        img2img_tab_resize_to:"to", img2img_tab_resize_by:"by",
+        img2img_batch_upload_tab:"batch_upload", img2img_batch_from_dir_tab:"batch_from_dir"
+    };
+    return ids[panel?.id] || null;
+}
+
+const forgeImg2imgModes = ["img2img_image", "img2img_sketch", "inpaint", "inpaint_sketch", "inpaint_upload", "batch"];
+
+function forgeImg2imgSubmitArgs(args, positions) {
+    const res = Array.from(args);
+    const mode = forgeImg2imgModes.indexOf(forgeSelectedTabId("mode_img2img"));
+    if (mode >= 0) res[positions[0]] = mode;
+    const resize = forgeSelectedTabId("img2img_tabs_resize");
+    if (resize === "to" || resize === "by") res[positions[1]] = resize === "by" ? 1 : 0;
+    const source = forgeSelectedTabId("img2img_batch_source");
+    if (source === "batch_upload" || source === "batch_from_dir")
+        res[positions[2]] = source === "batch_upload" ? "upload" : "from dir";
+    return res;
 }
 
 function create_tab_index_args(tabId, args) {
@@ -376,6 +412,19 @@ function forgeNativeGalleryDelivered(tab, token) {
     if (!raw || raw !== controller.lastReceipt ||
             !(raw.startsWith("normal:" + token + ":") || raw.startsWith("restore:" + token + ":"))) return false;
     return !!root.getElementById(tab + "_gallery")?.querySelector(".thumbnail-item img, img[data-testid='detailed-image']");
+}
+
+function forgeReuseSeedArgs(tab, generationInfo) {
+    const record = generationRecovery[tab]?.record;
+    if (record && forgePrimaryLiveWanted(tab, record.token)) {
+        const gallery = completedGalleries[tab];
+        const card = gallery?.cards.get(gallery.selectedId);
+        // While a new task is active or awaiting delivery, the native
+        // generation_info can still belong to the previous task.
+        if (gallery?.state.token !== record.token || !gallery.hasCard(card)) return ["", -1];
+        return [JSON.stringify({infotexts: [card.entry.infotext]}), 0];
+    }
+    return [generationInfo, selected_gallery_index_id(tab + "_gallery")];
 }
 
 function completedGallery(tab) {
@@ -853,8 +902,15 @@ document.fonts?.ready.then(forgeScheduleScrollableTabs);
 function setupResolutionPasting(tabname) {
     const width = gradioApp().querySelector(`#${tabname}_width input[type=number]`);
     const height = gradioApp().querySelector(`#${tabname}_height input[type=number]`);
+    if (!width || !height) return;
     for (const el of [width, height]) {
+        if (el.dataset.forgeResolutionPaste === "1") continue;
+        el.dataset.forgeResolutionPaste = "1";
         el.addEventListener("paste", function (event) {
+            // Either number field can be replaced by a Gradio remount.
+            const width = gradioApp().querySelector(`#${tabname}_width input[type=number]`);
+            const height = gradioApp().querySelector(`#${tabname}_height input[type=number]`);
+            if (!width || !height) return;
             const pasteData = event.clipboardData.getData("text/plain");
             const parsed = pasteData.match(/^\s*(\d+)\D+(\d+)\s*$/);
             if (parsed) {
@@ -872,27 +928,35 @@ function setupResolutionPasting(tabname) {
  * Allow the user to click on the Style name in order to deselect it just like Gradio 3
  */
 function restoreStyleDeselection(tabname) {
-    const dropdown = document.getElementById(`${tabname}_styles`);
+    const dropdown = gradioApp().getElementById(`${tabname}_styles`);
+    if (!dropdown || dropdown.dataset.forgeStyleDeselect === "1") return;
+    dropdown.dataset.forgeStyleDeselect = "1";
     dropdown.addEventListener("click", (e) => {
         const remove = e.target.closest("div.token-remove");
         if (remove) return;
         const style = e.target.closest("div.token");
         if (style) {
-            style.querySelector("div.token-remove").click();
+            style.querySelector("div.token-remove")?.click();
             e.preventDefault();
             e.stopPropagation();
         }
     });
 }
 
+function forgeSetupParameterControls() {
+    for (const tab of ["txt2img", "img2img"]) {
+        setupResolutionPasting(tab);
+        restoreStyleDeselection(tab);
+    }
+}
+
 onUiLoaded(function () {
     setTimeout(() => restoreProgressAfterPageResume(), 0);
-    setupResolutionPasting("txt2img");
-    setupResolutionPasting("img2img");
-    restoreStyleDeselection("txt2img");
-    restoreStyleDeselection("img2img");
+    forgeSetupParameterControls();
     load_webui_settings();
 });
+onAfterUiUpdate(forgeSetupParameterControls);
+window.addEventListener("forge-scripts-ready", forgeSetupParameterControls);
 
 function modelmerger() {
     const id = randomId();
@@ -1035,13 +1099,24 @@ function selectCheckpoint(name, vaeTE) {
 }
 
 function currentImg2imgSourceResolution(w, h, r) {
-    const img = gradioApp().querySelector('#mode_img2img > .tabitem:not([style*="display: none"]) :is(img, canvas)');
-    if (!img) return [0, 0, r];
-    const width = img.naturalWidth || img.width;
-    const height = img.naturalHeight || img.height;
-    const _step = parseInt(opts.res_step);
+    const root = gradioApp();
+    const mode = forgeSelectedTabId("mode_img2img");
+    const sources = {img2img_image:"img2img_image", img2img_sketch:"img2img_sketch",
+        inpaint:"img2maskimg", inpaint_sketch:"inpaint_sketch", inpaint_upload:"img_inpaint_base"};
+    const source = sources[mode] && root.getElementById(sources[mode]);
+    const img = source?.querySelector("img.forge-image, img:not([aria-hidden='true'])");
+    // Report original pixels. The backend rounds the scaled size once.
+    // A blank canvas's 1x1 backing surface is not an uploaded image.
+    const width = img?.naturalWidth || 0, height = img?.naturalHeight || 0;
+    return [width, height, r];
+}
 
-    return [sRound(width, _step), sRound(height, _step), r];
+function currentImg2imgDetectedResolution(w, h) {
+    const [width, height] = currentImg2imgSourceResolution(w, h);
+    if (!width || !height) return [0, 0];
+    const step = Number(getUIOption("res_step", 64)) || 64;
+    const align = value => Math.max(64, Math.min(2048, sRound(value, step)));
+    return [align(width), align(height)];
 }
 
 function updateImg2imgResizeToTextAfterChangingImage() {
@@ -1056,7 +1131,7 @@ function updateImg2imgResizeToTextAfterChangingImage() {
 }
 
 function setRandomSeed(elem_id) {
-    const input = gradioApp().querySelector("#" + elem_id + " input");
+    const input = gradioApp().querySelector("#" + elem_id + " input, #" + elem_id + " textarea");
     if (!input) return [];
 
     input.value = "-1";

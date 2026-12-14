@@ -481,8 +481,8 @@ def create_ui():
 
             toprow.ui_styles.dropdown.change(fn=wrap_queued_call(update_token_counter), inputs=[toprow.prompt, steps, toprow.ui_styles.dropdown], outputs=[toprow.token_counter])
             toprow.ui_styles.dropdown.change(fn=wrap_queued_call(update_negative_prompt_token_counter), inputs=[toprow.negative_prompt, steps, toprow.ui_styles.dropdown], outputs=[toprow.negative_token_counter])
-            toprow.token_button.click(fn=wrap_queued_call(update_token_counter), inputs=[toprow.prompt, steps, toprow.ui_styles.dropdown], outputs=[toprow.token_counter])
-            toprow.negative_token_button.click(fn=wrap_queued_call(update_negative_prompt_token_counter), inputs=[toprow.negative_prompt, steps, toprow.ui_styles.dropdown], outputs=[toprow.negative_token_counter])
+            toprow.token_button.click(fn=wrap_queued_call(update_token_counter), inputs=[toprow.prompt, steps, toprow.ui_styles.dropdown], outputs=[toprow.token_counter], trigger_mode="always_last", show_progress="hidden")
+            toprow.negative_token_button.click(fn=wrap_queued_call(update_negative_prompt_token_counter), inputs=[toprow.negative_prompt, steps, toprow.ui_styles.dropdown], outputs=[toprow.negative_token_counter], trigger_mode="always_last", show_progress="hidden")
 
         extra_networks_ui = ui_extra_networks.create_ui(txt2img_interface, [txt2img_generation_tab], "txt2img")
         ui_extra_networks.setup_ui(extra_networks_ui, output_panel.gallery)
@@ -559,8 +559,8 @@ def create_ui():
                                         img2img_batch_input_dir = gr.Textbox(label="Input directory", **shared.hide_dirs, elem_id="img2img_batch_input_dir")
                                         img2img_batch_output_dir = gr.Textbox(label="Output directory", **shared.hide_dirs, elem_id="img2img_batch_output_dir")
                                         img2img_batch_inpaint_mask_dir = gr.Textbox(label="Inpaint batch mask directory (required for inpaint batch processing only)", **shared.hide_dirs, elem_id="img2img_batch_inpaint_mask_dir")
-                                tab_batch_upload.select(fn=lambda: "upload", outputs=[img2img_batch_source_type])
-                                tab_batch_from_dir.select(fn=lambda: "from dir", outputs=[img2img_batch_source_type])
+                                tab_batch_upload.select(fn=lambda: "upload", outputs=[img2img_batch_source_type], queue=False, show_progress="hidden")
+                                tab_batch_from_dir.select(fn=lambda: "from dir", outputs=[img2img_batch_source_type], queue=False, show_progress="hidden")
                                 with InputAccordion(False, label="Append PNG Info", elem_id="img2img_batch_use_png_info") as img2img_batch_use_png_info:
                                     img2img_batch_png_info_dir = gr.Textbox(label="PNG info directory", **shared.hide_dirs, placeholder="Leave empty to use input directory", elem_id="img2img_batch_png_info_dir")
                                     img2img_batch_png_info_props = gr.CheckboxGroup(["Prompt", "Negative prompt", "Seed", "CFG scale", "Sampler", "Steps", "Model hash", "Filename"], label="Parameters to take from png info", info="Prompts from png info will be appended to prompts set in ui.")
@@ -569,7 +569,7 @@ def create_ui():
                             main_entry.register_native_tab("img2img_batch", tab_batch)
 
                             for i, tab in enumerate(img2img_tabs):
-                                tab.select(fn=lambda tabnum=i: tabnum, outputs=[img2img_selected_tab])
+                                tab.select(fn=lambda tabnum=i: tabnum, outputs=[img2img_selected_tab], queue=False, show_progress="hidden")
 
                         def copyCanvas_img2img(background, foreground, source):
                             if source == 1 or source == 3:  # 1 is sketch; 3 is Inpaint sketch
@@ -636,8 +636,8 @@ def create_ui():
                                         i.change(fn=updateWH, inputs=[i], outputs=[width, height], show_progress="hidden")
                                         i.change(**on_change_args)
 
-                            tab_scale_to.select(fn=lambda: 0, outputs=[selected_scale_tab])
-                            tab_scale_by.select(fn=lambda: 1, outputs=[selected_scale_tab])
+                            tab_scale_to.select(fn=lambda: 0, outputs=[selected_scale_tab], queue=False, show_progress="hidden")
+                            tab_scale_by.select(fn=lambda: 1, outputs=[selected_scale_tab], queue=False, show_progress="hidden")
 
                             if opts.dimensions_and_batch_together:
                                 with gr.Column(elem_id="img2img_column_batch"):
@@ -706,6 +706,8 @@ def create_ui():
                 elem.select(
                     fn=lambda tab=i: select_img2img_tab(tab),
                     outputs=[inpaint_controls, mask_alpha],
+                    queue=False,
+                    show_progress="hidden",
                 )
 
             output_panel = create_output_panel("img2img", opts.outdir_img2img_samples, toprow)
@@ -754,9 +756,11 @@ def create_ui():
             ] + custom_inputs
 
             img2img_workspace = register_workspace("img2img", submit_img2img_inputs, dummy_component)
+            mode_positions = [submit_img2img_inputs.index(component) for component in
+                              (img2img_selected_tab, selected_scale_tab, img2img_batch_source_type)]
             img2img_args = dict(
                 fn=wrap_gradio_gpu_call(modules.img2img.img2img, extra_outputs=[None, None, "", ""], result_tab="img2img"),
-                _js=f"(...args) => submitGeneration('img2img', args.slice(0, {len(submit_img2img_inputs)}), false, {json.dumps(img2img_workspace)})",
+                _js=f"(...args) => submitGeneration('img2img', forgeImg2imgSubmitArgs(args.slice(0, {len(submit_img2img_inputs)}), {json.dumps(mode_positions)}), false, {json.dumps(img2img_workspace)})",
                 trigger_mode="multiple",
                 inputs=submit_img2img_inputs,
                 outputs=[
@@ -776,7 +780,7 @@ def create_ui():
 
             detect_image_size_btn.click(
                 fn=lambda w, h: (w or gr.skip(), h or gr.skip()),
-                _js="currentImg2imgSourceResolution",
+                _js="currentImg2imgDetectedResolution",
                 inputs=[dummy_component, dummy_component],
                 outputs=[width, height],
                 show_progress=False,
@@ -835,8 +839,8 @@ def create_ui():
 
             toprow.ui_styles.dropdown.change(fn=wrap_queued_call(update_token_counter), inputs=[toprow.prompt, steps, toprow.ui_styles.dropdown], outputs=[toprow.token_counter])
             toprow.ui_styles.dropdown.change(fn=wrap_queued_call(update_negative_prompt_token_counter), inputs=[toprow.negative_prompt, steps, toprow.ui_styles.dropdown], outputs=[toprow.negative_token_counter])
-            toprow.token_button.click(fn=update_token_counter, inputs=[toprow.prompt, steps, toprow.ui_styles.dropdown], outputs=[toprow.token_counter])
-            toprow.negative_token_button.click(fn=wrap_queued_call(update_negative_prompt_token_counter), inputs=[toprow.negative_prompt, steps, toprow.ui_styles.dropdown], outputs=[toprow.negative_token_counter])
+            toprow.token_button.click(fn=wrap_queued_call(update_token_counter), inputs=[toprow.prompt, steps, toprow.ui_styles.dropdown], outputs=[toprow.token_counter], trigger_mode="always_last", show_progress="hidden")
+            toprow.negative_token_button.click(fn=wrap_queued_call(update_negative_prompt_token_counter), inputs=[toprow.negative_prompt, steps, toprow.ui_styles.dropdown], outputs=[toprow.negative_token_counter], trigger_mode="always_last", show_progress="hidden")
 
         extra_networks_ui_img2img = ui_extra_networks.create_ui(img2img_interface, [img2img_generation_tab], "img2img")
         ui_extra_networks.setup_ui(extra_networks_ui_img2img, output_panel.gallery)

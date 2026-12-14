@@ -170,75 +170,89 @@ let regen_img2img = null;
         return generate;
     }
 
+    function repeatTask(tab) {
+        const controller = typeof generationRecovery !== "undefined" ? generationRecovery[tab] : null;
+        const record = controller?.record;
+        if (!record) return null;
+        const receipt = controller.lastReceipt;
+        const accepted = !!receipt && (receipt.startsWith("normal:" + record.token + ":") ||
+            receipt.startsWith("restore:" + record.token + ":")) &&
+            controller.env.hasReceipt(tab, record.token);
+        return {token:record.token, terminal:!!record.terminal, serverDone:!!record.serverDone,
+            ready:!!(record.serverDone && record.delivered && !record.terminal &&
+                !record.recover && !controller.restoring && accepted)};
+    }
+
     function startRepeat(tab, cancel) {
-        const key = tab + "_task_id";
-        let task = localGet(key);
-        let awaitingTask = false;
-        let checking = false;
-        let uncertainSince = 0;
-        const timeoutMs = 40000;
-        function stopUncertain() {
+        // The generation controller already owns the private capability,
+        // server completion and native delivery. Never poll an obsolete
+        // localStorage public task ID or submit while recovery is pending.
+        const initial = repeatTask(tab);
+        let token = initial?.token || null;
+        let tracked = !!initial && !initial.ready && !initial.terminal;
+        let waiting = false, uncertainSince = null;
+        const submitTimeout = 40000, deliveryTimeout = 90000;
+        function stopUncertain(message) {
             cancel();
-            console.warn("Generate forever stopped: previous submission could not be confirmed.");
-            alert("Generate forever stopped because the previous submission could not be confirmed. Check the active job before restarting.");
+            console.warn("Generate forever stopped: " + message);
+            alert("Generate forever stopped: " + message);
         }
 
-        // Native Batch Count 0 already repeats on the server.
         if (nativeInfinite(tab)) {
-            if (!task) idleGenerateButton(tab)?.click();
+            if (!tracked) idleGenerateButton(tab)?.click();
             return null;
         }
 
-        return setInterval(function () {
+        return setInterval(() => {
             if (nativeInfinite(tab)) {
                 cancel();
                 return;
             }
-
-            const current = localGet(key);
-            if (current && current !== task) {
-                task = current;
-                awaitingTask = false;
-                uncertainSince = 0;
-            }
-
-            if (task || awaitingTask) {
-                if (!uncertainSince) uncertainSince = Date.now();
-                if (Date.now() - uncertainSince >= timeoutMs) {
-                    stopUncertain();
-                    return;
-                }
-            }
-
-            if (task) {
-                if (checking) return;
-                checking = true;
-                const previous = task;
-                // A missing browser task id can also mean a failed progress poll.
-                // Only confirmed server completion permits another submission.
-                request("./internal/progress", { id_task: previous, live_preview: false }, function (res) {
-                    checking = false;
-                    if (task !== previous) return;
-                    if (res.completed && !res.active && !res.queued && !localGet(key)) {
-                        task = null;
-                        uncertainSince = 0;
-                    } else if (res.active || res.queued) {
-                        uncertainSince = 0;
-                    }
-                }, function () {
-                    checking = false;
-                });
+            if (document.visibilityState === "hidden" || navigator.onLine === false) {
+                uncertainSince = null;
                 return;
             }
-
-            if (awaitingTask) return;
+            const current = repeatTask(tab);
+            if (current?.token && current.token !== token) {
+                token = current.token;
+                waiting = false;
+                tracked = true;
+                uncertainSince = null;
+            }
+            const uncertain = (timeout, message) => {
+                if (uncertainSince === null) uncertainSince = Date.now();
+                if (Date.now() - uncertainSince >= timeout) stopUncertain(message);
+            };
+            if (waiting || (tracked && !current)) {
+                uncertain(submitTimeout, "the previous submission could not be confirmed. Check the active job before restarting.");
+                return;
+            }
+            if (tracked) {
+                if (current.terminal) {
+                    stopUncertain("the previous result is unavailable or failed. Check the result before restarting.");
+                    return;
+                }
+                if (!current.ready) {
+                    if (current.serverDone)
+                        uncertain(deliveryTimeout, "the previous result has not reached the main gallery.");
+                    else uncertainSince = null;
+                    return;
+                }
+                tracked = false;
+            }
+            // Even a previously completed persisted record can require
+            // restoration after a reconnect. Wait for its browser receipt.
+            if (current && !current.terminal && !current.ready) {
+                tracked = true;
+                token = current.token;
+                return;
+            }
             const generate = idleGenerateButton(tab);
             if (!generate) return;
-            awaitingTask = true;
+            token = current?.token || null;
+            waiting = true;
             uncertainSince = Date.now();
             generate.click();
-            task = localGet(key);
-            if (task) awaitingTask = false;
         }, 500);
     }
 
@@ -250,6 +264,16 @@ let regen_img2img = null;
         clearInterval(regen_img2img);
         regen_img2img = null;
     }
+
+    // A user interrupt must stop the client-side repeat loop too; otherwise
+    // a successful interrupted result would immediately start another job.
+    document.addEventListener("click", event => {
+        const button = event.composedPath().find(node => node?.matches?.(
+            "#txt2img_interrupt, #txt2img_interrupting, #img2img_interrupt, #img2img_interrupting"));
+        if (!button) return;
+        if (button.id.startsWith("txt2img_")) cancelTxt2img();
+        else cancelImg2img();
+    }, true);
 
     function repeatTxt2img() {
         if (regen_txt2img == null && regen_img2img == null) regen_txt2img = startRepeat("txt2img", cancelTxt2img);
