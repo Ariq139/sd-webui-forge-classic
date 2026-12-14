@@ -565,17 +565,13 @@ class ModelPatcher:
 
     @timed("placement/build module list")
     def _load_list(self):
+        from backend.cold_placement import placement_parameters
         loading = []
         scope = applied_scope(self.model)
         for n, m in self.model.named_modules():
             if excluded(scope, n):
                 continue
-            default = False
-            params = {name: param for name, param in m.named_parameters(recurse=False)}
-            for name, _ in m.named_parameters(recurse=True):
-                if name not in params:
-                    default = True
-                    break
+            params, default = placement_parameters(m)
             if not default and (hasattr(m, "parameters_manual_cast") or len(params) > 0):
                 module_mem = memory_management.module_size(m)
                 module_offload_mem = module_mem

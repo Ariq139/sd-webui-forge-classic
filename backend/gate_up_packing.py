@@ -66,7 +66,7 @@ def pack_offloaded_gate_up(patcher, offloaded):
     from backend.args import args
     pack_mlp = single_gpu_flag("pack_int8_gate_up")
     pack_attention = single_gpu_flag("pack_int8_qkv")
-    if (not (pack_mlp or pack_attention)
+    if (not offloaded or not (pack_mlp or pack_attention)
             or patcher.force_cast_weights or patcher.object_patches):
         return
     if patcher.weight_wrapper_patches:
@@ -119,13 +119,13 @@ def pack_offloaded_gate_up(patcher, offloaded):
         pairs = {FeedForward: ("w1", "w3"), YakMLP: ("gate_proj", "up_proj"), SwiGLU: ("gate", "up")} if pack_mlp else {}
         if pack_attention:
             pairs[KreaAttention] = ("wq", "wk", "wv", "gate")
+    from backend.cold_placement import candidate_parent_names
     offloaded_names = {entry[1] for entry in offloaded}
-    named = list(patcher.model.named_parameters(remove_duplicate=False))
-    identities = Counter(id(p) for _, p in named)
-    storage_counts = Counter(p._qdata.untyped_storage().data_ptr() for _, p in named
-                             if type(p) is layout_types[0] and p.device.type == "cpu")
-    del named
+    candidate_parents = candidate_parent_names(offloaded_names)
+    identities = storage_counts = None
     for name, parent in patcher.model.named_modules():
+        if name not in candidate_parents:
+            continue
         if text and id(parent) not in allowed_parents:
             continue
         is_anima_attention = not text and pack_attention and type(parent) is SelfCrossAttention
@@ -163,6 +163,14 @@ def pack_offloaded_gate_up(patcher, offloaded):
             if getattr(args, "pin_quantized_weights", False):
                 patcher.pin_projection_group(weight_keys, joined)
             continue
+        # Build alias evidence only when a group actually needs repacking.
+        # Already coalesced groups and ineligible models avoid this scan.
+        if identities is None:
+            named = list(patcher.model.named_parameters(remove_duplicate=False))
+            identities = Counter(id(p) for _, p in named)
+            storage_counts = Counter(p._qdata.untyped_storage().data_ptr() for _, p in named
+                                     if type(p) is layout_types[0] and p.device.type == "cpu")
+            del named
         if any(identities[id(w)] != 1 or storage_counts[q.untyped_storage().data_ptr()] != 1
                for w, q, _, _ in group):
             continue

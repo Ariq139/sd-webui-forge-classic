@@ -1116,18 +1116,21 @@ def _load_diffuser(path: os.PathLike, load_file=load_torch_file):
     return sd, metadata, guess
 
 
-def split_state_dict(path: os.PathLike, additional_state_dicts: list[os.PathLike] = None, *, load_file=None):
+def split_state_dict(path: os.PathLike, additional_state_dicts: list[os.PathLike] = None, *, load_file=None,
+                     native_safetensors_reader=False):
     load_file = load_torch_file if load_file is None else load_file
     try:
-        if load_file is load_torch_file and str(path).lower().endswith((".safetensors", ".sft")):
-            # Native eager detection only inspects names and shapes.
+        if ((load_file is load_torch_file or native_safetensors_reader)
+                and str(path).lower().endswith((".safetensors", ".sft"))):
+            # Both native eager loading and the audited metadata reader can
+            # reuse the original descriptor/tensor map during format fallback.
             import huggingface_guess
             from backend.checkpoint_detection import detect_checkpoint_once
             sd, metadata, guess = detect_checkpoint_once(path, load_file, convert_quantization,
                                                          preprocess_state_dict, huggingface_guess.guess,
                                                          convert_diffusers_mmdit, phase)
         else:
-            # Custom readers, GGUF and lazy plans retain their original fallback.
+            # Arbitrary custom readers and GGUF retain their original fallback.
             try:
                 with phase("checkpoint/architecture"):
                     sd, metadata, guess = _load_unet(path, load_file)
@@ -1311,7 +1314,8 @@ def forge_loader(sd: os.PathLike, additional_state_dicts: list[os.PathLike] = No
                         return load_torch_file(path, **kwargs)
                     return plan.load_file(path, **kwargs)
                 state_dicts, estimated_config = split_state_dict(sd, additional_state_dicts=additional_state_dicts,
-                                                                 load_file=mixed_source)
+                                                                 load_file=mixed_source,
+                                                                 native_safetensors_reader=True)
                 if (type(estimated_config) not in supported or getattr(estimated_config, "nunchaku", False)
                         or not component_metadata_supported(state_dicts)):
                     raise MetadataPlanUnsupported("Unaudited component routing")
