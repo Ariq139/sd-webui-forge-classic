@@ -915,6 +915,17 @@ def create_ui():
         shared.tab_names.append(label)
 
     with gr.Blocks(theme=shared.gradio_theme, analytics_enabled=False, title="Forge Neo", head=canvas_head) as demo:
+        # Render before Quicksettings, even before the legacy UI scripts load.
+        # The browser reconciles this notice with the actual startup gates.
+        gr.HTML(
+            '<div class="forge-startup-notice" data-forge-startup-stage="scripts">'
+            '<span class="forge-startup-spinner" aria-hidden="true"></span>'
+            '<span class="forge-startup-message" role="status" aria-live="polite" aria-atomic="true">'
+            'Initializing WebUI… Loading interface scripts.</span>'
+            '<button class="forge-startup-retry" type="button" hidden>Retry connection</button>'
+            '</div>',
+            elem_id="forge_startup_notice", show_label=False,
+        )
         settings.add_quicksettings()
 
         parameters_copypaste.connect_paste_params_buttons()

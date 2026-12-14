@@ -713,16 +713,67 @@ let recoveryMountTimer = null;
 let recoveryOptionsReady = false;
 let recoveryScriptsReady = false;
 
+function forgeStartupStage({scriptsReady, presetReady, presetFailed, optionsReady, draftReady}) {
+    if (!presetReady && presetFailed) return "failed";
+    if (!scriptsReady) return "scripts";
+    if (!presetReady) return "preset";
+    if (!optionsReady) return "settings";
+    if (!draftReady) return "workspace";
+    return "ready";
+}
+
+const forgeStartupMessages = {
+    scripts: "Initializing WebUI… Loading interface scripts.",
+    preset: "Initializing WebUI… Preparing preset and model controls.",
+    settings: "Initializing WebUI… Loading settings.",
+    workspace: "Initializing WebUI… Restoring saved generation settings.",
+    failed: "WebUI initialization failed. Check the server log or retry the connection.",
+    ready: "WebUI ready.",
+};
+
+function forgeSyncStartupIndicator() {
+    const root = gradioApp();
+    const notice = root.getElementById("forge_startup_notice")?.querySelector(".forge-startup-notice");
+    if (!notice) return;
+    const presetReady = !!root.querySelector("#forge_preset_hydrated [data-forge-preset-ready]");
+    const presetFailed = !!root.querySelector("#forge_preset_hydrated [data-forge-preset-error]") ||
+        (typeof forgePresetStartup !== "undefined" && !!forgePresetStartup?.failed);
+    const current = get_uiCurrentTabContent()?.id;
+    const tab = current === "tab_txt2img" ? "txt2img" : current === "tab_img2img" ? "img2img" : null;
+    // Do not keep the banner open for a hidden generation tab or claim
+    // readiness before the visible generation tab has restored its draft.
+    const draftReady = !tab || (typeof forgeWorkspaceDraftReady === "function" && forgeWorkspaceDraftReady(tab));
+    const stage = forgeStartupStage({scriptsReady:recoveryScriptsReady, presetReady, presetFailed,
+        optionsReady:recoveryOptionsReady, draftReady});
+    const message = notice.querySelector(".forge-startup-message");
+    const retry = notice.querySelector(".forge-startup-retry");
+    if (notice.dataset.forgeStartupStage !== stage) notice.dataset.forgeStartupStage = stage;
+    if (message && message.textContent !== forgeStartupMessages[stage]) message.textContent = forgeStartupMessages[stage];
+    if (retry) {
+        if (retry.hidden !== (stage !== "failed")) retry.hidden = stage !== "failed";
+        if (!retry.dataset.forgeBound) {
+            retry.dataset.forgeBound = "1";
+            retry.addEventListener("click", () => {
+                const target = typeof forgePresetRetryURL === "function" ? forgePresetRetryURL(location.href, true) : location.href;
+                if (target && target !== location.href) location.replace(target);
+                else location.reload();
+            });
+        }
+    }
+}
+
 function restoreProgressAfterPageResume(reload = false) {
     if (document.visibilityState === "hidden" || navigator.onLine === false) {
         for (const controller of Object.values(generationRecovery)) controller.background();
         for (const gallery of Object.values(completedGalleries)) gallery.pause();
         return;
     }
+    forgeSyncStartupIndicator();
     if (!recoveryScriptsReady || typeof forgeWorkspaceStore !== "function") return;
     // Hydration must not depend on the options or recovery mounts being ready:
     // the native Gradio session has to initialize its schema first.
     forgeEnsurePresetHydration();
+    forgeSyncStartupIndicator();
     if (!recoveryOptionsReady) return;
     observeGenerationReceipts();
     for (const tab of ["txt2img", "img2img"]) {
@@ -744,11 +795,14 @@ function restoreProgressAfterPageResume(reload = false) {
     }
     forgeRestoreView();
     forgeRenderWorkspaceChooser();
+    forgeSyncStartupIndicator();
 }
 
 function reconcileRecoveryMounts() {
+    forgeSyncStartupIndicator();
     if (!recoveryScriptsReady || typeof forgeWorkspaceStore !== "function") return;
     forgeEnsurePresetHydration();
+    forgeSyncStartupIndicator();
     if (!recoveryOptionsReady || recoveryMountTimer !== null) return;
     const root = gradioApp();
     if (["txt2img", "img2img"].every(tab => recoveryMounts[tab] && recoveryMounts[tab] === root.getElementById(tab + "_gallery_container") && forgeWorkspaceDraftReady(tab))) return;
@@ -759,6 +813,7 @@ function reconcileRecoveryMounts() {
 }
 
 onUiUpdate(reconcileRecoveryMounts);
+onUiTabChange(forgeSyncStartupIndicator);
 onAfterUiUpdate(observeGenerationReceipts);
 onOptionsChanged(() => {
     for (const tab of ["txt2img", "img2img"]) {

@@ -180,6 +180,57 @@ class GalleryBrowserTests(unittest.TestCase):
         self.assertGreater(wrapper.evaluate("e => e.scrollLeft"), 0)
 
 
+    def test_startup_notice_tracks_readiness_and_failure(self):
+        page = self.page(320)
+        page.set_content("""<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
+            <div id="forge_startup_notice"><div class="forge-startup-notice" data-forge-startup-stage="scripts">
+              <span class="forge-startup-spinner" aria-hidden="true"></span>
+              <span class="forge-startup-message" role="status">Initializing WebUI… Loading interface scripts.</span>
+              <button class="forge-startup-retry" hidden>Retry connection</button>
+            </div></div><div id="forge_preset_hydrated"></div>""")
+        page.add_style_tag(content=CSS)
+        page.evaluate("""() => {
+            window.gradioApp=()=>document;
+            window.get_uiCurrentTabContent=()=>({id:window.activeTab || "tab_txt2img"});
+            window.forgeWorkspaceDraftReady=()=>window.draftReady;
+            window.forgePresetStartup={failed:false};
+            window.draftReady=false;
+        }""")
+        source = (ROOT / "javascript" / "ui.js").read_text()
+        start = source.index("let recoveryOptionsReady = false;")
+        end = source.index("function restoreProgressAfterPageResume", start)
+        page.add_script_tag(content=source[start:end])
+        notice = page.locator("#forge_startup_notice")
+        message = notice.locator(".forge-startup-message")
+        retry = notice.locator(".forge-startup-retry")
+        self.assertTrue(notice.is_visible())
+        self.assertFalse(retry.is_visible())
+        page.evaluate("forgeSyncStartupIndicator(); recoveryScriptsReady=true; forgeSyncStartupIndicator()")
+        self.assertIn("Preparing preset", message.inner_text())
+        page.evaluate("forgePresetStartup.failed=true; forgeSyncStartupIndicator()")
+        self.assertIn("initialization failed", message.inner_text())
+        self.assertTrue(retry.is_visible())
+        self.assertFalse(notice.locator(".forge-startup-spinner").is_visible())
+        page.evaluate("""() => {
+            forgePresetStartup.failed=false;
+            document.querySelector("#forge_preset_hydrated").innerHTML='<span data-forge-preset-ready="1"></span>';
+            forgeSyncStartupIndicator();
+        }""")
+        self.assertIn("Loading settings", message.inner_text())
+        page.evaluate("recoveryOptionsReady=true; forgeSyncStartupIndicator()")
+        self.assertIn("Restoring saved", message.inner_text())
+        self.assertFalse(retry.is_visible())
+        self.assertFalse(page.evaluate("document.documentElement.scrollWidth > innerWidth"))
+        page.evaluate("activeTab='tab_extras'; forgeSyncStartupIndicator()")
+        self.assertFalse(notice.is_visible())
+        page.evaluate("activeTab='tab_txt2img'; forgeSyncStartupIndicator()")
+        self.assertTrue(notice.is_visible())
+        page.evaluate("draftReady=true; forgeSyncStartupIndicator()")
+        self.assertFalse(notice.is_visible())
+        page.evaluate("document.querySelector('#forge_preset_hydrated').replaceChildren(); forgeSyncStartupIndicator()")
+        self.assertTrue(notice.is_visible())
+        self.assertIn("Preparing preset", message.inner_text())
+
     def test_workspace_chooser_after_gallery_panel(self):
         page = self.page(390)
         page.set_content("""<div id="txt2img_results"><div id="txt2img_results_panel">

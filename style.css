@@ -2609,6 +2609,34 @@ div.xyz_entries button.secondary {
 #modal_completed_actions button { min-height: 40px; padding: .35rem .5rem; border: 1px solid #aaa; border-radius: .3rem; color: white; background: #222; }
 #modal_completed_actions[hidden], #modal_completed_status[hidden] { display: none !important; }
 
+/* Startup is informational, not a modal overlay. Keep it visible even when
+   Quicksettings is collapsed, and remove the entire row after readiness. */
+#forge_startup_notice:has(.forge-startup-notice[data-forge-startup-stage="ready"]) { display: none !important; }
+.forge-startup-notice {
+    display: flex; align-items: center; flex-wrap: wrap; gap: .45rem .65rem;
+    box-sizing: border-box; min-width: 0; max-width: 100%; padding: .45rem .7rem;
+    border: 1px solid var(--border-color-primary); border-radius: var(--radius-sm, .35rem);
+    background: var(--block-background-fill); color: var(--body-text-color);
+    font-size: var(--text-sm, .85rem); line-height: 1.4;
+}
+.forge-startup-message { flex: 1 1 12rem; min-width: 0; overflow-wrap: anywhere; }
+.forge-startup-spinner {
+    flex: 0 0 auto; width: .95rem; height: .95rem; border: 2px solid currentColor;
+    border-right-color: transparent; border-radius: 50%; box-sizing: border-box;
+    animation: forge-startup-spin .85s linear infinite;
+}
+@keyframes forge-startup-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .forge-startup-spinner { animation: none; } }
+.forge-startup-notice[data-forge-startup-stage="failed"] .forge-startup-spinner,
+.forge-startup-retry[hidden] { display: none !important; }
+.forge-startup-retry {
+    flex: 0 0 auto; min-height: 32px; max-width: 100%; padding: .25rem .65rem;
+    border: 1px solid var(--border-color-primary); border-radius: var(--radius-sm, .35rem);
+    background: var(--button-secondary-background-fill, var(--block-background-fill));
+    color: var(--button-secondary-text-color, var(--body-text-color)); cursor: pointer;
+}
+.forge-startup-retry:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+
 /* Block interaction before startup preset hydration reaches its marker. */
 .gradio-container:not(:has(#forge_preset_hydrated [data-forge-preset-ready])) :is(
     #setting_sd_model_checkpoint, #setting_sd_modules, #forge_refresh_checkpoint,
