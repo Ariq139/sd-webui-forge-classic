@@ -115,6 +115,7 @@ class MetadataCheckpoint:
         reader = self.stack.enter_context(context)
         source = _Source(path, reader, signature)
         result = {}
+        small_keys = []
         for key in reader.keys():
             info = reader.get_slice(key)
             dtype = _DTYPES.get(info.get_dtype())
@@ -124,11 +125,17 @@ class MetadataCheckpoint:
             size = value.numel() * value.element_size()
             # Small real scalars/norm vectors are needed for native model
             # detection and quantization metadata. Bound their total memory.
+            result[key] = value
             if size <= self.small_bytes and self.small_total + size <= _SMALL_TOTAL:
-                result[key] = value.materialize()
+                small_keys.append(key)
                 self.small_total += size
-            else:
-                result[key] = value
+        # The selection and returned key order stay unchanged. Only the
+        # physical order of these bounded small reads changes on pread.
+        if backend == "pread":
+            from backend.checkpoint_read_order import storage_order
+            small_keys = storage_order(reader, small_keys)
+        for key in small_keys:
+            result[key] = result[key].materialize()
         return (result, reader.metadata()) if return_metadata else result
 
 
