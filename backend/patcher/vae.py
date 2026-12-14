@@ -314,15 +314,24 @@ class VAE:
         n.is_wan = self.is_wan
         return n
 
-    def _load_for_decode(self, samples, memory_used):
-        if not self.is_wan or self.device.type != "cuda":
+    def _load_for_phase(self, samples, memory_used, *, encode):
+        from backend.single_gpu_fastpaths import single_gpu_flag
+        if (self.device.type != "cuda" or self.is_wan and encode
+                or not self.is_wan and not single_gpu_flag("vae_phase_residency")):
             memory_management.load_models_gpu([self.patcher], memory_required=memory_used)
             return
         from backend.placement_scope import placement_scope
-        from backend.wan_decode_transfer import requested_decoder_scope
-        scope = requested_decoder_scope(self, samples) if self.is_wan else ()
+        if self.is_wan:
+            from backend.wan_decode_transfer import requested_decoder_scope
+            scope = requested_decoder_scope(self, samples)
+        else:
+            from backend.vae_phase_placement import requested_2d_phase
+            scope = requested_2d_phase(self, samples, encode=encode)
         with placement_scope(self.patcher.model, scope):
             memory_management.load_models_gpu([self.patcher], memory_required=memory_used)
+
+    def _load_for_decode(self, samples, memory_used):
+        self._load_for_phase(samples, memory_used, encode=False)
 
     def _decode_model(self, samples):
         if not self.is_wan:
@@ -539,7 +548,7 @@ class VAE:
 
         try:
             memory_used = self.memory_used_encode(_samples.shape, self.vae_dtype)
-            memory_management.load_models_gpu([self.patcher], memory_required=memory_used)
+            self._load_for_phase(_samples, memory_used, encode=True)
             free_memory = memory_management.get_free_memory(self.device)
             batch_number = int(free_memory / max(1, memory_used))
             batch_number = max(1, batch_number)
@@ -588,7 +597,7 @@ class VAE:
                      if _adaptive and estimate is not None else 1)
         def prepare(x, y, o):
             memory_used = estimate(x, y) if estimate is not None else self.memory_used_encode(pixel_samples.shape, self.vae_dtype)
-            memory_management.load_models_gpu([self.patcher], memory_required=memory_used)
+            self._load_for_phase(pixel_samples, memory_used, encode=True)
             return (fit_tiles(x, y, o, estimate, available(), alignment=alignment, minimum=64)
                     if _adaptive and estimate is not None else (x, y, o))
 

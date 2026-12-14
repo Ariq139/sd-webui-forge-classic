@@ -775,12 +775,19 @@ def free_memory(memory_required: float, device: torch.device, keep_loaded: list[
     can_unload = []
     unloaded_models = []
     synchronized = False
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    from backend.vae_phase_policy import phase_kind, phase_eviction_rank
+    phase_priority = (device.type == "cuda" and single_gpu_flag("vae_phase_residency")
+                      and bool(keep_loaded)
+                      and all(m.model is not None and phase_kind(m.model.model) is not None
+                              for m in keep_loaded))
 
     for i in range(len(current_loaded_models) - 1, -1, -1):
         shift_model = current_loaded_models[i]
         if shift_model.uses_device(device):
             if shift_model not in keep_loaded and not shift_model.is_dead():
-                can_unload.append((-shift_model.model_offloaded_memory(), sys.getrefcount(shift_model.model), shift_model.model_memory(), i))
+                rank = phase_eviction_rank(shift_model.model.model, phase_priority) if phase_priority else 0
+                can_unload.append((rank, -shift_model.model_offloaded_memory(), sys.getrefcount(shift_model.model), shift_model.model_memory(), i))
                 shift_model.currently_used = False
 
     for x in sorted(can_unload):

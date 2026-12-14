@@ -256,3 +256,9 @@ class Qwen2DVAE(nn.Module, ProcessLatent, ConfigMixin):
         out = self.decoder(self.post_quant_conv(z))
         out = torch.clamp(out, min=-1.0, max=1.0)
         return self._restore_frames(out, frame_info)
+
+
+_NATIVE_QWEN2D_ENCODE = Qwen2DVAE.encode
+_NATIVE_QWEN2D_DECODE = Qwen2DVAE.decode
+_NATIVE_QWEN2D_FLATTEN = Qwen2DVAE._flatten_frames
+_NATIVE_QWEN2D_RESTORE = Qwen2DVAE._restore_frames

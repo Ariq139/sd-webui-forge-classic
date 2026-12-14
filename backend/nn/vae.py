@@ -446,3 +446,11 @@ class AutoencoderKLFlux2(IntegratedAutoencoderKL):
             latent = latent.permute(0, 1, 4, 2, 5, 3).reshape(latent.shape[0], packed_channels, h * scale_factor, w * scale_factor)
 
         return latent
+
+
+_NATIVE_INTEGRATED_ENCODE = IntegratedAutoencoderKL.encode
+_NATIVE_INTEGRATED_DECODE = IntegratedAutoencoderKL.decode
+_NATIVE_FLUX2_ENCODE = AutoencoderKLFlux2.encode
+_NATIVE_FLUX2_DECODE = AutoencoderKLFlux2.decode
+_NATIVE_FLUX2_PREPROCESS = AutoencoderKLFlux2.preprocess_decode
+_NATIVE_FLUX2_POSTPROCESS = AutoencoderKLFlux2.postprocess_encode
