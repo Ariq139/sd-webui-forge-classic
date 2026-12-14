@@ -38,8 +38,17 @@ def load_state_dict(model: torch.nn.Module, sd: dict[str, torch.Tensor], ignore_
         return entry
 
     if consume:
+        materialize = materialize_entry if deferred else None
+        if deferred and single_gpu_flag("krea_resident_transfers"):
+            from backend.nn.krea import SingleStreamDiT
+            if type(model) is SingleStreamDiT and not is_meta:
+                def materialize(value):
+                    if type(value) is DeferredTensor and value.dtype == torch.int8 and value.ndim == 2:
+                        with torch.inference_mode(False), torch.no_grad():
+                            return value.materialize()
+                    return materialize_entry(value)
         missing, unexpected = consume_state_dict(model, sd, assign=is_meta, normalize=normalize,
-                                                 materialize=materialize_entry if deferred else None)
+                                                 materialize=materialize)
     else:
         for name in target_dtypes:
             if name in sd:

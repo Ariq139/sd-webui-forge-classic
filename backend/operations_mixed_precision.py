@@ -282,11 +282,29 @@ def _load_quantized_module(module: torch.nn.Module, super_load, state_dict: dict
         else:
             raise ValueError(f"Unsupported quantization format: {module.quant_format}")
 
-        params = layout_cls.Params(**scales, orig_dtype=compute_dtype, orig_shape=module._orig_shape)
-        module.weight = torch.nn.Parameter(
-            QuantizedTensor(weight.to(device=device, dtype=qconfig["storage_t"]), module.layout_type, params),
-            requires_grad=False,
-        )
+        from backend.single_gpu_fastpaths import single_gpu_flag
+        # A deferred native INT8 payload can be read as a versioned tensor
+        # without another full CPU allocation. Keep its small scale versioned
+        # too; never clone an eager/versionless matrix merely for a shadow.
+        versioned = (module.quant_format == "int8_tensorwise" and torch.device(device).type == "cpu"
+                     and weight.device.type == "cpu" and weight.dtype == torch.int8
+                     and not weight.is_inference() and single_gpu_flag("krea_resident_transfers")
+                     and scales["scale"].numel() * scales["scale"].element_size() <= 256 * 1024)
+        if versioned:
+            with torch.inference_mode(False), torch.no_grad():
+                if scales["scale"].is_inference():
+                    scales["scale"] = scales["scale"].clone()
+                params = layout_cls.Params(**scales, orig_dtype=compute_dtype, orig_shape=module._orig_shape)
+                module.weight = torch.nn.Parameter(
+                    QuantizedTensor(weight.to(device=device, dtype=qconfig["storage_t"]), module.layout_type, params),
+                    requires_grad=False,
+                )
+        else:
+            params = layout_cls.Params(**scales, orig_dtype=compute_dtype, orig_shape=module._orig_shape)
+            module.weight = torch.nn.Parameter(
+                QuantizedTensor(weight.to(device=device, dtype=qconfig["storage_t"]), module.layout_type, params),
+                requires_grad=False,
+            )
 
         if load_extra_params:
             for param_name in qconfig["parameters"]:
@@ -709,6 +727,7 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
 
                 return super().forward(input)
 
+    MixedPrecisionOps.Linear._forge_native_apply = MixedPrecisionOps.Linear._apply
     MixedPrecisionOps.Linear._forge_native_linear_methods = (MixedPrecisionOps.Linear.forward, MixedPrecisionOps.Linear._forward)
     return MixedPrecisionOps
 

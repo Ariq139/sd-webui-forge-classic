@@ -1887,7 +1887,11 @@ def spill_text_encoder(patcher):
 def reclaim_host_pins():
     """Release owned registrations only at model-placement boundaries."""
     global PINNING_SUSPENDED
-    if not TOTAL_PINNED_MEMORY or host_pressure_level(force=True) < 2:
+    pressure = host_pressure_level(force=True)
+    if pressure:
+        from backend.resident_shadows import reclaim_shadows
+        reclaim_shadows()
+    if not TOTAL_PINNED_MEMORY or pressure < 2:
         return 0
     device = get_torch_device()
     if not is_device_cuda(device) or torch.cuda.is_current_stream_capturing():

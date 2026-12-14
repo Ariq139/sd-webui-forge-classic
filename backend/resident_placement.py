@@ -1,0 +1,180 @@
+"""Native, bounded initial H2D submission and CPU-original restoration.
+
+Only the audited native Krea sampler may start a shadow-backed transfer.
+Other architectures, custom movers, patches, views and unknown versions
+keep the ordinary placement path.
+"""
+from collections import Counter
+from contextlib import contextmanager
+
+import psutil
+import torch
+
+from backend.resident_shadows import existing_pool, pool_for, shadow_capacity, weight_stamp
+
+MIB = 1024**2
+
+
+def _contract(patcher):
+    from backend.modules.k_model import KModel
+    from backend.nn.krea import SingleStreamDiT
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    from backend.sampling.invariant_cache import cache_dependencies_safe
+    return (single_gpu_flag("krea_resident_transfers")
+            and type(patcher.model) is KModel and type(patcher.model.diffusion_model) is SingleStreamDiT
+            and patcher.offload_device.type == "cpu" and patcher.load_device.type == "cuda"
+            and not patcher.patches and not patcher.backup and not patcher.weight_wrapper_patches
+            and not patcher.object_patches and not patcher.object_patches_backup
+            and not patcher.force_cast_weights and not patcher.weight_inplace_update
+            and not getattr(patcher, "extra_model_patchers_during_sampling", None)
+            and not getattr(patcher.model.diffusion_model, "_anima_shard_devices", None)
+            and cache_dependencies_safe(patcher.model))
+
+
+def _leaf(module):
+    from backend.operations_mixed_precision import is_native_mixed_linear
+    return (is_native_mixed_linear(module) and not module._modules and not module._buffers
+            and set(module._parameters) <= {"weight", "bias"} and module.bias is None
+            and not module.weight_function and not module.bias_function
+            and not getattr(module, "forge_force_cast_weights", False)
+            and getattr(module.to, "__func__", None) is torch.nn.Module.to
+            and getattr(module._apply, "__func__", None) is type(module).__dict__.get("_forge_native_apply")
+            and not any(name in vars(module) for name in ("to", "_apply", "register_parameter")))
+
+
+def _storage_counts(root):
+    from backend.quant_ops import QuantizedTensor
+    counts, identities = Counter(), Counter()
+    for _, weight in root.named_parameters(remove_duplicate=False):
+        identities[id(weight)] += 1
+        if type(weight) is QuantizedTensor:
+            parts = (weight._qdata, getattr(weight._params, "scale", None))
+        else:
+            parts = (weight,)
+        for part in parts:
+            if type(part) in (torch.Tensor, torch.nn.Parameter) and part.device.type == "cpu":
+                counts[part.untyped_storage().data_ptr()] += 1
+    return counts, identities
+
+
+class PlacementTransfer:
+    def __init__(self, patcher, device, enabled, capacity=0):
+        self.patcher, self.device = patcher, device
+        self.enabled = enabled
+        self.pool = existing_pool(patcher.model)
+        self.limit = 0
+        self.pending = []
+        self.pending_bytes = 0
+        self.counts = None
+        if enabled:
+            self.pool, self.limit = pool_for(patcher.model, capacity)
+
+    def drain(self):
+        if self.pending:
+            torch.cuda.current_stream(self.device).synchronize()
+            self.pending.clear()
+            self.pending_bytes = 0
+
+    def move(self, name, module):
+        pool = self.pool
+        if not self.enabled or not _leaf(module):
+            if pool is not None:
+                pool.drop(name)
+            self.drain()
+            module.to(self.device)
+            return
+        weight = module.weight
+        if pool is not None and pool.matches(name, weight) and weight.device == self.device:
+            return
+        if pool is not None:
+            pool.drop(name)
+        from backend.quantized_storage import int8_storage
+        storage = int8_storage(weight)
+        if storage is None or None in storage.versions or weight_stamp(weight) is None:
+            self.drain()
+            module.to(self.device)
+            return
+        size = sum(t.untyped_storage().nbytes() for t in storage.parts)
+        if self.counts is None:
+            self.counts = _storage_counts(self.patcher.model)
+        counts, identities = self.counts
+        if (identities[id(weight)] != 1
+                or any(counts[t.untyped_storage().data_ptr()] != 1 for t in storage.parts)):
+            self.drain()
+            module.to(self.device)
+            return
+        # Submit ordinary copies on the caller's stream. Keep every source
+        # alive until a bounded byte/count batch completes, even on error.
+        if self.pending and (self.pending_bytes + size > 256*MIB or len(self.pending) >= 16):
+            self.drain()
+        self.pending.append(weight)
+        self.pending_bytes += size
+        with torch.inference_mode(False), torch.no_grad():
+            module.to(self.device, non_blocking=True)
+        if pool is not None:
+            pool.put(name, weight, module.weight, size, self.limit)
+
+
+@contextmanager
+def placement_transfer(patcher, device, *, full_load, force_patch_weights):
+    from backend.krea_txt2img import current_text_sampling
+    from backend import memory_management as mm
+    from backend.memory_pressure import windows_commit_headroom
+    state = current_text_sampling()
+    enabled = (not full_load and not force_patch_weights and getattr(device, "type", None) == "cuda"
+               and state is not None and state.patcher is patcher and state.immutable()
+               and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
+               and not torch.cuda.is_current_stream_capturing() and _contract(patcher))
+    capacity = 0
+    if enabled:
+        memory = psutil.virtual_memory()
+        capacity = shadow_capacity(memory.total, memory.available, windows_commit_headroom(),
+                                   mm.host_pressure_level(force=True))
+    transfer = PlacementTransfer(patcher, device, enabled, capacity)
+    try:
+        yield transfer
+    finally:
+        transfer.drain()
+
+
+def restore_cpu_shadow(patcher, name, module, device):
+    pool = existing_pool(patcher.model)
+    if pool is None or name not in pool.entries:
+        return False
+    if device != patcher.offload_device or not _leaf(module):
+        pool.drop(name)
+        return False
+    source = pool.take(name, module.weight)
+    if source is None:
+        return False
+    module.weight = source
+    return True
+
+
+def shadow_restore_allowed(patcher, device):
+    pool = existing_pool(patcher.model)
+    if pool is None or not pool.entries:
+        return False
+    # Only restore across an unchanged native placement. Otherwise discard
+    # optional owners and let normal device movement preserve current weights.
+    allowed = (device == patcher.offload_device and _contract(patcher)
+               and patcher.model.current_weight_patches_uuid == patcher.patches_uuid
+               and not torch.cuda.is_current_stream_capturing())
+    if not allowed:
+        pool.clear()
+    return allowed
+
+
+def restore_all_shadows(patcher, device):
+    pool = existing_pool(patcher.model)
+    if pool is None:
+        return
+    if shadow_restore_allowed(patcher, device):
+        for name in tuple(pool.entries):
+            try:
+                module = patcher.model.get_submodule(name)
+            except AttributeError:
+                pool.drop(name)
+                continue
+            restore_cpu_shadow(patcher, name, module, device)
+    pool.clear()

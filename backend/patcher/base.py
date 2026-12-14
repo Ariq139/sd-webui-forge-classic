@@ -771,24 +771,27 @@ class ModelPatcher:
             logger.debug("lowvram: loaded module regularly {} {}".format(n, m))
             m.forge_patched_weights = True
 
-        for x in load_completely:
-            _, name, module, params = x
-            relative = name.removeprefix("diffusion_model.")
-            measure = (placement_owner is not None and len(placement_samples) < 128
-                       and name.startswith("diffusion_model.") and relative.startswith(placement_prefixes)
-                       and hasattr(module, "parameters_manual_cast") and bool(params)
-                       and all(type(p) is torch.nn.Parameter and p.device.type == "cpu"
-                               and p.dtype in (torch.float16, torch.bfloat16, torch.float32)
-                               and p.is_contiguous() for p in params.values()))
-            if measure:
-                stream = torch.cuda.current_stream(device_to)
-                start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-                start.record(stream)
-                module.to(device_to)
-                end.record(stream)
-                placement_samples.append((relative, start, end))
-            else:
-                module.to(device_to)
+        from backend.resident_placement import placement_transfer
+        with phase("placement/resident weight transfer"), placement_transfer(
+                self, device_to, full_load=full_load, force_patch_weights=force_patch_weights) as transfer:
+            for x in load_completely:
+                _, name, module, params = x
+                relative = name.removeprefix("diffusion_model.")
+                measure = (placement_owner is not None and len(placement_samples) < 128
+                           and name.startswith("diffusion_model.") and relative.startswith(placement_prefixes)
+                           and hasattr(module, "parameters_manual_cast") and bool(params)
+                           and all(type(p) is torch.nn.Parameter and p.device.type == "cpu"
+                                   and p.dtype in (torch.float16, torch.bfloat16, torch.float32)
+                                   and p.is_contiguous() for p in params.values()))
+                if measure:
+                    stream = torch.cuda.current_stream(device_to)
+                    start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+                    start.record(stream)
+                    transfer.move(name, module)
+                    end.record(stream)
+                    placement_samples.append((relative, start, end))
+                else:
+                    transfer.move(name, module)
 
         from backend.gate_up_packing import pack_offloaded_gate_up
         with phase("placement/coalesce and pin offloaded weights"):
@@ -852,6 +855,8 @@ class ModelPatcher:
         from modules.batch_resources import evict_bulk_graph
         evict_bulk_graph(self.model)
         if unpatch_weights:
+            from backend.resident_placement import restore_all_shadows
+            restore_all_shadows(self, device_to)
             self.unpin_all_weights()
             if self.model.model_lowvram:
                 for m in self.model.modules():
@@ -895,6 +900,8 @@ class ModelPatcher:
         patch_counter = 0
         unload_list = self._load_list()
         unload_list.sort()
+        from backend.resident_placement import shadow_restore_allowed, restore_cpu_shadow
+        restore_shadows = not force_patch_weights and shadow_restore_allowed(self, device_to)
 
         offload_buffer = self.model.model_offload_buffer_memory
         if len(unload_list) > 0:
@@ -929,7 +936,8 @@ class ModelPatcher:
                 bias_key = "{}.bias".format(n)
                 if move_weight:
                     cast_weight = self.force_cast_weights
-                    m.to(device_to)
+                    if not (restore_shadows and restore_cpu_shadow(self, n, m, device_to)):
+                        m.to(device_to)
                     if lowvram_possible:
                         if weight_key in self.patches:
                             if force_patch_weights:
