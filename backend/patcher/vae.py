@@ -315,6 +315,9 @@ class VAE:
         return n
 
     def _load_for_decode(self, samples, memory_used):
+        if not self.is_wan or self.device.type != "cuda":
+            memory_management.load_models_gpu([self.patcher], memory_required=memory_used)
+            return
         from backend.placement_scope import placement_scope
         from backend.wan_decode_transfer import requested_decoder_scope
         scope = requested_decoder_scope(self, samples) if self.is_wan else ()
@@ -361,9 +364,22 @@ class VAE:
 
     def decode_tiled_(self, samples, tile_x=64, tile_y=64, overlap=16, output_device=None):
         output_device = self.output_device if output_device is None else output_device
-        decode_fn = lambda a: self.first_stage_model.decode(a.to(self.vae_dtype).to(self.device)).float()
-        allow_pair = None
         from backend.single_gpu_fastpaths import single_gpu_flag
+        from backend.vae_tile_transfer import float_tile, stage_decode_tiles
+        transfer_enabled = single_gpu_flag("vae_host_tile_transfer")
+        tiles = ((tile_y * 2, tile_x // 2), (tile_y // 2, tile_x * 2), (tile_y, tile_x))
+        staged = stage_decode_tiles(samples, self.device, self.vae_dtype, tiles,
+                                    self.memory_used_decode, output_device, enabled=transfer_enabled)
+        reused = staged is not samples
+        samples = staged
+
+        def decode_fn(a):
+            value = a.to(self.vae_dtype).to(self.device)
+            if reused:
+                value = value.contiguous()
+            return float_tile(self.first_stage_model.decode(value), output_device, enabled=transfer_enabled)
+
+        allow_pair = None
         if single_gpu_flag("remaining_experiments") and samples.ndim == 4 and self.device.type == "cuda":
             from backend.nn.vae import IntegratedAutoencoderKL, AutoencoderKLFlux2
             from backend.sampling.invariant_cache import cache_dependencies_safe
@@ -396,12 +412,32 @@ class VAE:
 
     def decode_tiled_3d(self, samples, tile_t=999, tile_x=32, tile_y=32, overlap=(1, 8, 8), output_device=None):
         output_device = self.output_device if output_device is None else output_device
-        decode_fn = lambda a: self._decode_model(a.to(device=self.device, dtype=self.vae_dtype)).float()
+        from backend.single_gpu_fastpaths import single_gpu_flag
+        from backend.vae_tile_transfer import float_tile, stage_decode_tiles
+        transfer_enabled = single_gpu_flag("vae_host_tile_transfer")
+        staged = stage_decode_tiles(samples, self.device, self.vae_dtype, ((tile_t, tile_y, tile_x),),
+                                    self.memory_used_decode, output_device, enabled=transfer_enabled)
+        reused = staged is not samples
+        samples = staged
+
+        def decode_fn(a):
+            value = a.to(device=self.device, dtype=self.vae_dtype)
+            if reused:
+                value = value.contiguous()
+            return float_tile(self._decode_model(value), output_device, enabled=transfer_enabled)
+
         return self.process_output(tiled_scale_multidim(samples, decode_fn, tile=(tile_t, tile_x, tile_y), overlap=overlap, upscale_amount=self.upscale_ratio, out_channels=self.output_channels, index_formulas=self.upscale_index_formula, output_device=output_device))
 
     def encode_tiled_(self, pixel_samples, tile_x=512, tile_y=512, overlap=64, output_device=None):
         output_device = self.output_device if output_device is None else output_device
-        encode_fn = lambda a: self.first_stage_model.encode((self.process_input(a)).to(self.vae_dtype).to(self.device)).float()
+        from backend.single_gpu_fastpaths import single_gpu_flag
+        from backend.vae_tile_transfer import float_tile
+        transfer_enabled = single_gpu_flag("vae_host_tile_transfer")
+
+        def encode_fn(a):
+            value = self.first_stage_model.encode(self.process_input(a).to(self.vae_dtype).to(self.device))
+            return float_tile(value, output_device, enabled=transfer_enabled)
+
         scale = 1 / self.downscale_ratio
         common = dict(upscale_amount=scale, out_channels=self.latent_channels, output_device=output_device)
         samples = tiled_scale(pixel_samples, encode_fn, tile_x, tile_y, overlap, **common)
@@ -417,7 +453,14 @@ class VAE:
 
     def encode_tiled_3d(self, samples, tile_t=9999, tile_x=512, tile_y=512, overlap=(1, 64, 64), output_device=None):
         output_device = self.output_device if output_device is None else output_device
-        encode_fn = lambda a: self.first_stage_model.encode((self.process_input(a)).to(self.vae_dtype).to(self.device)).float()
+        from backend.single_gpu_fastpaths import single_gpu_flag
+        from backend.vae_tile_transfer import float_tile
+        transfer_enabled = single_gpu_flag("vae_host_tile_transfer")
+
+        def encode_fn(a):
+            value = self.first_stage_model.encode(self.process_input(a).to(self.vae_dtype).to(self.device))
+            return float_tile(value, output_device, enabled=transfer_enabled)
+
         return tiled_scale_multidim(samples, encode_fn, tile=(tile_t, tile_x, tile_y), overlap=overlap, upscale_amount=self.downscale_ratio, out_channels=self.latent_channels, downscale=True, index_formulas=self.downscale_index_formula, output_device=output_device)
 
     def decode(self, samples_in: torch.Tensor, output_device=None, *, legacy_dtype=None):
