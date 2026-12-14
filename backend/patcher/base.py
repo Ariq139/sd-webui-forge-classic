@@ -793,14 +793,13 @@ class ModelPatcher:
                 else:
                     transfer.move(name, module)
 
-        from backend.gate_up_packing import pack_offloaded_gate_up
-        with phase("placement/coalesce and pin offloaded weights"):
-            pack_offloaded_gate_up(self, offloaded)
-
-            for x in offloaded:
-                n = x[1]
-                params = x[3]
-                for param in params:
+            # Offloaded CPU preparation can overlap queued, disjoint H2D
+            # transfers. The enclosing owner scope drains before publication.
+            from backend.gate_up_packing import pack_offloaded_gate_up
+            from backend.placement_preparation import pin_jobs
+            with phase("placement/coalesce and pin offloaded weights"):
+                pack_offloaded_gate_up(self, offloaded)
+                for n, param in pin_jobs(offloaded, selective=transfer.enabled):
                     self.pin_weight_to_device(key_param_name_to_key(n, param))
 
         usable_stat = "{:.2f} MB usable, ".format(lowvram_model_memory / (1024 * 1024)) if lowvram_model_memory < 1e32 else ""
@@ -901,7 +900,7 @@ class ModelPatcher:
         unload_list = self._load_list()
         unload_list.sort()
         from backend.resident_placement import shadow_restore_allowed, restore_cpu_shadow
-        restore_shadows = not force_patch_weights and shadow_restore_allowed(self, device_to)
+        restore_shadows = shadow_restore_allowed(self, device_to, force_patch_weights=force_patch_weights)
 
         offload_buffer = self.model.model_offload_buffer_memory
         if len(unload_list) > 0:

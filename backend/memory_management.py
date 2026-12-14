@@ -1887,9 +1887,11 @@ def spill_text_encoder(patcher):
 def reclaim_host_pins():
     """Release owned registrations only at model-placement boundaries."""
     global PINNING_SUSPENDED
+    from backend.resident_shadows import has_shadows, reclaim_shadows
+    if not TOTAL_PINNED_MEMORY and not has_shadows():
+        return 0
     pressure = host_pressure_level(force=True)
     if pressure:
-        from backend.resident_shadows import reclaim_shadows
         reclaim_shadows()
     if not TOTAL_PINNED_MEMORY or pressure < 2:
         return 0

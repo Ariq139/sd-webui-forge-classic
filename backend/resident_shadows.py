@@ -89,6 +89,10 @@ def pool_for(root, capacity):
     return pool, limit
 
 
+def has_shadows():
+    return any(pool.bytes for pool in list(_POOLS.values()))
+
+
 def reclaim_shadows():
     for pool in list(_POOLS.values()):
         pool.clear()

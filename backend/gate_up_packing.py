@@ -123,7 +123,16 @@ def pack_offloaded_gate_up(patcher, offloaded):
     offloaded_names = {entry[1] for entry in offloaded}
     candidate_parents = candidate_parent_names(offloaded_names)
     identities = storage_counts = None
-    for name, parent in patcher.model.named_modules():
+    from backend.resident_placement import native_transfer_request
+    from backend.placement_preparation import phase_priority, should_coalesce
+    selective = not text and native_transfer_request(patcher)
+    budget = None
+    parents = patcher.model.named_modules()
+    if selective:
+        from backend.prefetch_runtime import request_workspace_cap
+        budget = request_workspace_cap()
+        parents = sorted(parents, key=lambda item: phase_priority(item[0]))
+    for name, parent in parents:
         if name not in candidate_parents:
             continue
         if text and id(parent) not in allowed_parents:
@@ -162,6 +171,8 @@ def pack_offloaded_gate_up(patcher, offloaded):
         if joined is not None:
             if getattr(args, "pin_quantized_weights", False):
                 patcher.pin_projection_group(weight_keys, joined)
+            continue
+        if budget is not None and not should_coalesce(group, budget):
             continue
         # Build alias evidence only when a group actually needs repacking.
         # Already coalesced groups and ineligible models avoid this scan.

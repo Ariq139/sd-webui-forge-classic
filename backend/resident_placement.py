@@ -28,12 +28,28 @@ def _contract(patcher):
             and not patcher.force_cast_weights and not patcher.weight_inplace_update
             and not getattr(patcher, "extra_model_patchers_during_sampling", None)
             and not getattr(patcher.model.diffusion_model, "_anima_shard_devices", None)
-            and cache_dependencies_safe(patcher.model))
+            and set(patcher.model_options) <= {"transformer_options"}
+            and set(patcher.model_options.get("transformer_options", {})) <= {"sampling_sigmas"}
+            and not patcher.model._forward_hooks and not patcher.model._forward_pre_hooks
+            and cache_dependencies_safe(patcher.model.diffusion_model))
+
+
+def native_transfer_request(patcher):
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    if not single_gpu_flag("krea_resident_transfers"):
+        return False
+    from backend.krea_txt2img import current_text_sampling
+    state = current_text_sampling()
+    return state is not None and state.patcher is patcher and state.immutable() and _contract(patcher)
 
 
 def _leaf(module):
     from backend.operations_mixed_precision import is_native_mixed_linear
-    return (is_native_mixed_linear(module) and not module._modules and not module._buffers
+    from backend.quant_ops import QuantizedTensor
+    weight = getattr(module, "weight", None)
+    return (is_native_mixed_linear(module) and type(weight) is QuantizedTensor
+            and weight._layout_cls == "TensorWiseINT8Layout"
+            and not module._modules and not module._buffers
             and set(module._parameters) <= {"weight", "bias"} and module.bias is None
             and not module.weight_function and not module.bias_function
             and not getattr(module, "forge_force_cast_weights", False)
@@ -45,10 +61,14 @@ def _leaf(module):
 def _storage_counts(root):
     from backend.quant_ops import QuantizedTensor
     counts, identities = Counter(), Counter()
-    for _, weight in root.named_parameters(remove_duplicate=False):
+    from dataclasses import fields
+    for _, weight in (*root.named_parameters(remove_duplicate=False), *root.named_buffers(remove_duplicate=False)):
         identities[id(weight)] += 1
         if type(weight) is QuantizedTensor:
-            parts = (weight._qdata, getattr(weight._params, "scale", None))
+            try:
+                parts = (weight._qdata, *(getattr(weight._params, f.name) for f in fields(weight._params)))
+            except (AttributeError, TypeError):
+                return None
         else:
             parts = (weight,)
         for part in parts:
@@ -66,6 +86,7 @@ class PlacementTransfer:
         self.pending = []
         self.pending_bytes = 0
         self.counts = None
+        self.checked_counts = False
         if enabled:
             self.pool, self.limit = pool_for(patcher.model, capacity)
 
@@ -80,27 +101,32 @@ class PlacementTransfer:
         if not self.enabled or not _leaf(module):
             if pool is not None:
                 pool.drop(name)
-            self.drain()
             module.to(self.device)
             return
         weight = module.weight
-        if pool is not None and pool.matches(name, weight) and weight.device == self.device:
+        if weight.device == self.device:
+            if pool is not None and not pool.matches(name, weight):
+                pool.drop(name)
+            # Exact native leaf, already at its requested device. Avoid
+            # reconstructing its packed wrapper just to repeat a no-op move.
             return
         if pool is not None:
             pool.drop(name)
         from backend.quantized_storage import int8_storage
         storage = int8_storage(weight)
         if storage is None or None in storage.versions or weight_stamp(weight) is None:
-            self.drain()
             module.to(self.device)
             return
         size = sum(t.untyped_storage().nbytes() for t in storage.parts)
-        if self.counts is None:
+        if not self.checked_counts:
             self.counts = _storage_counts(self.patcher.model)
+            self.checked_counts = True
+        if self.counts is None:
+            module.to(self.device)
+            return
         counts, identities = self.counts
         if (identities[id(weight)] != 1
                 or any(counts[t.untyped_storage().data_ptr()] != 1 for t in storage.parts)):
-            self.drain()
             module.to(self.device)
             return
         # Submit ordinary copies on the caller's stream. Keep every source
@@ -117,14 +143,11 @@ class PlacementTransfer:
 
 @contextmanager
 def placement_transfer(patcher, device, *, full_load, force_patch_weights):
-    from backend.krea_txt2img import current_text_sampling
     from backend import memory_management as mm
     from backend.memory_pressure import windows_commit_headroom
-    state = current_text_sampling()
     enabled = (not full_load and not force_patch_weights and getattr(device, "type", None) == "cuda"
-               and state is not None and state.patcher is patcher and state.immutable()
                and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
-               and not torch.cuda.is_current_stream_capturing() and _contract(patcher))
+               and native_transfer_request(patcher) and not torch.cuda.is_current_stream_capturing())
     capacity = 0
     if enabled:
         memory = psutil.virtual_memory()
@@ -151,17 +174,21 @@ def restore_cpu_shadow(patcher, name, module, device):
     return True
 
 
-def shadow_restore_allowed(patcher, device):
+def shadow_restore_allowed(patcher, device, *, force_patch_weights=False):
     pool = existing_pool(patcher.model)
     if pool is None or not pool.entries:
         return False
     # Only restore across an unchanged native placement. Otherwise discard
     # optional owners and let normal device movement preserve current weights.
-    allowed = (device == patcher.offload_device and _contract(patcher)
+    allowed = (not force_patch_weights and device == patcher.offload_device and _contract(patcher)
                and patcher.model.current_weight_patches_uuid == patcher.patches_uuid
                and not torch.cuda.is_current_stream_capturing())
     if not allowed:
         pool.clear()
+    else:
+        # All source owners must remain valid until native consumers finish.
+        # One boundary wait replaces the individual D2H copy waits.
+        torch.cuda.current_stream(patcher.load_device).synchronize()
     return allowed
 
 

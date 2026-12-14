@@ -286,9 +286,10 @@ def _load_quantized_module(module: torch.nn.Module, super_load, state_dict: dict
         # A deferred native INT8 payload can be read as a versioned tensor
         # without another full CPU allocation. Keep its small scale versioned
         # too; never clone an eager/versionless matrix merely for a shadow.
-        versioned = (module.quant_format == "int8_tensorwise" and torch.device(device).type == "cpu"
+        versioned = (module.quant_format == "int8_tensorwise" and single_gpu_flag("krea_resident_transfers")
+                     and device is not None and torch.device(device).type == "cpu"
                      and weight.device.type == "cpu" and weight.dtype == torch.int8
-                     and not weight.is_inference() and single_gpu_flag("krea_resident_transfers")
+                     and not weight.is_inference()
                      and scales["scale"].numel() * scales["scale"].element_size() <= 256 * 1024)
         if versioned:
             with torch.inference_mode(False), torch.no_grad():
