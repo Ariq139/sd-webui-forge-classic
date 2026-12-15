@@ -597,6 +597,8 @@ class ModelPatcher:
     def load(self, device_to=None, lowvram_model_memory=0, force_patch_weights=False, full_load=False):
         from modules.batch_resources import evict_bulk_graph
         evict_bulk_graph(self.model)
+        from backend.resident_denoiser_graph import discard_resident_graph
+        discard_resident_graph(self.model)
         mem_counter = 0
         patch_counter = 0
         lowvram_counter = 0
@@ -856,6 +858,8 @@ class ModelPatcher:
     def unpatch_model(self, device_to=None, unpatch_weights=True):
         from modules.batch_resources import evict_bulk_graph
         evict_bulk_graph(self.model)
+        from backend.resident_denoiser_graph import discard_resident_graph
+        discard_resident_graph(self.model)
         if unpatch_weights:
             from backend.resident_placement import restore_all_shadows
             restore_all_shadows(self, device_to)
@@ -898,6 +902,8 @@ class ModelPatcher:
     def partially_unload(self, device_to, memory_to_free=0, force_patch_weights=False):
         from modules.batch_resources import evict_bulk_graph
         evict_bulk_graph(self.model)
+        from backend.resident_denoiser_graph import discard_resident_graph
+        discard_resident_graph(self.model)
         memory_freed = 0
         shadow_freed = 0
         patch_counter = 0

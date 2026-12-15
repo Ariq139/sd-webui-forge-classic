@@ -16,7 +16,9 @@ _BATCH_FEATURES = ("remaining_experiments", "shared_activation_quantization",
                    "pack_int8_qkv", "weight_prefetch_mib", "adaptive_prefetch",
                    "reuse_prefetch_buffers", "krea_reference_cache",
                    "resident_denoiser_graph_mib", "krea_hot_residency",
-                   "cuda_stream", "shared_qkv_output")
+                   "cuda_stream", "shared_qkv_output", "krea_comfy_memory",
+                   "krea_resident_transfers", "krea_fit_packing", "krea_fit_text_fusion",
+                   "krea_txt2img_bounded_swiglu", "krea_txt2img_modulation_cache", "krea_streamed_int8")
 # CPU coalescing changes no GPU placement budget. Runtime admission is
 # separate and still requires a live workspace and native INT8 operands.
 _PLACEMENT_FEATURES = frozenset(("pack_int8_gate_up", "pack_int8_qkv"))

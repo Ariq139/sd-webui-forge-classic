@@ -97,7 +97,8 @@ def persistent_outputs(model, kind, source, options, dependencies, compute, *, g
     from backend.args import args
     from modules.shared import opts
     state = current_text_sampling()
-    if state is None or state.model is not model or (kind == "modulation" and not experiment("krea_txt2img_modulation_cache")):
+    from backend.krea_batch_policy import batch_guard_active
+    if batch_guard_active() or state is None or state.model is not model or (kind == "modulation" and not experiment("krea_txt2img_modulation_cache")):
         return compute()
     if (not state.immutable()
             or not opts.persistent_cond_cache or mm.host_pressure_level() != 0
@@ -124,7 +125,8 @@ def persistent_outputs(model, kind, source, options, dependencies, compute, *, g
     precision = (torch.get_float32_matmul_precision(), bool(torch.backends.cuda.matmul.allow_tf32),
                  bool(args.experimental_performance), bool(getattr(args, "krea_txt2img_bounded_swiglu", False)),
                  bool(getattr(args, "native_int8_mlp_activation", False)),
-                 bool(getattr(args, "shared_activation_quantization", False)))
+                 bool(getattr(args, "shared_activation_quantization", False)),
+                 bool(getattr(args, "krea_fit_text_fusion", False)))
     namespace = (state.revision, source.device, precision)
     current = _CACHES.get(model)
     if current is None or current[0] != namespace:

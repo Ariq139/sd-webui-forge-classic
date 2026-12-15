@@ -99,6 +99,9 @@ class ReplaySlot:
             baseline = torch.cuda.memory_allocated(device)
             self.stream.wait_stream(current)
             with torch.cuda.stream(self.stream):
+                for value in values.values():
+                    if type(value) is torch.Tensor:
+                        value.record_stream(self.stream)
                 result = invoke(values)
             current.wait_stream(self.stream)
             result.record_stream(current)
@@ -110,6 +113,10 @@ class ReplaySlot:
             return result
         self.stream.wait_stream(current)
         with torch.cuda.stream(self.stream):
+            # Input copies on the graph stream can outlive caller references.
+            for value in values.values():
+                if type(value) is torch.Tensor:
+                    value.record_stream(self.stream)
             if self.graph is None:
                 baseline = torch.cuda.memory_allocated(device)
                 reserved = torch.cuda.memory_reserved(device)
@@ -171,10 +178,11 @@ def sampling_graph_scope():
         _SLOT.reset(token)
 
 
-def discard_resident_graph():
+def discard_resident_graph(model=None):
     slot = _SLOT.get()
     if slot is not None and slot.key is not None:
-        slot.disable()
+        if model is None or slot.key[0] in (id(model), id(getattr(model, "diffusion_model", None))):
+            slot.disable()
 
 
 def graph_scope_active():

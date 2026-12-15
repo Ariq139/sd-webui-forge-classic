@@ -166,12 +166,17 @@ def try_streamed_int8(layer, x):
         used = [False, False]
         ring = None
         if needs_pin:
-            from backend.host_tile_ring import acquire_ring
-            ring = acquire_ring(scratch, width, k, width if scale.numel() != 1 else 1)
-            if ring is None:
-                from backend.deferred_pins import ensure_demand_pin
-                if not ensure_demand_pin(layer) or not q.is_pinned() or not scale.is_pinned():
+            # Prefer a successful one-time registration over repeated CPU
+            # tile memcpy on every diffusion step. The ring is a bounded
+            # fallback for weights that cannot be registered in full.
+            from backend.deferred_pins import ensure_demand_pin
+            if not ensure_demand_pin(layer):
+                from backend.host_tile_ring import acquire_ring
+                ring = acquire_ring(scratch, width, k, width if scale.numel() != 1 else 1)
+                if ring is None:
                     return None
+            elif not q.is_pinned() or not scale.is_pinned():
+                return None
         convrot = w._params.convrot
         # The pinned registry dispatch must select the same CUDA backend for
         # the original geometry and each output tile. A proxy avoids a full

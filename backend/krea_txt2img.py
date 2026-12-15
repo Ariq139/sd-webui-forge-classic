@@ -126,8 +126,9 @@ def suspend_text_sampling():
 
 def experiment(name):
     from backend.args import args
+    from backend.performance_profile import feature_value
     return (current_text_sampling() is not None and getattr(args, "experimental_performance", False)
-            and getattr(args, name, False))
+            and feature_value(args, name))
 
 
 def live_reserve(shape, patch, width, mlp_width, element, text_tokens):
@@ -252,7 +253,9 @@ def try_bounded_swiglu(module, x):
     transfer = max(m.weight._qdata.numel() + m.weight._params.scale.numel() * 4
                    for m in (module.gate, module.up, module.down))
     need = count * (hidden_width + module.down.out_features) * x.element_size() + transfer + 24 * MIB
-    if torch.cuda.mem_get_info(x.device)[0] < need + 384 * MIB:
+    native_need = need + count * hidden_width * x.element_size()
+    from backend.optional_memory_policy import use_bounded_workspace
+    if not use_bounded_workspace(x.device, native_need, need, 384 * MIB):
         return None
     scratch = _SCRATCH.get()
     if scratch is None:
@@ -319,8 +322,12 @@ def try_bounded_text_fusion(module, x, options):
     chunk = text_fusion_chunk(x.shape[0], x.shape[1], x.shape[2], hidden, x.element_size())
     if not 0 < chunk < x.shape[0]:
         return None
-    # Extra input ownership enables a safe legacy retry after an optional OOM.
-    if torch.cuda.mem_get_info(x.device)[0] < x.numel() * x.element_size() + 384 * MIB:
+    # Keep full native GEMMs when their workspace fits. The clone is
+    # charged to the bounded alternative, not hidden in the estimate.
+    per_layer = x.shape[1] * (4 * x.shape[2] + 2 * hidden) * x.element_size()
+    from backend.optional_memory_policy import use_bounded_workspace
+    if not use_bounded_workspace(x.device, x.shape[0] * per_layer,
+                                 x.numel() * x.element_size() + chunk * per_layer, 384 * MIB):
         return None
     from backend.performance import record_region
     from backend import memory_management

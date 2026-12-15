@@ -53,8 +53,10 @@ def requested_decoder_scope(vae, samples):
     scope = decoder_scope(model, mm.module_size, extra)
     # A model placed externally, outside Forge's accounting, must not have
     # GPU weights silently subtracted from the placement estimate.
-    if not applied_scope(model) and not getattr(model, "model_loaded_weight_memory", 0):
-        if not scope_sources_on_cpu(model, scope):
+    if not applied_scope(model):
+        if getattr(model, "model_loaded_weight_memory", 0) or not scope_sources_on_cpu(model, scope):
+            # A warm unscoped VAE would be unloaded solely to narrow its
+            # placement. Keep it and let ordinary partial eviction work.
             return ()
     return scope
 
