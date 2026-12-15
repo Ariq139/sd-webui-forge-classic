@@ -1,4 +1,4 @@
-"""Experimental public Comfy-Kitchen adapter bypass for audited LoRA factors."""
+"""Experimental public Comfy-Kitchen adapter operations for audited factors."""
 import math
 
 
@@ -70,3 +70,88 @@ def try_lora_bypass(output, inputs, up, down, scale):
         # after unwinding, and do not keep attempting it on this request.
         session.kitchen_bypass_failed = True
     return None
+
+
+def try_adapter_merge(weight, adapter, strength, computation_dtype):
+    """Fuse simple FP32 LoHa/LoKr merges while preserving the base alias."""
+    import torch
+    from backend.kitchen_compat import native_abi_enabled, installed_release
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    from backend.krea_batch_policy import batch_guard_active
+    from modules_forge.packages.comfy.weight_adapter.loha import LoHaAdapter
+    from modules_forge.packages.comfy.weight_adapter.lokr import LoKrAdapter
+    if (not single_gpu_flag("krea_comfy_memory") or batch_guard_active()
+            or not native_abi_enabled() or installed_release() == "0.2.40"
+            or type(weight) is not torch.Tensor or not weight.is_cuda
+            or weight.ndim != 2 or not weight.is_contiguous()
+            or weight.dtype != torch.float32 or computation_dtype != torch.float32
+            or torch.is_grad_enabled() or torch.is_autocast_enabled(weight.device.type)
+            or torch.compiler.is_compiling() or torch.cuda.is_current_stream_capturing()):
+        return None
+    if type(strength) not in (int, float) or not math.isfinite(strength):
+        return None
+    if type(adapter) is LoHaAdapter:
+        a, b, alpha, c, d, t1, t2, dora = adapter.weights
+        if any(t is not None for t in (t1, t2, dora)):
+            return None
+        factors = (a, b, c, d)
+        names = ("w1_up", "w1_down", "w2_up", "w2_down")
+        op = "loha_merge"
+    elif type(adapter) is LoKrAdapter:
+        a, b, alpha, a1, a2, b1, b2, t2, dora = adapter.weights
+        if any(t is not None for t in (a1, a2, b1, b2, t2, dora)):
+            return None
+        factors = (a, b)
+        names = ("w1", "w2")
+        op = "lokr_merge"
+    else:
+        return None
+    if any(type(t) not in (torch.Tensor, torch.nn.Parameter)
+           or t.ndim != 2 or not t.is_floating_point() or not t.is_contiguous()
+           or t.requires_grad or t.numel() == 0 for t in factors):
+        return None
+    n, k = weight.shape
+    scale = float(strength)
+    if op == "loha_merge":
+        if any(up.shape[0] != n or down.shape[1] != k
+               or up.shape[1] != down.shape[0] or down.shape[0] > 64
+               for up, down in ((a, b), (c, d))):
+            return None
+        if alpha is not None:
+            if type(alpha) not in (int, float) or not math.isfinite(alpha):
+                return None
+            scale *= alpha / b.shape[0]
+    elif (a.shape[0] * b.shape[0], a.shape[1] * b.shape[1]) != (n, k):
+        return None
+    if not math.isfinite(scale):
+        return None
+    from backend.physical_vram import cuda_free_bytes
+    need = 4 * (2 * weight.numel() + sum(t.numel() for t in factors))
+    if cuda_free_bytes(weight.device) < need + 512*MIB:
+        return None
+    try:
+        from comfy_kitchen import adapters, registry
+        from comfy_kitchen.exceptions import NoCapableBackendError
+        merge = getattr(adapters, op, None)
+    except ImportError:
+        return None
+    if merge is None:
+        return None
+    from backend import memory_management as mm
+    try:
+        converted = [mm.cast_to_device(t, weight.device, torch.float32) for t in factors]
+        kwargs = dict(zip(names, converted))
+        kwargs.update(weight=weight, scale=scale)
+        if registry.get_capable_backend(op, kwargs) not in ("triton", "tilelang", "cuda"):
+            return None
+        from backend.performance import record_region
+        with record_region("forge::kitchen_" + op):
+            result = merge(**kwargs)
+    except (NoCapableBackendError, torch.cuda.OutOfMemoryError):
+        return None
+    # The public merge is out-of-place. Commit only a valid result.
+    if (type(result) is not torch.Tensor or result.shape != weight.shape
+            or result.dtype != weight.dtype or result.device != weight.device):
+        raise RuntimeError("Invalid native adapter merge result")
+    weight.copy_(result)
+    return weight
