@@ -20,8 +20,20 @@ def _contract(patcher):
     from backend.nn.krea import SingleStreamDiT
     from backend.single_gpu_fastpaths import single_gpu_flag
     from backend.sampling.invariant_cache import cache_dependencies_safe
+    from backend.stage_architectures import stage_roots
+    from backend.patcher.base import ModelPatcher
+    from backend.patcher.unet import UnetPatcher
+    from backend.args import dynamic_args
+    model = getattr(patcher.model, "diffusion_model", None)
+    generalized = (single_gpu_flag("krea_comfy_memory")
+                   and type(patcher) in (ModelPatcher, UnetPatcher)
+                   and bool(stage_roots(model))
+                   and not getattr(patcher, "controlnet_linked_list", None)
+                   and getattr(patcher, "extra_concat_condition", None) is None
+                   and not dynamic_args.ref_latents and not dynamic_args.is_referencing
+                   and dynamic_args.context_handler is None)
     return (single_gpu_flag("krea_resident_transfers")
-            and type(patcher.model) is KModel and type(patcher.model.diffusion_model) is SingleStreamDiT
+            and type(patcher.model) is KModel and (type(model) is SingleStreamDiT or generalized)
             and patcher.offload_device.type == "cpu" and patcher.load_device.type == "cuda"
             and not patcher.patches and not patcher.backup and not patcher.weight_wrapper_patches
             and not patcher.object_patches and not patcher.object_patches_backup
@@ -46,20 +58,14 @@ def native_transfer_request(patcher):
     return state is not None and state.patcher is patcher and state.immutable() and _contract(patcher)
 
 
+def _generalized():
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    return single_gpu_flag("krea_comfy_memory")
+
+
 def _leaf(module):
-    from backend.operations_mixed_precision import is_native_mixed_linear
-    from backend.quant_ops import QuantizedTensor
-    weight = getattr(module, "weight", None)
-    return (is_native_mixed_linear(module) and type(weight) is QuantizedTensor
-            and weight._layout_cls == "TensorWiseINT8Layout"
-            and not module._modules and not module._buffers
-            and set(module._parameters) <= {"weight", "bias"} and module.bias is None
-            and not module.weight_function and not module.bias_function
-            and not getattr(module, "forge_force_cast_weights", False)
-            and getattr(module.to, "__func__", None) is torch.nn.Module.to
-            and getattr(module.register_parameter, "__func__", None) is torch.nn.Module.register_parameter
-            and getattr(module._apply, "__func__", None) is type(module).__dict__.get("_forge_native_apply")
-            and not any(name in vars(module) for name in ("to", "_apply", "register_parameter")))
+    from backend.native_resident_storage import native_linear_leaf
+    return native_linear_leaf(module, generalized=_generalized())
 
 
 def _storage_counts(root):
@@ -122,8 +128,8 @@ class PlacementTransfer:
             return
         if pool is not None:
             pool.drop(name)
-        from backend.quantized_storage import int8_storage
-        storage = int8_storage(weight)
+        from backend.native_resident_storage import resident_storage, DenseStorage
+        storage = resident_storage(weight, generalized=_generalized())
         stamp = weight_stamp(weight)
         if storage is None or None in storage.versions or stamp is None:
             module.to(self.device)
@@ -147,7 +153,14 @@ class PlacementTransfer:
         self.pending.append(weight)
         self.pending_bytes += size
         with torch.inference_mode(False), torch.no_grad():
-            module.to(self.device, non_blocking=True)
+            if type(storage) is DenseStorage:
+                # Module._apply may rebind a dense Parameter's .data in place.
+                # An independent native parameter owner preserves the source
+                # storage and its version without cloning a CPU matrix.
+                module.weight = torch.nn.Parameter(weight.to(self.device, non_blocking=True),
+                                                   requires_grad=False)
+            else:
+                module.to(self.device, non_blocking=True)
         self.queued_bytes += size
         from backend import memory_management as mm
         if (pool is not None and pool.bytes + size <= self.limit
@@ -161,7 +174,8 @@ def placement_transfer(patcher, device, *, full_load, force_patch_weights):
     from backend.memory_pressure import windows_commit_headroom
     enabled = (not full_load and not force_patch_weights and getattr(device, "type", None) == "cuda"
                and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
-               and native_transfer_request(patcher) and not torch.cuda.is_current_stream_capturing())
+               and not torch.cuda.is_current_stream_capturing()
+               and (native_transfer_request(patcher) or (_generalized() and _contract(patcher))))
     capacity = 0
     if enabled:
         memory = psutil.virtual_memory()
@@ -173,7 +187,7 @@ def placement_transfer(patcher, device, *, full_load, force_patch_weights):
     finally:
         transfer.drain()
     if transfer.queued_bytes:
-        mm.logger.info("Native INT8 placement: queued %.0f MiB H2D; retained CPU originals %.0f / %.0f MiB",
+        mm.logger.info("Native placement: queued %.0f MiB H2D; retained CPU originals %.0f / %.0f MiB",
                        transfer.queued_bytes / MIB, transfer.pool.bytes / MIB, transfer.limit / MIB)
 
 

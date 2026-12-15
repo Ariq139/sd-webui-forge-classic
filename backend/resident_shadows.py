@@ -23,8 +23,17 @@ def tensor_stamp(value):
 
 
 def weight_stamp(weight):
-    """The caller admits only the pinned native TensorWiseINT8 layout."""
+    """Stamp dense or admitted packed weights on either placement device."""
     try:
+        if type(weight) is torch.nn.Parameter:
+            stamp = tensor_stamp(weight)
+            if stamp is None:
+                return None
+            return ((stamp,), type(weight), weight.dtype, tuple(weight.shape),
+                    tuple(weight.stride()), weight.requires_grad)
+        if weight._layout_cls != "TensorWiseINT8Layout":
+            from backend.native_resident_storage import packed_stamp
+            return packed_stamp(weight, tensor_stamp)
         p = weight._params
         # Wrapper tensors need not expose data_ptr/storage. Track their
         # identity and version plus both actual backing tensors.
