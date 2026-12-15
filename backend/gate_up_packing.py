@@ -224,6 +224,11 @@ def _try_packed(source, layers, flag, *, equal_width=False, contiguous_outputs=F
         return None
     group = _group(layers, equal_width=equal_width, allow_lora=allow_lora)
     if group is None:
+        if (single_gpu_flag("krea_comfy_memory") and layers
+                and getattr(layers[0], "layout_type", None) == "AsymW4A8Int8Layout"):
+            from backend.grouped_projection_packing import try_grouped_projections
+            return try_grouped_projections(source, layers, equal_width=equal_width,
+                                           contiguous_outputs=contiguous_outputs)
         return None
     from backend.krea_batch_policy import batch_guard_active, batch_optional_allowance
     guarded = batch_guard_active()
