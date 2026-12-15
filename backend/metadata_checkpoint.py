@@ -71,13 +71,41 @@ class DeferredTensor:
 
 
 class _Source:
-    def __init__(self, path, reader, signature):
+    def __init__(self, path, reader, signature, direct_stack=None):
         self.path, self.reader, self.signature = path, reader, signature
+        self.direct_stack = direct_stack
+        self.destination = None
+        self.direct_declined = False
+
+    def direct_destination(self):
+        if self.direct_stack is None or self.direct_declined:
+            return None
+        if self.destination is None:
+            from backend.checkpoint_destination import CheckpointDestination
+            # Keep one read handle per source, only for the planning lifetime.
+            try:
+                handle = open(self.path, "rb", buffering=0)
+            except OSError:
+                self.direct_declined = True
+                return None
+            try:
+                self.destination = CheckpointDestination(self.path, handle, self.signature)
+            except (ValueError, UnicodeError):
+                handle.close()
+                self.direct_declined = True
+                return None
+            except BaseException:
+                handle.close()
+                raise
+            self.direct_stack.callback(handle.close)
+        return self.destination
 
     def read(self, key, shape, dtype):
         if _signature(self.path) != self.signature:
             raise RuntimeError(f"Checkpoint changed during load: {self.path}")
         tensor = self.reader.get_tensor(key)
+        if _signature(self.path) != self.signature:
+            raise RuntimeError(f"Checkpoint changed during load: {self.path}")
         if tensor.shape != shape or tensor.dtype != dtype:
             raise RuntimeError(f"Checkpoint tensor metadata changed: {key}")
         return tensor
@@ -88,6 +116,7 @@ class MetadataCheckpoint:
         self.stack = ExitStack()
         self.disable_mmap = disable_mmap
         self.opener = opener or safetensors.safe_open
+        self.native_opener = opener is None
         self.small_bytes = small_bytes
         self.small_total = 0
 
@@ -113,7 +142,8 @@ class MetadataCheckpoint:
                 raise MetadataPlanUnsupported("pread backend unavailable") from error
             context = self.opener(path, framework="pt", device="cpu")
         reader = self.stack.enter_context(context)
-        source = _Source(path, reader, signature)
+        source = _Source(path, reader, signature,
+                         self.stack if backend == "pread" and self.native_opener else None)
         result = {}
         small_keys = []
         for key in reader.keys():

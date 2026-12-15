@@ -16,7 +16,8 @@ def can_consume(model, state):
                     for m in model.modules()))
 
 
-def consume_state_dict(model, state, *, assign=False, normalize=None, materialize=None):
+def consume_state_dict(model, state, *, assign=False, normalize=None, materialize=None,
+                       direct_read=None):
     if not can_consume(model, state):
         raise ValueError("Checkpoint is not eligible for destructive loading")
     missing, unexpected, errors = [], [], []
@@ -31,7 +32,10 @@ def consume_state_dict(model, state, *, assign=False, normalize=None, materializ
             own_names = (*module._parameters, *module._buffers, "_extra_state")
             for key in list(local):
                 if not standard or key[len(prefix):] in own_names:
-                    local[key] = materialize(local[key])
+                    destination = None
+                    if direct_read is not None and standard and not assign:
+                        destination = direct_read(module, key[len(prefix):], local[key])
+                    local[key] = materialize(local[key]) if destination is None else destination
         if normalize is not None:
             for name in (*module._parameters, *module._buffers):
                 key = prefix + name
