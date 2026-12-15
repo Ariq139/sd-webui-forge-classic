@@ -89,9 +89,9 @@ class PrefetchSession:
         self.batch_acceleration_failed = False
 
     def close_ordinary(self):
-        if self.ordinary is not None:
-            self.ordinary.close()
-            self.ordinary = None
+        ordinary, self.ordinary = self.ordinary, None
+        if ordinary is not None:
+            ordinary.close()
 
     def acquire(self, owner, device, signature, budget, persistent):
         self.close_ordinary()

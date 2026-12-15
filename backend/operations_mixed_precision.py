@@ -786,6 +786,12 @@ def linear_input_act(linear: torch.nn.Linear, x: torch.Tensor, input_act: str, a
             return out
         return torch.addcmul(residual, out, residual_scale)
 
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    if single_gpu_flag("krea_comfy_memory") and input_act in ("rms_norm", "situ"):
+        compound = try_native_int8_input_act(linear, x, input_act, act_weight=act_weight,
+                                            act_eps=act_eps, residual=residual, residual_scale=residual_scale)
+        if compound is not None:
+            return compound
     weight = linear.weight
     full_precision_mm = getattr(linear, "_full_precision_mm", False)
 
@@ -826,7 +832,8 @@ def linear_input_act(linear: torch.nn.Linear, x: torch.Tensor, input_act: str, a
             )
 
 
-def try_native_int8_input_act(linear, x, input_act):
+def try_native_int8_input_act(linear, x, input_act, *, act_weight=None, act_eps=0.0,
+                             residual=None, residual_scale=None):
     """Opt-in activation fusion only for the pinned native ConvRot implementation.
 
     Unlike linear_input_act, this helper deliberately does not bypass the
@@ -840,6 +847,10 @@ def try_native_int8_input_act(linear, x, input_act):
     from backend.sampling.invariant_cache import cache_dependencies_safe
 
     if not single_gpu_flag("native_int8_mlp_activation") or torch.is_grad_enabled():
+        return None
+    extended = input_act in ("rms_norm", "situ") or residual is not None
+    if extended and (not single_gpu_flag("krea_comfy_memory")
+                     or torch.compiler.is_compiling() or torch.cuda.is_current_stream_capturing()):
         return None
     sample = x[0] if isinstance(x, tuple) else x
     if (type(sample) is not torch.Tensor or not sample.is_cuda
@@ -871,12 +882,37 @@ def try_native_int8_input_act(linear, x, input_act):
             return None
         k = sample.shape[-1]
     else:
-        if input_act not in ("gelu_tanh", "swiglu"):
+        if input_act not in ("gelu_tanh", "swiglu", "situ", "rms_norm"):
             return None
-        if input_act == "swiglu" and sample.shape[-1] % 2:
+        gated = input_act in ("swiglu", "situ")
+        if gated and sample.shape[-1] % 2:
             return None
-        k = sample.shape[-1] // (2 if input_act == "swiglu" else 1)
+        k = sample.shape[-1] // (2 if gated else 1)
     if not k or k != linear.in_features or k % 256:
+        return None
+    if input_act == "rms_norm":
+        import math
+        if (type(act_weight) not in (torch.Tensor, torch.nn.Parameter)
+                or act_weight.shape != (k,) or act_weight.device != sample.device
+                or act_weight.dtype != sample.dtype or not act_weight.is_contiguous()
+                or not isinstance(act_eps, (int, float)) or not math.isfinite(act_eps) or act_eps <= 0):
+            return None
+    elif act_weight is not None:
+        return None
+    if extended and loras is not None:
+        # Fused normalization/residual must not bypass adapter semantics.
+        return None
+    if residual is not None:
+        if (type(residual) is not torch.Tensor or type(residual_scale) is not torch.Tensor
+                or residual.shape != (*sample.shape[:-1], linear.out_features)
+                or residual_scale.numel() != linear.out_features
+                or residual_scale.shape[-1] != linear.out_features
+                or any(t.device != sample.device or t.dtype != sample.dtype or not t.is_contiguous()
+                       for t in (residual, residual_scale))
+                or residual.requires_grad or residual_scale.requires_grad):
+            return None
+        residual_scale = residual_scale.reshape(-1)
+    elif residual_scale is not None:
         return None
     original = x
     if loras is not None:
@@ -919,18 +955,30 @@ def try_native_int8_input_act(linear, x, input_act):
         # is still a measured experiment, not a guaranteed latency win.
         if torch.cuda.mem_get_info(sample.device)[0] < 256 * 1024**2 + sum(t.numel() * t.element_size() for t in x):
             return None
-        x = torch.cat(x, dim=-1)
+        try:
+            x = torch.cat(x, dim=-1)
+        except torch.cuda.OutOfMemoryError:
+            return None
     kwargs = dict(x=x, weight=raw, weight_scale=scale, bias=bias,
                   out_dtype=x.dtype, convrot=True, convrot_groupsize=256,
-                  input_act=input_act, input_act_weight=None, input_act_eps=0.0,
-                  residual=None, residual_scale=None)
+                  input_act=input_act, input_act_weight=act_weight, input_act_eps=act_eps,
+                  residual=residual, residual_scale=residual_scale)
     try:
         if registry.get_capable_backend("int8_linear", kwargs) != "cuda":
             return None
     except NoCapableBackendError:
         return None
-    with record_region("forge::native_int8_mlp_activation"):
-        output = ck.int8_linear(**kwargs)
+    if extended:
+        # Keep the compound call read-only: only an allocation OOM can fall
+        # back. Other CUDA/kernel failures must propagate.
+        try:
+            with record_region("forge::native_int8_compound"):
+                output = ck.int8_linear(**kwargs)
+        except torch.cuda.OutOfMemoryError:
+            return None
+    else:
+        with record_region("forge::native_int8_mlp_activation"):
+            output = ck.int8_linear(**kwargs)
     if loras is None:
         return output
     hidden = F.silu(original[0]).mul_(original[1]) if isinstance(original, tuple) else _eager_input_act(original, input_act)

@@ -767,6 +767,11 @@ def free_memory(memory_required: float, device: torch.device, keep_loaded: list[
     release_idle_prefetch()
     reclaim_host_pins()
     bulk = current_bulk()
+    if device.type == "cuda":
+        from backend.single_gpu_fastpaths import single_gpu_flag
+        if single_gpu_flag("krea_comfy_memory"):
+            from backend.resident_denoiser_graph import release_graph_for_pressure
+            release_graph_for_pressure(device, memory_required, get_free_memory)
     if bulk is not None and bulk.graph is not None and device.type == "cuda":
         if DISABLE_SMART_MEMORY or get_free_memory(device) < memory_required + 512 * 1024**2:
             evict_bulk_graph()

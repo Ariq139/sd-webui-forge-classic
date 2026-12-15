@@ -482,7 +482,7 @@ def weight_prefetch_scope(device, options, enabled=True, *, owner=None, signatur
         state.keep_native_contents = bool(shared and not batch_guard_active()
                                           and single_gpu_flag("krea_comfy_memory"))
     token = _ACTIVE.set(state)
-    completed = False
+    completed = clean = False
     try:
         yield state
         completed = True
@@ -492,14 +492,15 @@ def weight_prefetch_scope(device, options, enabled=True, *, owner=None, signatur
                 state.close(preserve_pool=completed and pool is not None)
             if shared and completed:
                 session.trim_idle()
-        except BaseException:
-            if shared:
-                session.reset()
-            raise
+            clean = True
         finally:
-            if shared and not completed:
-                session.reset()
-            _ACTIVE.reset(token)
+            # Even when cleanup itself raises, do not leak this request's
+            # active prefetch object into the next generation.
+            try:
+                if shared and (not completed or not clean):
+                    session.reset()
+            finally:
+                _ACTIVE.reset(token)
 
 
 def take_prefetched_weight(module, source, device, dtype):

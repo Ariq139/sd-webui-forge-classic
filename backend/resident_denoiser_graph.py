@@ -207,6 +207,19 @@ def graph_replay_ready():
     return slot is not None and not slot.disabled and slot.graph is not None
 
 
+def release_graph_for_pressure(device, required, free_memory):
+    """Release optional completed graph ownership before model eviction."""
+    slot = _SLOT.get()
+    if (slot is None or slot.graph is None or slot.stream is None
+            or slot.stream.device != device or torch.cuda.is_current_stream_capturing()
+            or torch.cuda.current_stream(device) == slot.stream):
+        return False
+    if free_memory(device) >= required:
+        return False
+    slot.disable()
+    return True
+
+
 @contextmanager
 def graph_candidate(enabled):
     token = _CANDIDATE.set(enabled)
