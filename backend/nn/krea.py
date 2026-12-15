@@ -246,10 +246,19 @@ class Attention(nn.Module):
         self.qknorm = QKNorm(self.headdim)
         self.wo = nn.Linear(dim, dim, bias=bias)
 
-    def forward(self, x, freqs=None, mask=None, transformer_options={}, *, query_start=0):
-        with shared_activation_scope(x, (self.wq, self.wk, self.wv, self.gate), allow_lora=type(self) is Attention):
-            packed = try_packed_projection_group(x, self.wq, self.wk, self.wv, self.gate, allow_lora=True) if type(self) is Attention else None
-            q, k, v, gate = (self.wq(x), self.wk(x), self.wv(x), self.gate(x)) if packed is None else packed
+    def forward(self, x, freqs=None, mask=None, transformer_options={}, *, query_start=0, input_norm=None):
+        packed = None
+        if input_norm is not None:
+            from backend.gate_up_packing import try_packed_rms_projection_group
+            packed = try_packed_rms_projection_group(x, input_norm, self.wq, self.wk, self.wv, self.gate)
+            if packed is None:
+                x = input_norm(x)
+        if packed is None:
+            with shared_activation_scope(x, (self.wq, self.wk, self.wv, self.gate), allow_lora=type(self) is Attention):
+                packed = try_packed_projection_group(x, self.wq, self.wk, self.wv, self.gate, allow_lora=True) if type(self) is Attention else None
+                q, k, v, gate = (self.wq(x), self.wk(x), self.wv(x), self.gate(x)) if packed is None else packed
+        else:
+            q, k, v, gate = packed
         q = q.unflatten(-1, (self.heads, self.headdim))
         k = k.unflatten(-1, (self.kvheads, self.headdim))
         v = v.unflatten(-1, (self.kvheads, self.headdim))
@@ -306,6 +315,11 @@ class Attention(nn.Module):
         return self.wo(out * F.sigmoid(gate))
 
 
+_NATIVE_KREA_ATTENTION_FORWARD = Attention.forward
+_NATIVE_KREA_RMS_FORWARD = RMSNorm.forward
+_NATIVE_KREA_RMS_WEIGHT = RMSNorm.fp32_weight
+
+
 class SimpleModulation(nn.Module):
     def __init__(self, dim: int):
         super().__init__()
@@ -339,7 +353,17 @@ class TextFusionBlock(nn.Module):
         self.mlp = SwiGLU(features, multiplier, bias)
 
     def forward(self, x, mask=None, transformer_options={}):
-        x.add_(self.attn(self.prenorm(x), mask=mask, transformer_options=transformer_options))
+        # Krea's main AdaLN blocks include a shift; only this unmodulated
+        # native text-fusion norm can be folded into a combined INT8 GEMM.
+        if (single_gpu_flag("krea_comfy_memory") and type(self) is TextFusionBlock
+                and type(self.attn) is Attention and type(self.prenorm) is RMSNorm
+                and getattr(self.attn.forward, "__func__", None) is _NATIVE_KREA_ATTENTION_FORWARD
+                and getattr(self.prenorm.forward, "__func__", None) is _NATIVE_KREA_RMS_FORWARD
+                and getattr(self.prenorm.fp32_weight, "__func__", None) is _NATIVE_KREA_RMS_WEIGHT
+                and cache_dependencies_safe(self.attn, self.prenorm)):
+            x.add_(self.attn(x, mask=mask, transformer_options=transformer_options, input_norm=self.prenorm))
+        else:
+            x.add_(self.attn(self.prenorm(x), mask=mask, transformer_options=transformer_options))
         x.add_(self.mlp(self.postnorm(x)))
         return x
 

@@ -213,7 +213,25 @@ def try_packed_projection_group(source, *layers, allow_lora=False):
     return try_batch_optional(lambda: _try_packed(source, layers, "pack_int8_qkv", contiguous_outputs=True, allow_lora=allow_lora))
 
 
-def _try_packed(source, layers, flag, *, equal_width=False, contiguous_outputs=False, allow_lora=False):
+def try_packed_rms_projection_group(source, norm, *layers):
+    """Fuse an unmodulated norm only into an already coalesced native group."""
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    from backend.krea_batch_policy import batch_guard_active
+    from backend.krea_txt2img import current_text_sampling
+    if (not single_gpu_flag("krea_comfy_memory") or batch_guard_active()
+            or not source.is_cuda or torch.cuda.is_current_stream_capturing()):
+        return None
+    state = current_text_sampling()
+    if state is None or not state.immutable():
+        return None
+    try:
+        return _try_packed(source, layers, "pack_int8_qkv", contiguous_outputs=True, rms_norm=norm)
+    except torch.cuda.OutOfMemoryError:
+        # Read-only optional projection; the ordinary norm/linear path may retry.
+        return None
+
+
+def _try_packed(source, layers, flag, *, equal_width=False, contiguous_outputs=False, allow_lora=False, rms_norm=None):
     from backend.single_gpu_fastpaths import single_gpu_flag
     from backend.args import args
     if (not single_gpu_flag(flag)
@@ -224,7 +242,7 @@ def _try_packed(source, layers, flag, *, equal_width=False, contiguous_outputs=F
         return None
     group = _group(layers, equal_width=equal_width, allow_lora=allow_lora)
     if group is None:
-        if (single_gpu_flag("krea_comfy_memory") and layers
+        if (rms_norm is None and single_gpu_flag("krea_comfy_memory") and layers
                 and getattr(layers[0], "layout_type", None) == "AsymW4A8Int8Layout"):
             from backend.grouped_projection_packing import try_grouped_projections
             return try_grouped_projections(source, layers, equal_width=equal_width,
@@ -262,6 +280,8 @@ def _try_packed(source, layers, flag, *, equal_width=False, contiguous_outputs=F
             return None
     first = group[0]
     raw = joined_rows_many(*(item[1] for item in group))
+    if rms_norm is not None and (raw is None or loras is not None or guarded):
+        return None
     # Optional gathered destination: copy canonical CPU rows directly into
     # the combined GPU matrix. No second CPU coalescing or intermediate GPU
     # matrix is needed, and the original parameter owners remain unchanged.
@@ -313,6 +333,19 @@ def _try_packed(source, layers, flag, *, equal_width=False, contiguous_outputs=F
     from comfy_kitchen import registry
     from comfy_kitchen.exceptions import NoCapableBackendError
     convrot = first[0]._params.convrot
+    norm_weight = None
+    if rms_norm is not None:
+        import math
+        if (not convrot or k % 256 or k > cuda._CONVROT_FUSED_MAX_K
+                or not cuda._convrot_fused_shared_memory_fits(source.reshape(m, k), k, 256)
+                or rms_norm.scale.device != source.device
+                or rms_norm.scale.shape != (k,)
+                or not isinstance(rms_norm.eps, (int, float))
+                or not math.isfinite(rms_norm.eps) or rms_norm.eps <= 0):
+            return None
+        norm_weight = rms_norm.fp32_weight(source).to(source.dtype)
+        if not norm_weight.is_contiguous():
+            return None
     if direct:
         # One destination, filled in row order, instead of separate copies
         # followed by a GPU concat. Retain source owners through one H2D barrier.
@@ -356,8 +389,22 @@ def _try_packed(source, layers, flag, *, equal_width=False, contiguous_outputs=F
     except NoCapableBackendError:
         return None
     from backend.performance import record_region
-    with record_region("forge::packed_qkv" if contiguous_outputs else "forge::packed_gate_up"):
-        out = try_native_cutlass(source, weight, scale, bias, convrot, {}, cuda)
+    if norm_weight is not None:
+        from backend.quant_ops import ck
+        kw = dict(x=source, weight=weight, weight_scale=scale, bias=bias, out_dtype=source.dtype,
+                  convrot=True, convrot_groupsize=256, input_act="rms_norm",
+                  input_act_weight=norm_weight, input_act_eps=rms_norm.eps,
+                  residual=None, residual_scale=None)
+        try:
+            if registry.get_capable_backend("int8_linear", kw) != "cuda":
+                return None
+        except NoCapableBackendError:
+            return None
+        with record_region("forge::packed_rms_qkv"):
+            out = ck.int8_linear(**kw)
+    else:
+        with record_region("forge::packed_qkv" if contiguous_outputs else "forge::packed_gate_up"):
+            out = try_native_cutlass(source, weight, scale, bias, convrot, {}, cuda)
     if out is None:
         return None
     parts = out.split(widths, dim=-1)

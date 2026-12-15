@@ -53,6 +53,10 @@ def update_static(destination, values):
             destination[k].copy_(v)
 
 
+def clone_graph_output(value):
+    return value.clone()
+
+
 class ReplaySlot:
     """A single graph, never a shape-indexed collection of graph pools."""
     def __init__(self, budget):
@@ -145,12 +149,18 @@ class ReplaySlot:
                 update_static(self.inputs, values)
                 self.graph.replay()
                 over_budget = False
-            result = self.output.clone()
+            try:
+                result = clone_graph_output(self.output)
+            except torch.cuda.OutOfMemoryError:
+                # Replay has already completed its logical work. Transfer
+                # ownership of the static result and retire the graph, rather
+                # than retrying the model or reusing an aliased output.
+                result = self.output
+                over_budget = True
         current.wait_stream(self.stream)
         result.record_stream(current)
         if over_budget:
-            self.clear()
-            self.disabled = True
+            self.disable()
         return result
 
 

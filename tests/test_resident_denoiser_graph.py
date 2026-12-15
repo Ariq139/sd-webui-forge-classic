@@ -99,3 +99,31 @@ def test_warmup_oom_disables_optional_capture_and_allows_eager_call():
             torch.testing.assert_close(x + 1, torch.full_like(x, 2))
     finally:
         slot.clear()
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_graph_result_clone_oom_transfers_ownership_and_retires(monkeypatch):
+    from backend import resident_denoiser_graph as graph
+    device = torch.device("cuda", torch.cuda.current_device())
+    if torch.cuda.mem_get_info(device)[0] < 1024**3:
+        pytest.skip("insufficient graph headroom")
+    slot = ReplaySlot(512 * 1024**2)
+    x = torch.ones(2, 16, device=device)
+    def invoke(values):
+        return values["x"] * 2 + 1
+    def fail_clone(value):
+        raise torch.cuda.OutOfMemoryError("simulated graph result allocation failure")
+    try:
+        with torch.no_grad():
+            first = slot.run("shape", device, {"x": x}, invoke)
+            if first is None or slot.disabled:
+                pytest.skip("conservative graph budget")
+            x.fill_(2)
+            monkeypatch.setattr(graph, "clone_graph_output", fail_clone)
+            second = slot.run("shape", device, {"x": x}, invoke)
+            assert slot.disabled and slot.graph is None and slot.output is None
+            x.fill_(3)
+            torch.testing.assert_close(first, torch.full_like(x, 3))
+            torch.testing.assert_close(second, torch.full_like(x, 5))
+            assert slot.run("shape", device, {"x": x}, invoke) is None
+    finally:
+        slot.clear()
