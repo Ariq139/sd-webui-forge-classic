@@ -113,14 +113,16 @@ class WeightPrefetch:
                     values = entry[2] if entry[4] == "quantized" else (entry[2],)
                     from backend import memory_management
                     content = None
-                    if self.keep_native_contents and entry[4] == "quantized":
-                        from backend.quantized_storage import Int8Storage
-                        version = entry[1]
-                        if type(version) is Int8Storage and version.matches(entry[0]):
-                            # The ready/copy event and all audited consumers
-                            # are complete. These exact bytes can survive until
-                            # the ordinary staging allocator needs the slot.
-                            content = (version, entry[3])
+                    if self.keep_native_contents:
+                        from backend.transfer_content_identity import TransferContent
+                        source, version, _, ready, packed, _ = entry
+                        # _reusable is set only for unused copies or explicitly
+                        # acknowledged native consumers. Do not add consumer
+                        # eligibility merely because a format has an adapter.
+                        metadata = _gguf_metadata(source) if packed is True else ()
+                        tag = TransferContent(source, version, packed, metadata)
+                        if tag.matches(source):
+                            content = (tag, ready)
                     self.pool.offer(values, transfer_budget_with_activations(self.budget) - self.bytes,
                                     content=content)
             else:
@@ -274,11 +276,12 @@ class WeightPrefetch:
                     break
                 if size > allowance:
                     continue
-            if self.keep_native_contents and self.pool is not None and packed == "quantized":
+            if self.keep_native_contents and self.pool is not None:
                 cached = self.pool.take_cached(parts, self.device, source)
                 if cached is not None:
                     values, ready = cached
-                    self.pending[module] = (source, version, values, ready, packed, size)
+                    value = values if packed == "quantized" else values[0]
+                    self.pending[module] = (source, version, value, ready, packed, size)
                     self.bytes += size
                     allowance -= size
                     with record_region("forge::weight_prefetch_content_hit"):
@@ -470,6 +473,10 @@ def weight_prefetch_scope(device, options, enabled=True, *, owner=None, signatur
         session.release_weight_idle()
     headroom = session.headroom if shared else None
     state = WeightPrefetch(device, budget, reuse_buffers=reuse, pool=pool, timing=timing, headroom=headroom) if enabled else None
+    if state is not None:
+        from backend.single_gpu_fastpaths import single_gpu_flag
+        state.keep_native_contents = bool(shared and not batch_guard_active()
+                                          and single_gpu_flag("krea_comfy_memory"))
     token = _ACTIVE.set(state)
     completed = False
     try:
