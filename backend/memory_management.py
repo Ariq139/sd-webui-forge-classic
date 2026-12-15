@@ -2156,7 +2156,9 @@ def _pin_raw_memory_locked(tensor):
     size = tensor.numel() * tensor.element_size()
     level = host_pressure_level()
     limit = 0 if level >= 2 else MAX_PINNED_MEMORY // 2 if level == 1 else MAX_PINNED_MEMORY
-    if (TOTAL_PINNED_MEMORY + size) > limit:
+    # Request-owned Torch pinned tile sources also consume physical RAM.
+    from backend.host_tile_ring import retained_host_ring_bytes
+    if (TOTAL_PINNED_MEMORY + retained_host_ring_bytes() + size) > limit:
         return False
 
     # Skip pinning when host memory is low.

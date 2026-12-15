@@ -128,6 +128,11 @@ class PrefetchSession:
         return self.timing, self.pool
 
     def trim_idle(self):
+        if self.streamed_scratch is not None and getattr(self.streamed_scratch, "host_ring", None) is not None:
+            from backend import memory_management
+            if memory_management.host_pressure_level():
+                # Streamed copies were drained by their owning call.
+                self.streamed_scratch.host_ring = None
         if self.pool is not None:
             cap = min(_MAX_IDLE, self.pool.budget // 2)
             from backend.single_gpu_fastpaths import single_gpu_flag

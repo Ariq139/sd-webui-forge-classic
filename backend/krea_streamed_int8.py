@@ -17,6 +17,7 @@ class StreamedScratch:
         self.scales = [torch.empty((scale_count,), device=device, dtype=torch.float32) for _ in range(2)]
         self.ready = [torch.cuda.Event() for _ in range(2)]
         self.done = [torch.cuda.Event() for _ in range(2)]
+        self.host_ring = None
         self.bytes = sum(t.untyped_storage().nbytes() for t in (*self.buffers, *self.scales))
         for value in (*self.buffers, *self.scales):
             value.record_stream(self.copies)
@@ -153,10 +154,6 @@ def try_streamed_int8(layer, x):
     may_keep = (prefix_enabled and prefix is None and stamp is not None
                 and choose_width(retained + size) == width
                 and can_keep_prefix(size, budget, retained, working, free, required))
-    if needs_pin:
-        from backend.deferred_pins import ensure_demand_pin
-        if not ensure_demand_pin(layer) or not q.is_pinned() or not scale.is_pinned():
-            return None
     from comfy_kitchen import registry
     from comfy_kitchen.exceptions import NoCapableBackendError
     from backend.performance import record_region
@@ -167,6 +164,14 @@ def try_streamed_int8(layer, x):
         copies, buffers, scales, ready, done = (scratch.copies, scratch.buffers,
                                                  scratch.scales, scratch.ready, scratch.done)
         used = [False, False]
+        ring = None
+        if needs_pin:
+            from backend.host_tile_ring import acquire_ring
+            ring = acquire_ring(scratch, width, k, width if scale.numel() != 1 else 1)
+            if ring is None:
+                from backend.deferred_pins import ensure_demand_pin
+                if not ensure_demand_pin(layer) or not q.is_pinned() or not scale.is_pinned():
+                    return None
         convrot = w._params.convrot
         # The pinned registry dispatch must select the same CUDA backend for
         # the original geometry and each output tile. A proxy avoids a full
@@ -197,13 +202,18 @@ def try_streamed_int8(layer, x):
                 start = i * width
                 count = min(width, n-start)
                 slot = i % 2
+                raw = q[start:start+count]
+                src = scale.reshape(-1) if scale.numel() == 1 else scale.reshape(-1)[start:start+count]
+                if ring is not None:
+                    raw, src = ring.fill(slot, raw, src)
                 with torch.cuda.stream(copies):
                     if used[slot]:
                         copies.wait_event(done[slot])
-                    buffers[slot][:count].copy_(q[start:start+count], non_blocking=True)
-                    src = scale.reshape(-1) if scale.numel() == 1 else scale.reshape(-1)[start:start+count]
+                    buffers[slot][:count].copy_(raw, non_blocking=True)
                     scales[slot][:src.numel()].copy_(src, non_blocking=True)
                     ready[slot].record(copies)
+                if ring is not None:
+                    ring.submitted(slot, ready[slot])
 
             tiles = (n+width-1)//width
             new_prefix = None
@@ -249,6 +259,8 @@ def try_streamed_int8(layer, x):
             # both source and destination owners alive until copies complete.
             try:
                 copies.synchronize()
+                if ring is not None:
+                    ring.drained()
             finally:
                 for value in (*buffers, *scales):
                     value.record_stream(compute)
