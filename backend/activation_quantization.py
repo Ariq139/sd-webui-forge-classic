@@ -168,6 +168,11 @@ def active_lora_plan(layer):
     return (True, plans[layer]) if layer in plans else (False, None)
 
 
+def lora_down_is_shared(inputs, down):
+    active = _ACTIVE.get()
+    return active is not None and active[0] is inputs and id(down) in active[1].get(_LORA_REPEATED_DOWN, ())
+
+
 def shared_lora_hidden(inputs, down, compute):
     """Only reuse an identical down factor on the same read-only group input."""
     active = _ACTIVE.get()

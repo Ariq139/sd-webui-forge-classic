@@ -257,6 +257,14 @@ def _try_packed(source, layers, flag, *, equal_width=False, contiguous_outputs=F
             return None
     first = group[0]
     raw = joined_rows_many(*(item[1] for item in group))
+    # Optional gathered destination: copy canonical CPU rows directly into
+    # the combined GPU matrix. No second CPU coalescing or intermediate GPU
+    # matrix is needed, and the original parameter owners remain unchanged.
+    direct = raw is None and single_gpu_flag("krea_comfy_memory") and not guarded
+    if direct:
+        from backend.weight_prefetch import has_prefetched_weights
+        direct = (not has_prefetched_weights(layers)
+                  and all(q.is_pinned() for _, q, _, _ in group))
     m = source.numel() // source.shape[-1]
     widths = tuple(item[1].shape[0] for item in group)
     n, k = sum(widths), first[1].shape[1]
@@ -286,7 +294,7 @@ def _try_packed(source, layers, flag, *, equal_width=False, contiguous_outputs=F
                                                retained_activation_bytes(), retained_invariant_bytes())
         if operands > available or batch_optional_allowance(source.device, required) < required:
             return None
-    if (raw is None or raw.numel() > MAX_PACK_BYTES or source.shape[-1] != k or m <= 2
+    if ((raw is None and not direct) or n * k > MAX_PACK_BYTES or source.shape[-1] != k or m <= 2
             or source.dtype != first[0]._params.orig_dtype
             or torch.cuda.mem_get_info(source.device)[0] < 512 * 1024**2 + required):
         return None
@@ -297,9 +305,26 @@ def _try_packed(source, layers, flag, *, equal_width=False, contiguous_outputs=F
     from comfy_kitchen import registry
     from comfy_kitchen.exceptions import NoCapableBackendError
     convrot = first[0]._params.convrot
-    weight = raw.to(source.device)
-    scale = torch.cat([s.reshape(-1).expand(width) for (_, _, s, _), width in zip(group, widths)]).to(source.device)
-    bias = None if first[3] is None else torch.cat([item[3] for item in group]).to(source.device)
+    if direct:
+        # One destination, filled in row order, instead of separate copies
+        # followed by a GPU concat. Keep source owners through blocking H2D.
+        try:
+            weight = torch.empty((n, k), dtype=torch.int8, device=source.device)
+            scale = torch.empty((n,), dtype=torch.float32, device=source.device)
+            bias = None if first[3] is None else torch.empty((n,), dtype=source.dtype, device=source.device)
+        except torch.cuda.OutOfMemoryError:
+            return None
+        offset = 0
+        for (_, q, s, b), width in zip(group, widths):
+            weight[offset:offset + width].copy_(q)
+            scale[offset:offset + width].copy_(s.reshape(-1).expand(width))
+            if bias is not None:
+                bias[offset:offset + width].copy_(b)
+            offset += width
+    else:
+        weight = raw.to(source.device)
+        scale = torch.cat([s.reshape(-1).expand(width) for (_, _, s, _), width in zip(group, widths)]).to(source.device)
+        bias = None if first[3] is None else torch.cat([item[3] for item in group]).to(source.device)
     offset = 0
     checks = []
     for width in widths:

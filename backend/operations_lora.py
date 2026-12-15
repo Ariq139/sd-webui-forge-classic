@@ -189,6 +189,12 @@ def apply_activation_space_lora(output, inputs, patches, *, owned_output=False):
     for up, down, scale in patches:
         if scale == 0:
             continue
+        if owned_output:
+            from backend.kitchen_adapter_fusion import try_lora_bypass
+            fused = try_lora_bypass(output, inputs, up, down, scale)
+            if fused is not None:
+                output = fused
+                continue
         def project_down():
             with record_region("forge::lora_down"):
                 return functional.linear(inputs, cached_adapter_cast(down, inputs, memory_management.cast_to_device))
