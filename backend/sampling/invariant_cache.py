@@ -360,6 +360,71 @@ def cached_krea_norm_weight(module, inputs, compute):
                                  compute, on_hit=on_hit)
 
 
+def _drop_complex_group(cache, owner_key):
+    previous = cache.sources.pop(owner_key, None)
+    if previous is not None:
+        value = cache.entries.pop(previous[0], None)
+        if value is not None:
+            size = _bytes(value)
+            cache.bytes_used -= size
+            cache.adapter_bytes -= size
+
+
+def drop_complex_adapter_group(layer):
+    cache = _CACHE.get()
+    if cache is not None:
+        _drop_complex_group(cache, ("complex_factors", id(layer)))
+
+
+def cached_complex_adapter_group(layer, inputs, plans, size, prepare):
+    """A complete versioned factor group shares the ordinary adapter budget.
+
+    The source owners and prepared tensors have sampling/revision lifetime.
+    Standard transfer-priority adapter reclamation can evict the whole group.
+    """
+    cache = _CACHE.get()
+    if (cache is None or _REVISION.get() is None or cache.revision != _REVISION.get()
+            or not inputs.is_cuda or torch.is_grad_enabled() or torch.compiler.is_compiling()
+            or torch.cuda.is_current_stream_capturing() or not 0 < size <= 16*1024**2):
+        return None
+    from backend.resident_denoiser_graph import tensor_stamp
+    sources = tuple(t for plan in plans for t in plan[1] if t is not None)
+    stamps = tuple(tensor_stamp(t,storage=True) for t in sources)
+    if any(stamp is None for stamp in stamps):
+        return None
+    owner_key = ("complex_factors", id(layer))
+    signature = tuple((plan[0], plan[2], plan[3],
+                       tuple(None if t is None else id(t) for t in plan[1])) for plan in plans)
+    key = ("adapter", owner_key, stamps, inputs.device, signature,
+           torch.get_float32_matmul_precision(), torch.backends.cuda.matmul.allow_tf32)
+    previous = cache.sources.get(owner_key)
+    if previous is not None:
+        if (previous[0] == key and previous[1] is layer
+                and len(previous[2]) == len(sources)
+                and all(a is b for a,b in zip(previous[2], sources))):
+            value = cache.entries.get(key)
+            if value is not None:
+                cache.adapter_hits += 1
+                return value
+        _drop_complex_group(cache, owner_key)
+    from backend.prefetch_runtime import request_workspace_cap, retained_transfer_bytes
+    from backend.activation_quantization import retained_activation_bytes
+    from backend.physical_vram import cuda_free_bytes
+    cap = request_workspace_cap()
+    if (cache.bytes_used + size > min(cache.max_bytes, cap//4)
+            or size + cache.bytes_used + retained_transfer_bytes() + retained_activation_bytes() > cap
+            or cache.adapter_limit is not None and cache.adapter_bytes + size > cache.adapter_limit
+            or cuda_free_bytes(inputs.device) < size + 512*1024**2):
+        return None
+    cache.adapter_misses += 1
+    value = prepare()
+    if (tuple(tensor_stamp(t,storage=True) for t in sources) != stamps
+            or _bytes(value) > size or not cache.put(key,value,adapter=True)):
+        return None
+    cache.sources[owner_key] = (key, layer, sources)
+    return value
+
+
 def cached_adapter_cast(source, inputs, cast):
     """Reuse a converted adapter only while its source/version is unchanged."""
     cache = _CACHE.get()

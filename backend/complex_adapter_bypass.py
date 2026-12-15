@@ -2,7 +2,9 @@
 
 Only exact callback chains and audited native bases are admitted. The
 ordinary merge remains authoritative on unsupported geometry or allocation
-OOM. Factorized execution changes floating-point contraction order.
+OOM. This path is deliberately dense-only: factorized execution changes
+floating-point contraction order, and a quantized base is not equivalent
+to the existing dequantize/merge/dense execution.
 """
 import math
 import torch
@@ -60,16 +62,16 @@ def _plans(layer):
 def _matrix(value):
     return (type(value) in (torch.Tensor, torch.nn.Parameter)
             and value.ndim == 2 and value.numel() > 0 and value.is_floating_point()
+            and value.layout == torch.strided
             and not value.requires_grad and value.device.type != "meta")
 
 
-def factorized_delta(x, plan):
-    """x and converted factors are FP32. Return an unscaled output delta."""
+def prepare_factors(plan, device):
+    """Build the small FP32 operators once, never a dense adapter delta."""
     kind, factors, _, shapes = plan
-    factors = tuple(None if t is None else t.to(device=x.device, dtype=torch.float32) for t in factors)
+    factors = tuple(None if t is None else t.to(device=device, dtype=torch.float32) for t in factors)
     if kind == "lora":
-        up, down = factors
-        return F.linear(F.linear(x, down), up)
+        return factors
     if kind == "loha":
         a, b, c, d, t1, t2 = factors
         if t1 is not None or t2 is not None:
@@ -77,17 +79,39 @@ def factorized_delta(x, plan):
         # (A B) * (C D) = rowwise_Kronecker(A,C) @ colwise_Kronecker(B,D).
         up = (a[:, :, None] * c[:, None, :]).flatten(1)
         down = (b[:, None, :] * d[None, :, :]).flatten(0, 1)
-        return F.linear(F.linear(x, down), up)
+        return up, down
     a, b, a1, a2, b1, b2, t2 = factors
     if t2 is not None:
         raise ValueError("CP adapters are not linear bypass candidates")
     a = a1 @ a2 if a is None else a
     b = b1 @ b2 if b is None else b
+    return a, b
+
+
+def apply_prepared_delta(x, kind, factors):
+    if kind in ("lora", "loha"):
+        up, down = factors
+        return F.linear(F.linear(x, down), up)
+    a, b = factors
     # For row-major kron(A,B), reshape the input to [A_in,B_in].
     # First contract B_in, then A_in; never materialize kron(A,B).
     value = F.linear(x.reshape(-1, a.shape[1], b.shape[1]), b)
     value = F.linear(value.transpose(1, 2), a).transpose(1, 2)
     return value.reshape(*x.shape[:-1], a.shape[0] * b.shape[0])
+
+
+def factorized_delta(x, plan):
+    """Reference helper; inference uses revision-scoped prepared operators."""
+    return apply_prepared_delta(x, plan[0], prepare_factors(plan, x.device))
+
+
+def prepared_bytes(plan, n, k):
+    kind, factors, _, shapes = plan
+    if kind == "loha":
+        return 4 * (n+k) * factors[0].shape[1] * factors[2].shape[1]
+    if kind == "lora":
+        return 4 * (n+k) * factors[1].shape[0]
+    return 4 * sum(math.prod(shape) for shape in shapes)
 
 
 def workspace_bytes(plan, rows, n, k):
@@ -123,10 +147,9 @@ def try_complex_linear(layer, x):
         return None
     from backend.operations import (ForgeOperations, _NATIVE_TORCH_LINEAR, _NATIVE_WEIGHTS_MANUAL_CAST,
                                     main_stream_worker, weights_manual_cast)
-    from backend.operations_mixed_precision import is_native_mixed_linear
-    from backend.sampling.invariant_cache import cache_dependencies_safe
-    from backend.quant_ops import QuantizedTensor, QUANT_ALGOS, TensorWiseINT8Layout
-    from backend.quantized_storage import rowwise_storage_supported
+    from backend.sampling.invariant_cache import (
+        cache_dependencies_safe, cached_complex_adapter_group, drop_complex_adapter_group)
+    from backend.quant_ops import QuantizedTensor
     w = layer.weight
     if (not cache_dependencies_safe(layer) or F.linear is not _NATIVE_TORCH_LINEAR
             or weights_manual_cast is not _NATIVE_WEIGHTS_MANUAL_CAST
@@ -136,45 +159,30 @@ def try_complex_linear(layer, x):
             or w is None or w.ndim != 2 or x.shape[-1] != w.shape[1]
             or w.device.type not in ("cpu","cuda") or w.is_cuda and w.device != x.device):
         return None
-    mixed = is_native_mixed_linear(layer)
-    dense = (type(layer) is ForgeOperations.Linear
-             and getattr(layer.forward, "__func__", None) is ForgeOperations.Linear._forge_native_forward)
-    if not (mixed or dense):
+    # Do not approximate quantized merging or change its activation
+    # quantization regime. The existing mixed-linear path remains intact.
+    if (isinstance(w, QuantizedTensor) or type(layer) is not ForgeOperations.Linear
+            or getattr(layer.forward, "__func__", None) is not ForgeOperations.Linear._forge_native_forward):
         return None
-    if dense and not layer.parameters_manual_cast and w.device != x.device:
+    if not layer.parameters_manual_cast and w.device != x.device:
         return None
     bias = layer.bias
     if bias is not None and (type(bias) not in (torch.Tensor, torch.nn.Parameter)
             or bias.shape != (layer.out_features,) or bias.dtype != x.dtype
             or bias.device.type not in ("cpu","cuda") or bias.is_cuda and bias.device != x.device
-            or dense and not layer.parameters_manual_cast and bias.device != x.device):
+            or not layer.parameters_manual_cast and bias.device != x.device):
         return None
-    quant = type(w) is QuantizedTensor
-    if quant:
-        if (not mixed or layer._full_precision_mm or w.dtype != x.dtype
-                or QUANT_ALGOS.get(getattr(layer, "quant_format", None), {}).get("quantize_input", True)):
-            return None
-        p = w._params
-        if w._layout_cls == "TensorWiseINT8Layout":
-            if (type(p) is not TensorWiseINT8Layout.Params or not p.is_weight
-                    or p.transposed or getattr(p, "tiled", False)
-                    or p.convrot_groupsize != 256 or w._qdata.dtype != torch.int8
-                    or tuple(w._qdata.shape) != tuple(w.shape) or not w._qdata.is_contiguous()
-                    or p.scale.dtype != torch.float32 or p.scale.numel() not in (1,w.shape[0])
-                    or p.scale.device != w.device or not p.scale.is_contiguous()):
-                return None
-        elif (w._layout_cls not in ("TensorCoreAWQW4A16Layout", "AsymW4A8Int8Layout")
-              or not rowwise_storage_supported(w)):
-            return None
-    elif (type(w) not in (torch.Tensor, torch.nn.Parameter) or w.dtype != x.dtype
-          or not w.is_contiguous() or (mixed and getattr(layer, "layout_type", None) is not None)):
+    if (type(w) not in (torch.Tensor, torch.nn.Parameter) or w.dtype != x.dtype
+            or w.requires_grad or not w.is_contiguous()):
         return None
     n,k = tuple(w.shape)
     rows = x.numel() // k
     if not rows or n*k*4 < 16*MIB:
         return None
     plans = _plans(layer)
-    if plans is None:
+    if plans is None or any(plan[2] == 0 for plan in plans):
+        # The legacy callback remains authoritative, even for zero-strength
+        # or non-finite adapter tensors.
         return None
     scratch = [workspace_bytes(plan,rows,n,k) for plan in plans]
     if any(size is None for size in scratch):
@@ -190,23 +198,30 @@ def try_complex_linear(layer, x):
     from backend.performance import record_region
 
     def run():
-        if quant:
-            base,bias,signal = weights_manual_cast(layer,x=None,dtype=w.dtype,device=x.device,
-                bias_dtype=x.dtype,skip_weight_functions=True)
-            base = base.to(dtype=x.dtype)
-        else:
+        prepared = cached_complex_adapter_group(
+            layer, x, plans, sum(prepared_bytes(plan,n,k) for plan in plans),
+            lambda: tuple(prepare_factors(plan,x.device) for plan in plans))
+        if prepared is None:
+            # No cache owner/room: do not rebuild all factors on every step.
+            return None
+        if layer.parameters_manual_cast:
             base,bias,signal = weights_manual_cast(layer,x,skip_weight_functions=True)
+        else:
+            base,bias,signal = layer.weight,layer.bias,None
         with main_stream_worker(base,bias,signal), record_region("forge::complex_adapter_bypass"):
             result = F.linear(x,base,bias)
-        # The base output is fresh; drop its transferred owners before
-        # allocating FP32 factors and residuals.
+        if layer.parameters_manual_cast:
+            # The exact native dense GEMM has completed submission. A
+            # staged base can be recycled only after its consumer event.
+            from backend.weight_prefetch import mark_native_prefetch_consumed
+            mark_native_prefetch_consumed(layer)
         del base,bias,signal
         source = x.float()
-        for plan in plans:
-            if plan[2] != 0:
-                delta = factorized_delta(source,plan).mul_(plan[2]).to(result.dtype)
-                result.add_(delta)
-                del delta
+        for plan, factors in zip(plans, prepared):
+            delta = apply_prepared_delta(source,plan[0],factors).mul_(plan[2]).to(result.dtype)
+            result.add_(delta)
+            del delta
         return result
 
-    return try_readonly_optional(run,feature=_FEATURE)
+    return try_readonly_optional(run,feature=_FEATURE,
+                                 cleanup=lambda: drop_complex_adapter_group(layer))
