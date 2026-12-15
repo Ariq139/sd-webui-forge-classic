@@ -11,9 +11,9 @@ parser.add_argument("--gpu-device-id", type=int, default=None, metavar="DEVICE_I
 parser.add_argument("--disable-gpu-warning", action="store_true", help="Disable the low VRAM warnings")
 performance_group = parser.add_mutually_exclusive_group()
 performance_group.add_argument("--disable-auto-performance", action="store_true", help="Disable automatic performance optimizations for troubleshooting")
-performance_group.add_argument("--experimental-performance", "--experimental-comfy-memory",
+performance_group.add_argument("--experimental", "--experimental-performance", "--experimental-comfy-memory",
                                dest="experimental_performance", action="store_true",
-                               help="Enable newer memory, transfer, graph and compiler experiments; established guarded optimizations are automatic. --experimental-comfy-memory is a compatibility alias")
+                               help="Enable newer memory, transfer, graph and compiler experiments; established guarded optimizations are automatic. --experimental-performance and --experimental-comfy-memory are compatibility aliases")
 parser.add_argument("--residency-plan", type=str, default=None, metavar="JSON", help="Optional trace-guided residency plan for the same checkpoint")
 
 parser.add_argument("--text-enc-device", type=str, default=None, metavar="DEVICE", help='Set the device to load text encoder (e.g. "cuda:1")')
@@ -164,7 +164,7 @@ def configure_legacy_performance(parsed):
     if legacy:
         warnings.warn("Retired performance flags accepted but ignored: " +
                       ", ".join("--" + name for name in legacy) +
-                      ". Hardware policy selects compatible paths; use --experimental-performance only if desired.",
+                      ". Hardware policy selects compatible paths; use --experimental only if desired.",
                       FutureWarning, stacklevel=1)
     return parsed
 
