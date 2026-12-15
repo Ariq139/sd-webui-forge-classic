@@ -131,12 +131,19 @@ class QwenImage21TransformerBlock(nn.Module):
         self.img_norm2 = nn.LayerNorm(dim, elementwise_affine=False, eps=eps)
         self.img_mlp = SwiGLUFeedForward(dim, dim * mlp_ratio, fused=fused_mlp)
 
-    def forward(self, x, mod, pe, attn_fn, prefix_len, transformer_options={}, *, _owned_residual=False):
+    def forward(self, x, mod, pe, attn_fn, prefix_len, transformer_options={}, *, _owned_residual=False, _prefix_context=None):
         scale1, gate1, scale2, gate2, zero = mod
-        x = _gated_residual(x, self.attn(_modulated_norm(self.img_norm1, x, scale1, prefix_len, zero), pe, attn_fn, prefix_len, transformer_options), gate1, prefix_len)
-        x = _gated_residual(x, self.img_mlp(_modulated_norm(self.img_norm2, x, scale2, prefix_len, zero)), gate2, prefix_len)
 
-        return _finish_residual(x, owned=_owned_residual)
+        def compute(value, rope, attend, prefix, owned):
+            value = _gated_residual(value, self.attn(_modulated_norm(self.img_norm1, value, scale1, prefix, zero), rope, attend, prefix, transformer_options), gate1, prefix)
+            value = _gated_residual(value, self.img_mlp(_modulated_norm(self.img_norm2, value, scale2, prefix, zero)), gate2, prefix)
+            return _finish_residual(value, owned=owned)
+
+        if _owned_residual and _prefix_context is not None:
+            from backend.qwen21_prefix_cache import run_prefix_block
+            return run_prefix_block(self, x, pe, attn_fn, prefix_len, transformer_options,
+                                    _prefix_context, compute, attention_function)
+        return compute(x, pe, attn_fn, prefix_len, _owned_residual)
 
 
 class LastLayer(nn.Module):
@@ -291,8 +298,12 @@ class QwenImage21Transformer2DModel(nn.Module):
                 with torch.cuda.device(hidden_states.device) if shard else nullcontext():
                     if (owned_residual and type(block) is QwenImage21TransformerBlock
                             and getattr(block.forward, "__func__", None) is _NATIVE_BLOCK_FORWARD):
+                        prefix_context = ((context, cache_options,
+                                           (H, W, tuple(self.pe_embedder.axes_dim), self.pe_embedder.theta))
+                                          if cache_options is not None else None)
                         hidden_states = run_stage(block, hidden_states, hidden_states, mod, pe, attn_fn,
-                                                  prefix_len, transformer_options, _owned_residual=True)
+                                                  prefix_len, transformer_options, _owned_residual=True,
+                                                  _prefix_context=prefix_context)
                     else:
                         # A changed/replaced stage ends the ownership proof.
                         owned_residual = False

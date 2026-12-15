@@ -514,6 +514,10 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                             output = try_shared_int8_linear(input, raw_weight, scale, bias,
                                                             convrot=getattr(weight._params, "convrot", False),
                                                             transposed=getattr(weight._params, "transposed", False), module=self)
+                        if (output is None and weight_only_quant and activation_loras is None
+                                and feature_value(cli_args, "remaining_experiments")):
+                            from backend.chunked_int8_projection import try_chunked_int8
+                            output = try_chunked_int8(self, input, weight, bias)
                         if output is None:
                             output = torch.nn.functional.linear(input, weight, bias)
 
@@ -831,6 +835,12 @@ def linear_input_act(linear: torch.nn.Linear, x: torch.Tensor, input_act: str, a
             return _residual_out(torch.nn.functional.linear(_eager_input_act(x, input_act, act_weight, act_eps), weight, bias))
 
         qdata, scale = TensorWiseINT8Layout.get_plain_tensors(weight)
+        if (single_gpu_flag("remaining_experiments") and residual is None
+                and act_weight is None and residual_scale is None):
+            from backend.chunked_int8_projection import try_chunked_int8
+            bounded = try_chunked_int8(linear, x, weight, bias, input_act=input_act)
+            if bounded is not None:
+                return bounded
         with record_region("forge::int8_linear"):
             return ck.int8_linear(
                 x,
@@ -991,8 +1001,14 @@ def try_native_int8_input_act(linear, x, input_act, *, act_weight=None, act_eps=
                 return None
         except NoCapableBackendError:
             return None
-        with record_region("forge::native_int8_compound" if extended else "forge::native_int8_mlp_activation"):
-            output = ck.int8_linear(**kwargs)
+        output = None
+        if (not extended and loras is None and not isinstance(original, tuple)
+                and single_gpu_flag("remaining_experiments")):
+            from backend.chunked_int8_projection import try_chunked_int8
+            output = try_chunked_int8(linear, packed, weight, bias, input_act=input_act)
+        if output is None:
+            with record_region("forge::native_int8_compound" if extended else "forge::native_int8_mlp_activation"):
+                output = ck.int8_linear(**kwargs)
         if loras is None:
             return output
         hidden = F.silu(original[0]).mul_(original[1]) if isinstance(original, tuple) else _eager_input_act(original, input_act)

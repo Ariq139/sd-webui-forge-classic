@@ -254,7 +254,7 @@ def graph_candidate(enabled):
         _CANDIDATE.reset(token)
 
 
-def model_stamp(model, device, *, krea=False):
+def model_stamp(model, device, *, krea=False, extra_namespaces=()):
     from backend.quant_ops import QuantizedTensor, TensorWiseINT8Layout
     from backend.sampling.invariant_cache import cache_dependencies_safe
     if not cache_dependencies_safe(model):
@@ -263,7 +263,8 @@ def model_stamp(model, device, *, krea=False):
     for child in model.modules():
         namespace = type(child).__module__
         if (not (namespace in ("backend.nn.flux", "backend.nn.lumina", "backend.operations", "backend.operations_mixed_precision")
-                 or krea and namespace == "backend.nn.krea" or namespace.startswith("torch.nn.modules."))
+                 or krea and namespace == "backend.nn.krea"
+                 or namespace in extra_namespaces or namespace.startswith("torch.nn.modules."))
                 or any(name in vars(child) for name in ("forward", "_forward", "forward_orig", "process_img"))
                 or getattr(child, "weight_function", None) or getattr(child, "bias_function", None)
                 or getattr(child, "forge_force_cast_weights", False) or getattr(child, "weight_scale", None) is not None):

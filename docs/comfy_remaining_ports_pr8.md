@@ -8,3 +8,24 @@ All new speculative admission uses existing experimental flags.
 - Native Wan temporal VAE: allow the existing bounded 16 MiB pinned output transfer for an exact unpatched native temporal decoder with fresh per-call output. Existing batch split, headroom check, local allocation-OOM retry and full temporal decoding remain authoritative. Large video outputs that exceed the cap decline overlap.
 
 CUDA-only regression tests are provided. No GPU performance or numerical equivalence claim is made until executed on the target device. Full checkout is unavailable here (DNS); no CPU-only PyTorch tests are run.
+
+
+## Bounded follow-up
+
+- Qwen Image 2.1 prefix K/V plus post-block residual reuse: native FP16
+  txt2img, batch one, sufficiently large text prefixes, existing invariant
+  cache and workspace cap, resident versioned native blocks only. Cache
+  misses execute the complete ordinary block. Hits compute target rows and
+  restore the exact cached prefix for uncached later blocks. Prefix reference
+  images, BF16, quantized cache storage and all-layer allocator-owned prefix
+  storage remain excluded. Changes in GEMM shape require GPU tolerance tests.
+- Native INT8 token chunks after the ordinary single weight cast: canonical
+  TensorWiseINT8 weight-only projections and compatible fused SwiGLU/GELU
+  epilogues, pinned Kitchen CUDA ABI, full and tile backend eligibility, large
+  aligned tiles and material estimated memory benefit. No transfer per tile.
+  Adapter, grouped W4/W6, guarded Krea batch, residual/RMSNorm and other
+  formats retain the existing dispatch. This bounds projection workspace,
+  not all simultaneous MLP or attention intermediates.
+
+These two paths use the existing experimental profile. No CUDA tests have
+been executed here. Cache admission may decline on the 8 GiB target.

@@ -263,6 +263,43 @@ def cached_invariant_available(module, kind, tensor, options, *, geometry=(),
     return not dependencies or cache_dependencies_safe(*dependencies)
 
 
+def optional_invariant_slot(module, kind, tensor, options, geometry, size):
+    """Reserve no new memory; check a bounded optional multi-tensor entry.
+
+    The caller publishes only complete, independent outputs. Existing entries
+    can be probed even when there is no room to admit another one.
+    """
+    if size <= 0 or not invariants_enabled(module, tensor, options):
+        return None
+    cache = _CACHE.get()
+    key = _invariant_key(module, kind, tensor, geometry, False)
+    if key is None:
+        return None
+    if key in cache.entries:
+        return cache, key
+    if not optional_invariant_room(cache, tensor.device, size):
+        return None
+    return cache, key
+
+
+def optional_invariant_room(cache, device, size):
+    from backend.prefetch_runtime import request_workspace_cap, retained_transfer_bytes
+    from backend.activation_quantization import retained_activation_bytes
+    from backend.physical_vram import cuda_free_bytes
+    if size > cache.max_bytes - cache.bytes_used or size > cache.max_bytes - cache.adapter_reserve - (cache.bytes_used - cache.adapter_bytes):
+        return False
+    free_workspace = request_workspace_cap() - retained_transfer_bytes() - retained_activation_bytes() - cache.bytes_used
+    return size <= free_workspace and cuda_free_bytes(device) >= size + 512 * 1024**2
+
+
+def drop_optional_invariant(cache, key):
+    # Only non-adapter entries are passed here. Adapter eviction has its own
+    # accounting and source-retirement rules.
+    value = cache.entries.pop(key, None)
+    if value is not None:
+        cache.bytes_used -= _bytes(value)
+
+
 def cached_invariant(module, kind, tensor, options, compute, *, geometry=(), clone=False,
                      geometry_only=False, dependencies=()):
     """Cache only an explicitly proved invariant, never a denoiser output."""
