@@ -34,6 +34,12 @@ def available(path):
         return False
 
 
+def read_exact(handle, buffer, offset, size, key):
+    count = handle.read(buffer, size=size, file_offset=offset)
+    if count != size:
+        raise OSError(f"Short cuFile checkpoint read: {key}: {count}/{size}")
+
+
 def read_destination(source, key, shape, size, target, dtype):
     """Write only a native, already allocated, exact-size GPU destination.
 
@@ -42,12 +48,15 @@ def read_destination(source, key, shape, size, target, dtype):
     """
     import torch
     from backend.checkpoint_destination import identity
-    if not available(source.path) or size < 4 * 1024**2:
+    if not enabled() or size < 4 * 1024**2 or getattr(source, "gds_declined", False):
         return False
+    if not getattr(source, "gds_eligible", False):
+        if not available(source.path):
+            source.gds_declined = True
+            return False
+        source.gds_eligible = True
     offset = source.byte_span(key, shape, size, dtype=dtype)
     if offset is None:
-        return False
-    if getattr(source, "gds_declined", False):
         return False
     source.check()
     handle = getattr(source, "gds_handle", None)
@@ -73,9 +82,7 @@ def read_destination(source, key, shape, size, target, dtype):
             return False
         torch.cuda.current_stream(target.device).synchronize()
         raw = target.detach().view(torch.uint8)
-        count = handle.read(raw, size=size, file_offset=offset)
-        if count != size:
-            raise OSError(f"Short cuFile checkpoint read: {key}: {count}/{size}")
+        read_exact(handle, raw, offset, size, key)
     source.check()
     if identity(os.fstat(handle.fileno())) != source.signature:
         raise RuntimeError("Checkpoint GDS handle identity changed")

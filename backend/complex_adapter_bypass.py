@@ -141,6 +141,14 @@ def try_complex_linear(layer, x):
              and getattr(layer.forward, "__func__", None) is ForgeOperations.Linear._forge_native_forward)
     if not (mixed or dense):
         return None
+    if dense and not layer.parameters_manual_cast and w.device != x.device:
+        return None
+    bias = layer.bias
+    if bias is not None and (type(bias) not in (torch.Tensor, torch.nn.Parameter)
+            or bias.shape != (layer.out_features,) or bias.dtype != x.dtype
+            or bias.device.type not in ("cpu","cuda") or bias.is_cuda and bias.device != x.device
+            or dense and not layer.parameters_manual_cast and bias.device != x.device):
+        return None
     quant = type(w) is QuantizedTensor
     if quant:
         if (not mixed or layer._full_precision_mm or w.dtype != x.dtype
@@ -190,6 +198,9 @@ def try_complex_linear(layer, x):
             base,bias,signal = weights_manual_cast(layer,x,skip_weight_functions=True)
         with main_stream_worker(base,bias,signal), record_region("forge::complex_adapter_bypass"):
             result = F.linear(x,base,bias)
+        # The base output is fresh; drop its transferred owners before
+        # allocating FP32 factors and residuals.
+        del base,bias,signal
         source = x.float()
         for plan in plans:
             if plan[2] != 0:

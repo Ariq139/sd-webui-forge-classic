@@ -1,4 +1,4 @@
-"""Cold-load exact reads into existing CPU storage after native header validation.
+"""Cold-load exact reads into native CPU or opt-in CUDA destination storage.
 
 No file mapping, persistent checkpoint ownership or repeated disk reads during
 sampling. The caller must have validated the same file with safetensors.
@@ -55,7 +55,7 @@ class CheckpointDestination:
         # The native reader already validated offsets, dtype and tensor sizes.
         # Independently check the exact requested byte span before writing.
         spec = self.header.get(key)
-        if (not isinstance(spec, dict) or spec.get("shape") != list(shape)
+        if (type(size) is not int or size <= 0 or not isinstance(spec, dict) or spec.get("shape") != list(shape)
                 or dtype is not None and spec.get("dtype") != dtype):
             return None
         offsets = spec.get("data_offsets")

@@ -1,7 +1,8 @@
 """Additional explicitly opted-in native resident stage CUDA graphs.
 
-At most one graph per sampler; no allocator migration, offloaded weights,
-active prefetch, mutable prefix cache, or graph retention between batches.
+At most one graph per sampler; no allocator migration, active prefetch,
+mutable prefix cache, or graph retention between batches. CPU-offloaded
+dense blocks require the separate fixed-address mirror opt-in.
 Capture errors remain authoritative CUDA errors. Warmup/static allocation
 failures use the existing ReplaySlot recovery.
 """
@@ -69,6 +70,8 @@ def _run(model, block, index, x, options, prepare, invoke, geometry):
         _INCOMPATIBLE_FLAGS, input_signature, model_stamp, _HEADROOM)
     slot = _SLOT.get()
     if slot is None or slot.disabled or not _CANDIDATE.get() or not enabled():
+        return None
+    if slot.preferred_native_stage is not None and slot.preferred_native_stage != index:
         return None
     if slot.key is not None:
         if not slot.partial_native_stage or slot.key[0] != id(model):
@@ -140,6 +143,11 @@ def _run(model, block, index, x, options, prepare, invoke, geometry):
         mirror = try_readonly_optional(lambda: allocate_mirror(plan,x.device),
                                        feature="staged_weight_graph")
         if mirror is None:
+            slot.disable()
+            return None
+        checked = model_stamp(block,x.device,allow_cpu=True,
+                              extra_namespaces=("backend.nn.wan","backend.nn.qwen21"))
+        if checked is None or checked[0] != stamps:
             slot.disable()
             return None
         slot.stage_mirror = mirror

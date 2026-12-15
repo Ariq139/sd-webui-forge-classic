@@ -20,8 +20,6 @@ def _compiled_offsets(sizes):
     offsets = []
     end = 0
     for size in sizes:
-        if type(size) is not int or size <= 0:
-            raise ValueError("Invalid transfer part size")
         end = (end + ALIGNMENT - 1) // ALIGNMENT * ALIGNMENT
         offsets.append(end)
         end += size

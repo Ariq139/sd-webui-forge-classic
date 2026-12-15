@@ -78,3 +78,68 @@ and 13,824 additional integer partition cases passed. No CPU-only PyTorch
 tests were executed. Full checkout was blocked by DNS resolution, and CUDA
 equivalence, OOM recovery, speed and 512-image stability remain unverified.
 These safeguards are not proof of regression-free operation.
+
+
+## Follow-up without AIMDO
+
+The allocator, checkpoint formats, weight placement policy and automatic
+performance profile remain unchanged. The following are independent
+adaptations, not an AIMDO replacement:
+
+- **Fixed-address staged graphs:** with `--experimental`,
+  `--experimental-resident-stage-graphs`, and
+  `--experimental-staged-weight-graphs`, the native Wan/Qwen21 stage graph
+  can mirror one eligible CPU-offloaded dense block in a single aligned
+  arena. Original weights stay on their original device. Compile and
+  cache the transfer byte layout, validate parameter versions and aliases,
+  account the mirror against the existing graph budget, and retire on
+  pressure or model/shape/weight changes. The mirror is limited to 128 MiB
+  and one quarter of the graph budget; versionless inference weights,
+  patched/quantized blocks and active transfers decline. The explicit
+  staged-graph experiment may suspend ordinary prefetch for that evaluation
+  if a candidate exists; benchmark against the ordinary transfer path.
+  This is a stable mirror of one block, not live virtual remapping across
+  arbitrary blocks or a general allocation-graph compiler.
+- **Direct checkpoint I/O:** with `--experimental` and
+  `--experimental-gds-checkpoint`, Linux installations with optional KvikIO,
+  local non-rotational storage and explicitly configured cuFile can read
+  eligible dense safetensors directly into already allocated CUDA weight
+  storage. The native header, dtype, exact byte count and file identity
+  remain authoritative. Require KVIKIO_COMPAT_MODE=OFF; do not alter
+  driver/configuration settings. Missing dependencies, unsupported storage,
+  handle-open failure or non-CUDA destinations retain the normal path.
+  Read failures and short reads abort the load rather than expose partial
+  weights. KvikIO/cuFile may internally use host staging for unaligned
+  requests or compatibility mode; verify the actual GDS route using the
+  deployment's GDS diagnostics. No Windows DirectStorage implementation,
+  no persistent disk-backed model execution, no forced GPU placement.
+  PyTorch 2.9's GdsFile wrapper was not used because its C++ read wrapper
+  checks only ret >= 0, not the complete requested byte count.
+- **Complex adapter bypass:** with `--experimental` and
+  `--experimental-complex-adapter-bypass`, additive linear LoHa/LoKr
+  (including factored Kronecker), optionally with standard LoRA, can run
+  as bounded FP32 factorized activation contractions over dense and
+  compatible weight-only INT8/AWQ/W4/W6 bases. No dense adapter delta is
+  formed. Non-additive patches, DoRA, CP/convolutional bypass, custom
+  callbacks, oversized rank/workspace, and unsupported layouts use the
+  original merge. The changed contraction/rounding order is not bit-exact
+  to a merged quantized weight; verify output tolerance and performance.
+- **Additional packed fallback formats:** existing pressure-only dense
+  projection row tiling now accepts audited E4M3/E5M2 FP8, row-aligned
+  ConvRot W4A4, canonical grouped W6A8, and unpadded 128-row/128-column
+  MXFP8 geometry. Original packed bytes/scales are preserved. This extends
+  dense fallback under memory pressure, not every native quantized kernel
+  or repeated native token chunking. Native W4/W6 already uses chunked
+  decode in the pinned Kitchen CUDA implementation; repeated decode per
+  token tile was not forced without evidence that it improves memory/time.
+  Unsupported W3/W5, packed/mutable variants and other unverified layouts
+  stay on the existing path.
+
+The AIMDO-dependent allocation-graph compiler and true dynamic virtual
+address remapping remain explicitly excluded. No new dependency is
+installed automatically. No GPU timings or correctness are claimed. CUDA
+tests cover factorized algebra, mirror ownership and row subsets; GDS
+byte-span/short-read and transfer layout tests do not import PyTorch.
+Sources inspected: PyTorch v2.9.0 torch/cuda/gds.py and
+torch/csrc/cuda/GdsFile.cpp; RAPIDS KvikIO API (CuFile.read byte-count
+contract); Comfy-Kitchen v0.2.40 tensor layout and CUDA grouped linear code.

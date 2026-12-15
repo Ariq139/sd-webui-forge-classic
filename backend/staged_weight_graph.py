@@ -72,8 +72,9 @@ def prefer_staged_graph(model,x,options,blocks):
     if (slot is None or slot.disabled or not _CANDIDATE.get()
             or not native_stage_graph_inputs(model,x,options,{})):
         return False
-    if slot.partial_native_stage and slot.stage_mirror is not None:
-        return True
+    if slot.partial_native_stage:
+        return slot.stage_mirror is not None
+    slot.preferred_native_stage = None
     from backend import attention
     if (attention.attention_function is not attention.attention_pytorch
             or torch.cuda.get_device_capability(x.device) < (8,0)
@@ -81,9 +82,10 @@ def prefer_staged_graph(model,x,options,blocks):
             or cuda_free_bytes(x.device) < slot.budget + _HEADROOM):
         return False
     from backend.resident_denoiser_graph import model_stamp
-    for block in blocks:
+    for index,block in enumerate(blocks):
         plan = stage_plan(block,x,slot.budget)
         if plan is not None and model_stamp(block,x.device,allow_cpu=True,
                     extra_namespaces=("backend.nn.wan","backend.nn.qwen21")) is not None:
+            slot.preferred_native_stage = index
             return True
     return False

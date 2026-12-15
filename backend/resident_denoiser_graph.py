@@ -68,6 +68,7 @@ class ReplaySlot:
         self.partial_native_stage = False
         self.stage_mirror = None
         self.external_bytes = 0
+        self.preferred_native_stage = None
         self.capture_margin = _HEADROOM
 
     def clear(self):
@@ -79,6 +80,7 @@ class ReplaySlot:
             self.owner_refs = ()
             self.stage_mirror = None
             self.external_bytes = 0
+            self.preferred_native_stage = None
 
     def disable(self):
         self.disabled = True
