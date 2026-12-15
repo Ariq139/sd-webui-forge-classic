@@ -122,6 +122,24 @@ def test_raw_cache_reuses_exact_prompts_and_never_aliases_results():
     assert cache.used == 0
 
 
+def test_prompt_cache_allocation_failure_is_optional(monkeypatch):
+    from backend.text_processing.krea_text_cache import KreaPromptCache
+    cache = KreaPromptCache()
+    value = torch.zeros((2, 12, 2560))
+    cache.prepare("revision", ["a"])
+    cache.remember("a", value)
+
+    def oom(*args, **kwargs):
+        raise torch.OutOfMemoryError("injected cache allocation failure")
+
+    monkeypatch.setattr(torch.Tensor, "clone", oom)
+    hits, missing = cache.prepare("revision", ["a", "b"])
+    assert hits == {} and missing == ["a", "b"]
+    assert cache.used == 0 and not cache.entries
+    cache.remember("a", value)
+    assert cache.used == 0 and not cache.entries
+
+
 def test_raw_cache_bound_and_ineligible_input():
     x = torch.zeros((1, 12, 2560), dtype=torch.bfloat16)
     size = x.numel() * x.element_size()

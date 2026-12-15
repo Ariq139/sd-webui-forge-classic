@@ -115,9 +115,12 @@ def persistent_outputs(model, kind, source, options, dependencies, compute, *, g
     if weights is None:
         clear_persistent_krea_outputs(model)
         return compute()
+    from backend.text_processing.krea_text_cache import _cache_allocation_failure
     try:
         key_input = tensor_key(source)
-    except (torch.OutOfMemoryError, MemoryError):
+    except (MemoryError, RuntimeError) as error:
+        if not _cache_allocation_failure(error):
+            raise
         clear_persistent_krea_outputs(model)
         key_input = None
     if key_input is None:
@@ -137,18 +140,32 @@ def persistent_outputs(model, kind, source, options, dependencies, compute, *, g
         _CACHES[model] = current
     cache = current[1 if kind == "text" else 2]
     key = (weights, key_input, geometry)
+
+    def observe(hit):
+        if kind == "text" and not state.fusion_observed:
+            from backend.krea_transfer_policy import record_fusion
+            record_fusion(model, state.revision, hit)
+            state.fusion_observed = True
+
     if key in cache.entries:
         try:
             with record_region("forge::krea_persistent_" + kind + "_hit"):
-                return cache.get(key, source.device)
-        except torch.OutOfMemoryError:
+                cached = cache.get(key, source.device)
+            observe(True)
+            return cached
+        except (MemoryError, RuntimeError) as error:
+            if not _cache_allocation_failure(error):
+                raise
             cache.clear()
         mm.soft_empty_cache(force=True)
+    observe(False)
     result = compute()
     if (mm.host_pressure_level() == 0 and all(type(v) is torch.Tensor for v in result)
             and _weight_stamp(dependencies) == weights):
         try:
             cache.put(key, result)
-        except (torch.OutOfMemoryError, MemoryError):
+        except (MemoryError, RuntimeError) as error:
+            if not _cache_allocation_failure(error):
+                raise
             cache.clear()
     return result

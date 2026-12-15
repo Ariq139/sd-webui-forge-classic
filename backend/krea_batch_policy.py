@@ -165,10 +165,38 @@ def decline_batch_acceleration():
             state.session.batch_acceleration_failed = True
 
 
+def optional_failed(feature):
+    from backend.prefetch_runtime import current_prefetch_session
+    session = current_prefetch_session()
+    return session is not None and feature in session.failed_optional_features
+
+
+def try_readonly_optional(run, *, feature=None, cleanup=None):
+    """Decline a read-only fast path on allocation OOM, outside CUDA capture."""
+    import torch
+    if feature is not None and optional_failed(feature):
+        return None
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        return run()
+    try:
+        return run()
+    except torch.cuda.OutOfMemoryError:
+        # Drop the failed frame before the caller retries the ordinary path.
+        pass
+    if feature is not None:
+        from backend.prefetch_runtime import current_prefetch_session
+        session = current_prefetch_session()
+        if session is not None:
+            session.failed_optional_features.add(feature)
+    if cleanup is not None:
+        cleanup()
+    return None
+
+
 def try_batch_optional(run, *, cleanup=None):
     """Retry only a read-only optional operation, never an in-place model block."""
     if not batch_guard_active():
-        return run()
+        return try_readonly_optional(run, cleanup=cleanup)
     if not batch_workspace_ready():
         return None
     import torch

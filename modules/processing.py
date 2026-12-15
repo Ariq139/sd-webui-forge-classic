@@ -1060,13 +1060,19 @@ def process_images_inner(p: StableDiffusionProcessing) -> Processed:
         return _process_images_inner(p)
 
 
-def _bulk_plain_txt2img(p, attribute, *, require_bulk=True):
+def _bulk_plain_txt2img(p, attribute, *, require_bulk=True, allow_krea_gallery=False):
     from modules.batch_resources import current_bulk
+    wan = shared.sd_model.is_wan
+    if wan and allow_krea_gallery and not args.dynamic_args.wan:
+        from backend.diffusion_engine.krea import Krea2
+        # Krea uses a Wan VAE but ordinary txt2img emits still images.
+        # Admit only this exact engine for gallery storage, not other bulk paths.
+        wan = type(shared.sd_model) is not Krea2
     selected = p.script_args.get(0, 0) if isinstance(p.script_args, dict) else (p.script_args[0] if p.script_args else 0)
     return ((not require_bulk or current_bulk() is not None) and type(p) is StableDiffusionProcessingTxt2Img
             and not p.infinite_generation and not p.refiner_checkpoint_info
             and not getattr(p, "enable_hr", False) and not getattr(p, "txt2img_upscale", False)
-            and not shared.sd_model.is_wan and not args.dynamic_args.pid
+            and not wan and not args.dynamic_args.pid
             and not p._retain_all_latents and not p._retain_all_pixels and not selected
             and (p.scripts is None or not scripts_require_latents(p.scripts, p.script_args, attribute)))
 
@@ -1301,7 +1307,7 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
         single_gpu_flag("memory_safeguards") and getattr(p, "_forge_native_ui_request", False)
         and not p.is_api and progress.current_recovery_owner is not None
         and images.save_image is images._NATIVE_SAVE_IMAGE
-        and _bulk_plain_txt2img(p, "requires_all_results", require_bulk=False)
+        and _bulk_plain_txt2img(p, "requires_all_results", require_bulk=False, allow_krea_gallery=True)
         and not getattr(p, "is_xyz_pass", False)
         and p.save_samples() and not opts.return_mask and not opts.return_mask_composite
         and not getattr(opts, "forge_bulk_gallery_mib", 0)

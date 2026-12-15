@@ -4,6 +4,15 @@ from collections import OrderedDict
 import torch
 
 
+def _cache_allocation_failure(error):
+    # CPU torch.empty/clone may report a narrowly identified allocator error
+    # as RuntimeError rather than torch.OutOfMemoryError.
+    return (isinstance(error, (MemoryError, torch.OutOfMemoryError))
+            or isinstance(error, RuntimeError)
+            and "DefaultCPUAllocator" in str(error)
+            and ("can't allocate memory" in str(error) or "not enough memory" in str(error)))
+
+
 class KreaPromptCache:
     def __init__(self, max_bytes=64 * 1024**2, max_entries=16):
         self.max_bytes = max_bytes
@@ -28,7 +37,15 @@ class KreaPromptCache:
                 missing.append(line)
             else:
                 self.entries.move_to_end(line)
-                hits[line] = value.clone()
+                try:
+                    hits[line] = value.clone()
+                except (MemoryError, RuntimeError) as error:
+                    if not _cache_allocation_failure(error):
+                        raise
+                    # Free retained prompt storage and encode a normal miss.
+                    self.clear()
+                    self.signature = signature
+                    missing.append(line)
         return hits, missing
 
     def remember(self, line, value):
@@ -47,7 +64,14 @@ class KreaPromptCache:
             _, old = self.entries.popitem(last=False)
             self.used -= old.numel() * old.element_size()
         # Independent storage; downstream prompt assembly may mutate outputs.
-        self.entries[line] = value.detach().clone(memory_format=torch.contiguous_format)
+        try:
+            copy = value.detach().clone(memory_format=torch.contiguous_format)
+        except (MemoryError, RuntimeError) as error:
+            if not _cache_allocation_failure(error):
+                raise
+            self.clear()
+            return
+        self.entries[line] = copy
         self.used += size
 
 

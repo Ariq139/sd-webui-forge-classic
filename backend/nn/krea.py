@@ -649,9 +649,14 @@ class SingleStreamDiT(nn.Module):
                 owner=self, signature=(tuple(combined.shape), combined.dtype)) as prefetch:
             if prefetch is not None and native_text:
                 prefetch.keep_native_contents = coexist and text_state.immutable()
-                prefetch.krea_offloaded = tuple(any(isinstance(getattr(m, "weight", None), torch.Tensor)
-                                                    and m.weight.device.type == "cpu" for m in block.modules())
-                                                for block in self.blocks)
+                # Cache the advisory mask for this sampler invocation;
+                # stage() still checks every live operand before transfer.
+                if text_state.prefetch_offloaded is None:
+                    text_state.prefetch_offloaded = tuple(
+                        any(isinstance(getattr(m, "weight", None), torch.Tensor)
+                            and m.weight.device.type == "cpu" for m in block.modules())
+                        for block in self.blocks)
+                prefetch.krea_offloaded = text_state.prefetch_offloaded
                 from backend.krea_batch_policy import workspace_margin
                 prefetch.krea_live_margin = workspace_margin(combined.numel() // combined.shape[-1],
                     combined.shape[-1], max(block.mlp.gate.out_features for block in self.blocks),

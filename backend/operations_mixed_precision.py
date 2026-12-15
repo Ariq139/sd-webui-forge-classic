@@ -862,7 +862,9 @@ def try_native_int8_input_act(linear, x, input_act, *, act_weight=None, act_eps=
     from backend.single_gpu_fastpaths import single_gpu_flag
     from backend.sampling.invariant_cache import cache_dependencies_safe
 
-    if not single_gpu_flag("native_int8_mlp_activation") or torch.is_grad_enabled():
+    from backend.krea_batch_policy import optional_failed
+    if (not single_gpu_flag("native_int8_mlp_activation") or torch.is_grad_enabled()
+            or optional_failed("native_int8_mlp_activation")):
         return None
     extended = input_act in ("rms_norm", "situ") or residual is not None
     sample = x[0] if isinstance(x, tuple) and x else x
@@ -984,18 +986,16 @@ def try_native_int8_input_act(linear, x, input_act, *, act_weight=None, act_eps=
             return None
     except NoCapableBackendError:
         return None
-    if extended:
-        # Keep the compound call read-only: only an allocation OOM can fall
-        # back. Other CUDA/kernel failures must propagate.
-        try:
-            with record_region("forge::native_int8_compound"):
-                output = ck.int8_linear(**kwargs)
-        except torch.cuda.OutOfMemoryError:
-            return None
-    else:
-        with record_region("forge::native_int8_mlp_activation"):
+    # All allocations here own their outputs. A failed optional projection
+    # must not abort the ordinary forward; unrelated CUDA errors propagate.
+    from backend.krea_batch_policy import try_readonly_optional
+
+    def project():
+        with record_region("forge::native_int8_compound" if extended else "forge::native_int8_mlp_activation"):
             output = ck.int8_linear(**kwargs)
-    if loras is None:
-        return output
-    hidden = F.silu(original[0]).mul_(original[1]) if isinstance(original, tuple) else _eager_input_act(original, input_act)
-    return apply_activation_space_lora(output, hidden, loras, owned_output=True)
+        if loras is None:
+            return output
+        hidden = F.silu(original[0]).mul_(original[1]) if isinstance(original, tuple) else _eager_input_act(original, input_act)
+        return apply_activation_space_lora(output, hidden, loras, owned_output=True)
+
+    return try_readonly_optional(project, feature="native_int8_mlp_activation")

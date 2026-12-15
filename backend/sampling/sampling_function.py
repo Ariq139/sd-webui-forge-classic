@@ -1199,12 +1199,15 @@ def sampling_prepare(unet: "UnetPatcher", x: torch.Tensor, cfg_scale=None, cfg1_
         if krea_guarded:
             extra = estimate_extra(unet.model.diffusion_model, mem_shape,
                                    memory_management.dtype_size(unet.model.computation_dtype),
-                                   text_tokens=max(1024, text_tokens or 0))
+                                   text_tokens=text_tokens if text_tokens is not None else 1024)
             base_reserve = max(0, memory_management.minimum_inference_memory() - memory_management.extra_reserved_memory())
             unet_inference_memory = activation_reserve(unet_inference_memory, base_reserve, extra)
             memory_management.logger.info("Krea batched native plan: batch %d, activation reserve %.0f MiB (incremental %.0f MiB); speculative staging subject to live workspace limits",
                                           mem_shape[0], unet_inference_memory / 1024**2, extra / 1024**2)
-        placement_minimum = unet_inference_memory if krea_guarded else max(live, unet_inference_memory // 2)
+        # Keep the full live estimate for working memory, but restore the
+        # ordinary unguarded placement minimum. Guarded batches retain the
+        # full activation estimate.
+        placement_minimum = unet_inference_memory if krea_guarded else unet_inference_memory // 2
         memory_management.logger.debug("Sampling memory plan: CFG=%s, latent batch=%s, estimated batch=%s, inference bytes=%s", cfg_scale, shape[0], mem_shape[0], unet_inference_memory)
         if single_condition and shared.batch_cond_uncond:
             memory_management.logger.info("CFG 1 memory plan uses batch %s (single conditioning branch)", shape[0])

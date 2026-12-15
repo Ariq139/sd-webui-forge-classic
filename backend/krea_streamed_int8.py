@@ -142,8 +142,10 @@ def try_streamed_int8(layer, x):
     from backend.native_int8_rows import _cuda_backend, cutlass_eligible, cutlass_rows
     cuda = _cuda_backend()
     flat = x.reshape(m, k)
+    # Full tiles share geometry; only the tail can differ.
+    tile_widths = {width, n % width or width}
     if (cuda is None or not cutlass_eligible(x, m, n, k, cuda)
-            or not all(cutlass_eligible(x, m, min(width, n-start), k, cuda) for start in range(0, n, width))
+            or not all(cutlass_eligible(x, m, count, k, cuda) for count in tile_widths)
             or w._params.convrot and (k < 256 or k % 256 or k > cuda._CONVROT_FUSED_MAX_K
                                      or not cuda._convrot_fused_shared_memory_fits(flat, k, 256))):
         if session is not None:
@@ -203,8 +205,8 @@ def try_streamed_int8(layer, x):
             try:
                 if not supported(buffers[0][:1].expand(n, k), scales[0][:1].expand(n) if scale.numel() != 1 else scales[0]):
                     return None
-                if not all(supported(buffers[0][:min(width, n-i)], scales[0][:min(width,n-i)] if scale.numel()!=1 else scales[0])
-                           for i in range(0,n,width)):
+                if not all(supported(buffers[0][:count], scales[0][:count] if scale.numel()!=1 else scales[0])
+                           for count in tile_widths):
                     return None
             except NoCapableBackendError:
                 return None

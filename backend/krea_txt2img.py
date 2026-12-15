@@ -46,6 +46,8 @@ class TextSampling:
         self.model = patcher.model.diffusion_model
         self.revision = patcher.patches_uuid
         self.tokens = tokens
+        self.fusion_observed = False
+        self.prefetch_offloaded = None
 
     def immutable(self):
         p = self.patcher

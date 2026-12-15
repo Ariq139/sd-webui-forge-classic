@@ -70,6 +70,8 @@ def phase_resident_set(loading, budget, streams, *, cold, selected=None):
 
     # Search a bounded number of one-for-one swaps. Never increase the
     # loader's original resident bytes or offload scratch reservation.
+    # Bound full-list replays, not just successful swaps.
+    attempts = 0
     for _ in range(8):
         cold_rows = sorted((i for i in current if eligible(i, ("diffusion_model.txtfusion.", "diffusion_model.txtmlp."))),
                            key=lambda i: loading[i][1], reverse=True)[:24]
@@ -81,12 +83,15 @@ def phase_resident_set(loading, budget, streams, *, cold, selected=None):
             for dst in hot_rows:
                 if loading[dst][1] > loading[src][1]:
                     continue
+                if attempts >= 128:
+                    break
+                attempts += 1
                 proposal = (current - {src}) | {dst}
                 result = replay(proposal)
                 if result is not None and result[1] <= used and result[2] <= reserve and result[1] + result[2] < budget:
                     best = proposal
                     break
-            if best is not None:
+            if best is not None or attempts >= 128:
                 break
         if best is None:
             break

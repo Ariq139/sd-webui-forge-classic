@@ -88,6 +88,7 @@ class PrefetchSession:
         self.small_m_layout = self.small_m_candidates = None
         # Sticky only for this sampler invocation, not subsequent requests.
         self.batch_acceleration_failed = False
+        self.failed_optional_features = set()
 
     def close_ordinary(self):
         ordinary, self.ordinary = self.ordinary, None

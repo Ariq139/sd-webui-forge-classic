@@ -300,8 +300,8 @@ class WeightPrefetch:
                 try:
                     self.stream = torch.cuda.Stream(device=self.device)
                 except torch.cuda.OutOfMemoryError:
-                    if not guarded and self.krea_offloaded is None:
-                        raise
+                    # Stream allocation is speculative for every model.
+                    # Ordinary transfers can succeed without prefetch.
                     if guarded:
                         decline_batch_acceleration()
                     if self.headroom is not None:
