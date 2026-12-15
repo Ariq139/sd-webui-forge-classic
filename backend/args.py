@@ -11,7 +11,9 @@ parser.add_argument("--gpu-device-id", type=int, default=None, metavar="DEVICE_I
 parser.add_argument("--disable-gpu-warning", action="store_true", help="Disable the low VRAM warnings")
 performance_group = parser.add_mutually_exclusive_group()
 performance_group.add_argument("--disable-auto-performance", action="store_true", help="Disable automatic performance optimizations for troubleshooting")
-performance_group.add_argument("--experimental-performance", action="store_true", help="Enable compatible experimental performance optimizations; hardware and workload select the paths")
+performance_group.add_argument("--experimental-performance", "--experimental-comfy-memory",
+                               dest="experimental_performance", action="store_true",
+                               help="Enable newer memory, transfer, graph and compiler experiments; established guarded optimizations are automatic. --experimental-comfy-memory is a compatibility alias")
 parser.add_argument("--residency-plan", type=str, default=None, metavar="JSON", help="Optional trace-guided residency plan for the same checkpoint")
 
 parser.add_argument("--text-enc-device", type=str, default=None, metavar="DEVICE", help='Set the device to load text encoder (e.g. "cuda:1")')
@@ -66,7 +68,6 @@ parser.add_argument("--flash", action="store_true", help="install flash_attn")
 parser.add_argument("--xformers", action="store_true", help="install xformers")
 parser.add_argument("--nunchaku", action="store_true", help="install nunchaku for SVDQ inference")
 parser.add_argument("--pynvml", action="store_true", help="install pyNVML for accurate VRAM tracking")
-parser.add_argument("--experimental-comfy-memory", action="store_true", help="Opt in to additional unvalidated Comfy-inspired Krea memory and graph experiments; requires --experimental-performance")
 
 parser.add_argument("--disable-sage", action="store_true", help="disable sageattention")
 parser.add_argument("--disable-flash", action="store_true", help="disable flash_attn")

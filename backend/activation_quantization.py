@@ -69,11 +69,13 @@ def _activation_budget(source):
         from backend.sampling.invariant_cache import retained_invariant_bytes
         return min(64 * 1024**2, remaining_workspace_budget(request_workspace_cap(), retained_transfer_bytes(),
                                                             retained_invariant_bytes(), scratch))
-    if source.is_cuda and feature_value(args, "remaining_experiments"):
+    if source.is_cuda and (feature_value(args, "remaining_experiments") or feature_value(args, "shared_activation_quantization")):
         from backend.prefetch_runtime import request_workspace_cap, retained_transfer_bytes, remaining_workspace_budget
-        from backend.sampling.invariant_cache import retained_adaptive_invariant_bytes
+        from backend.sampling.invariant_cache import retained_invariant_bytes
+        # Default native rows share the same live cap as transfer buffers.
+        # Charge all retained invariants, including non-adaptive caches.
         return min(MAX_SHARED_BYTES, remaining_workspace_budget(request_workspace_cap(), retained_transfer_bytes(),
-                                                                 retained_adaptive_invariant_bytes(), scratch))
+                                                                 retained_invariant_bytes(), scratch))
     return max(0, MAX_SHARED_BYTES - scratch)
 
 

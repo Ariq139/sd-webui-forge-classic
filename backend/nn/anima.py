@@ -358,7 +358,7 @@ class Block(nn.Module):
         cached_mods = scheduled_modulations(self, emb_B_T_D)
         if cached_mods is not None:
             mods = cached_mods
-        elif (type(self) is Block and single_gpu_flag("remaining_experiments")
+        elif (type(self) is Block and (single_gpu_flag("anima_shared_modulation") or single_gpu_flag("remaining_experiments"))
                 and emb_B_T_D.is_cuda and not torch.is_grad_enabled()
                 and not torch.cuda.is_current_stream_capturing()
                 and all(type(b) is nn.Sequential and len(b) == 3

@@ -298,10 +298,10 @@ def transfer_budget_with_activations(budget):
         return min(allowed, remaining_workspace_budget(request_workspace_cap(),
                                                        retained_activation_bytes(), retained_invariant_bytes(),
                                                        streamed_bytes))
-    if not single_gpu_flag("remaining_experiments"):
+    if not (single_gpu_flag("remaining_experiments") or single_gpu_flag("shared_activation_quantization")):
         return allowed
     from backend.activation_quantization import retained_activation_bytes
-    from backend.sampling.invariant_cache import retained_adaptive_invariant_bytes
+    from backend.sampling.invariant_cache import retained_invariant_bytes
     return min(allowed, remaining_workspace_budget(request_workspace_cap(), retained_activation_bytes(),
-                                                   retained_adaptive_invariant_bytes(),
+                                                   retained_invariant_bytes(),
                                                    streamed_bytes))
