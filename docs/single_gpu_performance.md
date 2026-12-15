@@ -10,8 +10,8 @@ No performance launch arguments are needed on compatible GPUs. Device/backend, c
 | Async offload streams | CUDA/ROCm/XPU stream APIs, at least 2 GiB VRAM and 8 GiB host RAM |
 | Existing host registration, packed staging, buffer reuse | NVIDIA CUDA with host register/unregister APIs and at least 12 GiB RAM |
 | Native GQA | NVIDIA SM80+ or ROCm with PyTorch Flash Attention available, and actual per-call flash eligibility |
-| Shared eager INT8 rows (experimental) | NVIDIA SM75+, ordinary eager dispatch and supported layout |
-| Native CUTLASS INT8 rows/packing (experimental) | SM80+, enabled pinned Comfy-Kitchen CUDA backend, existing device/shape/registry checks |
+| Shared eager INT8 rows | Automatic on NVIDIA SM80+; SM75+ with experimental profile; ordinary eager dispatch and supported layout |
+| Native CUTLASS INT8 rows/packing | SM80+, enabled pinned Comfy-Kitchen CUDA backend, existing device/shape/registry checks |
 | Triton/graph (experimental) | Compatible runtime and capability; individual kernel/capture checks remain |
 
 The default staging ceilings for approximately 2, 4, 6, 8, 12 and 16+ GiB VRAM are 16, 32, 64, 128, 256 and 512 MiB respectively. With 12–24 GiB host RAM, cap staging at 64 MiB and host registration at 25% of physical RAM; with 24+ GiB RAM cap host registration at 45%, subject to the existing platform and available-memory limits. Below 12 GiB RAM, no automatic host registration or staging; below 8 GiB RAM, no automatic transfer streams. These are upper bounds, not allocations. Fully resident weights are not staged. Krea can look two blocks ahead if the first block has pending copies and at least half the staging budget remains. Each allocation still obeys the existing free-VRAM and source-version checks. This is budget-adaptive, not a measured latency controller.
@@ -22,11 +22,11 @@ Fresh native Krea loads on CUDA/ROCm prefer main blocks over prompt-only text fu
 
 | Mode | Behavior |
 | --- | --- |
-| No performance arguments | Automatically select conservative, compatible features. |
-| `--experimental-performance` | Additionally admit eligible caches, INT8 shared rows/packing, pointwise/compiler fusions, Krea edit prefetch, fused packed GGUF GEMM, overlapped GGUF tile transfers, and resident graph replay. No sub-profiles or per-kernel switches. |
+| No performance arguments | Established guarded optimizations. On compatible NVIDIA SM80+ with non-FP32 inference, also admit native shared INT8 rows, projection packing, eligible activation-space LoRA, conditioning/invariant caches, Qwen batching, static sigma handling, Krea edit prefetch and Anima shared modulation. Existing model, shape, batch and memory guards remain. |
+| `--experimental-performance` | Additionally admit newer Krea fitting/streaming, resident CPU originals, Comfy-inspired deferred pinning and staging, VAE phase placement, CUDA Graph capture, Triton/pointwise/compiler fusions and the remaining experimental paths. `--experimental-comfy-memory` is a compatibility alias, not a second profile. |
 | `--disable-auto-performance` | Return to baseline if memory pressure, compatibility or throughput regressions occur. |
 
-The experimental mode prefers combined FLUX RMSNorm/RoPE/QKV assembly, then per-stream fused QK RoPE, then ordinary normalization and rotary. A resident native CFG1 FLUX/Z-Image graph is considered only when existing capture, memory, model and input guards pass. Warmup/capture locally suppress competing denoiser features and invariant caches without changing global flags; if admission declines, regular optimizations remain available. Actual capture/device errors still propagate rather than attempting an unsafe retry. Graph capture is experimental, not a guaranteed speedup.
+The promotion is based on the reported Krea/Anima stability, not a cross-model GPU benchmark. The shared paths may also admit other native models under their existing guards. Automatic mode does not enable Forge's optional JIT pointwise/Triton features or resident graph capture; dependency-internal compilation can still occur. The experimental mode prefers combined FLUX RMSNorm/RoPE/QKV assembly, then per-stream fused QK RoPE, then ordinary normalization and rotary. A resident native CFG1 FLUX/Z-Image graph is considered only when existing capture, memory, model and input guards pass. Warmup/capture locally suppress competing denoiser features and invariant caches without changing global flags; if admission declines, regular optimizations remain available. Actual capture/device errors still propagate rather than attempting an unsafe retry. Graph capture is experimental, not a guaranteed speedup.
 
 The independent advanced controls `--cuda-allocator {native,async,expandable}` and `--residency-plan PATH` select an allocator override and optional trace-derived file, respectively; neither is a performance mode.
 

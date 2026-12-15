@@ -32,7 +32,10 @@ def test_cuda_auto_features_do_not_require_specific_gpu(cap, vram, budget, flash
     assert a.cuda_stream == 2 and a.pin_shared_memory and a.pin_quantized_weights
     assert a.weight_prefetch_mib == budget and a.reuse_prefetch_buffers and a.adaptive_prefetch
     assert a.native_krea_gqa == flash and a.direct_full_area_cfg and a.qwen_intermediate_only
-    assert a.krea_hot_residency and not a.pack_int8_qkv and not a.native_shared_int8_rows
+    assert a.krea_hot_residency
+    assert a.pack_int8_qkv == a.native_shared_int8_rows == (cap >= (8, 0))
+    assert not a.fused_denoiser_pointwise and not a.resident_denoiser_graph_mib
+    assert not a.krea_comfy_memory and not a.krea_resident_transfers
     assert a.pin_memory_limit_bytes == 32 * GIB * 45 // 100
 
 
@@ -184,3 +187,39 @@ def test_memory_safeguards_are_not_experimental():
                       dict(force_fp32=True), dict(parallel_cfg=1)):
         a, _ = profile(**overrides)
         assert not a.memory_safeguards
+
+def test_established_ampere_defaults_and_new_experimental_partition():
+    default, _ = profile()
+    experimental, _ = profile(True)
+    for field in ("activation_space_lora", "krea_reference_cache", "qwen_batched_prompts",
+                  "assembled_condition_cache", "conditioning_reconstruction_cache",
+                  "target_only_output_head", "vae_direct_pixels", "static_sigma_control",
+                  "shared_activation_quantization", "native_shared_int8_rows", "shared_qkv_output",
+                  "pack_int8_gate_up", "pack_int8_qkv", "native_int8_mlp_activation",
+                  "anima_shared_modulation", "krea_edit_prefetch"):
+        assert getattr(default, field) and getattr(experimental, field), field
+    assert default.invariant_cache_mib == experimental.invariant_cache_mib == 32
+    for field in ("remaining_experiments", "fused_denoiser_pointwise", "segmented_int8_linear",
+                  "krea_text_weight_only_triton", "krea_txt2img_partial_graph", "krea_streamed_int8",
+                  "krea_fit_packing", "krea_fit_text_fusion", "krea_resident_transfers",
+                  "vae_phase_residency", "krea_comfy_memory", "resident_denoiser_graph_mib"):
+        assert not getattr(default, field) and getattr(experimental, field), field
+    assert not default.krea_text_int8_activations and not experimental.krea_text_int8_activations
+
+
+@pytest.mark.parametrize("override", [dict(force_fp32=True), dict(disable_auto_performance=True),
+                                     dict(deterministic=True), dict(parallel_batch=1),
+                                     dict(capability=(7, 5)), dict(backend="rocm", capability=None)])
+def test_automatic_promotion_preserves_precision_and_device_scope(override):
+    a, _ = profile(**override)
+    assert not a.shared_activation_quantization and not a.pack_int8_qkv
+    assert not a.anima_shared_modulation and not a.krea_comfy_memory
+
+
+def test_default_native_paths_do_not_require_triton_or_graphs():
+    a, _ = profile(triton_supported=False, graph_supported=False)
+    assert a.native_shared_int8_rows and a.pack_int8_gate_up
+    assert not a.fused_denoiser_pointwise and not a.resident_denoiser_graph_mib
+    a, _ = profile(cuda_kernels=False)
+    assert not a.native_shared_int8_rows and not a.pack_int8_gate_up and not a.native_int8_mlp_activation
+    assert a.anima_shared_modulation

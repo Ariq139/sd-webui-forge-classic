@@ -10,13 +10,13 @@ allocator, quantized wrappers, patcher and staging ownership stay in charge.
 
 ## Enablement
 
-Use both `--experimental-performance` and `--experimental-comfy-memory` for
-the added native immutable Krea paths. Hardware and existing native sampling,
+Use `--experimental-performance` for the added native immutable Krea paths.
+`--experimental-comfy-memory` is now a compatibility alias for the same profile. Hardware and existing native sampling,
 single-device, precision, memory-pressure and hook guards must still admit
 them. `--pynvml` enables Forge's existing optional physical-memory telemetry;
 the staging, graph and placement checks share its cached UUID handles.
 No new mandatory packages, quantization or lower inference VRAM reserve.
-These experiments are not enabled by the ordinary experimental profile alone.
+These experiments remain disabled by the automatic default profile.
 
 ## What is adapted
 
