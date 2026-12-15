@@ -98,7 +98,8 @@ def read_native_destination(value, target):
         from backend.checkpoint_gds import enabled
         if not enabled():
             return None
-    source = value.source.direct_destination()
+    source = (value.source.direct_destination(cuda=True) if target.is_cuda
+              else value.source.direct_destination())
     if source is None:
         return None
     dtype = {torch.float16: "F16", torch.bfloat16: "BF16", torch.float32: "F32"}[target.dtype]

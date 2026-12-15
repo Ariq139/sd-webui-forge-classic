@@ -71,14 +71,16 @@ class DeferredTensor:
 
 
 class _Source:
-    def __init__(self, path, reader, signature, direct_stack=None):
+    def __init__(self, path, reader, signature, direct_stack=None, gds_stack=None):
         self.path, self.reader, self.signature = path, reader, signature
         self.direct_stack = direct_stack
+        self.gds_stack = gds_stack
         self.destination = None
         self.direct_declined = False
 
-    def direct_destination(self):
-        if self.direct_stack is None or self.direct_declined:
+    def direct_destination(self, *, cuda=False):
+        stack = self.gds_stack if cuda else self.direct_stack
+        if stack is None or self.direct_declined:
             return None
         if self.destination is None:
             from backend.checkpoint_destination import CheckpointDestination
@@ -97,8 +99,8 @@ class _Source:
             except BaseException:
                 handle.close()
                 raise
-            self.direct_stack.callback(handle.close)
-            self.direct_stack.callback(self.destination.close_gds)
+            stack.callback(handle.close)
+            stack.callback(self.destination.close_gds)
         return self.destination
 
     def read(self, key, shape, dtype):
@@ -135,7 +137,7 @@ class MetadataCheckpoint:
         signature = _signature(path)
         from backend.checkpoint_gds import available as gds_available
         gds = self.native_opener and gds_available(path)
-        backend = "pread" if self.disable_mmap or sys.platform == "win32" or gds else "mmap"
+        backend = "pread" if self.disable_mmap or sys.platform == "win32" else "mmap"
         try:
             context = self.opener(path, framework="pt", device="cpu", backend=backend)
         except TypeError as error:
@@ -146,7 +148,8 @@ class MetadataCheckpoint:
             context = self.opener(path, framework="pt", device="cpu")
         reader = self.stack.enter_context(context)
         source = _Source(path, reader, signature,
-                         self.stack if backend == "pread" and self.native_opener else None)
+                         self.stack if backend == "pread" and self.native_opener else None,
+                         self.stack if gds else None)
         result = {}
         small_keys = []
         for key in reader.keys():
