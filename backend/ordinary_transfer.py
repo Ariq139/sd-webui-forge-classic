@@ -16,7 +16,8 @@ class OrdinaryTransferPool:
         return sum(size for _, _, _, size in self.pending)
 
     def retire(self, values, sources, event):
-        size = sum(v.untyped_storage().nbytes() for v in values)
+        from backend.transfer_arena import owned_storage_bytes
+        size = owned_storage_bytes(values)
         self.pending.append((values, sources, event, size))
 
     def reap(self, budget, *, reuse=True):
@@ -28,7 +29,8 @@ class OrdinaryTransferPool:
         self.pool.trim(available)
         if reuse:
             for values, _, _, _ in completed:
-                self.pool.offer(values, available)
+                from backend.transfer_arena import arena_enabled
+                self.pool.offer(values, available, allow_arena=arena_enabled(values))
 
     def release_idle(self):
         self.reap(0, reuse=False)
@@ -50,18 +52,19 @@ class OrdinaryTransferPool:
                        or not t.is_contiguous() or not t.numel() for t in parts)):
             yield None
             return
-        size = sum(t.numel() * t.element_size() for t in parts)
+        from backend.transfer_arena import transfer_size, allocate_parts
+        size = transfer_size(parts)
         if size + self.charged > budget:
             yield None
             return
-        values = self.pool.take(parts, device)
+        values = self.pool.take(parts, device, max_bytes=size)
         if values is None:
             self.pool.trim(budget - self.charged - size)
             if free < size + 384 * 1024**2:
                 yield None
                 return
             try:
-                values = tuple(torch.empty_like(part, device=device) for part in parts)
+                values = allocate_parts(parts, device)
             except torch.OutOfMemoryError:
                 self.pool.clear()
                 values = None

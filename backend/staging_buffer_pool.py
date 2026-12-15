@@ -18,8 +18,10 @@ class StagingBufferPool:
         # Larger/sliced buffers remain deliberately excluded.
         return tuple((t.numel(), t.dtype) for t in parts)
 
-    def take(self, parts, device):
+    def take(self, parts, device, *, max_bytes=None):
         key = (device, self.key(parts))
+        if max_bytes is not None and key in self.entries and self.entries[key][1] > max_bytes:
+            return None
         entry = self.entries.pop(key, None)
         self.contents.pop(key, None)
         if entry is None:
@@ -30,7 +32,7 @@ class StagingBufferPool:
             return values
         return tuple(value.view(part.shape) for value, part in zip(values, parts))
 
-    def take_cached(self, parts, device, source):
+    def take_cached(self, parts, device, source, *, max_bytes=None):
         key = (device, self.key(parts))
         tag = self.contents.get(key)
         if tag is None:
@@ -39,7 +41,7 @@ class StagingBufferPool:
         if not version.matches(source):
             self.contents.pop(key, None)
             return None
-        values = self.take(parts, device)
+        values = self.take(parts, device, max_bytes=max_bytes)
         return (values, ready) if values is not None else None
 
     def trim(self, available):
@@ -49,17 +51,21 @@ class StagingBufferPool:
             self.contents.pop(key, None)
             self.bytes -= size
 
-    def offer(self, values, available, *, content=None):
-        # Only independent full-storage tensors may be written by a later copy.
-        # The caller must already have proved all asynchronous consumers finished.
+    def offer(self, values, available, *, content=None, allow_arena=False):
+        # Only independent full storages or an explicitly admitted, complete
+        # arena can be written by a later copy. All consumers must be finished.
         if not values or any(type(t) is not torch.Tensor or not t.is_contiguous()
-                             or t.storage_offset() != 0 or not t.numel()
-                             or t.untyped_storage().nbytes() != t.numel() * t.element_size()
-                             or t.device != values[0].device for t in values):
+                             or not t.numel() or t.device != values[0].device for t in values):
             return False
-        if len({t.untyped_storage().data_ptr() for t in values}) != len(values):
-            return False
-        size = sum(t.untyped_storage().nbytes() for t in values)
+        independent = (all(t.storage_offset() == 0 and
+                           t.untyped_storage().nbytes() == t.numel() * t.element_size() for t in values)
+                       and len({t.untyped_storage().data_ptr() for t in values}) == len(values))
+        if not independent:
+            from backend.transfer_arena import exact_arena
+            if not allow_arena or not exact_arena(values):
+                return False
+        from backend.transfer_arena import owned_storage_bytes
+        size = owned_storage_bytes(values)
         limit = min(self.budget, max(0, available))
         if size > limit:
             return False

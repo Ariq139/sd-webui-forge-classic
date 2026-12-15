@@ -123,8 +123,9 @@ class WeightPrefetch:
                         tag = TransferContent(source, version, packed, metadata)
                         if tag.matches(source):
                             content = (tag, ready)
+                    from backend.transfer_arena import arena_enabled
                     self.pool.offer(values, transfer_budget_with_activations(self.budget) - self.bytes,
-                                    content=content)
+                                    content=content, allow_arena=arena_enabled(values))
             else:
                 remaining.append((entry, event))
         self.retired = remaining
@@ -249,7 +250,8 @@ class WeightPrefetch:
             except RuntimeError:
                 continue
             parts = storage.transfer_parts if packed == "quantized" else (version.raw,)
-            size = sum(part.numel() * part.element_size() for part in parts)
+            from backend.transfer_arena import transfer_size, allocate_parts, owned_storage_bytes
+            size = transfer_size(parts)
             if not size:
                 continue
             if size > allowance:
@@ -277,9 +279,10 @@ class WeightPrefetch:
                 if size > allowance:
                     continue
             if self.keep_native_contents and self.pool is not None:
-                cached = self.pool.take_cached(parts, self.device, source)
+                cached = self.pool.take_cached(parts, self.device, source, max_bytes=size)
                 if cached is not None:
                     values, ready = cached
+                    size = owned_storage_bytes(values)
                     value = values if packed == "quantized" else values[0]
                     self.pending[module] = (source, version, value, ready, packed, size)
                     self.bytes += size
@@ -308,14 +311,15 @@ class WeightPrefetch:
                     break
             with torch.cuda.stream(self.stream):
                 try:
-                    values = self.pool.take(parts, self.device) if self.pool is not None else None
+                    values = self.pool.take(parts, self.device, max_bytes=size) if self.pool is not None else None
                     if values is None:
                         if self.pool is not None:
                             self.pool.trim(transfer_budget_with_activations(self.budget) - self.bytes - size)
-                        values = tuple(torch.empty_like(part, device=self.device) for part in parts)
+                        values = allocate_parts(parts, self.device)
                     else:
                         with record_region("forge::weight_prefetch_buffer_reuse"):
                             pass
+                    size = owned_storage_bytes(values)
                     value = values if packed == "quantized" else values[0]
                 except torch.cuda.OutOfMemoryError:
                     # Only a failed speculative allocation is recoverable here.
