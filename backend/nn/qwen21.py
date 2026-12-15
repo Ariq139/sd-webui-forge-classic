@@ -296,7 +296,14 @@ class QwenImage21Transformer2DModel(nn.Module):
                 hidden_states = blocks_replace[("single_block", i)](args, {"original_block": block_wrap})["img"]
             else:
                 with torch.cuda.device(hidden_states.device) if shard else nullcontext():
-                    if (owned_residual and type(block) is QwenImage21TransformerBlock
+                    graphed = None
+                    if cache_options is not None:
+                        from backend.native_stage_graph import try_qwen21_stage_graph
+                        graphed = try_qwen21_stage_graph(self, block, i, hidden_states, mod, pe, segments,
+                                                         prefix_len, transformer_options)
+                    if graphed is not None:
+                        hidden_states = graphed
+                    elif (owned_residual and type(block) is QwenImage21TransformerBlock
                             and getattr(block.forward, "__func__", None) is _NATIVE_BLOCK_FORWARD):
                         prefix_context = ((context, cache_options,
                                            (H, W, tuple(self.pe_embedder.axes_dim), self.pe_embedder.theta))
@@ -308,6 +315,7 @@ class QwenImage21Transformer2DModel(nn.Module):
                         # A changed/replaced stage ends the ownership proof.
                         owned_residual = False
                         hidden_states = run_stage(block, hidden_states, hidden_states, mod, pe, attn_fn, prefix_len, transformer_options)
+                    del graphed
             for p in patches.get("single_block", []):
                 hidden_states = p({"img": hidden_states, "x": x.to(hidden_states.device) if shard else x, "block_index": i, "transformer_options": transformer_options})["img"]
 

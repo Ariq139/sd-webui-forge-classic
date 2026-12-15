@@ -14,6 +14,7 @@ performance_group.add_argument("--disable-auto-performance", action="store_true"
 performance_group.add_argument("--experimental", "--experimental-performance", "--experimental-comfy-memory",
                                dest="experimental_performance", action="store_true",
                                help="Enable newer memory, transfer, graph and compiler experiments; established guarded optimizations are automatic. --experimental-performance and --experimental-comfy-memory are compatibility aliases")
+parser.add_argument("--experimental-resident-stage-graphs", action="store_true", help="With --experimental, test one dense resident Wan or Qwen21 CUDA block graph; requires target-device validation")
 parser.add_argument("--residency-plan", type=str, default=None, metavar="JSON", help="Optional trace-guided residency plan for the same checkpoint")
 
 parser.add_argument("--text-enc-device", type=str, default=None, metavar="DEVICE", help='Set the device to load text encoder (e.g. "cuda:1")')

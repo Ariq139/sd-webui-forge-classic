@@ -29,3 +29,34 @@ CUDA-only regression tests are provided. No GPU performance or numerical equival
 
 These two paths use the existing experimental profile. No CUDA tests have
 been executed here. Cache admission may decline on the 8 GiB target.
+
+
+## Additional high-risk work, isolated
+
+- Resident-block CUDA graphs for native Wan T2V and Qwen Image 2.1.
+  Requires BOTH --experimental and --experimental-resident-stage-graphs.
+  The new flag is deliberately off by default. One dense resident block,
+  CFG1 batch one, native PyTorch attention, no active prefetch, references,
+  controls, hooks or quantized weights. Current modulation, mask, RoPE,
+  conditioning and residual inputs are explicit graph inputs. The existing
+  ReplaySlot owns warmup, capture, graph output and recovery; graph pools
+  are not retained across batches. Actual capture-time failure handling
+  still requires CUDA validation; errors during capture must propagate.
+- Bounded complex additive LoHa/LoKr merges: factored Kronecker and CP
+  tensor reconstructions, using the existing FP32 intermediate, alpha
+  and delta-cast rules. Build a private result and commit only after a
+  complete successful reconstruction. Preserve the existing simple fused
+  merge first, and ordinary adapter merge for unsupported/ample-memory
+  cases. This reduces the size of temporary delta reconstruction; it is
+  not a full activation-space bypass for complex adapters. DoRA, custom
+  functions, offsets, non-additive and unsupported shapes remain ordinary.
+
+## Deferred architecture-level work
+
+AIMDO virtual-address remapping, its allocation-graph compiler, graphs with
+dynamically remapped offloaded weights and direct SSD-to-GPU execution are
+not implemented. These require a separate allocator/loader ownership design,
+compatible native dependencies, platform-specific integration and measured
+CUDA/Windows failure recovery. Do not infer support from the bounded
+adaptations in this PR. The extra graph flag is an intentional isolation
+decision because capture-time safety has not been tested on the target GPU.

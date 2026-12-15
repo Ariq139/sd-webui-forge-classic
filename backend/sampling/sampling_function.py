@@ -390,6 +390,14 @@ def calc_cond_uncond_batch(model, cond, uncond, x_in, timestep, model_options, c
     COND = 0
     UNCOND = 1
 
+    stage_graph_ok = False
+    if getattr(args, "experimental_resident_stage_graphs", False) and uncond is None and len(cond) == 1:
+        from backend.native_stage_graph import graph_model_candidate
+        from backend.resident_denoiser_graph import graph_scope_active
+        stage_graph_ok = (condition_cache is not None and graph_scope_active()
+                          and graph_model_candidate(model, x_in, model_options)
+                          and _unit_full_area(cond[0], x_in))
+
     to_run = []
     area_kwargs = {"direct_full_area": True} if direct else ({"uniform_weights": True} if lazy else {})
     for x in cond:
@@ -540,7 +548,11 @@ def calc_cond_uncond_batch(model, cond, uncond, x_in, timestep, model_options, c
             if "model_function_wrapper" in model_options:
                 output = model_options["model_function_wrapper"](model.apply_model, {"input": input_x, "timestep": timestep_, "c": c, "cond_or_uncond": cond_or_uncond}).chunk(batch_chunks)
             else:
-                with krea_text_fusion_condition(krea_condition_key), invariant_condition(krea_condition_key):
+                stage_graph_scope = contextlib.nullcontext()
+                if stage_graph_ok and krea_condition_key is not None and batch_chunks == 1 and control is None and patches is None:
+                    from backend.resident_denoiser_graph import graph_candidate
+                    stage_graph_scope = graph_candidate(True)
+                with krea_text_fusion_condition(krea_condition_key), invariant_condition(krea_condition_key), stage_graph_scope:
                     output = model.apply_model(input_x, timestep_, **c).chunk(batch_chunks)
         del input_x
 
@@ -649,6 +661,11 @@ def calc_single_condition(model, cond, x, timestep, model_options, condition_cac
     from backend.resident_denoiser_graph import graph_scope_active, graph_candidate
     graph_ok = (graph_scope_active() and _native_full_area_cfg(model, x, model_options, condition_cache)
                 and _unit_full_area(item, x) and _standard_condition_fields(conditioning))
+    if (not graph_ok and getattr(args, "experimental_resident_stage_graphs", False)
+            and invariant_key is not None and graph_scope_active()):
+        from backend.native_stage_graph import graph_model_candidate
+        graph_ok = (graph_model_candidate(model, x, model_options)
+                    and _unit_full_area(item, x) and _standard_condition_fields(conditioning))
     from backend.anima_schedule import native_schedule_model
     with (record_region("forge::single_condition_cfg1"), invariant_condition(invariant_key),
           krea_text_fusion_condition(krea_key), graph_candidate(graph_ok),

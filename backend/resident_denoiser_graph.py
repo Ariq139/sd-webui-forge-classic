@@ -65,6 +65,7 @@ class ReplaySlot:
         self.key = self.stream = self.graph = self.inputs = self.output = None
         self.owner_refs = ()
         self.partial_krea = False
+        self.partial_native_stage = False
         self.capture_margin = _HEADROOM
 
     def clear(self):
@@ -204,7 +205,7 @@ def sampling_graph_scope():
         raise
     else:
         if slot is not None:
-            if bulk is not None and slot.graph is not None and not slot.disabled and not slot.partial_krea:
+            if bulk is not None and slot.graph is not None and not slot.disabled and not slot.partial_krea and not slot.partial_native_stage:
                 # Recheck every weight stamp and input signature before replay.
                 # The loader evicts this dormant graph before weight mutation
                 # or a competing memory request.
@@ -324,6 +325,11 @@ def try_resident_graph(model, x, t, context, options, extra):
         # The whole denoiser cannot fit a typical 8 GiB device. The native
         # Krea loop may capture one resident block instead.
         return None
+    if getattr(args, "experimental_resident_stage_graphs", False):
+        from backend.native_stage_graph import native_stage_graph_inputs
+        if native_stage_graph_inputs(model, x, options, extra):
+            # The normal stage loop owns the individual resident block.
+            return None
     if (type(model) not in (IntegratedFluxTransformer2DModel, NextDiT)
             or type(x) is not torch.Tensor or not x.is_cuda or x.ndim != 4 or x.shape[0] != 1
             or x.dtype not in (torch.float16, torch.bfloat16) or torch.is_grad_enabled()

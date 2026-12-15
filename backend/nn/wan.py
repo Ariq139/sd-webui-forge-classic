@@ -434,7 +434,13 @@ class WanModel(nn.Module):
                     x = out["img"]
                 else:
                     with torch.cuda.device(x.device) if shard else nullcontext():
-                        x = run_stage(block, x, x, e=e0, freqs=freqs, context=context, context_img_len=context_img_len, transformer_options=transformer_options)
+                        graphed = None
+                        if _native_cache_options is not None and context_img_len is None:
+                            from backend.native_stage_graph import try_wan_stage_graph
+                            graphed = try_wan_stage_graph(self, block, i, x, e0, freqs, context, transformer_options)
+                        x = (run_stage(block, x, x, e=e0, freqs=freqs, context=context, context_img_len=context_img_len, transformer_options=transformer_options)
+                             if graphed is None else graphed)
+                        del graphed
 
         # head
         if shard:
