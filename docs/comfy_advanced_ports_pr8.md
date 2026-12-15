@@ -67,12 +67,15 @@ precision, or memory budget is not established.
 
 ## Verification and regression acceptance
 
-The two standard-library checkpoint-destination tests passed against local
-copies with exact Git blob hashes (48692a91272c4a2a2f7d77a8ed8bacb8d0ac0c80
-and da11382071762d5038b50d5c153171b103e5c2a2). They cover exact bytes,
-dtype/shape/span rejection and changed-file detection. No PyTorch CPU
-tests were run in this pass. The local environment has no CUDA device or
-full Forge checkout. There is no measured GPU speedup or stability claim.
+Five focused tests passed without importing PyTorch: two standard-library
+checkpoint-destination tests, two Kitchen ABI/layout-policy tests, and the
+arena alignment/padding test. All six mirrored source and test files matched
+their exact Git blob hashes and passed Python compilation. The checkpoint
+tests cover exact bytes, dtype/shape/span rejection and changed-file detection.
+No PyTorch CPU tests or CPU CI workflows were run. The local environment has
+no CUDA device or full Forge checkout. New CUDA-specific tests, including
+graph result-copy allocation failure and transfer-arena ownership, have not
+been executed. There is no measured GPU speedup or stability claim.
 
 Compare the base branch, default PR profile and `--experimental` on RTX
 3060 Ti / Ryzen 3900X. For Krea and Anima use identical checkpoints, seed,
