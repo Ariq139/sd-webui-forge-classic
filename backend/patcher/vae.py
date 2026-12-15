@@ -544,6 +544,9 @@ class VAE:
             pixel_samples = None
             samples = None
             out = None
+            # A failed optional copy may leave the current decode output in
+            # this frame even after the transfer context drains its owners.
+            raw = previous = None
             memory_management.soft_empty_cache(force=True)
             if self._adaptive_tile_retry():
                 return finish(self.decode_tiled(samples_in, output_device=output_device, _adaptive=True))

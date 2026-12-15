@@ -89,7 +89,9 @@ class Attention(nn.Module):
         with main_stream_worker(q_scale, None, q_stream), main_stream_worker(k_scale, None, k_stream):
             q, k = ck.rms_rope(q, k, pe, q_scale, k_scale, self.norm_q.eps)
 
-        return self.to_out[0](attn_fn(q, k, v, self.heads))
+        attended = attn_fn(q, k, v, self.heads)
+        del q, k, v
+        return self.to_out[0](attended)
 
 
 def _split_rows(p):
