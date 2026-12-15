@@ -111,7 +111,7 @@ def condition_cache_allowed(model_options):
     )
 
 
-def get_area_and_mult(conds, x_in, timestep_in, condition_cache=None, direct_full_area=False):
+def get_area_and_mult(conds, x_in, timestep_in, condition_cache=None, direct_full_area=False, uniform_weights=False):
     batch_size = x_in.shape[0]
     batch_indices = conds.get("batch_indices")
     if batch_indices is not None:
@@ -158,6 +158,10 @@ def get_area_and_mult(conds, x_in, timestep_in, condition_cache=None, direct_ful
         # Every channel uses the same mask. Keep it as a read-only broadcast
         # instead of materializing a second copy for each latent channel.
         mult = mask.unsqueeze(1).expand(-1, input_x.shape[1], -1, -1)
+    elif (uniform_weights and batch_indices is None and type(strength) in (int, float)
+          and tuple(area) == (x_in.shape[2], x_in.shape[3], 0, 0)):
+        # Keep tensor dtype/promotion semantics, but broadcast a single value.
+        mult = input_x.new_full((1,) * input_x.ndim, strength)
     else:
         mult = torch.full_like(input_x, strength)
 
@@ -365,17 +369,29 @@ def calc_cond_uncond_batch(model, cond, uncond, x_in, timestep, model_options, c
     direct = (uncond is not None and len(cond) == len(uncond) == 1
               and _native_full_area_cfg(model, x_in, model_options, condition_cache)
               and _unit_full_area(cond[0], x_in) and _unit_full_area(uncond[0], x_in))
-    out_cond = None if direct else torch.zeros_like(x_in)
-    out_count = None if direct else torch.full_like(x_in, 1e-37)
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    lazy = (not direct and x_in.is_cuda and x_in.ndim == 4
+            and type(x_in) is torch.Tensor and not torch.is_grad_enabled()
+            and single_gpu_flag("remaining_experiments")
+            and not torch.cuda.is_current_stream_capturing()
+            and "model_function_wrapper" not in model_options
+            and not model_options.get("transformer_options", {}).get("patches")
+            and not model_options.get("transformer_options", {}).get("patches_replace"))
+    if lazy:
+        from backend.conditioning_accumulator import ConditioningAccumulator
+        accumulators = [ConditioningAccumulator(x_in),
+                        ConditioningAccumulator(x_in) if uncond is not None else None]
+    out_cond = None if direct or lazy else torch.zeros_like(x_in)
+    out_count = None if direct or lazy else torch.full_like(x_in, 1e-37)
 
-    out_uncond = None if direct else (torch.zeros_like(x_in) if uncond is not None or materialize_uncond else None)
-    out_uncond_count = torch.full_like(x_in, 1e-37) if uncond is not None and not direct else None
+    out_uncond = None if direct or lazy else (torch.zeros_like(x_in) if uncond is not None or materialize_uncond else None)
+    out_uncond_count = torch.full_like(x_in, 1e-37) if uncond is not None and not direct and not lazy else None
 
     COND = 0
     UNCOND = 1
 
     to_run = []
-    area_kwargs = {"direct_full_area": True} if direct else {}
+    area_kwargs = {"direct_full_area": True} if direct else ({"uniform_weights": True} if lazy else {})
     for x in cond:
         p = get_area_and_mult(x, x_in, timestep, condition_cache, **area_kwargs)
         if p is None:
@@ -523,6 +539,13 @@ def calc_cond_uncond_batch(model, cond, uncond, x_in, timestep, model_options, c
                     out_cond = prediction
                 else:
                     out_uncond = prediction
+            del output
+            continue
+
+        if lazy:
+            for o in range(batch_chunks):
+                accumulators[cond_or_uncond[o]].add(output[o], mult[o], area[o], batch_indices)
+            del output, mult
             continue
 
         rows = slice(None) if batch_indices is None else batch_indices
@@ -533,9 +556,14 @@ def calc_cond_uncond_batch(model, cond, uncond, x_in, timestep, model_options, c
             else:
                 out_uncond[rows, :, area[o][2] : area[o][0] + area[o][2], area[o][3] : area[o][1] + area[o][3]] += output[o] * mult[o]
                 out_uncond_count[rows, :, area[o][2] : area[o][0] + area[o][2], area[o][3] : area[o][1] + area[o][3]] += mult[o]
-        del mult
+        del mult, output
 
     if direct:
+        return out_cond, out_uncond
+    if lazy:
+        out_cond = accumulators[0].finish()
+        out_uncond = (accumulators[1].finish() if uncond is not None
+                      else torch.zeros_like(x_in) if materialize_uncond else None)
         return out_cond, out_uncond
     out_cond /= out_count
     del out_count

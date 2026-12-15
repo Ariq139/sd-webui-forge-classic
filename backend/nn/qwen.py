@@ -142,9 +142,29 @@ class FeedForward(nn.Module):
         self.net.append(nn.Linear(inner_dim, dim_out, bias=bias))
 
     def forward(self, hidden_states: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+        from backend.single_gpu_fastpaths import single_gpu_flag
+        if (single_gpu_flag("remaining_experiments") and type(self) is FeedForward
+                and hidden_states.is_cuda and not self.training and not torch.is_grad_enabled()
+                and not args and not kwargs and type(self.net) is nn.ModuleList and len(self.net) == 3
+                and type(self.net[0]) is GELU and self.net[0].approximate == "tanh"
+                and getattr(self.net[0].forward, "__func__", None) is _NATIVE_QWEN_GELU
+                and type(self.net[1]) is nn.Dropout and not self.net[1].training
+                and getattr(self.net[1].forward, "__func__", None) is _NATIVE_QWEN_DROPOUT):
+            from backend.sampling.invariant_cache import cache_dependencies_safe
+            from backend.operations_mixed_precision import try_native_int8_input_act
+            if cache_dependencies_safe(self):
+                hidden = self.net[0].proj(hidden_states)
+                fused = try_native_int8_input_act(self.net[2], hidden, "gelu_tanh")
+                if fused is not None:
+                    return fused
+                return self.net[2](self.net[1](F.gelu(hidden, approximate="tanh")))
         for module in self.net:
             hidden_states = module(hidden_states)
         return hidden_states
+
+
+_NATIVE_QWEN_GELU = GELU.forward
+_NATIVE_QWEN_DROPOUT = nn.Dropout.forward
 
 
 def apply_rotary_emb(x, freqs_cis):

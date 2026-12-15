@@ -81,6 +81,7 @@ class WanSelfAttention(nn.Module):
             transformer_options=transformer_options,
         )
 
+        del q, k
         x = self.o(x)
         return x
 
@@ -100,6 +101,7 @@ class WanT2VCrossAttention(WanSelfAttention):
 
         # compute attention
         x = attention_function(q, k, v, heads=self.num_heads)
+        del q, k, v
 
         x = self.o(x)
         return x
@@ -126,13 +128,15 @@ class WanI2VCrossAttention(WanSelfAttention):
 
         # compute query, key, value
         q = self.norm_q(self.q(x))
-        k = self.norm_k(self.k(context))
-        v = self.v(context)
         k_img = self.norm_k_img(self.k_img(context_img))
         v_img = self.v_img(context_img)
         img_x = attention_function(q, k_img, v_img, heads=self.num_heads)
-        # compute attention
+        del k_img, v_img
+        # Build text operands only after image attention releases its inputs.
+        k = self.norm_k(self.k(context))
+        v = self.v(context)
         x = attention_function(q, k, v, heads=self.num_heads)
+        del q, k, v
 
         # output
         x = x + img_x
@@ -208,7 +212,14 @@ class WanAttentionBlock(nn.Module):
 
         # cross-attention & ffn
         x = x + self.cross_attn(self.norm3(x), context, context_img_len=context_img_len)
-        y = self.ffn(self.norm2(x) * (1 + repeat_e(e[4], x)) + repeat_e(e[3], x))
+        from backend.single_gpu_fastpaths import single_gpu_flag
+        ffn_input = self.norm2(x) * (1 + repeat_e(e[4], x)) + repeat_e(e[3], x)
+        if single_gpu_flag("remaining_experiments"):
+            from backend.nn.flux import run_native_mlp
+            y = run_native_mlp(self.ffn, ffn_input)
+        else:
+            y = self.ffn(ffn_input)
+        del ffn_input
         x = x + y * repeat_e(e[5], x)
         return x
 
