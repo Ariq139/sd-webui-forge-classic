@@ -135,14 +135,14 @@ class PrefetchSession:
             if self.pool.bytes and self.key is not None and self.headroom is not None and single_gpu_flag("krea_fit_packing"):
                 state = current_text_sampling()
                 if state is not None and state.model is self.owner and state.immutable():
-                    import torch
+                    from backend.physical_vram import cuda_free_bytes
                     from backend.model_fit import optional_budget
                     device = self.key[1]
-                    cap = optional_budget(cap, 0, torch.cuda.mem_get_info(device)[0], self.headroom.margin)
+                    cap = optional_budget(cap, 0, cuda_free_bytes(device), self.headroom.margin)
             self.pool.trim(cap)
         if self.streamed_prefix is not None and self.key is not None:
-            import torch
-            if torch.cuda.mem_get_info(self.key[1])[0] < 512 * _MIB:
+            from backend.physical_vram import cuda_free_bytes
+            if cuda_free_bytes(self.key[1]) < 512 * _MIB:
                 self.streamed_prefix = None
 
     def acquire_stage_pools(self, owner, signature, budgets):

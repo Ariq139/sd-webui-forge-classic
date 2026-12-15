@@ -69,10 +69,14 @@ def try_streamed_int8(layer, x):
             or type(scale) is not torch.Tensor or scale.dtype != torch.float32
             or q.device.type != "cpu" or scale.device.type != "cpu"
             or not q.is_contiguous() or not scale.is_contiguous()
-            or not q.is_pinned() or not scale.is_pinned()
             or q.shape != (layer.out_features, layer.in_features)
             or scale.numel() not in (1, q.shape[0]) or x.shape[-1] != q.shape[1]):
         return None
+    needs_pin = not q.is_pinned() or not scale.is_pinned()
+    if needs_pin:
+        from backend.deferred_pins import may_pin_on_demand
+        if not may_pin_on_demand(layer):
+            return None
     from backend.prefetch_runtime import request_workspace_cap, retained_transfer_bytes, current_prefetch_session
     from backend.activation_quantization import retained_activation_bytes, streamed_native_rows, clear_streamed_native_rows
     from backend.sampling.invariant_cache import retained_invariant_bytes
@@ -135,7 +139,8 @@ def try_streamed_int8(layer, x):
             session.streamed_scratch = None
         return None
     required = 2 * width * (k+4) + m * (k+4) + m * (n+width) * x.element_size()
-    free = torch.cuda.mem_get_info(x.device)[0]
+    from backend.physical_vram import cuda_free_bytes
+    free = cuda_free_bytes(x.device)
     if free < required + 512 * MIB:
         if session is not None:
             session.streamed_scratch = session.streamed_prefix = None
@@ -148,6 +153,10 @@ def try_streamed_int8(layer, x):
     may_keep = (prefix_enabled and prefix is None and stamp is not None
                 and choose_width(retained + size) == width
                 and can_keep_prefix(size, budget, retained, working, free, required))
+    if needs_pin:
+        from backend.deferred_pins import ensure_demand_pin
+        if not ensure_demand_pin(layer) or not q.is_pinned() or not scale.is_pinned():
+            return None
     from comfy_kitchen import registry
     from comfy_kitchen.exceptions import NoCapableBackendError
     from backend.performance import record_region

@@ -66,6 +66,7 @@ parser.add_argument("--flash", action="store_true", help="install flash_attn")
 parser.add_argument("--xformers", action="store_true", help="install xformers")
 parser.add_argument("--nunchaku", action="store_true", help="install nunchaku for SVDQ inference")
 parser.add_argument("--pynvml", action="store_true", help="install pyNVML for accurate VRAM tracking")
+parser.add_argument("--experimental-comfy-memory", action="store_true", help="Opt in to additional unvalidated Comfy-inspired Krea memory and graph experiments; requires --experimental-performance")
 
 parser.add_argument("--disable-sage", action="store_true", help="disable sageattention")
 parser.add_argument("--disable-flash", action="store_true", help="disable flash_attn")

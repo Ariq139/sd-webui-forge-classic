@@ -799,7 +799,10 @@ class ModelPatcher:
             from backend.placement_preparation import pin_jobs
             with phase("placement/coalesce and pin offloaded weights"):
                 pack_offloaded_gate_up(self, offloaded)
+                from backend.deferred_pins import defer_pin_job
                 for n, param in pin_jobs(offloaded, selective=transfer.enabled):
+                    if transfer.enabled and defer_pin_job(self, n, param):
+                        continue
                     self.pin_weight_to_device(key_param_name_to_key(n, param))
 
         usable_stat = "{:.2f} MB usable, ".format(lowvram_model_memory / (1024 * 1024)) if lowvram_model_memory < 1e32 else ""

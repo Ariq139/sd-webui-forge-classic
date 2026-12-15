@@ -214,8 +214,13 @@ class WeightPrefetch:
             else:
                 continue
             parts = raw if packed == "quantized" else (raw,)
-            if any(not part.is_contiguous() or not part.is_pinned() for part in parts):
+            if any(not part.is_contiguous() for part in parts):
                 continue
+            needs_pin = any(not part.is_pinned() for part in parts)
+            if needs_pin:
+                from backend.deferred_pins import may_pin_on_demand
+                if packed != "quantized" or not may_pin_on_demand(module):
+                    continue
             try:
                 version = storage if packed == "quantized" else TransferSource(
                     source, raw, _gguf_metadata(source) if packed else ())
@@ -238,7 +243,8 @@ class WeightPrefetch:
                 if guarded:
                     allowance = batch_optional_allowance(self.device, allowance)
                 else:
-                    free, _ = torch.cuda.mem_get_info(self.device)
+                    from backend.physical_vram import cuda_free_bytes
+                    free = cuda_free_bytes(self.device)
                     margin = self.headroom.margin if self.headroom is not None else _MIN_HEADROOM
                     allowance = min(allowance, max(0, free - max(margin, self.krea_live_margin)))
                 checked_memory = True
@@ -247,6 +253,10 @@ class WeightPrefetch:
                         self.pool.clear()
                     break
                 if size > allowance:
+                    continue
+            if needs_pin:
+                from backend.deferred_pins import ensure_demand_pin
+                if not ensure_demand_pin(module) or not all(part.is_pinned() for part in parts):
                     continue
             if self.stream is None:
                 try:
