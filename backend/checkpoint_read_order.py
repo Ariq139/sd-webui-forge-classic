@@ -23,7 +23,7 @@ def file_signature(path):
     return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns
 
 
-def read_parallel(path, reader, opener, *, keys=None):
+def read_parallel(path, reader, opener, *, keys=None, expected_signature=None):
     """Two independent pread handles; no sharing a mutable reader or cursor.
 
     Only eager/component-owned materialization uses this path. Direct
@@ -31,11 +31,16 @@ def read_parallel(path, reader, opener, *, keys=None):
     Preserve key order and check the source identity before publishing.
     """
     from concurrent.futures import ThreadPoolExecutor
+    signature = file_signature(path)
+    if expected_signature is not None and signature != expected_signature:
+        raise RuntimeError("Checkpoint changed before parallel read")
     keys = tuple(reader.keys() if keys is None else keys)
     ordered = storage_order(reader, keys)
     if len(ordered) < 2:
-        return {key: reader.get_tensor(key) for key in keys}
-    signature = file_signature(path)
+        values = {key: reader.get_tensor(key) for key in keys}
+        if file_signature(path) != signature:
+            raise RuntimeError("Checkpoint changed during read")
+        return values
 
     def read_group(group):
         with opener(path) as handle:

@@ -80,6 +80,9 @@ def try_tokenwise(x, output_width, temporary_width, dependencies, operation):
 
 
 def try_modulated_projection(x, norm, scale, shift, linear, options, operation):
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    if not single_gpu_flag("remaining_experiments"):
+        return None
     from backend.operations import ForgeOperations
     # Modulation is constant over tokens. Regional or patched attention
     # paths must keep the original full projection contract.

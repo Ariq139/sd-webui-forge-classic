@@ -1885,20 +1885,57 @@ def spill_text_encoder(patcher):
         logger.info("Host memory pressure: file-backed %.0f MiB of inactive text encoder weights", size / 1024**2)
 
 
+def drain_pin_transfers(device):
+    """Drain outstanding H2D users once before releasing registrations."""
+    if not torch.cuda.is_initialized():
+        return
+    from backend.weight_prefetch import prefetch_active
+    devices = {d for d in STREAMS if d.type == "cuda"}
+    if device is not None and device.type == "cuda":
+        devices.add(device)
+    for target in devices:
+        with torch.cuda.device(target):
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("Cannot release pinned weights during CUDA graph capture")
+            if prefetch_active():
+                torch.cuda.synchronize(target)
+            else:
+                streams = [torch.cuda.current_stream(target), *STREAMS.get(target, ())]
+                for stream in streams:
+                    if not stream.query():
+                        stream.synchronize()
+
+
 def reclaim_host_pins():
     """Release owned registrations only at model-placement boundaries."""
     global PINNING_SUSPENDED
     from backend.resident_shadows import has_shadows
-    if not TOTAL_PINNED_MEMORY and not has_shadows():
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    trim_optional = single_gpu_flag("remaining_experiments")
+    if not TOTAL_PINNED_MEMORY and not has_shadows() and not trim_optional:
         return 0
     pressure = host_pressure_level(force=True)
-    if not TOTAL_PINNED_MEMORY or pressure < 2:
-        return 0
     device = get_torch_device()
     if not is_device_cuda(device) or torch.cuda.is_current_stream_capturing():
         return 0
     from backend.weight_prefetch import prefetch_active
     if prefetch_active():
+        return 0
+    if trim_optional and pressure:
+        from backend.text_processing.krea_text_cache import reclaim_prompt_caches
+        from backend.krea_txt2img_cache import clear_persistent_krea_outputs
+        from modules.batch_resources import current_bulk, evict_bulk_graph
+        reclaim_prompt_caches()
+        clear_persistent_krea_outputs()
+        bulk = current_bulk()
+        if bulk is not None:
+            bulk.conditions.clear()
+            bulk.modulations.clear()
+        if pressure >= 2:
+            from backend.prefetch_runtime import release_idle_prefetch
+            release_idle_prefetch()
+            evict_bulk_graph()
+    if not TOTAL_PINNED_MEMORY or pressure < 2:
         return 0
     # A registration can be used by multiple streams. Keep owners and all
     # allocation references intact until every outstanding copy completes.

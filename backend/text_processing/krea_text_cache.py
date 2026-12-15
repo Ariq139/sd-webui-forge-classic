@@ -1,5 +1,6 @@
 """Bounded, CPU-only cache of raw Krea prompt states (not scheduled CFG)."""
 from collections import OrderedDict
+from weakref import WeakSet
 
 import torch
 
@@ -13,6 +14,14 @@ def _cache_allocation_failure(error):
             and ("can't allocate memory" in str(error) or "not enough memory" in str(error)))
 
 
+_PROMPT_CACHES = WeakSet()
+
+
+def reclaim_prompt_caches():
+    for cache in list(_PROMPT_CACHES):
+        cache.clear()
+
+
 class KreaPromptCache:
     def __init__(self, max_bytes=64 * 1024**2, max_entries=16):
         self.max_bytes = max_bytes
@@ -20,6 +29,7 @@ class KreaPromptCache:
         self.entries = OrderedDict()
         self.used = 0
         self.signature = None
+        _PROMPT_CACHES.add(self)
 
     def clear(self):
         self.entries.clear()

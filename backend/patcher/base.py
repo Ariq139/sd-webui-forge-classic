@@ -557,6 +557,8 @@ class ModelPatcher:
             self.pinned.remove(key)
 
     def unpin_all_weights(self, *, best_effort=False):
+        if getattr(self, "pinned", None):
+            memory_management.drain_pin_transfers(getattr(self, "load_device", None))
         if best_effort:
             from backend.pin_ranges import reclaim_registered_keys
             return reclaim_registered_keys(self.pinned, self.unpin_weight, self.projection_pins.groups)
@@ -757,6 +759,12 @@ class ModelPatcher:
                 m.bias_function.extend(self.weight_wrapper_patches[bias_key])
 
         load_completely.sort(reverse=True)
+        if self.pinned and any(
+                key_param_name_to_key(n, param) in self.pinned
+                for _, n, m, params in load_completely
+                if not getattr(m, "forge_patched_weights", False)
+                for param in params):
+            memory_management.drain_pin_transfers(device_to)
         for x in load_completely:
             n = x[1]
             m = x[2]

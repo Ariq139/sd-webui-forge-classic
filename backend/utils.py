@@ -74,12 +74,17 @@ def load_torch_file(ckpt: str, *, safe_load=True, device=None, return_metadata=F
         backend = "pread" if DISABLE_MMAP or sys.platform == "win32" else "mmap"
         try:
             open_device = "cpu" if device.type == "cpu" else str(device)
+            parallel_signature = None
+            if backend == "pread" and device.type == "cpu":
+                from backend.checkpoint_read_order import file_signature, read_ordered, read_parallel, parallel_pread_admitted
+                if parallel_pread_admitted(ckpt):
+                    parallel_signature = file_signature(ckpt)
             with safetensors.safe_open(ckpt, framework="pt", device=open_device, backend=backend) as f:
                 if backend == "pread" and device.type == "cpu":
-                    from backend.checkpoint_read_order import read_ordered, read_parallel, parallel_pread_admitted
-                    if parallel_pread_admitted(ckpt):
+                    if parallel_signature is not None:
                         sd = read_parallel(ckpt, f, lambda path: safetensors.safe_open(
-                            path, framework="pt", device="cpu", backend="pread"))
+                            path, framework="pt", device="cpu", backend="pread"),
+                            expected_signature=parallel_signature)
                     else:
                         sd = read_ordered(f)
                 else:
