@@ -194,6 +194,7 @@ def try_complex_linear(layer, x):
         return None
     from backend.physical_vram import cuda_free_bytes
     if cuda_free_bytes(x.device) < need + w.numel()*x.element_size() + 512*MIB:
+        drop_complex_adapter_group(layer)
         return None
     from backend.performance import record_region
 

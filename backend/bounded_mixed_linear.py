@@ -72,8 +72,7 @@ def try_bounded_mixed_linear(layer, x, *, allow_lora=False):
     from backend.sampling.invariant_cache import cache_dependencies_safe
     from backend.operations_mixed_precision import is_native_mixed_linear
     from backend.krea_batch_policy import optional_failed, try_readonly_optional
-    if (optional_failed("packed_dense_row_tiles")
-            or not single_gpu_flag("remaining_experiments") or not is_native_mixed_linear(layer)
+    if (not single_gpu_flag("remaining_experiments") or not is_native_mixed_linear(layer)
             or type(x) is not torch.Tensor or not x.is_cuda or x.ndim < 2 or not x.is_contiguous()
             or x.dtype not in (torch.float16, torch.bfloat16, torch.float32)
             or torch.is_grad_enabled() or torch.compiler.is_compiling()
@@ -101,17 +100,34 @@ def try_bounded_mixed_linear(layer, x, *, allow_lora=False):
     from backend.packed_row_policy import packed_row_plan
     alignment = 128 if w._layout_cls == "TensorCoreMXFP8Layout" else 1
     plan = packed_row_plan(n, per_row, int(available), dense_bytes, alignment=alignment)
-    if plan is None:
-        return None
-    rows, minimum = plan
     decode = lambda start, stop: dequantize_packed_rows(w, start, stop, x.device)
-    # At most three attempts and sixteen tiles per attempt. Keep the older
-    # forced ConvRot safety fallback independent of this speculative limit.
-    return try_readonly_optional(
-        lambda: retry_row_tiles(lambda count: linear_row_tiles(x, n, count, decode, b), rows,
-                                lambda: memory_management.soft_empty_cache(force=True),
-                                minimum=minimum, max_attempts=3),
-        feature="packed_dense_row_tiles")
+    run = lambda count: linear_row_tiles(x, n, count, decode, b)
+    cleanup = lambda: memory_management.soft_empty_cache(force=True)
+    if plan is not None and not optional_failed("packed_dense_row_tiles"):
+        rows, minimum = plan
+        result = try_readonly_optional(
+            lambda: retry_row_tiles(run, rows, cleanup, minimum=minimum, max_attempts=3),
+            feature="packed_dense_row_tiles")
+        if result is not None:
+            return result
+    # Preserve the pre-expansion emergency fallback for the previously
+    # supported formats. The new formats must not introduce an unbounded
+    # number of tiny projections; old successful low-VRAM jobs must not
+    # instead be forced into a full dense allocation.
+    legacy = (w._layout_cls in ("TensorWiseINT8Layout", "TensorCoreAWQW4A16Layout",
+                              "TensorCoreNVFP4Layout")
+              or w._layout_cls == "AsymW4A8Int8Layout" and w._qdata.shape[1]*2 == k)
+    if not legacy:
+        return None
+    available = memory_management.get_free_memory(x.device) - output_bytes - 128*1024**2
+    if available < per_row:
+        return None
+    rows = min(n, max(1, min(16*1024**2, int(available))//per_row))
+    if rows >= 128:
+        rows -= rows % 128
+    if rows >= n:
+        return None
+    return retry_row_tiles(run, rows, cleanup)
 
 
 def retry_row_tiles(run, rows, cleanup, *, minimum=1, max_attempts=None):

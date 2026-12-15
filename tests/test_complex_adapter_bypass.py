@@ -74,3 +74,25 @@ def test_prepared_group_reuses_and_invalidates_source(monkeypatch):
         assert second is not first and len(calls)==2 and cache.adapter_bytes==512
         drop_complex_adapter_group(layer)
         assert cache.adapter_bytes==0 and cache.bytes_used==0
+
+
+def test_unadmitted_factor_group_does_not_rebuild(monkeypatch):
+    from backend import physical_vram,prefetch_runtime,activation_quantization
+    from backend.sampling.invariant_cache import (sampling_invariant_scope,invariant_revision,
+        cached_complex_adapter_group)
+    monkeypatch.setattr(physical_vram,"cuda_free_bytes",lambda device:4*1024**3)
+    monkeypatch.setattr(prefetch_runtime,"request_workspace_cap",lambda:32*1024**2)
+    monkeypatch.setattr(prefetch_runtime,"retained_transfer_bytes",lambda:0)
+    monkeypatch.setattr(activation_quantization,"retained_activation_bytes",lambda:0)
+    layer = torch.nn.Identity()
+    source = torch.ones((8,8))
+    x = torch.ones((2,8),device="cuda",dtype=torch.float16)
+    plans = [("lora",(source,source),1.0,())]
+    calls = []
+    def too_large():
+        calls.append(1)
+        return ((torch.ones((16,16),device="cuda"),),)
+    with torch.no_grad(),sampling_invariant_scope(1024**2) as cache,invariant_revision(1):
+        for _ in range(2):
+            assert cached_complex_adapter_group(layer,x,plans,512,too_large) is None
+        assert len(calls)==1 and cache.adapter_bytes==0

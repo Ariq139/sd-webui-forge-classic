@@ -180,12 +180,22 @@ contract); Comfy-Kitchen v0.2.40 tensor layout and CUDA grouped linear code.
 - Optional packed dense row fallback selects an affordable tile up to
   128 MiB, requires a material workspace reduction, limits each attempt
   to sixteen tiles, preserves MXFP8 block alignment and permits at most
-  three attempts. After exhausted optional allocation retries return to
-  the original dispatch; the existing forced ConvRot safety fallback
-  retains its prior behavior.
+  three attempts. After exhausted optional allocation retries new formats
+  return to the original dispatch. For INT8, AWQ, NVFP4 and canonical W4A8
+  that already had the old row fallback, preserve that emergency path if
+  the capped plan declines/fails; it can use more tiles to prevent an
+  otherwise unavoidable dense OOM. Forced ConvRot safety stays unchanged.
 
 All new flags remain opt-in and backend/performance_profile.py is unchanged.
 No AIMDO or virtual-memory allocator integration. New CUDA tests are not
 hardware validation; real capture, numerical fidelity, throughput, OOM
 recovery, Windows operation and sustained 512-image jobs require execution
 on the target machine.
+
+
+Validation for this follow-up: six standard-library GDS admission and
+packed-row policy tests passed on four exact Git-blob copies, with syntax
+checks and 6,720 additional integer policy combinations (4,487 admitted).
+PyTorch was not imported. Full checkout remains blocked by GitHub DNS;
+the complete modified GPU paths and new CUDA regression tests were not
+executed. Hardware-specific capture failures cannot be declared fixed.

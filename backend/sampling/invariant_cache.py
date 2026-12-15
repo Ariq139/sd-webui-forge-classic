@@ -29,6 +29,7 @@ class InvariantCache:
         self.adapter_bytes = 0
         self.entries = {}
         self.sources = {}
+        self.complex_declined = set()
         self.revision = None
         self.adapter_hits = self.adapter_misses = self.adapter_bypasses = 0
         self.peak_adapter_bytes = 0
@@ -98,6 +99,7 @@ class InvariantCache:
     def clear(self):
         self.entries.clear()
         self.sources.clear()
+        self.complex_declined.clear()
         self.bytes_used = 0
         self.adapter_bytes = 0
 
@@ -387,12 +389,16 @@ def cached_complex_adapter_group(layer, inputs, plans, size, prepare):
             or not inputs.is_cuda or torch.is_grad_enabled() or torch.compiler.is_compiling()
             or torch.cuda.is_current_stream_capturing() or not 0 < size <= 16*1024**2):
         return None
+    owner_key = ("complex_factors", id(layer))
+    if owner_key in cache.complex_declined:
+        return None
     from backend.resident_denoiser_graph import tensor_stamp
     sources = tuple(t for plan in plans for t in plan[1] if t is not None)
     stamps = tuple(tensor_stamp(t,storage=True) for t in sources)
     if any(stamp is None for stamp in stamps):
+        _drop_complex_group(cache, owner_key)
+        cache.complex_declined.add(owner_key)
         return None
-    owner_key = ("complex_factors", id(layer))
     signature = tuple((plan[0], plan[2], plan[3],
                        tuple(None if t is None else id(t) for t in plan[1])) for plan in plans)
     key = ("adapter", owner_key, stamps, inputs.device, signature,
@@ -404,8 +410,13 @@ def cached_complex_adapter_group(layer, inputs, plans, size, prepare):
                 and all(a is b for a,b in zip(previous[2], sources))):
             value = cache.entries.get(key)
             if value is not None:
-                cache.adapter_hits += 1
-                return value
+                from backend.prefetch_runtime import request_workspace_cap
+                if cache.bytes_used <= request_workspace_cap()//4:
+                    cache.adapter_hits += 1
+                    return value
+                _drop_complex_group(cache, owner_key)
+                cache.complex_declined.add(owner_key)
+                return None
         _drop_complex_group(cache, owner_key)
     from backend.prefetch_runtime import request_workspace_cap, retained_transfer_bytes
     from backend.activation_quantization import retained_activation_bytes
@@ -420,6 +431,8 @@ def cached_complex_adapter_group(layer, inputs, plans, size, prepare):
     value = prepare()
     if (tuple(tensor_stamp(t,storage=True) for t in sources) != stamps
             or _bytes(value) > size or not cache.put(key,value,adapter=True)):
+        # Avoid preparing the same unadmittable group every denoising step.
+        cache.complex_declined.add(owner_key)
         return None
     cache.sources[owner_key] = (key, layer, sources)
     return value
