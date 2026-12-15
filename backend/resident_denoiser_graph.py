@@ -95,22 +95,28 @@ class ReplaySlot:
         current = torch.cuda.current_stream(device)
         if self.stream is None:
             # Warm up exactly once on the stream that will perform capture.
-            self.stream = torch.cuda.Stream(device=device)
-            baseline = torch.cuda.memory_allocated(device)
-            self.stream.wait_stream(current)
-            with torch.cuda.stream(self.stream):
-                for value in values.values():
-                    if type(value) is torch.Tensor:
-                        value.record_stream(self.stream)
-                result = invoke(values)
-            current.wait_stream(self.stream)
-            result.record_stream(current)
-            # Do not reset the user's allocator peak counters. An older larger
-            # peak can conservatively disable this experiment.
-            if torch.cuda.max_memory_allocated(device) - baseline > self.budget:
-                self.clear()
-                self.disabled = True
-            return result
+            try:
+                self.stream = torch.cuda.Stream(device=device)
+                baseline = torch.cuda.memory_allocated(device)
+                self.stream.wait_stream(current)
+                with torch.cuda.stream(self.stream):
+                    for value in values.values():
+                        if type(value) is torch.Tensor:
+                            value.record_stream(self.stream)
+                    result = invoke(values)
+            except torch.cuda.OutOfMemoryError:
+                # No capture has started. The audited warmup owns its
+                # residuals; after draining, the ordinary call may retry.
+                pass
+            else:
+                current.wait_stream(self.stream)
+                result.record_stream(current)
+                if torch.cuda.max_memory_allocated(device) - baseline > self.budget:
+                    self.disable()
+                return result
+            self.disable()
+            torch.cuda.empty_cache()
+            return None
         self.stream.wait_stream(current)
         with torch.cuda.stream(self.stream):
             # Input copies on the graph stream can outlive caller references.
@@ -120,8 +126,14 @@ class ReplaySlot:
             if self.graph is None:
                 baseline = torch.cuda.memory_allocated(device)
                 reserved = torch.cuda.memory_reserved(device)
-                self.inputs = static_inputs(values)
-                self.graph = torch.cuda.CUDAGraph()
+                try:
+                    self.inputs = static_inputs(values)
+                    self.graph = torch.cuda.CUDAGraph()
+                except torch.cuda.OutOfMemoryError:
+                    # Static copies can fail before graph capture begins.
+                    self.disable()
+                    torch.cuda.empty_cache()
+                    return None
                 # Capture errors propagate. Retrying an invalidated CUDA stream
                 # or a device error as an eager call is not safe.
                 with torch.cuda.graph(self.graph, stream=self.stream):

@@ -28,16 +28,12 @@ def _state():
 
 
 def _storage(module):
-    from backend.operations_mixed_precision import is_native_mixed_linear
-    from backend.operations_lora import native_weight_only_int8
-    from backend.quantized_storage import int8_storage
-    if (not is_native_mixed_linear(module) or not native_weight_only_int8(module)
-            or module.bias is not None or module.training or module.weight_function
-            or module.bias_function or module._forward_hooks or module._forward_pre_hooks
-            or getattr(module, "forge_force_cast_weights", False)):
+    # Use the same versioned native storage contract as resident placement.
+    # Unsupported GGUF/custom wrappers and non-leaf consumers stay eager.
+    from backend.native_resident_storage import native_linear_leaf, resident_storage
+    if not native_linear_leaf(module, generalized=True):
         return None
-    storage = int8_storage(module.weight)
-    return storage if storage is not None and None not in storage.versions else None
+    return resident_storage(module.weight, generalized=True)
 
 
 def defer_pin_job(patcher, name, parameter):
@@ -61,10 +57,13 @@ def defer_pin_job(patcher, name, parameter):
 def may_pin_on_demand(module):
     # Cheap rejection before checking free VRAM for an otherwise ineligible
     # pageable source. Full registration/identity checks follow admission.
-    return _state() is not None and not torch.cuda.is_current_stream_capturing()
+    return (getattr(module, "_forge_demand_pin", False) and _state() is not None
+            and not torch.cuda.is_current_stream_capturing())
 
 
 def ensure_demand_pin(module):
+    if not getattr(module, "_forge_demand_pin", False):
+        return False
     state = _state()
     if state is None or torch.cuda.is_current_stream_capturing():
         return False

@@ -8,6 +8,10 @@ import torch
 class DenseStorage:
     parts: tuple
     versions: tuple
+    source_stamp: object
+
+    def matches(self, source):
+        return self.source_stamp.matches(source, source)
 
 
 def dense_storage(weight):
@@ -19,7 +23,9 @@ def dense_storage(weight):
             or not weight.numel() or weight.numel() * weight.element_size() != weight.untyped_storage().nbytes()):
         return None
     try:
-        return DenseStorage((weight,), (weight._version,))
+        from backend.packed_weight_identity import TransferSource
+        stamp = TransferSource(weight, weight)
+        return DenseStorage((weight,), (stamp.version,), stamp)
     except RuntimeError:
         return None
 

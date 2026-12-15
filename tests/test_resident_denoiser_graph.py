@@ -81,3 +81,21 @@ def test_ineligible_call_discards_previous_slot():
         assert slot.disabled and slot.key is None
     finally:
         graph._SLOT.reset(token)
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_warmup_oom_disables_optional_capture_and_allows_eager_call():
+    device = torch.device("cuda", torch.cuda.current_device())
+    if torch.cuda.mem_get_info(device)[0] < 768 * 1024**2:
+        pytest.skip("insufficient graph headroom")
+    slot = ReplaySlot(128 * 1024**2)
+    x = torch.ones(2, 16, device=device)
+    def invoke(values):
+        values["x"].clone().add_(1)
+        raise torch.cuda.OutOfMemoryError("simulated optional warmup failure")
+    try:
+        with torch.no_grad():
+            assert slot.run("shape", device, {"x": x}, invoke) is None
+            assert slot.disabled and slot.key is None and slot.graph is None
+            torch.testing.assert_close(x + 1, torch.full_like(x, 2))
+    finally:
+        slot.clear()

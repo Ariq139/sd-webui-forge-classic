@@ -241,7 +241,7 @@ class WeightPrefetch:
             needs_pin = any(not part.is_pinned() for part in parts)
             if needs_pin:
                 from backend.deferred_pins import may_pin_on_demand
-                if packed != "quantized" or not may_pin_on_demand(module):
+                if packed is True or not may_pin_on_demand(module):
                     continue
             try:
                 version = storage if packed == "quantized" else TransferSource(
