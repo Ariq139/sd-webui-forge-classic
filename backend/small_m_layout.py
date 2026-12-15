@@ -79,6 +79,10 @@ def try_small_m_linear(layer, x):
     from backend.kitchen_compat import installed_release, native_abi_enabled
     if installed_release() not in ("0.2.43", "0.2.44") or not native_abi_enabled():
         return None
+    from comfy_kitchen import registry
+    if (not registry.is_available("cuda")
+            or getattr(getattr(registry, "_thread_local", None), "backend_override", None) is not None):
+        return None
     session = current_prefetch_session()
     if session is None:
         return None

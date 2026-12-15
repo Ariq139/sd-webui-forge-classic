@@ -128,6 +128,50 @@ class RMSNorm(nn.Module):
         return ck.rms_adaln(x, scale, shift, self.eps)
 
 
+
+_NATIVE_RMS_FORWARD = RMSNorm.forward
+_NATIVE_RMS_WEIGHT = RMSNorm.fp32_weight
+_NATIVE_TEXT_HEAD_FORWARD = nn.Sequential.forward
+
+
+def run_krea_text_head(model, x):
+    head = model.txtmlp
+    from backend.krea_txt2img import current_text_sampling
+    from backend.krea_batch_policy import batch_guard_active
+    if (not single_gpu_flag("krea_comfy_memory") or batch_guard_active()
+            or type(model) is not SingleStreamDiT or type(head) is not nn.Sequential
+            or len(head) != 4 or getattr(head.forward, "__func__", None) is not _NATIVE_TEXT_HEAD_FORWARD
+            or type(x) is not torch.Tensor or not x.is_cuda or not x.is_contiguous()
+            or x.dtype not in (torch.float16, torch.bfloat16)
+            or torch.is_grad_enabled() or torch.compiler.is_compiling()
+            or torch.cuda.is_current_stream_capturing() or torch.is_autocast_enabled(x.device.type)):
+        return head(x)
+    state = current_text_sampling()
+    norm, linear = head[0], head[1]
+    weight = getattr(linear, "weight", None)
+    if (state is None or state.model is not model or not state.immutable()
+            or type(norm) is not RMSNorm or getattr(norm.forward, "__func__", None) is not _NATIVE_RMS_FORWARD
+            or getattr(norm.fp32_weight, "__func__", None) is not _NATIVE_RMS_WEIGHT
+            or not cache_dependencies_safe(head)
+            or getattr(norm, "weight_function", None) or getattr(norm, "bias_function", None)
+            or getattr(weight, "_layout_cls", None) != "TensorWiseINT8Layout"
+            or weight.device != x.device or weight.dtype != x.dtype
+            or not weight._params.convrot or getattr(weight._params, "tiled", False)
+            or not x.shape[-1] or x.shape[-1] % 256):
+        return head(x)
+    # Preserve Krea's FP32 scale-plus-one and its ordinary dtype rounding.
+    # The native helper separately validates the layout, backend and hooks.
+    try:
+        normalized_weight = norm.fp32_weight(x).to(x.dtype)
+        fused = try_native_int8_input_act(linear, x, "rms_norm",
+                                         act_weight=normalized_weight, act_eps=norm.eps)
+    except torch.cuda.OutOfMemoryError:
+        fused = None
+    if fused is None:
+        return head(x)
+    return head[3](head[2](fused))
+
+
 class QKNorm(nn.Module):
     def __init__(self, dim: int):
         super().__init__()
@@ -526,7 +570,7 @@ class SingleStreamDiT(nn.Module):
                 def compute():
                     source = context.clone() if type(self) is SingleStreamDiT and single_gpu_flag("direct_full_area_cfg") else context
                     fused = self.txtfusion(source, mask=None, transformer_options=transformer_options)
-                    return (self.txtmlp(fused),)
+                    return (run_krea_text_head(self, fused),)
                 # The existing sampling cache handles subsequent steps.
                 # Persistent hits require an exclusively owned input path.
                 from backend.sampling.krea_cache import persistent_text_candidate

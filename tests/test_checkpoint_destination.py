@@ -19,7 +19,8 @@ def test_exact_read_into_existing_destination(tmp_path):
     with open(path, "rb", buffering=0) as handle:
         reader = CheckpointDestination(path, handle, identity(os.stat(path)))
         result = bytearray(8)
-        assert reader.read_into("weight", (2, 4), 8, memoryview(result))
+        assert reader.read_into("weight", (2, 4), 8, memoryview(result), dtype="I8")
+        assert not reader.read_into("weight", (2, 4), 8, memoryview(result), dtype="U8")
         assert result == b"abcdefgh"
         assert not reader.read_into("weight", (4, 2), 8, memoryview(result))
         assert not reader.read_into("weight", (2, 4), 7, memoryview(result))

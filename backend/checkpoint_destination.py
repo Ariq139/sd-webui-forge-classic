@@ -18,6 +18,12 @@ def identity(stat):
 class CheckpointDestination:
     def __init__(self, path, handle, signature):
         self.path, self.handle, self.signature = path, handle, signature
+        # A filesystem may expose different path/handle identifiers. Decline
+        # this optional direct reader instead of failing an otherwise valid load.
+        if identity(os.stat(path)) != signature:
+            raise RuntimeError(f"Checkpoint changed during load: {path}")
+        if identity(os.fstat(handle.fileno())) != signature:
+            raise ValueError("Direct checkpoint handle identity unavailable")
         self.check()
         prefix = handle.read(8)
         if len(prefix) != 8:
@@ -39,11 +45,12 @@ class CheckpointDestination:
                 or identity(os.fstat(self.handle.fileno())) != self.signature):
             raise RuntimeError(f"Checkpoint changed during load: {self.path}")
 
-    def read_into(self, key, shape, size, destination):
+    def read_into(self, key, shape, size, destination, *, dtype=None):
         # The native reader already validated offsets, dtype and tensor sizes.
         # Independently check the exact requested byte span before writing.
         spec = self.header.get(key)
-        if not isinstance(spec, dict) or spec.get("shape") != list(shape):
+        if (not isinstance(spec, dict) or spec.get("shape") != list(shape)
+                or dtype is not None and spec.get("dtype") != dtype):
             return False
         offsets = spec.get("data_offsets")
         if (not isinstance(offsets, list) or len(offsets) != 2
@@ -81,7 +88,8 @@ def read_native_destination(value, target):
         return None
     with torch.no_grad():
         raw = memoryview(target.detach().view(torch.uint8).numpy()).cast("B")
-        if not source.read_into(value.key, value.shape, target.numel() * target.element_size(), raw):
+        dtype = {torch.float16: "F16", torch.bfloat16: "BF16", torch.float32: "F32"}[target.dtype]
+        if not source.read_into(value.key, value.shape, target.numel() * target.element_size(), raw, dtype=dtype):
             return None
         # The standard loader still performs its ordinary copy_ (including
         # version bookkeeping). The source already shares the destination.

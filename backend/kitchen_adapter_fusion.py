@@ -108,14 +108,14 @@ def try_adapter_merge(weight, adapter, strength, computation_dtype):
         return None
     if any(type(t) not in (torch.Tensor, torch.nn.Parameter)
            or t.ndim != 2 or not t.is_floating_point() or not t.is_contiguous()
-           or t.requires_grad or t.numel() == 0 for t in factors):
+           or t.requires_grad or t.device.type == "meta" or t.numel() == 0 for t in factors):
         return None
     n, k = weight.shape
     scale = float(strength)
     if op == "loha_merge":
         if any(up.shape[0] != n or down.shape[1] != k
                or up.shape[1] != down.shape[0] or down.shape[0] > 64
-               for up, down in ((a, b), (c, d))):
+               for up, down in ((a, b), (c, d))) or a.shape[1] != c.shape[1]:
             return None
         if alpha is not None:
             if type(alpha) not in (int, float) or not math.isfinite(alpha):
@@ -126,7 +126,10 @@ def try_adapter_merge(weight, adapter, strength, computation_dtype):
     if not math.isfinite(scale):
         return None
     from backend.physical_vram import cuda_free_bytes
-    need = 4 * (2 * weight.numel() + sum(t.numel() for t in factors))
+    size = weight.numel() * weight.element_size()
+    if not 4*MIB <= size <= 64*MIB:
+        return None
+    need = 3 * size + 4 * sum(t.numel() for t in factors)
     if cuda_free_bytes(weight.device) < need + 512*MIB:
         return None
     try:

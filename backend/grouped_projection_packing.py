@@ -34,8 +34,10 @@ def try_grouped_projections(x, layers, *, equal_width=False, contiguous_outputs=
     if not 3 <= rows <= 512 or k % 256:
         return None
     from backend.prefetch_runtime import current_prefetch_session, request_workspace_cap, retained_transfer_bytes, remaining_workspace_budget
-    from backend.weight_prefetch import has_prefetched_weights
-    if current_prefetch_session() is None or has_prefetched_weights(layers):
+    from backend.weight_prefetch import has_prefetched_weights, prefetch_active
+    # The gather uses a completion wait for registered CPU source owners.
+    # Do not insert that wait into an existing copy/compute pipeline.
+    if current_prefetch_session() is None or prefetch_active() or has_prefetched_weights(layers):
         return None
     from backend.native_resident_storage import native_linear_leaf
     from backend.sampling.invariant_cache import cache_dependencies_safe, retained_invariant_bytes
