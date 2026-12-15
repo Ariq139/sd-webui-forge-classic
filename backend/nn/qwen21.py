@@ -201,12 +201,12 @@ class QwenImage21Transformer2DModel(nn.Module):
         if _cache_options is not None:
             from backend.sampling.invariant_cache import cached_invariant
             txt = cached_invariant(self, "qwen21_text_projection", context, _cache_options,
-                                   lambda: self.txt_in(context), dependencies=(self.txt_in,))
+                                   lambda: self.txt_in(context), dependencies=(self.txt_in,), bounded=True)
             n, h, w = txt.shape[1], x.shape[-2], x.shape[-1]
             pe, mask = cached_invariant(self.pe_embedder, "qwen21_text_geometry", x, _cache_options,
                 lambda: _txt2img_geometry(self.pe_embedder, x, n),
                 geometry_only=True, geometry=(n, h, w, tuple(self.pe_embedder.axes_dim), self.pe_embedder.theta),
-                dependencies=(self.pe_embedder,))
+                dependencies=(self.pe_embedder,), bounded=True)
             image = self.img_in(x.flatten(2).transpose(1, 2).to(x))
             return torch.cat((txt, image), dim=1), pe, [(0, n, mask), (n, n + h*w, None)]
         txt = self.txt_in(context)
@@ -281,6 +281,10 @@ class QwenImage21Transformer2DModel(nn.Module):
         transformer_options["block_type"] = "single"
 
         shard = getattr(self, "_anima_shard_devices", None)
+        stage_graph_enabled = False
+        if cache_options is not None:
+            from backend.native_stage_graph import enabled as stage_graphs_enabled
+            stage_graph_enabled = stage_graphs_enabled()
         for i, block in enumerate(self.transformer_blocks):
             if shard and i == shard[2]:
                 hidden_states, pe, mod = (_shard_to(value, shard[1]) for value in (hidden_states, pe, mod))
@@ -297,7 +301,7 @@ class QwenImage21Transformer2DModel(nn.Module):
             else:
                 with torch.cuda.device(hidden_states.device) if shard else nullcontext():
                     graphed = None
-                    if cache_options is not None:
+                    if stage_graph_enabled:
                         from backend.native_stage_graph import try_qwen21_stage_graph
                         graphed = try_qwen21_stage_graph(self, block, i, hidden_states, mod, pe, segments,
                                                          prefix_len, transformer_options)

@@ -60,3 +60,21 @@ compatible native dependencies, platform-specific integration and measured
 CUDA/Windows failure recovery. Do not infer support from the bounded
 adaptations in this PR. The extra graph flag is an intentional isolation
 decision because capture-time safety has not been tested on the target GPU.
+
+## Additional admission safeguards and validation
+
+New Wan/Qwen conditioning and prefix-cache entries use at most one quarter
+of the live request workspace, in addition to the existing cache limits and
+physical free-memory checks. If admission fails, the ordinary result is
+returned without retaining another entry. New stage-graph warmup/capture
+declines while ordinary transfer events or device offload streams are pending;
+other blocks do not invalidate the selected block solely because they have
+different shapes. Complex Kronecker reconstruction also caps the actual tile
+count, not just a nominal row estimate.
+
+The two standard-library adapter tile geometry tests passed on exact local
+copies of the source and test file (Git blob hashes verified); syntax checks
+and 13,824 additional integer partition cases passed. No CPU-only PyTorch
+tests were executed. Full checkout was blocked by DNS resolution, and CUDA
+equivalence, OOM recovery, speed and 512-image stability remain unverified.
+These safeguards are not proof of regression-free operation.

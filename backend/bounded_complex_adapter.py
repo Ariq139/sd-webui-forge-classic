@@ -57,6 +57,7 @@ def plan_adapter(adapter, shape, strength):
         dim = a2.shape[0]
     elif _factor(a) and a.ndim == 2:
         ashape = tuple(a.shape)
+        a1 = a2 = None
     else:
         return None
     if b is None:
@@ -66,6 +67,7 @@ def plan_adapter(adapter, shape, strength):
         dim = b2.shape[0]
     elif _factor(b) and b.ndim in (2,4) and t2 is None:
         bshape = tuple(b.shape)
+        b1 = b2 = None
     else:
         return None
     expected = (ashape[0]*bshape[0], ashape[1]*bshape[1], *bshape[2:])
@@ -148,6 +150,13 @@ def try_bounded_complex_merge(weight, adapter, strength, computation_dtype):
     rows = min(weight.shape[0], max(0, min(32*MIB, free - 512*MIB - base)) // per_row)
     if rows < 1 or rows >= weight.shape[0] or (weight.shape[0]+rows-1)//rows > 128:
         return None
+    if kind == "lokr":
+        outer, inner = shapes[0][0], shapes[1][0]
+        # A Kronecker row boundary can require more tiles than ceil(N/rows).
+        tiles = ((outer + rows//inner - 1) // (rows//inner) if inner <= rows
+                 else outer * ((inner + rows - 1)//rows))
+        if tiles > 128:
+            return None
     if base + rows*per_row >= original:
         return None
     from backend.performance import record_region

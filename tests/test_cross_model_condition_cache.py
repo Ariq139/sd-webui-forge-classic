@@ -5,6 +5,15 @@ import torch
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
 
+@pytest.fixture(autouse=True)
+def cache_workspace(monkeypatch):
+    from backend import physical_vram, prefetch_runtime, activation_quantization
+    monkeypatch.setattr(prefetch_runtime, "request_workspace_cap", lambda: 32 * 1024**2)
+    monkeypatch.setattr(prefetch_runtime, "retained_transfer_bytes", lambda: 0)
+    monkeypatch.setattr(activation_quantization, "retained_activation_bytes", lambda: 0)
+    monkeypatch.setattr(physical_vram, "cuda_free_bytes", lambda device: 4 * 1024**3)
+
+
 def test_qwen21_cached_geometry_matches_native():
     from backend.nn.qwen21 import QwenImage21Transformer2DModel
     from backend.sampling.invariant_cache import sampling_invariant_scope, invariant_revision, invariant_condition
@@ -12,6 +21,7 @@ def test_qwen21_cached_geometry_matches_native():
         attention_head_dim=8, num_attention_heads=1, context_in_dim=8, axes_dims_rope=(2, 2, 4))
     model = model.cuda().half().eval().requires_grad_(False)
     with torch.no_grad():
+        model.txt_in.text_norm.weight.zero_()
         latent = torch.randn((1, 4, 5, 6), device="cuda", dtype=torch.float16)
         context = torch.randn((1, 7, 8), device="cuda", dtype=torch.float16)
         expected = model.build_sequence(latent, context, [], [])

@@ -102,7 +102,7 @@ class WanT2VCrossAttention(WanSelfAttention):
             from backend.sampling.invariant_cache import cached_invariant
             k, v = cached_invariant(self, "wan_text_kv", context, options,
                                     lambda: (self.norm_k(self.k(context)), self.v(context)),
-                                    geometry=(x.device, x.dtype), dependencies=(self.k, self.v, self.norm_k))
+                                    geometry=(x.device, x.dtype), dependencies=(self.k, self.v, self.norm_k), bounded=True)
         else:
             k = self.norm_k(self.k(context))
             v = self.v(context)
@@ -389,7 +389,7 @@ class WanModel(nn.Module):
         if _native_cache_options is not None:
             from backend.sampling.invariant_cache import cached_invariant
             context = cached_invariant(self, "wan_text_projection", context, _native_cache_options,
-                                       lambda: self.text_embedding(context), dependencies=(self.text_embedding,))
+                                       lambda: self.text_embedding(context), dependencies=(self.text_embedding,), bounded=True)
         else:
             context = self.text_embedding(context)
 
@@ -418,6 +418,10 @@ class WanModel(nn.Module):
                         hints[block] = _wan_cached_modules(block, context, _native_cache_options, x.device, x.dtype)
                     return hints[block]
                 filter_scope = cached_module_filter_scope(cached_modules)
+        stage_graph_enabled = False
+        if _native_cache_options is not None and context_img_len is None:
+            from backend.native_stage_graph import enabled as stage_graphs_enabled
+            stage_graph_enabled = stage_graphs_enabled()
         with cache_scope, filter_scope:
             for i, block in enumerate(self.blocks):
                 if shard and i == shard[2]:
@@ -435,7 +439,7 @@ class WanModel(nn.Module):
                 else:
                     with torch.cuda.device(x.device) if shard else nullcontext():
                         graphed = None
-                        if _native_cache_options is not None and context_img_len is None:
+                        if stage_graph_enabled:
                             from backend.native_stage_graph import try_wan_stage_graph
                             graphed = try_wan_stage_graph(self, block, i, x, e0, freqs, context, transformer_options)
                         x = (run_stage(block, x, x, e=e0, freqs=freqs, context=context, context_img_len=context_img_len, transformer_options=transformer_options)
@@ -499,7 +503,7 @@ class WanModel(nn.Module):
             freqs = cached_invariant(self.rope_embedder, "wan_rope", x, cache_options, build_freqs,
                                      geometry_only=True, geometry=(bs, t_len, h_len, w_len,
                                      tuple(self.rope_embedder.axes_dim), self.rope_embedder.theta),
-                                     dependencies=(self.rope_embedder,))
+                                     dependencies=(self.rope_embedder,), bounded=True)
             return self.forward_orig(x, timestep, context, clip_fea=clip_fea, freqs=freqs,
                                      transformer_options=transformer_options, _native_cache_options=cache_options,
                                      **kwargs)[:, :, :t, :h, :w]

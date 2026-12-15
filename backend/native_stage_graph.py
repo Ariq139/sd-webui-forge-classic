@@ -46,6 +46,22 @@ def graph_model_candidate(model, x, model_options):
                         ("callbacks_cfg_denoiser", "callbacks_cfg_denoised", "callbacks_cfg_after_cfg")))
 
 
+def _copies_idle(device):
+    """Never begin capture while request-owned asynchronous copies are pending."""
+    from backend import memory_management as mm
+    from backend.prefetch_runtime import current_prefetch_session
+    session = current_prefetch_session()
+    ordinary = session.ordinary if session is not None else None
+    if ordinary is not None and any(not item[2].query() for item in ordinary.pending):
+        return False
+    target = device.index if device.index is not None else torch.cuda.current_device()
+    for owner, streams in mm.STREAMS.items():
+        if owner.type == "cuda" and (owner.index if owner.index is not None else torch.cuda.current_device()) == target:
+            if any(not stream.query() for stream in streams):
+                return False
+    return True
+
+
 def _run(model, block, index, x, options, prepare, invoke, geometry):
     from backend import attention
     from backend.performance import profiler_enabled, record_region
@@ -54,6 +70,12 @@ def _run(model, block, index, x, options, prepare, invoke, geometry):
     slot = _SLOT.get()
     if slot is None or slot.disabled or not _CANDIDATE.get() or not enabled():
         return None
+    if slot.key is not None:
+        if not slot.partial_native_stage or slot.key[0] != id(model):
+            slot.disable()
+            return None
+        if slot.key[1] != index:
+            return None
     from backend.weight_prefetch import prefetch_active, suspend_weight_prefetch
     from backend.tokenwise_workspace import resident_plain
     if (prefetch_active() or type(x) is not torch.Tensor or not x.is_cuda
@@ -67,12 +89,8 @@ def _run(model, block, index, x, options, prepare, invoke, geometry):
         if slot.partial_native_stage:
             slot.disable()
         return None
-    if slot.key is not None:
-        if not slot.partial_native_stage or slot.key[0] != id(model):
-            slot.disable()
-            return None
-        if slot.key[1] != index:
-            return None
+    if slot.graph is None and not _copies_idle(x.device):
+        return None
     if not resident_plain(block, x):
         if slot.partial_native_stage:
             slot.disable()

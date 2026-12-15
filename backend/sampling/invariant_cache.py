@@ -288,7 +288,11 @@ def optional_invariant_room(cache, device, size):
     from backend.physical_vram import cuda_free_bytes
     if size > cache.max_bytes - cache.bytes_used or size > cache.max_bytes - cache.adapter_reserve - (cache.bytes_used - cache.adapter_bytes):
         return False
-    free_workspace = request_workspace_cap() - retained_transfer_bytes() - retained_activation_bytes() - cache.bytes_used
+    capacity = request_workspace_cap()
+    # Keep most of the shared workspace available to weight transfers.
+    if size <= 0 or cache.bytes_used + size > capacity // 4:
+        return False
+    free_workspace = capacity - retained_transfer_bytes() - retained_activation_bytes() - cache.bytes_used
     return size <= free_workspace and cuda_free_bytes(device) >= size + 512 * 1024**2
 
 
@@ -301,7 +305,7 @@ def drop_optional_invariant(cache, key):
 
 
 def cached_invariant(module, kind, tensor, options, compute, *, geometry=(), clone=False,
-                     geometry_only=False, dependencies=()):
+                     geometry_only=False, dependencies=(), bounded=False):
     """Cache only an explicitly proved invariant, never a denoiser output."""
     if not invariants_enabled(module, tensor, options):
         return compute()
@@ -318,6 +322,8 @@ def cached_invariant(module, kind, tensor, options, compute, *, geometry=(), clo
             return value.clone() if clone else value
     with record_region("forge::invariant_cache_miss::" + kind):
         value = compute()
+    if bounded and (not tensor.is_cuda or not optional_invariant_room(cache, tensor.device, _bytes(value))):
+        return value
     if cache.put(key, value) and clone:
         return value.clone()
     return value
