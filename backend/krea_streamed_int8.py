@@ -63,7 +63,8 @@ def try_streamed_int8(layer, x):
         return None
     w = layer.weight
     if (type(w) is not QuantizedTensor or type(w._params) is not TensorWiseINT8Layout.Params
-            or w.device.type != "cpu" or w.dtype != x.dtype or w._params.convrot_groupsize != 256):
+            or w.device.type != "cpu" or w.dtype != x.dtype or w._params.convrot_groupsize != 256
+            or not w._params.is_weight or w._params.transposed or getattr(w._params, "tiled", False)):
         return None
     q, scale = w._qdata, w._params.scale
     if (type(q) is not torch.Tensor or q.dtype != torch.int8 or q.ndim != 2

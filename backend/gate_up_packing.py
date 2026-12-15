@@ -28,7 +28,7 @@ def _operand(layer, *, allow_lora=False):
         return None
     p = w._params
     q, s = w._qdata, p.scale
-    if (not p.is_weight or p.transposed or p.convrot_groupsize != 256
+    if (not p.is_weight or p.transposed or getattr(p, "tiled", False) or p.convrot_groupsize != 256
             or p.orig_dtype not in (torch.bfloat16, torch.float16)
             or type(q) is not torch.Tensor or q.dtype != torch.int8 or q.device.type != "cpu"
             or not q.is_contiguous() or tuple(q.shape) != (layer.out_features, layer.in_features)

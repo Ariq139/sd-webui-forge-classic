@@ -797,6 +797,12 @@ def linear_input_act(linear: torch.nn.Linear, x: torch.Tensor, input_act: str, a
 
         return _residual_out(linear(_eager_input_act(x, input_act, act_weight, act_eps)))
 
+    # An unpatched mixed-dtype wrapper would be dequantized by the cast,
+    # then materialized by the normal linear anyway. Keep its native forward
+    # authoritative, as in upstream ComfyUI #18415.
+    if (weight.dtype != x.dtype and not linear.weight_function and not linear.bias_function
+            or getattr(weight._params, "tiled", False)):
+        return _residual_out(linear(_eager_input_act(x, input_act, act_weight, act_eps)))
     weight, bias, offload_stream = weights_manual_cast(linear, x)
     with main_stream_worker(weight, bias, offload_stream):
         if not isinstance(weight, QuantizedTensor):
@@ -855,6 +861,7 @@ def try_native_int8_input_act(linear, x, input_act):
             or not getattr(weight._params, "is_weight", True)
             or not getattr(weight._params, "convrot", False)
             or getattr(weight._params, "transposed", False)
+            or getattr(weight._params, "tiled", False)
             or getattr(weight._params, "convrot_groupsize", 256) != 256):
         return None
     if isinstance(x, tuple):
@@ -895,7 +902,8 @@ def try_native_int8_input_act(linear, x, input_act):
     # the authoritative original module path rather than guess at fusion.
     from importlib.metadata import version, PackageNotFoundError
     try:
-        if version("comfy-kitchen") != "0.2.40":
+        from backend.kitchen_compat import native_abi_enabled
+        if not native_abi_enabled():
             return None
         from comfy_kitchen.backends import cuda
         from comfy_kitchen import registry

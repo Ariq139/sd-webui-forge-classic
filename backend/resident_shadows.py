@@ -41,7 +41,8 @@ def weight_stamp(weight):
         if any(s is None for s in stamps):
             return None
         return (stamps, type(weight), weight._layout_cls, type(p), p.orig_dtype,
-                tuple(p.orig_shape), p.is_weight, p.convrot, p.convrot_groupsize, p.transposed)
+                tuple(p.orig_shape), p.is_weight, p.convrot, p.convrot_groupsize, p.transposed,
+                getattr(p, "tiled", False))
     except (AttributeError, RuntimeError, TypeError, NotImplementedError):
         return None
 
