@@ -323,6 +323,17 @@ def _try_packed(source, layers, flag, *, equal_width=False, contiguous_outputs=F
                                                retained_activation_bytes(), retained_invariant_bytes())
         if operands > available or batch_optional_allowance(source.device, required) < required:
             return None
+    reuse = cached = None
+    if (not guarded and loras is None and rms_norm is None
+            and single_gpu_flag("krea_comfy_memory") and n * k <= 32 * 1024**2
+            and (raw is not None or direct)):
+        from backend.packed_projection_reuse import reuse_context
+        reuse = reuse_context(source, layers, group)
+        if reuse is not None:
+            cache, key, stamp = reuse
+            cached = cache.get(key, stamp)
+    if cached is not None:
+        required -= n * k + n * 4 + (n * source.element_size() if first[3] is not None else 0)
     if ((raw is None and not direct) or n * k > MAX_PACK_BYTES or source.shape[-1] != k or m <= 2
             or source.dtype != first[0]._params.orig_dtype
             or torch.cuda.mem_get_info(source.device)[0] < 512 * 1024**2 + required):
@@ -347,7 +358,9 @@ def _try_packed(source, layers, flag, *, equal_width=False, contiguous_outputs=F
         norm_weight = rms_norm.fp32_weight(source).to(source.dtype)
         if not norm_weight.is_contiguous():
             return None
-    if direct:
+    if cached is not None:
+        weight, scale, bias = cached
+    elif direct:
         # One destination, filled in row order, instead of separate copies
         # followed by a GPU concat. Retain source owners through one H2D barrier.
         try:
@@ -407,7 +420,12 @@ def _try_packed(source, layers, flag, *, equal_width=False, contiguous_outputs=F
         with record_region("forge::packed_qkv" if contiguous_outputs else "forge::packed_gate_up"):
             out = try_native_cutlass(source, weight, scale, bias, convrot, {}, cuda)
     if out is None:
+        if reuse is not None:
+            reuse[0].clear()
         return None
+    if reuse is not None and cached is None:
+        from backend.packed_projection_reuse import remember_projection
+        remember_projection(reuse, layers, group, (weight, scale, bias))
     parts = out.split(widths, dim=-1)
     if loras is not None:
         from backend.operations_lora import apply_activation_space_lora
