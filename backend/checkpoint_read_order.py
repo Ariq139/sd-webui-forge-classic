@@ -15,3 +15,63 @@ def read_ordered(reader):
     keys = tuple(reader.keys())
     values = {key: reader.get_tensor(key) for key in storage_order(reader, keys)}
     return {key: values[key] for key in keys}
+
+
+def file_signature(path):
+    import os
+    s = os.stat(path)
+    return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns
+
+
+def read_parallel(path, reader, opener, *, keys=None):
+    """Two independent pread handles; no sharing a mutable reader or cursor.
+
+    Only eager/component-owned materialization uses this path. Direct
+    destination reads and destructive leaf loading retain serial ownership.
+    Preserve key order and check the source identity before publishing.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    keys = tuple(reader.keys() if keys is None else keys)
+    ordered = storage_order(reader, keys)
+    if len(ordered) < 2:
+        return {key: reader.get_tensor(key) for key in keys}
+    signature = file_signature(path)
+
+    def read_group(group):
+        with opener(path) as handle:
+            if file_signature(path) != signature:
+                raise RuntimeError("Checkpoint changed during parallel read")
+            return {key: handle.get_tensor(key) for key in group}
+
+    midpoint = len(ordered) // 2
+    try:
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="forge-pread") as workers:
+            first = workers.submit(read_group, ordered[:midpoint])
+            second = workers.submit(read_group, ordered[midpoint:])
+            values = first.result()
+            values.update(second.result())
+    except RuntimeError as error:
+        # Failure to create an optional worker is safe to retry serially;
+        # read errors, changed files and other runtime errors are not.
+        if "can't start new thread" not in str(error):
+            raise
+        values = {key: reader.get_tensor(key) for key in ordered}
+    if file_signature(path) != signature:
+        raise RuntimeError("Checkpoint changed during parallel read")
+    return {key: values[key] for key in keys}
+
+
+def parallel_pread_admitted(path):
+    import psutil
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    from backend.memory_pressure import windows_commit_headroom
+    if not single_gpu_flag("remaining_experiments"):
+        return False
+    try:
+        size = file_signature(path)[2]
+        memory = psutil.virtual_memory()
+        commit = windows_commit_headroom()
+        available = min(memory.available, commit) if commit is not None else memory.available
+        return size >= 128 * 1024**2 and available >= size + max(4 * 1024**3, memory.total // 10)
+    except (OSError, RuntimeError, ValueError):
+        return False

@@ -17,6 +17,11 @@ def retained_host_ring_bytes():
     return sum(ring.bytes for ring in tuple(_LIVE))
 
 
+def track_host_ring(owner):
+    """Charge other request-local pinned staging owners to the same cap."""
+    _LIVE.add(owner)
+
+
 def ring_admitted(size, registered, retained, limit, available, reserve, pressure):
     return (not pressure and 0 < size <= MAX_RING_BYTES
             and retained + size <= MAX_RING_BYTES

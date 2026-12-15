@@ -76,8 +76,12 @@ def load_torch_file(ckpt: str, *, safe_load=True, device=None, return_metadata=F
             open_device = "cpu" if device.type == "cpu" else str(device)
             with safetensors.safe_open(ckpt, framework="pt", device=open_device, backend=backend) as f:
                 if backend == "pread" and device.type == "cpu":
-                    from backend.checkpoint_read_order import read_ordered
-                    sd = read_ordered(f)
+                    from backend.checkpoint_read_order import read_ordered, read_parallel, parallel_pread_admitted
+                    if parallel_pread_admitted(ckpt):
+                        sd = read_parallel(ckpt, f, lambda path: safetensors.safe_open(
+                            path, framework="pt", device="cpu", backend="pread"))
+                    else:
+                        sd = read_ordered(f)
                 else:
                     sd = {key: f.get_tensor(key) for key in f.keys()}
                 if return_metadata:

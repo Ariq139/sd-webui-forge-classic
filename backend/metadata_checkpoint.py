@@ -178,6 +178,29 @@ def component_metadata_supported(components):
 def materialize_component(state):
     if state is None:
         return None
+    # Materialize only already-selected, eager components in parallel.
+    # Streaming leaf consumption remains bounded and serial.
+    from backend.checkpoint_read_order import read_parallel, parallel_pread_admitted
+    groups = {}
+    for key, value in state.items():
+        if type(value) is DeferredTensor and value.source.direct_stack is not None:
+            groups.setdefault(value.source, []).append((key, value))
+    for source, entries in groups.items():
+        if len(entries) < 2 or not parallel_pread_admitted(source.path):
+            continue
+        if _signature(source.path) != source.signature:
+            raise RuntimeError(f"Checkpoint changed during load: {source.path}")
+        values = read_parallel(source.path, source.reader, lambda path: safetensors.safe_open(
+            path, framework="pt", device="cpu", backend="pread"),
+            keys=dict.fromkeys(value.key for _, value in entries))
+        if _signature(source.path) != source.signature:
+            raise RuntimeError(f"Checkpoint changed during load: {source.path}")
+        for key, value in entries:
+            tensor = values[value.key]
+            if tensor.shape != value.shape or tensor.dtype != value.dtype:
+                raise RuntimeError(f"Checkpoint tensor metadata changed: {value.key}")
+            state[key] = tensor
+        del values
     # Preserve dictionary identity and key order; replace descriptors only.
     for key in state:
         value = state[key]
