@@ -122,6 +122,15 @@ def try_streamed_int8(layer, x):
         if session is not None:
             session.streamed_scratch = None
         return None
+    # The prefetch cap is not the maximum size of a normal one-shot weight
+    # transfer. Do not split a native GEMM solely because its matrix exceeds
+    # the speculative staging budget. Use allocator-aware headroom first.
+    full_bytes = q.numel() + scale.numel() * scale.element_size()
+    full_bytes += m * (k + 4) + m * n * x.element_size()
+    if mm.get_free_memory(x.device) >= full_bytes + 512 * MIB:
+        if session is not None:
+            session.streamed_scratch = session.streamed_prefix = None
+        return None
     width = choose_width(retained)
     if not width or n % 16 or m <= 2:
         if session is not None:

@@ -20,18 +20,21 @@ def _contract(patcher):
     from backend.nn.krea import SingleStreamDiT
     from backend.single_gpu_fastpaths import single_gpu_flag
     from backend.sampling.invariant_cache import cache_dependencies_safe
-    from backend.stage_architectures import stage_roots
+    from backend.stage_architectures import stage_roots, speculative_prefetch_safe
     from backend.patcher.base import ModelPatcher
     from backend.patcher.unet import UnetPatcher
     from backend.args import dynamic_args
     model = getattr(patcher.model, "diffusion_model", None)
-    generalized = (single_gpu_flag("krea_comfy_memory")
+    generalized = (type(model) is not SingleStreamDiT
+                   and single_gpu_flag("krea_comfy_memory")
                    and type(patcher) in (ModelPatcher, UnetPatcher)
                    and bool(stage_roots(model))
                    and not getattr(patcher, "controlnet_linked_list", None)
                    and getattr(patcher, "extra_concat_condition", None) is None
                    and not dynamic_args.ref_latents and not dynamic_args.is_referencing
-                   and dynamic_args.context_handler is None)
+                   and dynamic_args.context_handler is None
+                   and patcher.load_device.type == "cuda"
+                   and speculative_prefetch_safe(model, patcher.load_device))
     return (single_gpu_flag("krea_resident_transfers")
             and type(patcher.model) is KModel and (type(model) is SingleStreamDiT or generalized)
             and patcher.offload_device.type == "cpu" and patcher.load_device.type == "cuda"
@@ -61,6 +64,14 @@ def native_transfer_request(patcher):
 def _generalized():
     from backend.single_gpu_fastpaths import single_gpu_flag
     return single_gpu_flag("krea_comfy_memory")
+
+
+def _generalized_request(patcher):
+    if not _generalized():
+        return False
+    from backend.nn.krea import SingleStreamDiT
+    # Do not bypass Krea's request-specific callback/reference/batch checks.
+    return type(getattr(patcher.model, "diffusion_model", None)) is not SingleStreamDiT and _contract(patcher)
 
 
 def _leaf(module):
@@ -175,7 +186,7 @@ def placement_transfer(patcher, device, *, full_load, force_patch_weights):
     enabled = (not full_load and not force_patch_weights and getattr(device, "type", None) == "cuda"
                and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
                and not torch.cuda.is_current_stream_capturing()
-               and (native_transfer_request(patcher) or (_generalized() and _contract(patcher))))
+               and (native_transfer_request(patcher) or _generalized_request(patcher)))
     capacity = 0
     if enabled:
         memory = psutil.virtual_memory()

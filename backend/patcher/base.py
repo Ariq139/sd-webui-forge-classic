@@ -661,11 +661,11 @@ class ModelPatcher:
                     state = current_text_sampling()
                     if state is not None and state.patcher is self and state.immutable():
                         from backend.krea_transfer_policy import fusion_is_cold, phase_resident_set
-                        phase = phase_resident_set(ordered, lowvram_model_memory, memory_management.NUM_STREAMS,
-                                                   cold=fusion_is_cold(state.model, state.revision),
-                                                   selected=runtime_resident)
-                        if phase is not None:
-                            runtime_resident = phase
+                        phase_plan = phase_resident_set(ordered, lowvram_model_memory, memory_management.NUM_STREAMS,
+                                                        cold=fusion_is_cold(state.model, state.revision),
+                                                        selected=runtime_resident)
+                        if phase_plan is not None:
+                            runtime_resident = phase_plan
                             logger.info("Krea cache feedback: prefer hot block weights on fresh placement")
                         if single_gpu_flag("krea_fit_packing"):
                             from backend.fit_plan_cache import cached_fit_rows
