@@ -70,6 +70,7 @@ class WeightPrefetch:
         self._residency_samples = {}
         self.krea_offloaded = None
         self.krea_live_margin = 0
+        self.keep_native_contents = False
 
     def _retire(self, entry, event, *, reusable=False):
         self.retired.append((entry, event))
@@ -111,7 +112,17 @@ class WeightPrefetch:
                     self._reusable.discard(id(entry))
                     values = entry[2] if entry[4] == "quantized" else (entry[2],)
                     from backend import memory_management
-                    self.pool.offer(values, transfer_budget_with_activations(self.budget) - self.bytes)
+                    content = None
+                    if self.keep_native_contents and entry[4] == "quantized":
+                        from backend.quantized_storage import Int8Storage
+                        version = entry[1]
+                        if type(version) is Int8Storage and version.matches(entry[0]):
+                            # The ready/copy event and all audited consumers
+                            # are complete. These exact bytes can survive until
+                            # the ordinary staging allocator needs the slot.
+                            content = (version, entry[3])
+                    self.pool.offer(values, transfer_budget_with_activations(self.budget) - self.bytes,
+                                    content=content)
             else:
                 remaining.append((entry, event))
         self.retired = remaining
@@ -262,6 +273,18 @@ class WeightPrefetch:
                         self.pool.clear()
                     break
                 if size > allowance:
+                    continue
+            if self.keep_native_contents and self.pool is not None and packed == "quantized":
+                cached = self.pool.take_cached(parts, self.device, source)
+                if cached is not None:
+                    values, ready = cached
+                    self.pending[module] = (source, version, values, ready, packed, size)
+                    self.bytes += size
+                    allowance -= size
+                    with record_region("forge::weight_prefetch_content_hit"):
+                        pass
+                    if allowance <= 0:
+                        break
                     continue
             if needs_pin:
                 from backend.deferred_pins import ensure_demand_pin

@@ -80,7 +80,11 @@ def acquire_ring(scratch, width, k, scales):
     # Optional pinned host allocation, before any new H2D submission.
     try:
         ring = HostTileRing(width, k, scales)
-    except (torch.OutOfMemoryError, RuntimeError, MemoryError):
+    except (torch.OutOfMemoryError, MemoryError):
+        return None
+    except RuntimeError as error:
+        if not mm.is_oom(error):
+            raise
         return None
     scratch.host_ring = ring
     return ring

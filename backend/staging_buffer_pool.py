@@ -9,6 +9,8 @@ class StagingBufferPool:
         self.budget = max(0, int(budget))
         self.bytes = 0
         self.entries = OrderedDict()
+        # Optional content identity, not additional tensor storage.
+        self.contents = {}
 
     @staticmethod
     def key(parts):
@@ -19,6 +21,7 @@ class StagingBufferPool:
     def take(self, parts, device):
         key = (device, self.key(parts))
         entry = self.entries.pop(key, None)
+        self.contents.pop(key, None)
         if entry is None:
             return None
         values, size = entry
@@ -27,13 +30,26 @@ class StagingBufferPool:
             return values
         return tuple(value.view(part.shape) for value, part in zip(values, parts))
 
+    def take_cached(self, parts, device, source):
+        key = (device, self.key(parts))
+        tag = self.contents.get(key)
+        if tag is None:
+            return None
+        version, ready = tag
+        if not version.matches(source):
+            self.contents.pop(key, None)
+            return None
+        values = self.take(parts, device)
+        return (values, ready) if values is not None else None
+
     def trim(self, available):
         limit = min(self.budget, max(0, available))
         while self.entries and self.bytes > limit:
-            _, (_, size) = self.entries.popitem(last=False)
+            key, (_, size) = self.entries.popitem(last=False)
+            self.contents.pop(key, None)
             self.bytes -= size
 
-    def offer(self, values, available):
+    def offer(self, values, available, *, content=None):
         # Only independent full-storage tensors may be written by a later copy.
         # The caller must already have proved all asynchronous consumers finished.
         if not values or any(type(t) is not torch.Tensor or not t.is_contiguous()
@@ -49,13 +65,17 @@ class StagingBufferPool:
             return False
         key = (values[0].device, self.key(values))
         previous = self.entries.pop(key, None)
+        self.contents.pop(key, None)
         if previous is not None:
             self.bytes -= previous[1]
         self.trim(limit - size)
         self.entries[key] = (values, size)
+        if content is not None:
+            self.contents[key] = content
         self.bytes += size
         return True
 
     def clear(self):
         self.entries.clear()
+        self.contents.clear()
         self.bytes = 0

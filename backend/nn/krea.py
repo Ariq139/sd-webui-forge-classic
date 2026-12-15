@@ -563,6 +563,7 @@ class SingleStreamDiT(nn.Module):
                 enabled=not shard and (not _edit or edit_prefetch) and not self.training and ordinary,
                 owner=self, signature=(tuple(combined.shape), combined.dtype)) as prefetch:
             if prefetch is not None and native_text:
+                prefetch.keep_native_contents = coexist and text_state.immutable()
                 prefetch.krea_offloaded = tuple(any(isinstance(getattr(m, "weight", None), torch.Tensor)
                                                     and m.weight.device.type == "cpu" for m in block.modules())
                                                 for block in self.blocks)
