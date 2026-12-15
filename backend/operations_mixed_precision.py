@@ -436,6 +436,11 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                     accelerated = try_int8_activations(self, input)
                     if accelerated is not None:
                         return accelerated
+                if self.weight_function and getattr(cli_args, "experimental_complex_adapter_bypass", False):
+                    from backend.complex_adapter_bypass import try_complex_linear
+                    result = try_complex_linear(self, input)
+                    if result is not None:
+                        return result
                 input_shape = input.shape
                 reshaped_nd = False
 

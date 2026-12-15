@@ -45,22 +45,33 @@ class CheckpointDestination:
                 or identity(os.fstat(self.handle.fileno())) != self.signature):
             raise RuntimeError(f"Checkpoint changed during load: {self.path}")
 
-    def read_into(self, key, shape, size, destination, *, dtype=None):
+    def close_gds(self):
+        handle = getattr(self, "gds_handle", None)
+        self.gds_handle = None
+        if handle is not None:
+            handle.close()
+
+    def byte_span(self, key, shape, size, *, dtype=None):
         # The native reader already validated offsets, dtype and tensor sizes.
         # Independently check the exact requested byte span before writing.
         spec = self.header.get(key)
         if (not isinstance(spec, dict) or spec.get("shape") != list(shape)
                 or dtype is not None and spec.get("dtype") != dtype):
-            return False
+            return None
         offsets = spec.get("data_offsets")
         if (not isinstance(offsets, list) or len(offsets) != 2
                 or any(type(v) is not int for v in offsets)
                 or offsets[0] < 0 or offsets[1] - offsets[0] != size
-                or self.data_start + offsets[1] > self.signature[2]
-                or len(destination) != size or destination.readonly):
+                or self.data_start + offsets[1] > self.signature[2]):
+            return None
+        return self.data_start + offsets[0]
+
+    def read_into(self, key, shape, size, destination, *, dtype=None):
+        offset = self.byte_span(key, shape, size, dtype=dtype)
+        if offset is None or len(destination) != size or destination.readonly:
             return False
         self.check()
-        self.handle.seek(self.data_start + offsets[0])
+        self.handle.seek(offset)
         remaining = destination
         while remaining:
             count = self.handle.readinto(remaining)
@@ -75,7 +86,7 @@ def read_native_destination(value, target):
     """Opt-in standard dense load, with no dtype/layout conversion."""
     import torch
     if (sys.byteorder != "little" or type(target) is not torch.nn.Parameter
-            or target.device.type != "cpu" or target.grad is not None
+            or target.device.type not in ("cpu", "cuda") or target.grad is not None
             or target.layout != torch.strided or target.dtype != value.dtype
             or target.shape != value.shape or not target.is_contiguous()
             or target.storage_offset() != 0 or target.is_conj() or target.is_neg()
@@ -83,12 +94,21 @@ def read_native_destination(value, target):
             or target.numel() * target.element_size() < 1024**2
             or target.numel() * target.element_size() != target.untyped_storage().nbytes()):
         return None
+    if target.is_cuda:
+        from backend.checkpoint_gds import enabled
+        if not enabled():
+            return None
     source = value.source.direct_destination()
     if source is None:
         return None
+    dtype = {torch.float16: "F16", torch.bfloat16: "BF16", torch.float32: "F32"}[target.dtype]
+    if target.is_cuda:
+        from backend.checkpoint_gds import read_destination
+        if read_destination(source, value.key, value.shape, target.numel() * target.element_size(), target, dtype):
+            return target.detach()
+        return None
     with torch.no_grad():
         raw = memoryview(target.detach().view(torch.uint8).numpy()).cast("B")
-        dtype = {torch.float16: "F16", torch.bfloat16: "BF16", torch.float32: "F32"}[target.dtype]
         if not source.read_into(value.key, value.shape, target.numel() * target.element_size(), raw, dtype=dtype):
             return None
         # The standard loader still performs its ordinary copy_ (including

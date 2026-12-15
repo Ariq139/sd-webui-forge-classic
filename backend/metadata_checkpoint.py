@@ -98,6 +98,7 @@ class _Source:
                 handle.close()
                 raise
             self.direct_stack.callback(handle.close)
+            self.direct_stack.callback(self.destination.close_gds)
         return self.destination
 
     def read(self, key, shape, dtype):
@@ -132,7 +133,9 @@ class MetadataCheckpoint:
         if not path.lower().endswith((".safetensors", ".sft")):
             raise MetadataPlanUnsupported("Unsupported lazy source format")
         signature = _signature(path)
-        backend = "pread" if self.disable_mmap or sys.platform == "win32" else "mmap"
+        from backend.checkpoint_gds import available as gds_available
+        gds = self.native_opener and gds_available(path)
+        backend = "pread" if self.disable_mmap or sys.platform == "win32" or gds else "mmap"
         try:
             context = self.opener(path, framework="pt", device="cpu", backend=backend)
         except TypeError as error:

@@ -267,11 +267,12 @@ def rowwise_storage_supported(source):
                     or not (p.scale.numel() == 1 or p.scale.numel() == n and p.scale.shape[0] == n)):
                 return False
             names = ("scale",)
-        elif layout in ("TensorCoreAWQW4A16Layout", "TensorCoreNVFP4Layout", "AsymW4A8Int8Layout"):
+        elif layout in ("TensorCoreAWQW4A16Layout", "TensorCoreNVFP4Layout", "AsymW4A8Int8Layout",
+                        "TensorCoreFP8Layout", "TensorCoreFP8E4M3Layout", "TensorCoreFP8E5M2Layout"):
             if type(p) is not extra[1].get(layout):
                 return False
             spec = _layout_fields(layout, q, p)
-            if spec is None or layout == "AsymW4A8Int8Layout" and q.shape[1] * 2 != k:
+            if spec is None:
                 return False
             names, metadata = spec
             if {f.name for f in fields(p)} != set(names) | {"orig_shape", "orig_dtype"} | {key for key, _ in metadata}:

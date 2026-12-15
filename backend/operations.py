@@ -321,6 +321,11 @@ class ForgeOperations:
             return None
 
         def forward(self, x):
+            if self.weight_function and getattr(args, "experimental_complex_adapter_bypass", False):
+                from backend.complex_adapter_bypass import try_complex_linear
+                result = try_complex_linear(self, x)
+                if result is not None:
+                    return result
             native = False
             activation_loras = None
             if self.weight_function and args.activation_space_lora:
