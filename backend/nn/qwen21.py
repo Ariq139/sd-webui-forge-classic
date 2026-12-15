@@ -190,7 +190,18 @@ class QwenImage21Transformer2DModel(nn.Module):
         self.norm_out = LastLayer(self.inner_dim, eps=eps)
         self.proj_out = nn.Linear(self.inner_dim, out_channels, bias=False)
 
-    def build_sequence(self, x: torch.Tensor, context: torch.Tensor, ref_latents: list[torch.Tensor], image_slots: list[int]):
+    def build_sequence(self, x: torch.Tensor, context: torch.Tensor, ref_latents: list[torch.Tensor], image_slots: list[int], *, _cache_options=None):
+        if _cache_options is not None:
+            from backend.sampling.invariant_cache import cached_invariant
+            txt = cached_invariant(self, "qwen21_text_projection", context, _cache_options,
+                                   lambda: self.txt_in(context), dependencies=(self.txt_in,))
+            n, h, w = txt.shape[1], x.shape[-2], x.shape[-1]
+            pe, mask = cached_invariant(self.pe_embedder, "qwen21_text_geometry", x, _cache_options,
+                lambda: _txt2img_geometry(self.pe_embedder, x, n),
+                geometry_only=True, geometry=(n, h, w, tuple(self.pe_embedder.axes_dim), self.pe_embedder.theta),
+                dependencies=(self.pe_embedder,))
+            image = self.img_in(x.flatten(2).transpose(1, 2).to(x))
+            return torch.cat((txt, image), dim=1), pe, [(0, n, mask), (n, n + h*w, None)]
         txt = self.txt_in(context)
         slots = (image_slots + [txt.shape[1]] * len(ref_latents))[: len(ref_latents)]
         bounds = [0] + slots + [txt.shape[1]]
@@ -227,7 +238,20 @@ class QwenImage21Transformer2DModel(nn.Module):
         ref_latents = list(dynamic_args.ref_latents or [])
         image_slots = list(dynamic_args.image_slots or [])
 
-        hidden_states, pe, segments = self.build_sequence(x, context, ref_latents, image_slots)
+        cache_options = None
+        if (type(self) is QwenImage21Transformer2DModel and not ref_latents and not image_slots
+                and getattr(self.forward, "__func__", None) is _NATIVE_MODEL_FORWARD
+                and getattr(self.build_sequence, "__func__", None) is _NATIVE_BUILD_SEQUENCE
+                and type(self.pe_embedder) is EmbedND
+                and getattr(self.pe_embedder.forward, "__func__", None) is _NATIVE_QWEN21_ROPE):
+            from backend.cross_model_invariants import native_text_cache
+            if native_text_cache(self, x, context, transformer_options, kwargs):
+                cache_options = dict(transformer_options)
+        if cache_options is None:
+            hidden_states, pe, segments = self.build_sequence(x, context, ref_latents, image_slots)
+        else:
+            hidden_states, pe, segments = self.build_sequence(x, context, ref_latents, image_slots,
+                                                               _cache_options=cache_options)
         # build_sequence's native torch.cat owns fresh residual storage.
         # A replacement block or observable extension may retain its inputs;
         # keep the original out-of-place cleanup for those contracts.
@@ -283,6 +307,18 @@ class QwenImage21Transformer2DModel(nn.Module):
         return hidden_states.transpose(1, 2).reshape(B, self.out_channels, H, W)
 
 
+def _txt2img_geometry(embedder, x, n):
+    h, w = x.shape[-2:]
+    text_ids = torch.arange(n, device=x.device, dtype=torch.float32).unsqueeze(1).expand(n, 3)
+    hh = torch.arange(h, device=x.device, dtype=torch.float32) - (h - h // 2)
+    ww = torch.arange(w, device=x.device, dtype=torch.float32) - (w - w // 2)
+    image_ids = torch.stack([torch.full((h, w), n, device=x.device, dtype=torch.float32),
+                             hh[:, None].expand(h, w), ww[None, :].expand(h, w)], dim=-1).flatten(0, 1)
+    pe = embedder(torch.cat((text_ids, image_ids), dim=0).unsqueeze(0)).transpose(1, 2).contiguous()
+    return pe, torch.ones((n, n), dtype=torch.bool, device=x.device).tril()
+
+
+_NATIVE_QWEN21_ROPE = EmbedND.forward
 _NATIVE_BUILD_SEQUENCE = QwenImage21Transformer2DModel.build_sequence
 _NATIVE_MODEL_FORWARD = QwenImage21Transformer2DModel.forward
 _NATIVE_BLOCK_FORWARD = QwenImage21TransformerBlock.forward

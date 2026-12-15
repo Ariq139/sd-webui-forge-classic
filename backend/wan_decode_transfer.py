@@ -11,7 +11,7 @@ from backend.wan_decoder_placement import (decoder_scope, scope_sources_on_cpu,
 _SINGLE_FRAME = ContextVar("forge_wan_single_frame_decode", default=False)
 
 
-def native_wan_decode(vae, samples, flag):
+def native_wan_decode(vae, samples, flag, *, single_frame=True):
     from backend import memory_management as mm
     from backend.args import args
     from backend.nn.wan_vae import WanVAE, _NATIVE_WAN_DECODE
@@ -27,7 +27,8 @@ def native_wan_decode(vae, samples, flag):
             and p.offload_device.type == "cpu"
             and mm.vram_state in (mm.VRAMState.NORMAL_VRAM, mm.VRAMState.LOW_VRAM)
             and not any(getattr(args, name, False) for name in ("gpu_only", "highvram", "novram", "deterministic"))
-            and type(samples) is torch.Tensor and samples.ndim == 5 and samples.shape[2] == 1
+            and type(samples) is torch.Tensor and samples.ndim == 5
+            and samples.shape[2] > 0 and (not single_frame or samples.shape[2] == 1)
             and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
             and not torch.is_autocast_enabled("cuda") and not torch.cuda.is_current_stream_capturing()
             and not p.patches and not p.backup and not p.weight_wrapper_patches

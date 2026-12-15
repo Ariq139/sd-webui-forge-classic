@@ -493,14 +493,20 @@ class VAE:
             from backend.single_gpu_fastpaths import single_gpu_flag
             from backend.vae_output_transfer import OutputTransfer
             enabled = (type(self) is VAE and torch.device(self.device).type == "cuda"
-                       and torch.device(output_device).type == "cpu" and samples_in.ndim == 4
+                       and torch.device(output_device).type == "cpu"
+                       and (samples_in.ndim == 4 and not self.is_wan or samples_in.ndim == 5 and self.is_wan)
                        and batch_number < samples_in.shape[0]
                        and single_gpu_flag("vae_host_tile_transfer")
-                       and not self.is_wan
                        and getattr(self, "process_output", None) is VAE.process_output
                        and getattr(self._decode_model, "__func__", None) is _NATIVE_VAE_DECODE_MODEL)
 
-            if enabled:
+            if enabled and self.is_wan:
+                # The native temporal decoder owns a fresh concatenated output
+                # and local feature maps per call. No cross-chunk temporal state.
+                # Admit only the existing exact unpatched Wan contract.
+                from backend.wan_decode_transfer import native_wan_decode
+                enabled = native_wan_decode(self, samples_in, "remaining_experiments", single_frame=False)
+            elif enabled:
                 from backend.sampling.invariant_cache import cache_dependencies_safe
                 decode_impl = getattr(self.first_stage_model.decode, "__func__", None)
                 enabled = (getattr(decode_impl, "__module__", "").startswith("backend.nn.")

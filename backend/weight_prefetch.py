@@ -36,6 +36,21 @@ def prefetch_active():
     return _ACTIVE.get() is not None
 
 
+@contextmanager
+def cached_module_filter_scope(callback):
+    """Attach an evaluation-local advisory filter to the existing dispatcher."""
+    state = _ACTIVE.get()
+    if state is None:
+        yield
+        return
+    previous = state.cached_module_filter
+    state.cached_module_filter = callback
+    try:
+        yield
+    finally:
+        state.cached_module_filter = previous
+
+
 def has_prefetched_weights(modules):
     state = _ACTIVE.get()
     return state is not None and any(module in state.pending or module in state.in_use for module in modules)
