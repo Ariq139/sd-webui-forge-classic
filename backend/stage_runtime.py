@@ -27,6 +27,36 @@ class StageDispatch:
         if self.prefetch is not None:
             self.prefetch.close()
 
+    def try_graph(self, block, activation, attempt):
+        """A successful graph is exactly one stage in the ordinary dispatcher.
+
+        Declining leaves the stage index and fallback ownership untouched.
+        Preserve prefetch for every other block, including overlap on replay.
+        """
+        index = self.indices.get(id(block))
+        if (self.disabled or self.pipeline is not None or index != self.next_index
+                or self.prefetch is not None and activation.device != self.prefetch.device):
+            return None
+        ready = False
+        if self.prefetch is not None:
+            from backend.resident_denoiser_graph import native_graph_block_ready
+            ready = native_graph_block_ready(block)
+            if ready:
+                self.prefetch.stage_ahead(self.blocks, index, activation.dtype)
+        if ready:
+            with self.prefetch.compute_scope():
+                result = attempt(self.prefetch)
+        else:
+            result = attempt(self.prefetch)
+        if result is None:
+            return None
+        self.next_index += 1
+        if self.prefetch is not None:
+            self.prefetch.discard(block)
+            if not ready:
+                self.prefetch.stage_ahead(self.blocks, index, activation.dtype)
+        return result
+
     def run(self, block, activation, *args, **kwargs):
         index = self.indices.get(id(block))
         if self.disabled or index is None:
@@ -53,6 +83,13 @@ def run_stage(block, activation, *args, **kwargs):
     if runtime is None:
         return block(*args, **kwargs)
     return runtime.run(block, activation, *args, **kwargs)
+
+
+def try_stage_graph(block, activation, attempt):
+    runtime = _ACTIVE.get()
+    if runtime is None:
+        return attempt(None)
+    return runtime.try_graph(block, activation, attempt)
 
 
 @contextmanager
@@ -87,12 +124,9 @@ def native_stage_scope(model, x, options, *, enabled):
                     runtime = StageDispatch(stages, pipeline=StagePipeline(blocks, specs, pools=pools, headrooms=headrooms))
             elif not shard and not has_legacy_prefetch(model) and model_hooks_safe(model, {}, blocks):
                 from backend.weight_prefetch import weight_prefetch_scope
-                staged = False
-                if getattr(args, "experimental_staged_weight_graphs", False):
-                    from backend.staged_weight_graph import prefer_staged_graph
-                    staged = prefer_staged_graph(model,x,options,blocks)
-                if not staged:
-                    scope = weight_prefetch_scope(x.device, options, owner=model, signature=(tuple(x.shape), x.dtype))
+                # Graph selection happens with the actual block activation,
+                # not the pre-patch latent. Never disable whole-model look-ahead.
+                scope = weight_prefetch_scope(x.device, options, owner=model, signature=(tuple(x.shape), x.dtype))
     with scope as prefetch:
         if prefetch is not None:
             runtime = StageDispatch(stages, prefetch=prefetch)

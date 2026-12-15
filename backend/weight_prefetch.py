@@ -36,6 +36,10 @@ def prefetch_active():
     return _ACTIVE.get() is not None
 
 
+def active_weight_prefetch():
+    return _ACTIVE.get()
+
+
 @contextmanager
 def cached_module_filter_scope(callback):
     """Attach an evaluation-local advisory filter to the existing dispatcher."""
@@ -195,6 +199,12 @@ class WeightPrefetch:
     def stage(self, block, dtype, *, measure=False):
         if block is None:
             return
+        if getattr(args, "experimental_resident_stage_graphs", False):
+            from backend.resident_denoiser_graph import native_graph_block_ready
+            # Advisory only: the graph revalidates weights and inputs. If it
+            # declines, the ordinary block may cast its canonical weights.
+            if native_graph_block_ready(block):
+                return
         from backend.krea_batch_policy import batch_guard_active, batch_workspace_ready, batch_optional_allowance, decline_batch_acceleration
         guarded = batch_guard_active()
         if guarded and not batch_workspace_ready(self.device):

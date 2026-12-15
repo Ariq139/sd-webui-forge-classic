@@ -61,31 +61,3 @@ def allocate_mirror(plan,device):
     return owner,values
 
 
-def prefer_staged_graph(model,x,options,blocks):
-    """Explicit A/B mode only; do not suspend normal prefetch by default."""
-    if not enabled():
-        return False
-    from backend.native_stage_graph import native_stage_graph_inputs, _copies_idle
-    from backend.resident_denoiser_graph import _SLOT, _CANDIDATE, _HEADROOM
-    from backend.physical_vram import cuda_free_bytes
-    slot = _SLOT.get()
-    if (slot is None or slot.disabled or not _CANDIDATE.get()
-            or not native_stage_graph_inputs(model,x,options,{})):
-        return False
-    if slot.partial_native_stage:
-        return slot.stage_mirror is not None
-    slot.preferred_native_stage = None
-    from backend import attention
-    if (attention.attention_function is not attention.attention_pytorch
-            or torch.cuda.get_device_capability(x.device) < (8,0)
-            or not _copies_idle(x.device)
-            or cuda_free_bytes(x.device) < slot.budget + _HEADROOM):
-        return False
-    from backend.resident_denoiser_graph import model_stamp
-    for index,block in enumerate(blocks):
-        plan = stage_plan(block,x,slot.budget)
-        if plan is not None and model_stamp(block,x.device,allow_cpu=True,
-                    extra_namespaces=("backend.nn.wan","backend.nn.qwen21")) is not None:
-            slot.preferred_native_stage = index
-            return True
-    return False

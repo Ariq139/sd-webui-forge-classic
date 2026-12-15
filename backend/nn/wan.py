@@ -441,7 +441,10 @@ class WanModel(nn.Module):
                         graphed = None
                         if stage_graph_enabled:
                             from backend.native_stage_graph import try_wan_stage_graph
-                            graphed = try_wan_stage_graph(self, block, i, x, e0, freqs, context, transformer_options)
+                            from backend.stage_runtime import try_stage_graph
+                            graphed = try_stage_graph(block, x, lambda prefetch:
+                                try_wan_stage_graph(self, block, i, x, e0, freqs, context,
+                                                    transformer_options, prefetch=prefetch))
                         x = (run_stage(block, x, x, e=e0, freqs=freqs, context=context, context_img_len=context_img_len, transformer_options=transformer_options)
                              if graphed is None else graphed)
                         del graphed

@@ -143,3 +143,49 @@ byte-span/short-read and transfer layout tests do not import PyTorch.
 Sources inspected: PyTorch v2.9.0 torch/cuda/gds.py and
 torch/csrc/cuda/GdsFile.cpp; RAPIDS KvikIO API (CuFile.read byte-count
 contract); Comfy-Kitchen v0.2.40 tensor layout and CUDA grouped linear code.
+
+
+## Regression hardening after 07db0ffc
+
+- Quantized complex adapter bypass is withdrawn: the legacy quantized
+  dequantize/merge route remains authoritative, including zero strength.
+  The separately opted-in dense-only factorized path uses a complete
+  versioned FP32 factor group in the existing sampler/revision adapter cache.
+  A cache miss that cannot be admitted returns to the legacy merge rather
+  than rebuilding factors each evaluation. Groups are limited to 16 MiB
+  and a quarter of the shared request workspace; ordinary transfer-priority
+  reclamation applies. Native dense prefetched base GEMMs acknowledge
+  their actual consumer, without expanding speculative adapter staging.
+  Dense factorization is not bit-exact to low-precision merging; CUDA
+  reference tests compare against the original adapter calculation.
+- GDS admission requires a recognized eligible workstation/data-center
+  GPU, a local non-rotational ext4/XFS volume, cuFile driver capability,
+  compatibility disabled, and aligned input/destination spans. GeForce,
+  Windows, unknown layouts and unavailable capabilities use ordinary
+  loading. A known unsupported synchronous I/O error may fall back only
+  after synchronization, source verification and successful handle close;
+  short reads, changed files and unknown CUDA/I/O failures propagate.
+- Native Wan/Qwen21 graph attempts run inside the existing stage dispatcher.
+  No whole-model prefetch suppression or pre-patch-latent selection.
+  Successful replay advances the stage index; declined attempts use the
+  normal stage. Look-ahead skips only a block with a completed graph and
+  overlaps replay with transfers of other stages. Admission uses actual
+  activation geometry and remembers rejected candidates for the sampler
+  (at most eight initial rejected blocks). Before warmup/capture drain
+  owned copies; never capture during pending unrelated offload work.
+  A conservative cumulative warmup allocation bound, static input bytes
+  and mirror budget must all fit. A typed OOM in a new stage capture body
+  can fall back only if capture teardown completes normally; invalidated
+  captures, teardown failures and other CUDA errors still propagate.
+- Optional packed dense row fallback selects an affordable tile up to
+  128 MiB, requires a material workspace reduction, limits each attempt
+  to sixteen tiles, preserves MXFP8 block alignment and permits at most
+  three attempts. After exhausted optional allocation retries return to
+  the original dispatch; the existing forced ConvRot safety fallback
+  retains its prior behavior.
+
+All new flags remain opt-in and backend/performance_profile.py is unchanged.
+No AIMDO or virtual-memory allocator integration. New CUDA tests are not
+hardware validation; real capture, numerical fidelity, throughput, OOM
+recovery, Windows operation and sustained 512-image jobs require execution
+on the target machine.

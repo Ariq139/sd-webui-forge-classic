@@ -303,8 +303,10 @@ class QwenImage21Transformer2DModel(nn.Module):
                     graphed = None
                     if stage_graph_enabled:
                         from backend.native_stage_graph import try_qwen21_stage_graph
-                        graphed = try_qwen21_stage_graph(self, block, i, hidden_states, mod, pe, segments,
-                                                         prefix_len, transformer_options)
+                        from backend.stage_runtime import try_stage_graph
+                        graphed = try_stage_graph(block, hidden_states, lambda prefetch:
+                            try_qwen21_stage_graph(self, block, i, hidden_states, mod, pe, segments,
+                                                   prefix_len, transformer_options, prefetch=prefetch))
                     if graphed is not None:
                         hidden_states = graphed
                     elif (owned_residual and type(block) is QwenImage21TransformerBlock

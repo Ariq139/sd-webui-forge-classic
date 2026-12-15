@@ -68,7 +68,9 @@ class ReplaySlot:
         self.partial_native_stage = False
         self.stage_mirror = None
         self.external_bytes = 0
-        self.preferred_native_stage = None
+        self.native_stage_declined = set()
+        self.native_stage_block_ref = None
+        self.warmup_allocation_bound = None
         self.capture_margin = _HEADROOM
 
     def clear(self):
@@ -80,7 +82,8 @@ class ReplaySlot:
             self.owner_refs = ()
             self.stage_mirror = None
             self.external_bytes = 0
-            self.preferred_native_stage = None
+            self.native_stage_block_ref = None
+            self.warmup_allocation_bound = None
 
     def disable(self):
         self.disabled = True
@@ -102,6 +105,9 @@ class ReplaySlot:
         if self.graph is None:
             static_bytes = sum(v.numel() * v.element_size() for v in values.values() if type(v) is torch.Tensor)
             if (static_bytes + self.external_bytes >= self.budget
+                    or self.partial_native_stage and self.stream is not None
+                    and (self.warmup_allocation_bound is None
+                         or static_bytes + self.external_bytes + self.warmup_allocation_bound > self.budget)
                     or cuda_free_bytes(device) < self.budget - self.external_bytes + self.capture_margin):
                 self.disable()
                 return None
@@ -113,6 +119,12 @@ class ReplaySlot:
                 baseline = torch.cuda.memory_allocated(device)
                 reserved_before = torch.cuda.memory_reserved(device)
                 prior_peak = torch.cuda.max_memory_allocated(device)
+                # For the additional native stages use the cumulative
+                # allocated-byte counter as a conservative upper bound even
+                # when a previous job has a higher global peak. Do not reset
+                # another profiler's process-wide statistics.
+                prior_total = (torch.cuda.memory_stats(device).get("allocated_bytes.all.allocated")
+                               if self.partial_native_stage else None)
                 self.stream.wait_stream(current)
                 with torch.cuda.stream(self.stream):
                     for value in values.values():
@@ -132,7 +144,14 @@ class ReplaySlot:
                 observed = max(0, torch.cuda.memory_allocated(device) - baseline,
                                torch.cuda.memory_reserved(device) - reserved_before,
                                peak - baseline if peak > prior_peak else 0)
-                if observed + self.external_bytes > self.budget:
+                if self.partial_native_stage and prior_total is not None:
+                    after_total = torch.cuda.memory_stats(device).get("allocated_bytes.all.allocated")
+                    if after_total is not None and after_total >= prior_total:
+                        self.warmup_allocation_bound = max(observed, after_total - prior_total)
+                if (observed + self.external_bytes > self.budget
+                        or self.partial_native_stage and
+                        (self.warmup_allocation_bound is None
+                         or self.warmup_allocation_bound + self.external_bytes + static_bytes > self.budget)):
                     self.disable()
                 return result
             self.disable()
@@ -162,10 +181,23 @@ class ReplaySlot:
                     self.disable()
                     torch.cuda.empty_cache()
                     return None
-                # Capture errors propagate. Retrying an invalidated CUDA stream
-                # or a device error as an eager call is not safe.
+                # Catch only a typed allocation OOM *inside* the capture
+                # body for the new explicitly opted-in stages. A successful
+                # context exit proves that end_capture returned normally.
+                # If CUDA invalidated capture or teardown itself fails, let
+                # that error propagate: eager retry is unsafe in that case.
+                capture_oom = False
                 with torch.cuda.graph(self.graph, stream=self.stream):
-                    self.output = invoke(self.inputs)
+                    try:
+                        self.output = invoke(self.inputs)
+                    except torch.cuda.OutOfMemoryError:
+                        if not self.partial_native_stage:
+                            raise
+                        capture_oom = True
+                if capture_oom:
+                    self.disable()
+                    torch.cuda.empty_cache()
+                    return None
                 self.graph.replay()
                 over_budget = self.external_bytes + max(torch.cuda.memory_allocated(device) - baseline,
                                   torch.cuda.memory_reserved(device) - reserved) > self.budget
@@ -239,6 +271,13 @@ def graph_scope_active():
 def graph_replay_ready():
     slot = _SLOT.get()
     return slot is not None and not slot.disabled and slot.graph is not None
+
+
+def native_graph_block_ready(block):
+    slot = _SLOT.get()
+    return (slot is not None and not slot.disabled and slot.partial_native_stage
+            and slot.graph is not None and slot.native_stage_block_ref is not None
+            and slot.native_stage_block_ref() is block)
 
 
 def release_graph_for_pressure(device, required, free_memory):
