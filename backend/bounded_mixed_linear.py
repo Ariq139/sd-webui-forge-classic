@@ -71,7 +71,9 @@ def try_bounded_mixed_linear(layer, x, *, allow_lora=False):
     from backend.quantized_storage import rowwise_storage_supported
     from backend.sampling.invariant_cache import cache_dependencies_safe
     from backend.operations_mixed_precision import is_native_mixed_linear
-    if (not single_gpu_flag("remaining_experiments") or not is_native_mixed_linear(layer)
+    from backend.krea_batch_policy import optional_failed, try_readonly_optional
+    if (optional_failed("packed_dense_row_tiles")
+            or not single_gpu_flag("remaining_experiments") or not is_native_mixed_linear(layer)
             or type(x) is not torch.Tensor or not x.is_cuda or x.ndim < 2 or not x.is_contiguous()
             or x.dtype not in (torch.float16, torch.bfloat16, torch.float32)
             or torch.is_grad_enabled() or torch.compiler.is_compiling()
@@ -96,33 +98,33 @@ def try_bounded_mixed_linear(layer, x, *, allow_lora=False):
     # Account for packed bytes, scale conversion, dense tile and GEMM output.
     per_row = max(1, 12 * k + output_bytes // n)
     available = free - output_bytes - 128 * 1024**2
-    if available < per_row:
+    from backend.packed_row_policy import packed_row_plan
+    alignment = 128 if w._layout_cls == "TensorCoreMXFP8Layout" else 1
+    plan = packed_row_plan(n, per_row, int(available), dense_bytes, alignment=alignment)
+    if plan is None:
         return None
-    rows = min(n, max(1, min(16 * 1024**2, int(available)) // per_row))
-    if rows >= 128:
-        rows -= rows % 128
-    minimum = 1
-    if w._layout_cls == "TensorCoreMXFP8Layout":
-        if rows < 128:
-            return None
-        rows = 128 * (1 << ((rows//128).bit_length()-1))
-        minimum = 128
-    if rows >= n:
-        return None
+    rows, minimum = plan
     decode = lambda start, stop: dequantize_packed_rows(w, start, stop, x.device)
-    return retry_row_tiles(lambda count: linear_row_tiles(x, n, count, decode, b), rows,
-                           lambda: memory_management.soft_empty_cache(force=True), minimum=minimum)
+    # At most three attempts and sixteen tiles per attempt. Keep the older
+    # forced ConvRot safety fallback independent of this speculative limit.
+    return try_readonly_optional(
+        lambda: retry_row_tiles(lambda count: linear_row_tiles(x, n, count, decode, b), rows,
+                                lambda: memory_management.soft_empty_cache(force=True),
+                                minimum=minimum, max_attempts=3),
+        feature="packed_dense_row_tiles")
 
 
-def retry_row_tiles(run, rows, cleanup, *, minimum=1):
+def retry_row_tiles(run, rows, cleanup, *, minimum=1, max_attempts=None):
     """Retry typed allocation failures with strictly smaller positive tiles."""
-    if rows < minimum or minimum < 1:
+    if rows < minimum or minimum < 1 or max_attempts is not None and max_attempts < 1:
         raise ValueError("Invalid tile bounds")
+    attempts = 0
     while True:
+        attempts += 1
         try:
             return run(rows)
         except torch.OutOfMemoryError:
-            if rows <= minimum:
+            if rows <= minimum or max_attempts is not None and attempts >= max_attempts:
                 raise
         # Unwind the failed allocation scope before clearing caches.
         cleanup()
