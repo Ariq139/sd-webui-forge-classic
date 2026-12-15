@@ -23,7 +23,7 @@ def part_sizes(parts):
 
 
 def arena_enabled(parts):
-    if len(parts) < 2:
+    if len(parts) < 2 or any(not t.numel() for t in parts):
         return False
     from backend.single_gpu_fastpaths import single_gpu_flag
     from backend.krea_batch_policy import batch_guard_active

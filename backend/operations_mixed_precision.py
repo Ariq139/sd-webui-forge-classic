@@ -492,6 +492,7 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                         from backend.performance_profile import feature_value
                         if (weight_only_quant and feature_value(cli_args, "shared_activation_quantization")
                                 and isinstance(weight, QuantizedTensor) and weight._layout_cls == "TensorWiseINT8Layout"
+                                and not getattr(weight._params, "tiled", False)
                                 and getattr(weight._params, "is_weight", True)
                                 and getattr(weight._params, "convrot_groupsize", 256) == 256):
                             raw_weight, scale = TensorWiseINT8Layout.get_plain_tensors(weight)
@@ -803,11 +804,11 @@ def linear_input_act(linear: torch.nn.Linear, x: torch.Tensor, input_act: str, a
 
         return _residual_out(linear(_eager_input_act(x, input_act, act_weight, act_eps)))
 
-    # An unpatched mixed-dtype wrapper would be dequantized by the cast,
-    # then materialized by the normal linear anyway. Keep its native forward
-    # authoritative, as in upstream ComfyUI #18415.
-    if (weight.dtype != x.dtype and not linear.weight_function and not linear.bias_function
-            or getattr(weight._params, "tiled", False)):
+    # Keep the original module forward authoritative for tiled layouts.
+    # Mixed-dtype dispatch is experimental and only for audited native leaves.
+    if (getattr(weight._params, "tiled", False)
+            or (single_gpu_flag("krea_comfy_memory") and is_native_mixed_linear(linear)
+                and weight.dtype != x.dtype and not linear.weight_function and not linear.bias_function)):
         return _residual_out(linear(_eager_input_act(x, input_act, act_weight, act_eps)))
     weight, bias, offload_stream = weights_manual_cast(linear, x)
     with main_stream_worker(weight, bias, offload_stream):

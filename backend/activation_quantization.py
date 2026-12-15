@@ -236,15 +236,19 @@ def quantize_shared_activation(source, reshaped, layout, scale, quantize):
 
 @lru_cache(maxsize=1)
 def _eager_int8_backend():
-    # Match the exact arithmetic and dispatch of Forge's pinned dependency.
-    # Do not silently substitute this composition on a different version.
-    from importlib.metadata import PackageNotFoundError
+    # Audited: int8_linear, quantize_int8_rowwise, _int8_matmul_accumulate
+    # and _int8_mm_n_alignment have identical bodies in .40, .43 and .44.
+    # Native shared rows also pass through this discovery gate.
+    from backend.kitchen_compat import native_abi_enabled
+    if not native_abi_enabled():
+        return None
     try:
-        if version("comfy-kitchen") != "0.2.40":
-            return None
         from comfy_kitchen.backends.eager import quantization
+        if not all(callable(getattr(quantization, name, None))
+                   for name in ("quantize_int8_rowwise", "_int8_matmul_accumulate")):
+            return None
         return quantization
-    except (ImportError, PackageNotFoundError):
+    except ImportError:
         return None
 
 

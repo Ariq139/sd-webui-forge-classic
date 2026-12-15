@@ -21,6 +21,9 @@ def _cuda_backend():
         from backend.kitchen_compat import native_abi_enabled
         if not native_abi_enabled():
             return None
+        from comfy_kitchen import registry
+        if not registry.is_available("cuda"):
+            return None
         from comfy_kitchen.backends import cuda
         required = ("quantize_int8_rowwise", "_convrot_fused_shared_memory_fits",
                     "_CONVROT_FUSED_MAX_K", "_DISABLE_CUTLASS_INT8",
