@@ -433,10 +433,22 @@ def calc_cond_uncond_batch(model, cond, uncond, x_in, timestep, model_options, c
                 logger.warning('You can add "--reserve-vram 2" to keep a larger headroom')
                 logger.warning('You can also (not recommended) add "--disable-gpu-warning" to remove this warning')
 
+        # The old admission check saw eagerly allocated full accumulators
+        # and weights. Lazy allocation must not turn their temporarily free
+        # bytes into permission to enlarge a denoiser/CFG batch.
+        admission_free = free_memory
+        if lazy:
+            deferred = sum(acc.deferred_bytes() for acc in accumulators if acc is not None)
+            if uncond is None and materialize_uncond:
+                deferred += x_in.numel() * x_in.element_size()
+            deferred += sum(max(0, item.input_x.numel() - item.mult.numel()) * item.mult.element_size()
+                            for item, _ in to_run if item.mult is not None and item.mult.numel() == 1)
+            admission_free = max(0, free_memory - deferred)
+
         for i in range(1, len(to_batch_temp) + 1):
             batch_amount = to_batch_temp[: len(to_batch_temp) // i]
             input_shape = [len(batch_amount) * first_shape[0]] + list(first_shape)[1:]
-            if model.memory_required(input_shape) < free_memory:
+            if model.memory_required(input_shape) < admission_free:
                 to_batch = batch_amount
                 break
 

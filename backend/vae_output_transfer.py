@@ -22,8 +22,10 @@ class OutputTransfer:
 
     def __exit__(self, *exc):
         try:
-            if self.stream is not None:
-                self.stream.synchronize()
+            # take() has already synchronized completed submissions.
+            # Failed submissions drain before returning/raising.
+            if self.pending is not None:
+                self.pending[2].synchronize()
         finally:
             self.pending = self.buffer = self.stream = None
             self.bytes = 0
@@ -34,8 +36,22 @@ class OutputTransfer:
         index, owner, event = self.pending
         event.synchronize()
         self.pending = None
+        del owner
         # Conversion makes the returned tensor independent of the pin.
         return index, self.buffer.to(dtype=torch.float32)
+
+    def can_overlap(self):
+        """Never let an outstanding output consume the next decode's reserve."""
+        if self.pending is None:
+            return True
+        if not self.enabled:
+            return False
+        from backend import memory_management as mm
+        from backend.physical_vram import cuda_free_bytes
+        margin = max(256 * 1024**2, self.bytes)
+        return (mm.host_pressure_level() == 0
+                and mm.get_free_memory(self.device) >= self.workspace + margin
+                and cuda_free_bytes(self.device) >= margin)
 
     def submit(self, index, value):
         if not self.enabled or self.pending is not None:
@@ -87,16 +103,24 @@ class OutputTransfer:
             self.enabled = False
             return False
         producer = torch.cuda.current_stream(self.device)
-        self.stream.wait_stream(producer)
         # Keep the actual source alive until the copy completes, even if
         # recording the event or submitting the copy fails.
-        with torch.cuda.stream(self.stream):
-            try:
+        try:
+            self.stream.wait_stream(producer)
+            with torch.cuda.stream(self.stream):
                 value.record_stream(self.stream)
                 self.buffer.copy_(value, non_blocking=True)
                 event.record(self.stream)
-            except BaseException:
-                self.stream.synchronize()
-                raise
+        except torch.cuda.OutOfMemoryError:
+            # Only an allocation failure may decline. Synchronization must
+            # succeed before the original synchronous transfer can retry.
+            self.stream.synchronize()
+            self.enabled = False
+            self.buffer = None
+            self.bytes = 0
+            return False
+        except BaseException:
+            self.stream.synchronize()
+            raise
         self.pending = (index, value, event)
         return True

@@ -7,6 +7,17 @@ class ConditioningAccumulator:
         self.reference = reference
         self.value = self.count = None
 
+    def deferred_bytes(self):
+        """Reserve the difference from the original eager pair of tensors.
+
+        A scalar count may still expand after a later regional contribution.
+        The bytes already owned by this accumulator are in allocator stats.
+        """
+        full = self.reference.numel() * self.reference.element_size()
+        allocated = sum(t.numel() * t.element_size()
+                        for t in (self.value, self.count) if t is not None)
+        return max(0, 2 * full - allocated)
+
     def add(self, prediction, weight, area, indices):
         x = self.reference
         height, width, top, left = area

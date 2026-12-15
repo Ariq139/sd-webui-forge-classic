@@ -32,3 +32,14 @@ def test_inactive_condition_matches_legacy(dtype):
     torch.testing.assert_close(ConditioningAccumulator(x).finish(),
                                torch.zeros_like(x) / torch.full_like(x, 1e-37),
                                rtol=0, atol=0, equal_nan=True)
+
+
+def test_deferred_reserve_tracks_scalar_count_and_later_expansion():
+    x = torch.zeros((2, 4, 8, 8), dtype=torch.float32)
+    acc = ConditioningAccumulator(x)
+    full = x.numel() * x.element_size()
+    assert acc.deferred_bytes() == 2 * full
+    acc.add(torch.ones_like(x), x.new_ones((1, 1, 1, 1)), (8, 8, 0, 0), None)
+    assert acc.deferred_bytes() == full - x.element_size()
+    acc.add(torch.ones((2, 4, 4, 4)), torch.ones((2, 1, 4, 4)), (4, 4, 0, 0), None)
+    assert acc.deferred_bytes() == 0
