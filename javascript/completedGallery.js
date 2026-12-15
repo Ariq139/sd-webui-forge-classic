@@ -378,6 +378,7 @@ class ForgeCompletedGallery {
                 node.setAttribute("aria-label", "Select completed image " + entry.ordinal);
                 const image = document.createElement("img");
                 image.alt = "Completed image " + entry.ordinal;
+                image.loading = "lazy";
                 image.decoding = "async";
                 const caption = document.createElement("span");
                 caption.className = "forge-completed-ordinal";

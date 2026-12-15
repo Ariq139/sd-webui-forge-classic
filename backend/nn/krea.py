@@ -651,7 +651,9 @@ class SingleStreamDiT(nn.Module):
                 prefetch.keep_native_contents = coexist and text_state.immutable()
                 # Cache the advisory mask for this sampler invocation;
                 # stage() still checks every live operand before transfer.
-                if text_state.prefetch_offloaded is None:
+                placement = (text_state.patcher.loaded_size(), combined.device)
+                if text_state.prefetch_offloaded is None or text_state.prefetch_placement != placement:
+                    text_state.prefetch_placement = placement
                     text_state.prefetch_offloaded = tuple(
                         any(isinstance(getattr(m, "weight", None), torch.Tensor)
                             and m.weight.device.type == "cpu" for m in block.modules())

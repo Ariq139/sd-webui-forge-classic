@@ -966,31 +966,31 @@ def try_native_int8_input_act(linear, x, input_act, *, act_weight=None, act_eps=
         max_k = cuda._CONVROT_FUSED_MAX_K
     except (ImportError, AttributeError, PackageNotFoundError):
         return None
-    if k > max_k or not capacity(sample.reshape(-1, sample.shape[-1]), k, 256):
+    if k > max_k:
         return None
-    if isinstance(x, tuple):
-        # Gate/up activations are small relative to the weights, but packing
-        # is still a measured experiment, not a guaranteed latency win.
-        if torch.cuda.mem_get_info(sample.device)[0] < 256 * 1024**2 + sum(t.numel() * t.element_size() for t in x):
-            return None
-        try:
-            x = torch.cat(x, dim=-1)
-        except torch.cuda.OutOfMemoryError:
-            return None
-    kwargs = dict(x=x, weight=raw, weight_scale=scale, bias=bias,
-                  out_dtype=x.dtype, convrot=True, convrot_groupsize=256,
-                  input_act=input_act, input_act_weight=act_weight, input_act_eps=act_eps,
-                  residual=residual, residual_scale=residual_scale)
-    try:
-        if registry.get_capable_backend("int8_linear", kwargs) != "cuda":
-            return None
-    except NoCapableBackendError:
-        return None
-    # All allocations here own their outputs. A failed optional projection
-    # must not abort the ordinary forward; unrelated CUDA errors propagate.
+    # Keep all speculative allocations in the same read-only frame, so a
+    # failed concatenation, projection or adapter releases its temporary
+    # storage before the authoritative ordinary forward is attempted.
     from backend.krea_batch_policy import try_readonly_optional
 
     def project():
+        if not capacity(sample.reshape(-1, sample.shape[-1]), k, 256):
+            return None
+        if isinstance(x, tuple):
+            if torch.cuda.mem_get_info(sample.device)[0] < 256 * 1024**2 + sum(t.numel() * t.element_size() for t in x):
+                return None
+            packed = torch.cat(x, dim=-1)
+        else:
+            packed = x
+        kwargs = dict(x=packed, weight=raw, weight_scale=scale, bias=bias,
+                      out_dtype=packed.dtype, convrot=True, convrot_groupsize=256,
+                      input_act=input_act, input_act_weight=act_weight, input_act_eps=act_eps,
+                      residual=residual, residual_scale=residual_scale)
+        try:
+            if registry.get_capable_backend("int8_linear", kwargs) != "cuda":
+                return None
+        except NoCapableBackendError:
+            return None
         with record_region("forge::native_int8_compound" if extended else "forge::native_int8_mlp_activation"):
             output = ck.int8_linear(**kwargs)
         if loras is None:

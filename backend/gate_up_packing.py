@@ -205,12 +205,14 @@ def pack_offloaded_gate_up(patcher, offloaded):
 
 def try_packed_gate_up(source, first, second, *, allow_lora=False):
     from backend.krea_batch_policy import try_batch_optional
-    return try_batch_optional(lambda: _try_packed(source, (first, second), "pack_int8_gate_up", equal_width=True, allow_lora=allow_lora))
+    return try_batch_optional(lambda: _try_packed(source, (first, second), "pack_int8_gate_up", equal_width=True, allow_lora=allow_lora),
+                              feature="pack_int8_gate_up")
 
 
 def try_packed_projection_group(source, *layers, allow_lora=False):
     from backend.krea_batch_policy import try_batch_optional
-    return try_batch_optional(lambda: _try_packed(source, layers, "pack_int8_qkv", contiguous_outputs=True, allow_lora=allow_lora))
+    return try_batch_optional(lambda: _try_packed(source, layers, "pack_int8_qkv", contiguous_outputs=True, allow_lora=allow_lora),
+                              feature="pack_int8_qkv")
 
 
 def try_packed_rms_projection_group(source, norm, *layers):
@@ -224,11 +226,10 @@ def try_packed_rms_projection_group(source, norm, *layers):
     state = current_text_sampling()
     if state is None or not state.immutable():
         return None
-    try:
-        return _try_packed(source, layers, "pack_int8_qkv", contiguous_outputs=True, rms_norm=norm)
-    except torch.cuda.OutOfMemoryError:
-        # Read-only optional projection; the ordinary norm/linear path may retry.
-        return None
+    from backend.krea_batch_policy import try_readonly_optional
+    return try_readonly_optional(
+        lambda: _try_packed(source, layers, "pack_int8_qkv", contiguous_outputs=True, rms_norm=norm),
+        feature="pack_int8_rms_qkv")
 
 
 def _try_packed(source, layers, flag, *, equal_width=False, contiguous_outputs=False, allow_lora=False, rms_norm=None):

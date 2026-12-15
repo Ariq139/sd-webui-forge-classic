@@ -101,16 +101,28 @@ def native_text_path(engine, patcher):
                         or getattr(m, "forge_force_cast_weights", False) for m in model.modules()))
 
 
-def text_placement(engine, patcher):
+def text_placement(engine, patcher, *, prompts=None, conservative=False):
     from backend import memory_management as mm
     from backend.single_gpu_fastpaths import device_flag
-    from backend.placement_scope import build_scope
+    from backend.placement_scope import applied_scope, build_scope
     from backend.args import args
 
     if (patcher.load_device.type != "cuda" or patcher.offload_device.type != "cpu"
             or mm.vram_state not in (mm.VRAMState.NORMAL_VRAM, mm.VRAMState.LOW_VRAM)
             or getattr(args, "gpu_only", False) or not native_text_path(engine, patcher)):
         return ()
+    # A fully resident unscoped encoder already satisfies a narrower text
+    # contract. Do not tear it down merely to exclude unused subtrees when
+    # the next encode's original reserve is available without eviction.
+    if (not applied_scope(patcher.model) and patcher.current_device == patcher.load_device
+            and patcher.loaded_size() >= patcher.model_size() and mm.host_pressure_level() == 0):
+        from backend.krea_batch_policy import conditioning_reserve
+        reserve = None if conservative else conditioning_reserve(
+            prompts, max(0, mm.minimum_inference_memory() - mm.extra_reserved_memory()))
+        required = (max(mm.minimum_inference_memory(), reserve + mm.extra_reserved_memory())
+                    if reserve is not None else max(4 * 1024**3, mm.minimum_inference_memory()))
+        if torch.cuda.mem_get_info(patcher.load_device)[0] >= required:
+            return ()
     prefixes = ["qwen3vl_4b.visual"]
     # Krea takes pre-layer states; the last requested tap is before block 35.
     # Only omit that block/norm when the exact early-exit path is admitted.

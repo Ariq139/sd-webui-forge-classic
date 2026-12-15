@@ -193,10 +193,10 @@ def try_readonly_optional(run, *, feature=None, cleanup=None):
     return None
 
 
-def try_batch_optional(run, *, cleanup=None):
+def try_batch_optional(run, *, feature=None, cleanup=None):
     """Retry only a read-only optional operation, never an in-place model block."""
     if not batch_guard_active():
-        return try_readonly_optional(run, cleanup=cleanup)
+        return try_readonly_optional(run, feature=feature, cleanup=cleanup)
     if not batch_workspace_ready():
         return None
     import torch

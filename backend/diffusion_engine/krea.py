@@ -139,7 +139,8 @@ class Krea2(ForgeDiffusionEngine):
             self.ini_latent = None
             return result
 
-        scope = () if has_image_conditioning else text_placement(engine, clip_patcher)
+        scope = () if has_image_conditioning else text_placement(
+            engine, clip_patcher, prompts=missing, conservative=conservative)
         with placement_scope(clip_patcher.model, scope):
             with text_experiments(engine, enabled=not has_image_conditioning
                                   and native_text_path(engine, clip_patcher), experiments=not conservative):

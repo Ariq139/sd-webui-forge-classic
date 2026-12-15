@@ -59,6 +59,24 @@ def test_prefetch_skips_resident_blocks_and_limits_lookahead():
     assert prefetch_targets(plan, 5, True) == []
 
 
+def test_readonly_optional_oom_is_sticky_and_unrelated_errors_propagate(monkeypatch):
+    from types import SimpleNamespace
+    from backend import prefetch_runtime
+    from backend.krea_batch_policy import try_readonly_optional
+    session = SimpleNamespace(failed_optional_features=set())
+    monkeypatch.setattr(prefetch_runtime, "current_prefetch_session", lambda: session)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    def fail():
+        raise torch.cuda.OutOfMemoryError("injected optional allocation failure")
+    assert try_readonly_optional(fail, feature="test") is None
+    assert try_readonly_optional(lambda: pytest.fail("retried failed fastpath"), feature="test") is None
+    assert try_readonly_optional(lambda: 5, feature="other") == 5
+    def unrelated():
+        raise RuntimeError("invalid kernel")
+    with pytest.raises(RuntimeError, match="invalid kernel"):
+        try_readonly_optional(unrelated, feature="other")
+
+
 def test_scratch_is_bounded_and_nested_borrows_cannot_alias():
     scratch = ActivationScratch(128)
     x = torch.zeros(1, dtype=torch.float32)

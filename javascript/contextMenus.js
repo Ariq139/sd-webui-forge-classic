@@ -178,8 +178,10 @@ let regen_img2img = null;
         const accepted = !!receipt && (receipt.startsWith("normal:" + record.token + ":") ||
             receipt.startsWith("restore:" + record.token + ":")) &&
             controller.env.hasReceipt(tab, record.token);
+        const bulkDelivery = record.layoutOverride === "full" || record.total >= 128 ||
+            (typeof forgePaginatedToken === "function" && forgePaginatedToken(record.token));
         return {token:record.token, terminal:!!record.terminal, serverDone:!!record.serverDone,
-            ready:!!(record.serverDone && record.delivered && !record.terminal &&
+            bulkDelivery:!!bulkDelivery, ready:!!(record.serverDone && record.delivered && !record.terminal &&
                 !record.recover && !controller.restoring && accepted)};
     }
 
@@ -234,7 +236,7 @@ let regen_img2img = null;
                 }
                 if (!current.ready) {
                     if (current.serverDone)
-                        uncertain(deliveryTimeout, "the previous result has not reached the main gallery.");
+                        uncertain(current.bulkDelivery ? 300000 : deliveryTimeout, "the previous result has not reached the main gallery.");
                     else uncertainSince = null;
                     return;
                 }

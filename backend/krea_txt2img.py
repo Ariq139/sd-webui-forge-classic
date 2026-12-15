@@ -46,8 +46,10 @@ class TextSampling:
         self.model = patcher.model.diffusion_model
         self.revision = patcher.patches_uuid
         self.tokens = tokens
-        self.fusion_observed = False
+        self.fusion_observed = None
+        self.modulation_misses = 0
         self.prefetch_offloaded = None
+        self.prefetch_placement = None
 
     def immutable(self):
         p = self.patcher
@@ -111,7 +113,13 @@ def krea_txt2img_sampling(fn):
         state = _admit(self, p, x, conditioning, unconditional_conditioning) if x.is_cuda else None
         token = _ACTIVE.set(state)
         try:
-            return fn(self, p, x, conditioning, unconditional_conditioning, *args, **kwargs)
+            result = fn(self, p, x, conditioning, unconditional_conditioning, *args, **kwargs)
+            if state is not None and state.immutable():
+                from backend.krea_transfer_policy import record_fusion
+                # One vote per completed sampler, covering all observed CFG
+                # branches. Local per-step reuse must not bias fresh placement.
+                record_fusion(state.model, state.revision, state.fusion_observed is True)
+            return result
         finally:
             _ACTIVE.reset(token)
     return run

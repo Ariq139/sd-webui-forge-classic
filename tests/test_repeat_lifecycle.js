@@ -88,4 +88,14 @@ const done = token => ({token, serverDone:true, ready:true, terminal:false});
     s.advance(500);
     assert.equal(s.clicks, 1);
 }
-console.log("6 repeat lifecycle scenarios passed");
+{
+    const s = setup({...pending("bulk"), serverDone:true, bulkDelivery:true});
+    s.advance(500);
+    s.advance(90001);
+    assert.equal(s.cancelled, false);
+    assert.equal(s.clicks, 0);
+    s.set(done("bulk"));
+    s.advance(500);
+    assert.equal(s.clicks, 1);
+}
+console.log("7 repeat lifecycle scenarios passed");

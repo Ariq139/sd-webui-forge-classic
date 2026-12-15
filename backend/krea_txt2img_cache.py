@@ -100,6 +100,10 @@ def persistent_outputs(model, kind, source, options, dependencies, compute, *, g
     from backend.krea_batch_policy import batch_guard_active
     if batch_guard_active() or state is None or state.model is not model or (kind == "modulation" and not experiment("krea_txt2img_modulation_cache")):
         return compute()
+    # Modulation inputs generally vary every step. Bound futile D2H hashes
+    # per sampler, while allowing the next generation to reuse learned entries.
+    if kind == "modulation" and state.modulation_misses >= 4:
+        return compute()
     if (not state.immutable()
             or not opts.persistent_cond_cache or mm.host_pressure_level() != 0
             or not source.is_cuda or torch.is_grad_enabled() or torch.compiler.is_compiling()
@@ -142,10 +146,10 @@ def persistent_outputs(model, kind, source, options, dependencies, compute, *, g
     key = (weights, key_input, geometry)
 
     def observe(hit):
-        if kind == "text" and not state.fusion_observed:
-            from backend.krea_transfer_policy import record_fusion
-            record_fusion(model, state.revision, hit)
-            state.fusion_observed = True
+        if kind == "text":
+            state.fusion_observed = hit if state.fusion_observed is None else state.fusion_observed and hit
+        elif kind == "modulation":
+            state.modulation_misses = 0 if hit else state.modulation_misses + 1
 
     if key in cache.entries:
         try:

@@ -92,16 +92,19 @@ class ReplaySlot:
             self.key = key
             self.owner_refs = owners
         from backend.physical_vram import cuda_free_bytes
-        if self.graph is None and cuda_free_bytes(device) < self.budget + self.capture_margin:
-            self.clear()
-            self.disabled = True
-            return None
+        if self.graph is None:
+            static_bytes = sum(v.numel() * v.element_size() for v in values.values() if type(v) is torch.Tensor)
+            if static_bytes >= self.budget or cuda_free_bytes(device) < self.budget + self.capture_margin:
+                self.disable()
+                return None
         current = torch.cuda.current_stream(device)
         if self.stream is None:
             # Warm up exactly once on the stream that will perform capture.
             try:
                 self.stream = torch.cuda.Stream(device=device)
                 baseline = torch.cuda.memory_allocated(device)
+                reserved_before = torch.cuda.memory_reserved(device)
+                prior_peak = torch.cuda.max_memory_allocated(device)
                 self.stream.wait_stream(current)
                 with torch.cuda.stream(self.stream):
                     for value in values.values():
@@ -115,7 +118,13 @@ class ReplaySlot:
             else:
                 current.wait_stream(self.stream)
                 result.record_stream(current)
-                if torch.cuda.max_memory_allocated(device) - baseline > self.budget:
+                # A process-wide high-water mark from an earlier job is not
+                # the peak of this warmup. Do not reset global profiler stats.
+                peak = torch.cuda.max_memory_allocated(device)
+                observed = max(0, torch.cuda.memory_allocated(device) - baseline,
+                               torch.cuda.memory_reserved(device) - reserved_before,
+                               peak - baseline if peak > prior_peak else 0)
+                if observed > self.budget:
                     self.disable()
                 return result
             self.disable()
@@ -132,6 +141,12 @@ class ReplaySlot:
                 reserved = torch.cuda.memory_reserved(device)
                 try:
                     self.inputs = static_inputs(values)
+                    # Recheck physical headroom after the static copies, before
+                    # entering capture (where eager retry is not generally safe).
+                    allocated = max(0, torch.cuda.memory_allocated(device) - baseline)
+                    if allocated >= self.budget or cuda_free_bytes(device) < self.capture_margin + self.budget - allocated:
+                        self.disable()
+                        return None
                     self.graph = torch.cuda.CUDAGraph()
                 except torch.cuda.OutOfMemoryError:
                     # Static copies can fail before graph capture begins.

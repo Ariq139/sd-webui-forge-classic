@@ -191,7 +191,7 @@ class CompletedGallery:
         with self.lock:
             job = self._active_job(task)
             if job is None or not job.enabled:
-                return
+                return False
             attempt = job.attempt
         # Encoding an unsaved original must not hold the metadata lock.
         text = str(text)
@@ -200,18 +200,19 @@ class CompletedGallery:
         saved, png = original_source(image, text)
         with self.lock:
             if self._active_job(task) is not job or job.attempt != attempt or not job.enabled:
-                return
+                return False
             job.total += 1
             job.next_id += 1
             job.revision += 1
             entry = Entry(job.next_id, job.total, str(seed)[:128], text, image.width, image.height, saved, png)
             if entry.cost > self.budget:
-                return
+                return False
             while job.entries and (len(job.entries) >= self.limit or job.used + entry.cost > self.budget):
                 _, old = job.entries.popitem(last=False)
                 job.used -= old.cost
             job.entries[entry.id] = entry
             job.used += entry.cost
+            return saved is not None or png is not None
 
     def _authorized(self, token, tab):
         self.prune()
