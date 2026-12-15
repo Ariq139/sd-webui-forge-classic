@@ -1,7 +1,6 @@
 """Experimental public Comfy-Kitchen adapter bypass for audited LoRA factors."""
 import math
 
-import torch
 
 MIB = 1024**2
 
@@ -14,6 +13,7 @@ def bypass_geometry(rows, width, output_width, rank, element):
 
 
 def try_lora_bypass(output, inputs, up, down, scale):
+    import torch
     from backend.single_gpu_fastpaths import single_gpu_flag
     from backend.kitchen_compat import native_abi_enabled, installed_release
     from backend.krea_batch_policy import batch_guard_active
@@ -48,9 +48,12 @@ def try_lora_bypass(output, inputs, up, down, scale):
         return None
     from backend import memory_management as mm
     from backend.sampling.invariant_cache import cached_adapter_cast
-    from comfy_kitchen.adapters import lora_bypass
-    from comfy_kitchen import registry
-    from comfy_kitchen.exceptions import NoCapableBackendError
+    try:
+        from comfy_kitchen.adapters import lora_bypass
+        from comfy_kitchen import registry
+        from comfy_kitchen.exceptions import NoCapableBackendError
+    except ImportError:
+        return None
     try:
         a = cached_adapter_cast(up, inputs, mm.cast_to_device)
         b = cached_adapter_cast(down, inputs, mm.cast_to_device)

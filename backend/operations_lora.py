@@ -186,10 +186,12 @@ def apply_activation_space_lora(output, inputs, patches, *, owned_output=False):
                     and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
                     and not torch.is_autocast_enabled(output.device.type)
                     and (not output.is_cuda or not torch.cuda.is_current_stream_capturing()))
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    bypass_enabled = owned_output and single_gpu_flag("krea_comfy_memory")
     for up, down, scale in patches:
         if scale == 0:
             continue
-        if owned_output:
+        if bypass_enabled:
             from backend.kitchen_adapter_fusion import try_lora_bypass
             fused = try_lora_bypass(output, inputs, up, down, scale)
             if fused is not None:

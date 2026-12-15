@@ -152,12 +152,10 @@ class SwiGLU(nn.Module):
     def forward(self, x, *, residual=None, residual_scale=None):
         from backend.krea_txt2img import current_text_sampling, try_bounded_swiglu, owned_swiglu
         text_only = type(self) is SwiGLU and current_text_sampling() is not None
-        def finish(update):
-            return update if residual is None else residual.addcmul_(residual_scale, update)
         if text_only:
             bounded = try_bounded_swiglu(self, x)
             if bounded is not None:
-                return finish(bounded)
+                return bounded if residual is None else residual.addcmul_(residual_scale, bounded)
         with shared_activation_scope(x, (self.gate, self.up), allow_lora=type(self) is SwiGLU):
             pair = try_packed_gate_up(x, self.gate, self.up, allow_lora=type(self) is SwiGLU)
             gate = self.gate(x) if pair is None else pair[0]
@@ -186,7 +184,8 @@ class SwiGLU(nn.Module):
         # for the admitted txt2img path. Image/reference execution is unchanged.
         if text_only:
             del pair, gate, up, up_projection
-        return finish(self.down(hidden))
+        update = self.down(hidden)
+        return update if residual is None else residual.addcmul_(residual_scale, update)
 
 
 class Attention(nn.Module):
@@ -345,7 +344,6 @@ class SingleStreamBlock(nn.Module):
             del update
         else:
             x.addcmul_(pregate, self.attn(self.prenorm.modulated(x, prescale, preshift), freqs, mask, transformer_options=transformer_options))
-        post = self.postnorm.modulated(x, postscale, postshift)
         if (type(self) is SingleStreamBlock and type(self.mlp) is SwiGLU
                 and single_gpu_flag("krea_comfy_memory") and x.shape[0] == 1
                 and x.is_cuda and not torch.cuda.is_current_stream_capturing()
@@ -359,8 +357,9 @@ class SingleStreamBlock(nn.Module):
                     and cache_dependencies_safe(self.mlp)):
                 # Only the native immutable txt2img loop owns this residual.
                 # On decline the original in-place addcmul is retained.
-                return self.mlp(post, residual=x, residual_scale=postgate)
-        x.addcmul_(postgate, self.mlp(post))
+                return self.mlp(self.postnorm.modulated(x, postscale, postshift),
+                                residual=x, residual_scale=postgate)
+        x.addcmul_(postgate, self.mlp(self.postnorm.modulated(x, postscale, postshift)))
         return x
 
 

@@ -264,7 +264,10 @@ def _try_packed(source, layers, flag, *, equal_width=False, contiguous_outputs=F
     if direct:
         from backend.weight_prefetch import has_prefetched_weights
         direct = (not has_prefetched_weights(layers)
-                  and all(q.is_pinned() for _, q, _, _ in group))
+                  and all(q.is_pinned() and s.is_pinned() and s.is_contiguous()
+                          and s.numel() == q.shape[0]
+                          and (b is None or (b.is_pinned() and b.is_contiguous()))
+                          for _, q, s, b in group))
     m = source.numel() // source.shape[-1]
     widths = tuple(item[1].shape[0] for item in group)
     n, k = sum(widths), first[1].shape[1]
@@ -307,7 +310,7 @@ def _try_packed(source, layers, flag, *, equal_width=False, contiguous_outputs=F
     convrot = first[0]._params.convrot
     if direct:
         # One destination, filled in row order, instead of separate copies
-        # followed by a GPU concat. Keep source owners through blocking H2D.
+        # followed by a GPU concat. Retain source owners through one H2D barrier.
         try:
             weight = torch.empty((n, k), dtype=torch.int8, device=source.device)
             scale = torch.empty((n,), dtype=torch.float32, device=source.device)
@@ -315,12 +318,15 @@ def _try_packed(source, layers, flag, *, equal_width=False, contiguous_outputs=F
         except torch.cuda.OutOfMemoryError:
             return None
         offset = 0
-        for (_, q, s, b), width in zip(group, widths):
-            weight[offset:offset + width].copy_(q)
-            scale[offset:offset + width].copy_(s.reshape(-1).expand(width))
-            if bias is not None:
-                bias[offset:offset + width].copy_(b)
-            offset += width
+        try:
+            for (_, q, s, b), width in zip(group, widths):
+                weight[offset:offset + width].copy_(q, non_blocking=True)
+                scale[offset:offset + width].copy_(s.reshape(-1), non_blocking=True)
+                if bias is not None:
+                    bias[offset:offset + width].copy_(b, non_blocking=True)
+                offset += width
+        finally:
+            torch.cuda.current_stream(source.device).synchronize()
     else:
         weight = raw.to(source.device)
         scale = torch.cat([s.reshape(-1).expand(width) for (_, _, s, _), width in zip(group, widths)]).to(source.device)

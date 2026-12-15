@@ -849,10 +849,7 @@ def try_native_int8_input_act(linear, x, input_act, *, act_weight=None, act_eps=
     if not single_gpu_flag("native_int8_mlp_activation") or torch.is_grad_enabled():
         return None
     extended = input_act in ("rms_norm", "situ") or residual is not None
-    if extended and (not single_gpu_flag("krea_comfy_memory")
-                     or torch.compiler.is_compiling() or torch.cuda.is_current_stream_capturing()):
-        return None
-    sample = x[0] if isinstance(x, tuple) else x
+    sample = x[0] if isinstance(x, tuple) and x else x
     if (type(sample) is not torch.Tensor or not sample.is_cuda
             or sample.dtype not in (torch.float16, torch.bfloat16)
             or torch.is_autocast_enabled(sample.device.type)
@@ -862,6 +859,9 @@ def try_native_int8_input_act(linear, x, input_act, *, act_weight=None, act_eps=
             or linear._full_precision_mm or getattr(linear, "forge_force_cast_weights", False)
             or getattr(linear, "input_scale", None) is not None
             or QUANT_ALGOS.get(getattr(linear, "quant_format", None), {}).get("quantize_input", True)):
+        return None
+    if extended and (not single_gpu_flag("krea_comfy_memory")
+                     or torch.compiler.is_compiling() or torch.cuda.is_current_stream_capturing()):
         return None
     loras = mixed_int8_activation_lora(linear) if linear.weight_function else None
     if linear.weight_function and loras is None:
@@ -906,7 +906,7 @@ def try_native_int8_input_act(linear, x, input_act, *, act_weight=None, act_eps=
         if (type(residual) is not torch.Tensor or type(residual_scale) is not torch.Tensor
                 or residual.shape != (*sample.shape[:-1], linear.out_features)
                 or residual_scale.numel() != linear.out_features
-                or residual_scale.shape[-1] != linear.out_features
+                or residual_scale.ndim == 0 or residual_scale.shape[-1] != linear.out_features
                 or any(t.device != sample.device or t.dtype != sample.dtype or not t.is_contiguous()
                        for t in (residual, residual_scale))
                 or residual.requires_grad or residual_scale.requires_grad):
