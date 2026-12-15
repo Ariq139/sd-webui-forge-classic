@@ -27,7 +27,9 @@ from backend.operations import (
     weights_manual_cast,
 )
 from backend.quant_ops import ck
-from backend.sampling.invariant_cache import cached_invariant, invariants_enabled, call_native_with_options
+from backend.sampling.invariant_cache import (
+    cached_invariant, cached_invariant_available, invariants_enabled, call_native_with_options,
+)
 from backend.activation_quantization import shared_activation_scope
 from backend.gate_up_packing import try_packed_projection_group
 from backend.weight_prefetch import weight_prefetch_scope
@@ -443,6 +445,32 @@ class Block(nn.Module):
         return x_B_T_H_W_D
 
 
+def cached_cross_attention_modules(block, context, options, dtype, device):
+    """Avoid staging Anima cross-K/V weights when their exact output is cached.
+
+    Only the look-ahead scheduler consumes this hint. The real attention
+    forward still checks the cache and performs its usual weight cast on a
+    miss, including after a condition or model revision change.
+    """
+    if (type(block) is not Block
+            or getattr(block.forward, "__func__", None) is not _NATIVE_ANIMA_BLOCK_FORWARD):
+        return ()
+    attention = block.cross_attn
+    if (type(attention) is not SelfCrossAttention or attention.is_SelfAttn
+            or getattr(attention.forward, "__func__", None) is not _NATIVE_ANIMA_CROSS_FORWARD):
+        return ()
+    dependencies = (attention.k_proj, attention.v_proj, attention.k_norm, attention.v_norm)
+    # No H2D benefit when all four weights are already resident. Avoid
+    # constructing/cache-probing keys for those blocks.
+    if not any(isinstance(getattr(layer, "weight", None), torch.Tensor)
+               and layer.weight.device.type == "cpu" for layer in dependencies):
+        return ()
+    if not cached_invariant_available(attention, "anima_cross_kv", context, options,
+                                      geometry=(dtype, device), dependencies=dependencies):
+        return ()
+    return frozenset(dependencies)
+
+
 class Anima(nn.Module):
 
     def __init__(
@@ -581,6 +609,15 @@ class Anima(nn.Module):
         with weight_prefetch_scope(x_B_T_H_W_D.device, block_kwargs['transformer_options'], enabled=not shard and not self.training,
                                    owner=self if type(self) is Anima else None,
                                    signature=(tuple(x_B_T_H_W_D.shape), t_embedding_B_T_D.dtype)) as prefetch:
+            if (prefetch is not None and type(self) is Anima
+                    and single_gpu_flag("remaining_experiments")
+                    and invariants_enabled(self, crossattn_emb, block_kwargs["transformer_options"])):
+                # Bind the context/compute geometry for this evaluation only.
+                # No previous step's decision survives a new condition.
+                options = block_kwargs["transformer_options"]
+                compute_dtype, compute_device = t_embedding_B_T_D.dtype, x_B_T_H_W_D.device
+                prefetch.cached_module_filter = lambda block: cached_cross_attention_modules(
+                    block, crossattn_emb, options, compute_dtype, compute_device)
             for index, block in enumerate(self.blocks):
                 if prefetch is not None:
                     prefetch.stage_ahead(self.blocks, index, t_embedding_B_T_D.dtype)
@@ -778,3 +815,5 @@ class LLMAdapter(nn.Module):
 
 _NATIVE_ANIMA_PREPARE = Anima.prepare_embedded_sequence
 _NATIVE_ANIMA_POSITION_FORWARD = VideoRopePosition3DEmb.forward
+_NATIVE_ANIMA_BLOCK_FORWARD = Block.forward
+_NATIVE_ANIMA_CROSS_FORWARD = SelfCrossAttention.forward

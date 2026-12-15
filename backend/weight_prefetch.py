@@ -71,6 +71,9 @@ class WeightPrefetch:
         self.krea_offloaded = None
         self.krea_live_margin = 0
         self.keep_native_contents = False
+        # A native model may identify weights whose invariant outputs are
+        # already cached. This is a look-ahead hint, not a compute shortcut.
+        self.cached_module_filter = None
 
     def _retire(self, entry, event, *, reusable=False):
         self.retired.append((entry, event))
@@ -197,8 +200,9 @@ class WeightPrefetch:
         copy_start = None
         from backend.anima_schedule import cached_modulation_modules
         cached_modules = cached_modulation_modules(block)
+        skip = self.cached_module_filter(block) if self.cached_module_filter is not None else ()
         for module in block.modules():
-            if module in cached_modules:
+            if module in cached_modules or module in skip:
                 continue
             source = getattr(module, "weight", None)
             if (not isinstance(source, torch.Tensor) or source.device.type != "cpu"

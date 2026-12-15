@@ -139,3 +139,58 @@ def test_adaptive_workspace_charge_only_for_active_adapter_scope():
         assert cache.put(("invariant", 1), torch.ones(4))
         assert retained_adaptive_invariant_bytes() == 16
     assert retained_adaptive_invariant_bytes() == 0
+
+
+def test_prefetch_hint_matches_consumer_without_computing_or_retaining():
+    from backend.sampling.invariant_cache import cached_invariant_available
+    module = torch.nn.Identity().eval()
+    dep = torch.nn.Linear(4, 4).eval()
+    x = torch.ones(1, 4)
+    calls = []
+
+    def compute():
+        calls.append(True)
+        return x.clone(), x.clone()
+
+    def hint(geometry=("fp16",), options=None):
+        return cached_invariant_available(
+            module, "kv", x, {} if options is None else options,
+            geometry=geometry, dependencies=(dep,))
+
+    with torch.no_grad(), sampling_invariant_scope(128) as cache, invariant_revision(1):
+        with invariant_condition("positive"):
+            assert not hint()
+            assert calls == [] and cache.bytes_used == 0
+            result = cached_invariant(module, "kv", x, {}, compute,
+                                      geometry=("fp16",), dependencies=(dep,))
+            assert hint()
+            assert not hint(("bf16",))
+            assert not hint(options={"patches": {}})
+            assert calls == [True] and cache.bytes_used == 32
+            hook = dep.register_forward_hook(lambda *args: None)
+            try:
+                assert not hint()
+                # Scheduling hints never evict entries or run a consumer.
+                assert cache.bytes_used == 32 and calls == [True]
+            finally:
+                hook.remove()
+            assert cached_invariant(module, "kv", x, {}, compute,
+                                    geometry=("fp16",), dependencies=(dep,)) is result
+            x.add_(1)
+            assert not hint()
+        with invariant_condition("negative"):
+            assert not hint()
+        with invariant_revision(2), invariant_condition("positive"):
+            assert not hint()
+            assert not cache.entries
+    assert not hint()
+
+
+def test_prefetch_hint_declines_when_consumer_admission_failed():
+    from backend.sampling.invariant_cache import cached_invariant_available
+    module = torch.nn.Identity().eval()
+    x = torch.ones(1, 4)
+    with torch.no_grad(), sampling_invariant_scope(8) as cache, invariant_revision(1), invariant_condition(1):
+        cached_invariant(module, "kv", x, {}, lambda: x.clone())
+        assert not cached_invariant_available(module, "kv", x, {})
+        assert cache.bytes_used == 0

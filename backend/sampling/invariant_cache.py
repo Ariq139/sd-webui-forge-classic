@@ -220,15 +220,7 @@ def cache_dependencies_safe(*dependencies):
                for child in dependency.modules())
 
 
-def cached_invariant(module, kind, tensor, options, compute, *, geometry=(), clone=False,
-                     geometry_only=False, dependencies=()):
-    """Cache only an explicitly proved invariant, never a denoiser output."""
-    if not invariants_enabled(module, tensor, options):
-        return compute()
-    cache = _CACHE.get()
-    if dependencies and not cache_dependencies_safe(*dependencies):
-        cache.clear()
-        return compute()
+def _invariant_key(module, kind, tensor, geometry, geometry_only):
     try:
         version = tensor._version
     except RuntimeError:
@@ -241,6 +233,36 @@ def cached_invariant(module, kind, tensor, options, compute, *, geometry=(), clo
     try:
         hash(key)
     except TypeError:
+        return None
+    return key
+
+
+def cached_invariant_available(module, kind, tensor, options, *, geometry=(),
+                               geometry_only=False, dependencies=()):
+    """Read-only scheduling hint: exactly the key the consumer would look up.
+
+    Never compute, clone, admit, evict or return the cached tensor here.
+    A later invalidation or cache miss still follows the normal consumer.
+    """
+    if not invariants_enabled(module, tensor, options):
+        return False
+    key = _invariant_key(module, kind, tensor, geometry, geometry_only)
+    if key is None or _CACHE.get().entries.get(key) is None:
+        return False
+    return not dependencies or cache_dependencies_safe(*dependencies)
+
+
+def cached_invariant(module, kind, tensor, options, compute, *, geometry=(), clone=False,
+                     geometry_only=False, dependencies=()):
+    """Cache only an explicitly proved invariant, never a denoiser output."""
+    if not invariants_enabled(module, tensor, options):
+        return compute()
+    cache = _CACHE.get()
+    if dependencies and not cache_dependencies_safe(*dependencies):
+        cache.clear()
+        return compute()
+    key = _invariant_key(module, kind, tensor, geometry, geometry_only)
+    if key is None:
         return compute()
     value = cache.entries.get(key)
     if value is not None:
