@@ -61,6 +61,7 @@ class ReplaySlot:
         self.key = self.stream = self.graph = self.inputs = self.output = None
         self.owner_refs = ()
         self.partial_krea = False
+        self.capture_margin = _HEADROOM
 
     def clear(self):
         try:
@@ -86,7 +87,8 @@ class ReplaySlot:
         if self.key is None:
             self.key = key
             self.owner_refs = owners
-        if self.graph is None and torch.cuda.mem_get_info(device)[0] < self.budget + _HEADROOM:
+        from backend.physical_vram import cuda_free_bytes
+        if self.graph is None and cuda_free_bytes(device) < self.budget + self.capture_margin:
             self.clear()
             self.disabled = True
             return None
@@ -178,6 +180,11 @@ def discard_resident_graph():
 def graph_scope_active():
     slot = _SLOT.get()
     return slot is not None and not slot.disabled
+
+
+def graph_replay_ready():
+    slot = _SLOT.get()
+    return slot is not None and not slot.disabled and slot.graph is not None
 
 
 @contextmanager
@@ -322,11 +329,25 @@ def krea_graph_plan(model, x, options):
     from backend.krea_transfer_policy import graph_worth_trying
     from backend.prefetch_runtime import retained_transfer_bytes
     from backend import memory_management
-    offloaded = any(p.device != x.device for p in model.parameters())
+    from backend.physical_vram import cuda_free_bytes
+    from backend.graph_span_policy import choose_span, enough_graph_memory
+    coexist = experiment("krea_comfy_memory")
     budget = memory_management.runtime_prefetch_budget(feature_value(args, "weight_prefetch_mib", 0) * 1024**2)
-    if not graph_worth_trying(offloaded=offloaded, prefetch_budget=budget,
-                             staging_active=retained_transfer_bytes() > 0,
-                             enough_headroom=slot.graph is not None or torch.cuda.mem_get_info(x.device)[0] >= slot.budget + _HEADROOM):
+    free = cuda_free_bytes(x.device)
+    if coexist:
+        from backend.krea_batch_policy import workspace_margin
+        margin = workspace_margin(x.numel() // x.shape[-1], x.shape[-1],
+                                  max(b.mlp.gate.out_features for b in model.blocks), x.element_size())
+        # The graph is optional; preserve native activation and transfer reserves.
+        margin = max(_HEADROOM, margin or _HEADROOM)
+        slot.capture_margin = margin + budget
+        admitted = enough_graph_memory(free, slot.budget, margin, budget, captured=slot.graph is not None)
+    else:
+        offloaded = any(p.device != x.device for p in model.parameters())
+        admitted = graph_worth_trying(offloaded=offloaded, prefetch_budget=budget,
+                                     staging_active=retained_transfer_bytes() > 0,
+                                     enough_headroom=slot.graph is not None or free >= slot.budget + _HEADROOM)
+    if not admitted:
         if slot.partial_krea and slot.key is not None:
             slot.disable()
         return None
@@ -334,20 +355,28 @@ def krea_graph_plan(model, x, options):
         if not slot.partial_krea:
             slot.disable()
             return None
-        index = slot.key[1]
-        if 0 <= index < len(model.blocks):
-            return index
+        span = slot.key[1]
+        if isinstance(span, tuple) and len(span) == 2 and 0 <= span[0] < span[1] <= len(model.blocks):
+            return span
         slot.disable()
         return None
-    # One static block only, not a graph per layer/shape. Inspect native
-    # resident storage before admitting; no model transfers for capture.
+    # Exactly one span and one graph pool. Weight pointers must already be
+    # stable and resident; no speculative placement to make a graph eligible.
+    if coexist:
+        eligible = [type(block) is SingleStreamBlock and model_stamp(block, x.device, krea=True) is not None
+                    for block in model.blocks]
+        return choose_span(eligible, maximum=2)
     for index, block in enumerate(model.blocks):
         if type(block) is SingleStreamBlock and model_stamp(block, x.device, krea=True) is not None:
-            return index
+            return index, index + 1
     return None
 
 
 def try_krea_block_graph(model, block, index, x, tvec, freqs, options):
+    return try_krea_span_graph(model, (index, index + 1), x, tvec, freqs, options)
+
+
+def try_krea_span_graph(model, span, x, tvec, freqs, options):
     from backend.krea_txt2img import suspend_text_sampling
     from backend.performance_profile import suppress_features
     from backend.sampling.invariant_cache import sampling_invariant_scope
@@ -355,11 +384,17 @@ def try_krea_block_graph(model, block, index, x, tvec, freqs, options):
     slot = _SLOT.get()
     if slot is None or slot.disabled:
         return None
-    stamp = model_stamp(block, x.device, krea=True)
-    if stamp is None:
+    from backend.nn.krea import SingleStreamBlock
+    blocks = tuple(model.blocks[i] for i in range(*span))
+    if not blocks or any(type(block) is not SingleStreamBlock for block in blocks):
         slot.disable()
         return None
-    weights, owners = stamp
+    stamps = [model_stamp(block, x.device, krea=True) for block in blocks]
+    if any(stamp is None for stamp in stamps):
+        slot.disable()
+        return None
+    weights = tuple(stamp[0] for stamp in stamps)
+    owners = tuple(owner for stamp in stamps for owner in stamp[1])
     # Krea block consumes only x, modulation, rotary frequencies and no mask.
     # Preserve native options for the already-audited scalar/list/tensor fields.
     values = dict(x=x, tvec=tvec.contiguous(), freqs=freqs.contiguous())
@@ -371,16 +406,20 @@ def try_krea_block_graph(model, block, index, x, tvec, freqs, options):
     if signature is None:
         slot.disable()
         return None
-    key = (id(model), index, weights, signature)
+    key = (id(model), span, weights, signature)
     slot.partial_krea = True
 
     def invoke(inputs):
         transformer_options = {k: inputs["option:" + k] for k in options}
         # SingleStreamBlock mutates its residual. Clone the static input on
         # EVERY execution, so graph replay cannot accumulate old residuals.
-        with suppress_features((*_INCOMPATIBLE_FLAGS, "memory_safeguards")), sampling_invariant_scope(0), suspend_text_sampling():
-            return block(inputs["x"].clone(), inputs["tvec"], inputs["freqs"], None,
-                         transformer_options=transformer_options)
+        from backend.weight_prefetch import suspend_weight_prefetch
+        with suppress_features((*_INCOMPATIBLE_FLAGS, "memory_safeguards")), sampling_invariant_scope(0), suspend_text_sampling(), suspend_weight_prefetch():
+            output = inputs["x"].clone()
+            for block in blocks:
+                output = block(output, inputs["tvec"], inputs["freqs"], None,
+                               transformer_options=transformer_options)
+            return output
 
     with record_region("forge::krea_txt2img_partial_graph"):
         return slot.run(key, x.device, values, invoke, owners=owners)

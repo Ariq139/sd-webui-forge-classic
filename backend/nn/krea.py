@@ -548,16 +548,19 @@ class SingleStreamDiT(nn.Module):
                                         max(block.mlp.gate.out_features for block in self.blocks),
                                         combined.element_size())
         from backend.krea_txt2img import current_text_sampling, activation_scratch_scope, experiment
-        from backend.resident_denoiser_graph import krea_graph_plan, try_krea_block_graph
+        from backend.resident_denoiser_graph import krea_graph_plan, try_krea_span_graph, graph_replay_ready
+        from backend.graph_span_policy import span_replay_prefetch
         text_state = current_text_sampling()
         native_text = text_state is not None and text_state.model is self and not _edit and not shard
-        graph_index = krea_graph_plan(self, combined, transformer_options) if native_text else None
-        scratch_enabled = native_text and graph_index is None and experiment("krea_txt2img_bounded_swiglu")
+        graph_span = krea_graph_plan(self, combined, transformer_options) if native_text else None
+        coexist = native_text and experiment("krea_comfy_memory")
+        ordinary = graph_span is None or coexist
+        scratch_enabled = native_text and ordinary and experiment("krea_txt2img_bounded_swiglu")
         from backend.krea_txt2img import final_image_queries
-        image_only = native_text and graph_index is None and final_image_queries(self, combined, txtlen, transformer_options)
+        image_only = native_text and ordinary and final_image_queries(self, combined, txtlen, transformer_options)
         with workspace, activation_scratch_scope(scratch_enabled), weight_prefetch_scope(
                 combined.device, transformer_options,
-                enabled=not shard and (not _edit or edit_prefetch) and not self.training and graph_index is None,
+                enabled=not shard and (not _edit or edit_prefetch) and not self.training and ordinary,
                 owner=self, signature=(tuple(combined.shape), combined.dtype)) as prefetch:
             if prefetch is not None and native_text:
                 prefetch.krea_offloaded = tuple(any(isinstance(getattr(m, "weight", None), torch.Tensor)
@@ -567,11 +570,25 @@ class SingleStreamDiT(nn.Module):
                 prefetch.krea_live_margin = workspace_margin(combined.numel() // combined.shape[-1],
                     combined.shape[-1], max(block.mlp.gate.out_features for block in self.blocks),
                     combined.element_size()) or 0
+            skip_to = 0
             for index, block in enumerate(self.blocks):
-                if index == graph_index:
-                    graphed = try_krea_block_graph(self, block, index, combined, tvec, freqs, transformer_options)
+                if index < skip_to:
+                    continue
+                if graph_span is not None and index == graph_span[0]:
+                    stage_from = span_replay_prefetch(graph_span, graph_replay_ready())
+                    if prefetch is not None:
+                        if stage_from is not None:
+                            prefetch.stage_ahead(self.blocks, stage_from, combined.dtype)
+                        else:
+                            prefetch.drain_copies_for_capture()
+                    with prefetch.compute_scope() if prefetch is not None and stage_from is not None else nullcontext():
+                        graphed = try_krea_span_graph(self, graph_span, combined, tvec, freqs, transformer_options)
                     if graphed is not None:
                         combined = graphed
+                        skip_to = graph_span[1]
+                        if prefetch is not None:
+                            for done_index in range(index, skip_to):
+                                prefetch.discard(self.blocks[done_index])
                         continue
                 if prefetch is not None:
                     prefetch.stage_ahead(self.blocks, index, combined.dtype)

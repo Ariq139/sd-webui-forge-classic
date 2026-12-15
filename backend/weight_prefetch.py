@@ -23,6 +23,15 @@ _SAFE_OPTIONS = frozenset({"cond_or_uncond", "sigmas", "cond_mark", "cond_indice
 _MIN_HEADROOM = 384 * 1024 * 1024
 
 
+@contextmanager
+def suspend_weight_prefetch():
+    token = _ACTIVE.set(None)
+    try:
+        yield
+    finally:
+        _ACTIVE.reset(token)
+
+
 def prefetch_active():
     return _ACTIVE.get() is not None
 
@@ -350,6 +359,12 @@ class WeightPrefetch:
         if packed == "quantized":
             return version.rebuild(value)
         return source.copy_with_data(value) if packed else value
+
+    def drain_copies_for_capture(self):
+        # Do not begin CUDA capture while this runtime owns queued H2D.
+        # Completed copies remain charged and available to following stages.
+        if self.stream is not None:
+            self.stream.synchronize()
 
     def discard(self, block):
         # One completion event per compute stream, after the block's kernels
