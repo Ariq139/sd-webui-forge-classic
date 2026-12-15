@@ -178,7 +178,7 @@ class PrefetchSession:
     def release_weight_idle(self):
         self.streamed_scratch = self.streamed_prefix = None
         self.small_m_layout = self.small_m_candidates = None
-        self.packed_projections.clear()
+        self.packed_projections.reset()
         if self.pool is not None:
             self.pool.clear()
 

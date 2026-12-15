@@ -147,14 +147,15 @@ def run_native_mlp(module, x):
         kind = "gelu_tanh"
     else:
         return module(x)
-    from backend.tokenwise_workspace import try_tokenwise
-    # Only dense resident modules are eligible; quantized or offloaded
-    # projections keep the established packed/fused path.
-    from backend.operations import ForgeOperations
-    if type(module[0]) in (nn.Linear, ForgeOperations.Linear) and type(module[2]) in (nn.Linear, ForgeOperations.Linear):
-        bounded = try_tokenwise(x, module[2].out_features, 3 * module[0].out_features, (module,), module)
-        if bounded is not None:
-            return bounded
+    if single_gpu_flag("remaining_experiments"):
+        from backend.tokenwise_workspace import try_tokenwise
+        # Only dense resident modules are eligible; quantized or offloaded
+        # projections keep the established packed/fused path.
+        from backend.operations import ForgeOperations
+        if type(module[0]) in (nn.Linear, ForgeOperations.Linear) and type(module[2]) in (nn.Linear, ForgeOperations.Linear):
+            bounded = try_tokenwise(x, module[2].out_features, 3 * module[0].out_features, (module,), module)
+            if bounded is not None:
+                return bounded
     hidden = module[0](x)
     fused = try_native_int8_input_act(module[2], hidden, kind)
     return module[2](act(hidden)) if fused is None else fused

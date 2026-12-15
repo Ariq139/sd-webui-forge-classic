@@ -237,6 +237,17 @@ def _invariant_key(module, kind, tensor, geometry, geometry_only):
     return key
 
 
+def cached_invariant_kind_available(kind):
+    """Cheap once-per-evaluation admission for cache-aware scheduling."""
+    cache = _CACHE.get()
+    revision, condition = _REVISION.get(), _CONDITION.get()
+    if cache is None or revision is None or condition is None:
+        return False
+    return any(type(key) is tuple and len(key) == 10 and type(key[3]) is str
+               and key[3] == kind and key[0] == revision and key[1] == condition
+               for key in cache.entries)
+
+
 def cached_invariant_available(module, kind, tensor, options, *, geometry=(),
                                geometry_only=False, dependencies=()):
     """Read-only scheduling hint: exactly the key the consumer would look up.

@@ -15,6 +15,16 @@ class PackedReuseTests(unittest.TestCase):
         self.assertIsNone(cache.get("a", (2,)))
         self.assertEqual(cache.bytes, 0)
 
+    def test_transfer_priority_prevents_rebuild_until_reset(self):
+        cache = PackedProjectionCache(limit=64)
+        self.assertTrue(cache.remember(1, 1, None, (), 16, 64))
+        self.assertFalse(cache.reclaim_for_transfer(17))
+        self.assertTrue(cache.reclaim_for_transfer(8))
+        self.assertEqual(cache.bytes, 0)
+        self.assertFalse(cache.remember(1, 1, None, (), 16, 64))
+        cache.reset()
+        self.assertTrue(cache.remember(1, 1, None, (), 16, 64))
+
     def test_limits_and_clear(self):
         cache = PackedProjectionCache(limit=64)
         self.assertFalse(cache.remember(1, 1, None, None, 17, 32))

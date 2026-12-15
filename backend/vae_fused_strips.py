@@ -1,7 +1,8 @@
 """Full-frame group statistics and bounded, halo-correct spatial convolutions.
 
-The native checkpoint parameters are never mutated. The fused path may
-round differently from two eager half-precision operators; opt-in only.
+The native checkpoint parameters are never mutated. Keep the original
+normalization-to-activation dtype boundary. Reduction/convolution kernel
+differences still require tolerance-based CUDA validation; opt-in only.
 """
 import torch
 import torch.nn.functional as F
@@ -22,8 +23,12 @@ def native_norm_conv(x, norm, conv, rows, ck):
     out = torch.empty((x.shape[0], conv.out_channels, *x.shape[2:]), device=x.device,
                       dtype=x.dtype, memory_format=torch.channels_last)
     for a, b, lo, hi, top, bottom in strip_ranges(x.shape[2], rows):
+        # Normalize into the original compute dtype before SiLU. Fusing
+        # SiLU into the normalization kernel skips this FP16/BF16 rounding
+        # boundary; keep it explicit, in place, without a second tile.
         padded = ck.group_norm_silu_pad3d(x[:, :, lo:hi].unsqueeze(2), norm.weight, norm.bias,
-            norm.num_groups, norm.eps, [1, 1, top, bottom, 0], True, zero_pad=True, stats=stats)
+            norm.num_groups, norm.eps, [1, 1, top, bottom, 0], False, zero_pad=True, stats=stats)
+        F.silu(padded, inplace=True)
         piece = F.conv2d(padded.squeeze(2), conv.weight, conv.bias)
         out[:, :, a:b].copy_(piece)
         del padded, piece
@@ -68,7 +73,11 @@ def try_fused_norm_conv(x, norm, conv, activation, owner):
     result_bytes = batch * conv.out_channels * height * width * elem
     stats_bytes = 8 * batch * channels * ((height * width + 1023) // 1024)
     native = result_bytes + x.numel() * elem
-    bounded = result_bytes + stats_bytes + batch * (rows + 2) * (width + 2) * (channels + conv.out_channels) * elem
+    # A multi-batch spatial slice may require a contiguous input copy in
+    # Kitchen. Include it, and use the larger of stats/stripe live peaks.
+    slice_copy = batch * (rows + 2) * width * channels * elem
+    stripes = batch * (rows + 2) * (width + 2) * (channels + conv.out_channels) * elem
+    bounded = max(stats_bytes, result_bytes + 8 * batch * norm.num_groups + slice_copy + stripes)
     from backend.optional_memory_policy import use_bounded_workspace
     if not use_bounded_workspace(x.device, native, bounded, 384 * MIB):
         return None
@@ -86,7 +95,7 @@ def try_fused_norm_conv(x, norm, conv, activation, owner):
             return None
         if registry.get_capable_backend("group_norm_silu_pad3d", {"x": x.unsqueeze(2), "weight": norm.weight,
                 "bias": norm.bias, "num_groups": norm.num_groups, "eps": norm.eps, "pad": [1,1,1,1,0],
-                "silu": True, "zero_pad": True, "stats": None, "out": None}) != "cuda":
+                "silu": False, "zero_pad": True, "stats": None, "out": None}) != "cuda":
             return None
     except (AttributeError, NoCapableBackendError):
         return None

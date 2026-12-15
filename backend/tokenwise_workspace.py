@@ -59,14 +59,19 @@ def try_tokenwise(x, output_width, temporary_width, dependencies, operation):
         return None
     batch, tokens = x.shape[:2]
     elem = x.element_size()
-    rows = chunk_rows(batch, tokens, temporary_width + output_width, elem)
-    if not rows:
-        return None
-    from backend.optional_memory_policy import use_bounded_workspace
     result = batch * tokens * output_width * elem
     native = result + batch * tokens * temporary_width * elem
-    bounded = result + batch * rows * (temporary_width + output_width) * elem
-    if not use_bounded_workspace(x.device, native, bounded, 384 * MIB):
+    from backend import memory_management as mm
+    from backend.physical_vram import cuda_free_bytes
+    from backend.workspace_admission import projection_tile_rows
+    margin = 384 * MIB
+    # Use the largest affordable aligned tile instead of forcing a fixed
+    # 16 MiB tile (and many tiny GEMMs) whenever memory is tight.
+    if cuda_free_bytes(x.device) >= native + margin:
+        return None
+    free = mm.get_free_memory(x.device)
+    rows = projection_tile_rows(batch, tokens, output_width, temporary_width, elem, free, margin)
+    if not rows:
         return None
     if not all(resident_plain(module, x) for module in dependencies):
         return None

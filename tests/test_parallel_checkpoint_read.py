@@ -44,6 +44,16 @@ class ParallelReadTests(unittest.TestCase):
             self.assertEqual(len(handles), 2)
             self.assertIsNot(handles[0], handles[1])
 
+    def test_seek_penalty_descriptor_is_conservative(self):
+        from backend.checkpoint_storage import seek_penalty_absent
+        import struct
+        ssd = struct.pack("<IIB", 12, 12, 0)
+        hdd = struct.pack("<IIB", 12, 12, 1)
+        self.assertTrue(seek_penalty_absent(ssd, 9))
+        self.assertFalse(seek_penalty_absent(hdd, 9))
+        self.assertFalse(seek_penalty_absent(ssd, 8))
+        self.assertFalse(seek_penalty_absent(bytes(9), 9))
+
     def test_read_error_is_not_hidden(self):
         class Broken(Reader):
             def get_tensor(self, key):

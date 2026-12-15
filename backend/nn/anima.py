@@ -28,7 +28,8 @@ from backend.operations import (
 )
 from backend.quant_ops import ck
 from backend.sampling.invariant_cache import (
-    cached_invariant, cached_invariant_available, invariants_enabled, call_native_with_options,
+    cached_invariant, cached_invariant_available, cached_invariant_kind_available,
+    invariants_enabled, call_native_with_options,
 )
 from backend.activation_quantization import shared_activation_scope
 from backend.gate_up_packing import try_packed_projection_group
@@ -611,13 +612,23 @@ class Anima(nn.Module):
                                    signature=(tuple(x_B_T_H_W_D.shape), t_embedding_B_T_D.dtype)) as prefetch:
             if (prefetch is not None and type(self) is Anima
                     and single_gpu_flag("remaining_experiments")
+                    and cached_invariant_kind_available("anima_cross_kv")
                     and invariants_enabled(self, crossattn_emb, block_kwargs["transformer_options"])):
                 # Bind the context/compute geometry for this evaluation only.
                 # No previous step's decision survives a new condition.
                 options = block_kwargs["transformer_options"]
                 compute_dtype, compute_device = t_embedding_B_T_D.dtype, x_B_T_H_W_D.device
-                prefetch.cached_module_filter = lambda block: cached_cross_attention_modules(
-                    block, crossattn_emb, options, compute_dtype, compute_device)
+                hints = {}
+
+                def cached_modules(block):
+                    # A block may be staged twice by adaptive look-ahead.
+                    # Compute the advisory decision only once per evaluation.
+                    if block not in hints:
+                        hints[block] = cached_cross_attention_modules(
+                            block, crossattn_emb, options, compute_dtype, compute_device)
+                    return hints[block]
+
+                prefetch.cached_module_filter = cached_modules
             for index, block in enumerate(self.blocks):
                 if prefetch is not None:
                     prefetch.stage_ahead(self.blocks, index, t_embedding_B_T_D.dtype)

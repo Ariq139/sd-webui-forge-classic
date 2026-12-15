@@ -49,6 +49,7 @@ def read_parallel(path, reader, opener, *, keys=None, expected_signature=None):
             return {key: handle.get_tensor(key) for key in group}
 
     midpoint = len(ordered) // 2
+    first = second = None
     try:
         with ThreadPoolExecutor(max_workers=2, thread_name_prefix="forge-pread") as workers:
             first = workers.submit(read_group, ordered[:midpoint])
@@ -60,6 +61,13 @@ def read_parallel(path, reader, opener, *, keys=None, expected_signature=None):
         # read errors, changed files and other runtime errors are not.
         if "can't start new thread" not in str(error):
             raise
+        # Any completed future owns its partial tensors. Drop both owners
+        # before the serial fallback to avoid doubling checkpoint RAM.
+        first = second = None
+        values = None
+    if first is None or second is None:
+        if file_signature(path) != signature:
+            raise RuntimeError("Checkpoint changed before serial fallback")
         values = {key: reader.get_tensor(key) for key in ordered}
     if file_signature(path) != signature:
         raise RuntimeError("Checkpoint changed during parallel read")
@@ -77,6 +85,11 @@ def parallel_pread_admitted(path):
         memory = psutil.virtual_memory()
         commit = windows_commit_headroom()
         available = min(memory.available, commit) if commit is not None else memory.available
-        return size >= 128 * 1024**2 and available >= size + max(4 * 1024**3, memory.total // 10)
+        if size < 128 * 1024**2 or available < size + max(4 * 1024**3, memory.total // 10):
+            return False
+        from backend.checkpoint_storage import local_nonrotational
+        # Two independent readers can seek against each other on an HDD
+        # or contend on remote/unknown volumes. Preserve ordered pread there.
+        return local_nonrotational(path)
     except (OSError, RuntimeError, ValueError):
         return False

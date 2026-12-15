@@ -189,10 +189,16 @@ class WeightPrefetch:
         # in-flight and retired buffers are still charged until completion.
         from backend import memory_management
         allowance = transfer_budget_with_activations(self.budget) - self.bytes
+        session = current_prefetch_session()
+        packed_cache = getattr(session, "packed_projections", None)
         if self.pool is not None:
+            # Prefer reusable ordinary staging storage to a combined cache.
+            if (not guarded and packed_cache is not None
+                    and packed_cache.reclaim_for_transfer(self.pool.bytes - max(0, allowance))):
+                allowance = transfer_budget_with_activations(self.budget) - self.bytes
             self.pool.trim(max(0, allowance))
         from backend.sampling.invariant_cache import reclaim_adapters_for_transfer, reclaimable_adapter_bytes
-        if allowance <= 0 and not reclaimable_adapter_bytes():
+        if allowance <= 0 and not reclaimable_adapter_bytes() and not (not guarded and packed_cache is not None and packed_cache.bytes):
             return
         from backend.operations_gguf import ParameterGGUF
 
@@ -259,6 +265,16 @@ class WeightPrefetch:
             if not size:
                 continue
             if size > allowance:
+                # Combined projections are optional. Release their owners
+                # before losing a valid native look-ahead transfer. A sticky
+                # decline prevents rebuilding the same cache each block.
+                if (not guarded and packed_cache is not None
+                        and packed_cache.reclaim_for_transfer(size - allowance)):
+                    allowance = transfer_budget_with_activations(self.budget) - self.bytes
+                    if checked_memory:
+                        from backend.physical_vram import cuda_free_bytes
+                        margin = self.headroom.margin if self.headroom is not None else _MIN_HEADROOM
+                        allowance = min(allowance, max(0, cuda_free_bytes(self.device) - max(margin, self.krea_live_margin)))
                 # Adapter reuse is optional. Do not let it starve a valid
                 # native base transfer that otherwise fits the same budget.
                 deficit = size - allowance

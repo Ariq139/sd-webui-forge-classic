@@ -501,6 +501,12 @@ class VAE:
                        and getattr(self._decode_model, "__func__", None) is _NATIVE_VAE_DECODE_MODEL)
 
             if enabled:
+                from backend.sampling.invariant_cache import cache_dependencies_safe
+                decode_impl = getattr(self.first_stage_model.decode, "__func__", None)
+                enabled = (getattr(decode_impl, "__module__", "").startswith("backend.nn.")
+                           and cache_dependencies_safe(self.first_stage_model))
+
+            if enabled:
                 def store(index, raw):
                     nonlocal pixel_samples
                     out = finish(self.process_output(raw))

@@ -27,6 +27,7 @@ import sys
 import time
 import weakref
 from contextlib import nullcontext
+from contextvars import ContextVar
 from enum import Enum
 from typing import TYPE_CHECKING
 
@@ -1885,22 +1886,33 @@ def spill_text_encoder(patcher):
         logger.info("Host memory pressure: file-backed %.0f MiB of inactive text encoder weights", size / 1024**2)
 
 
+_PIN_DRAINED_DEVICES = ContextVar("forge_pin_drained_devices", default=frozenset())
+
+
+def _pin_cuda_devices(device):
+    devices = {d for d in STREAMS if is_device_cuda(d)}
+    if is_device_cuda(device):
+        devices.add(device)
+    return {torch.device("cuda", d.index if d.index is not None else torch.cuda.current_device())
+            for d in devices}
+
+
 def drain_pin_transfers(device):
     """Drain outstanding H2D users once before releasing registrations."""
     if not torch.cuda.is_initialized():
         return
     from backend.weight_prefetch import prefetch_active
-    devices = {d for d in STREAMS if d.type == "cuda"}
-    if device is not None and device.type == "cuda":
-        devices.add(device)
-    for target in devices:
+    for target in _pin_cuda_devices(device) - _PIN_DRAINED_DEVICES.get():
         with torch.cuda.device(target):
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("Cannot release pinned weights during CUDA graph capture")
             if prefetch_active():
                 torch.cuda.synchronize(target)
             else:
-                streams = [torch.cuda.current_stream(target), *STREAMS.get(target, ())]
+                streams = {torch.cuda.current_stream(target)}
+                for owner, owned_streams in STREAMS.items():
+                    if is_device_cuda(owner) and torch.device("cuda", owner.index if owner.index is not None else torch.cuda.current_device()) == target:
+                        streams.update(owned_streams)
                 for stream in streams:
                     if not stream.query():
                         stream.synchronize()
@@ -1937,17 +1949,32 @@ def reclaim_host_pins():
             evict_bulk_graph()
     if not TOTAL_PINNED_MEMORY or pressure < 2:
         return 0
-    # A registration can be used by multiple streams. Keep owners and all
-    # allocation references intact until every outstanding copy completes.
-    torch.cuda.synchronize(device)
-    before = TOTAL_PINNED_MEMORY
-    failures = []
+    # Collect owners before the barrier. Reclaiming registrations is a
+    # single placement transaction; do not query/synchronize every stream
+    # again for each patcher that shares this already-drained device.
+    patchers = []
     seen = set()
+    devices = _pin_cuda_devices(device)
     for loaded in list(current_loaded_models):
         patcher = loaded.model
         if patcher is not None and getattr(patcher, "pinned", None) and id(patcher.pinned) not in seen:
             seen.add(id(patcher.pinned))
+            patchers.append(patcher)
+            devices.update(_pin_cuda_devices(getattr(patcher, "load_device", None)))
+    for target in devices:
+        with torch.cuda.device(target):
+            if torch.cuda.is_current_stream_capturing():
+                return 0
+    for target in devices:
+        torch.cuda.synchronize(target)
+    before = TOTAL_PINNED_MEMORY
+    failures = []
+    token = _PIN_DRAINED_DEVICES.set(frozenset(devices))
+    try:
+        for patcher in patchers:
             failures.extend(patcher.unpin_all_weights(best_effort=True))
+    finally:
+        _PIN_DRAINED_DEVICES.reset(token)
     if failures:
         PINNING_SUSPENDED = True
         logger.warning("Host pin reclamation could not release %d registrations; new registrations suspended. Owners retained: %s",

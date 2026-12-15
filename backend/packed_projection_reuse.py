@@ -8,6 +8,7 @@ class PackedProjectionCache:
         self.limit = limit
         self.entries = {}
         self.bytes = 0
+        self.blocked = False
 
     def get(self, key, stamp):
         entry = self.entries.get(key)
@@ -21,7 +22,7 @@ class PackedProjectionCache:
         return operands
 
     def remember(self, key, stamp, sources, operands, size, allowance):
-        if (key in self.entries or len(self.entries) >= 2 or size <= 0
+        if (self.blocked or key in self.entries or len(self.entries) >= 2 or size <= 0
                 or self.bytes + size > self.limit or size > allowance // 2):
             return False
         self.entries[key] = (stamp, sources, operands, size)
@@ -31,6 +32,18 @@ class PackedProjectionCache:
     def clear(self):
         self.entries.clear()
         self.bytes = 0
+
+    def reclaim_for_transfer(self, required):
+        """Give the authoritative look-ahead transfer priority, once."""
+        if not 0 < required <= self.bytes:
+            return False
+        self.clear()
+        self.blocked = True
+        return True
+
+    def reset(self):
+        self.clear()
+        self.blocked = False
 
 
 def group_stamp(layers, group):
@@ -56,6 +69,8 @@ def reuse_context(source, layers, group):
     if session is None or torch.cuda.is_current_stream_capturing():
         return None
     cache = session.packed_projections
+    if cache.blocked:
+        return None
     if mm.host_pressure_level() or torch.cuda.mem_get_info(source.device)[0] < 512 * MIB:
         cache.clear()
         return None
@@ -79,7 +94,12 @@ def remember_projection(reuse, layers, group, operands):
     if group_stamp(layers, group) != stamp:
         return
     size = sum(v.untyped_storage().nbytes() for v in operands if v is not None)
-    allowance = remaining_workspace_budget(request_workspace_cap(), retained_transfer_bytes(),
+    capacity = request_workspace_cap()
+    # Cache reuse is subordinate to ordinary transfer overlap. Retain no
+    # more than one quarter of the shared request cap, even when empty.
+    if cache.bytes + size > capacity // 4:
+        return
+    allowance = remaining_workspace_budget(capacity, retained_transfer_bytes(),
                                            retained_activation_bytes(), retained_invariant_bytes())
     # Keep original CPU owners alive, as well as the combined GPU storage.
     # Invalidate on version/identity change; never retain adapter results.
