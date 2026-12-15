@@ -44,7 +44,10 @@ def _dispatch(weight, x):
             return None
     except NoCapableBackendError:
         return None
-    return w4a8_int8_linear(mma_packed=True, **kwargs)
+    try:
+        return w4a8_int8_linear(mma_packed=True, **kwargs)
+    except NoCapableBackendError:
+        return None
 
 
 def try_small_m_linear(layer, x):
@@ -85,7 +88,8 @@ def try_small_m_linear(layer, x):
         owner, storage, optimized, device, stream_id, _ = cached
         if owner() is not layer:
             return None
-        if device != x.device or stream_id != stream.cuda_stream or not storage.matches(source):
+        if (device != x.device or stream_id != stream.cuda_stream
+                or x.shape[-1] != optimized.shape[-1] or not storage.matches(source)):
             session.small_m_layout = None
             return None
         try:

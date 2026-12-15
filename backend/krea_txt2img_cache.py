@@ -76,7 +76,7 @@ def _weight_stamp(dependencies):
             if type(value) is QuantizedTensor:
                 p = value._params
                 if (value._layout_cls != "TensorWiseINT8Layout" or type(p) is not TensorWiseINT8Layout.Params
-                        or not p.is_weight or p.transposed):
+                        or not p.is_weight or p.transposed or getattr(p, "tiled", False)):
                     return None
                 raw, scale = tensor_stamp(value._qdata, storage=True), tensor_stamp(p.scale, storage=True)
                 if raw is None or scale is None:
@@ -126,7 +126,8 @@ def persistent_outputs(model, kind, source, options, dependencies, compute, *, g
                  bool(args.experimental_performance), bool(getattr(args, "krea_txt2img_bounded_swiglu", False)),
                  bool(getattr(args, "native_int8_mlp_activation", False)),
                  bool(getattr(args, "shared_activation_quantization", False)),
-                 bool(getattr(args, "krea_fit_text_fusion", False)))
+                 bool(getattr(args, "krea_fit_text_fusion", False)),
+                 bool(getattr(args, "krea_comfy_memory", False)))
     namespace = (state.revision, source.device, precision)
     current = _CACHES.get(model)
     if current is None or current[0] != namespace:

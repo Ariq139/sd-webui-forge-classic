@@ -283,18 +283,27 @@ def _load_quantized_module(module: torch.nn.Module, super_load, state_dict: dict
             raise ValueError(f"Unsupported quantization format: {module.quant_format}")
 
         from backend.single_gpu_fastpaths import single_gpu_flag
-        # A deferred native INT8 payload can be read as a versioned tensor
-        # without another full CPU allocation. Keep its small scale versioned
-        # too; never clone an eager/versionless matrix merely for a shadow.
-        versioned = (module.quant_format == "int8_tensorwise" and single_gpu_flag("krea_resident_transfers")
+        # A deferred native packed payload can be read as a normal versioned
+        # tensor without a second large allocation. Clone only small
+        # versionless companions; large eager payloads retain the old path.
+        generalized = single_gpu_flag("krea_comfy_memory")
+        known_format = module.quant_format in (
+            "int8_tensorwise", "float8_e4m3fn", "float8_e5m2", "nvfp4", "mxfp8",
+            "convrot_w4a4", "awq_w4a16", *_GROUPED_INT8_FORMATS)
+        small_inference = sum(t.numel() * t.element_size() for t in scales.values()
+                              if isinstance(t, torch.Tensor) and t.is_inference()) if generalized else 0
+        versioned = (single_gpu_flag("krea_resident_transfers")
+                     and (module.quant_format == "int8_tensorwise" or generalized and known_format)
                      and device is not None and torch.device(device).type == "cpu"
-                     and weight.device.type == "cpu" and weight.dtype == torch.int8
+                     and weight.device.type == "cpu" and weight.dtype == qconfig["storage_t"]
                      and not weight.is_inference()
-                     and scales["scale"].numel() * scales["scale"].element_size() <= 256 * 1024)
+                     and (small_inference <= 256 * 1024 if generalized
+                          else scales["scale"].numel() * scales["scale"].element_size() <= 256 * 1024))
         if versioned:
             with torch.inference_mode(False), torch.no_grad():
-                if scales["scale"].is_inference():
-                    scales["scale"] = scales["scale"].clone()
+                for name, value in scales.items():
+                    if isinstance(value, torch.Tensor) and value.is_inference():
+                        scales[name] = value.clone()
                 params = layout_cls.Params(**scales, orig_dtype=compute_dtype, orig_shape=module._orig_shape)
                 module.weight = torch.nn.Parameter(
                     QuantizedTensor(weight.to(device=device, dtype=qconfig["storage_t"]), module.layout_type, params),
