@@ -181,10 +181,12 @@ def materialize_component(state):
     # Materialize only already-selected, eager components in parallel.
     # Streaming leaf consumption remains bounded and serial.
     from backend.checkpoint_read_order import read_parallel, parallel_pread_admitted
+    from backend.single_gpu_fastpaths import single_gpu_flag
     groups = {}
-    for key, value in state.items():
-        if type(value) is DeferredTensor and value.source.direct_stack is not None:
-            groups.setdefault(value.source, []).append((key, value))
+    if single_gpu_flag("remaining_experiments"):
+        for key, value in state.items():
+            if type(value) is DeferredTensor and getattr(value.source, "direct_stack", None) is not None:
+                groups.setdefault(value.source, []).append((key, value))
     for source, entries in groups.items():
         if len(entries) < 2 or not parallel_pread_admitted(source.path):
             continue

@@ -498,30 +498,42 @@ class VAE:
                        and single_gpu_flag("vae_host_tile_transfer")
                        and getattr(self, "process_output", None) is VAE.process_output)
 
-            def store(index, raw):
-                nonlocal pixel_samples
-                out = finish(self.process_output(raw))
-                if pixel_samples is None:
-                    if out.shape[0] == samples_in.shape[0]:
-                        pixel_samples = out
-                        return
-                    pixel_samples = torch.empty((samples_in.shape[0],) + tuple(out.shape[1:]), device=output_device, dtype=out.dtype)
-                pixel_samples[index : index + out.shape[0]] = out
-
-            with OutputTransfer(self.device, enabled, memory_used * batch_number) as transfer:
-                for x in range(0, samples_in.shape[0], batch_number):
-                    samples = samples_in[x : x + batch_number].to(device=self.device, dtype=self.vae_dtype)
-                    raw = self._decode_model(samples)
+            if enabled:
+                def store(index, raw):
+                    nonlocal pixel_samples
+                    out = finish(self.process_output(raw))
+                    if pixel_samples is None:
+                        if out.shape[0] == samples_in.shape[0]:
+                            pixel_samples = out
+                            return
+                        pixel_samples = torch.empty((samples_in.shape[0],) + tuple(out.shape[1:]), device=output_device, dtype=out.dtype)
+                    pixel_samples[index : index + out.shape[0]] = out
+    
+                with OutputTransfer(self.device, enabled, memory_used * batch_number) as transfer:
+                    for x in range(0, samples_in.shape[0], batch_number):
+                        samples = samples_in[x : x + batch_number].to(device=self.device, dtype=self.vae_dtype)
+                        raw = self._decode_model(samples)
+                        previous = transfer.take()
+                        if previous is not None:
+                            store(*previous)
+                        if not transfer.submit(x, raw):
+                            store(x, raw.to(device=output_device, dtype=torch.float32))
+                        del raw, samples, previous
                     previous = transfer.take()
                     if previous is not None:
                         store(*previous)
-                    if not transfer.submit(x, raw):
-                        store(x, raw.to(device=output_device, dtype=torch.float32))
-                    del raw, samples, previous
-                previous = transfer.take()
-                if previous is not None:
-                    store(*previous)
-                del previous
+                    del previous
+            else:
+                for x in range(0, samples_in.shape[0], batch_number):
+                    samples = samples_in[x : x + batch_number].to(device=self.device, dtype=self.vae_dtype)
+                    out = self.process_output(self._decode_model(samples).to(device=output_device, dtype=torch.float32))
+                    out = finish(out)
+                    if pixel_samples is None:
+                        if out.shape[0] == samples_in.shape[0]:
+                            pixel_samples = out
+                            break
+                        pixel_samples = torch.empty((samples_in.shape[0],) + tuple(out.shape[1:]), device=output_device, dtype=out.dtype)
+                    pixel_samples[x : x + out.shape[0]] = out
         except Exception as e:
             if not memory_management.is_oom(e):
                 raise e

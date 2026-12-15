@@ -129,22 +129,39 @@ class ResnetBlock(nn.Module):
 
     @torch.inference_mode()
     def forward(self, x, temb):
-        h = x
-        h = self.norm1(h)
-        h = self.swish(h)
-        h = self.conv1(h)
+        h = None
+        if type(self) is ResnetBlock and temb is None and single_gpu_flag("remaining_experiments"):
+            from backend.vae_fused_strips import try_fused_norm_conv
+            h = try_fused_norm_conv(x, self.norm1, self.conv1, self.swish, self)
+        if h is None:
+            h = self.norm1(x)
+            h = self.swish(h)
+            h = self.conv1(h)
         if temb is not None:
             h = h + self.temb_proj(self.swish(temb))[:, :, None, None]
-        h = self.norm2(h)
-        h = self.swish(h)
-        h = self.dropout(h)
-        h = self.conv2(h)
+        fused = None
+        if (type(self) is ResnetBlock and temb is None and single_gpu_flag("remaining_experiments")
+                and type(self.dropout) is nn.Dropout and not self.dropout.training
+                and getattr(self.dropout.forward, "__func__", None) is _NATIVE_VAE_DROPOUT):
+            from backend.vae_fused_strips import try_fused_norm_conv
+            fused = try_fused_norm_conv(h, self.norm2, self.conv2, self.swish, self)
+        if fused is None:
+            h = self.norm2(h)
+            h = self.swish(h)
+            h = self.dropout(h)
+            h = self.conv2(h)
+        else:
+            h = fused
+        del fused
         if self.in_channels != self.out_channels:
             if self.use_conv_shortcut:
                 x = self.conv_shortcut(x)
             else:
                 x = self.nin_shortcut(x)
         return x + h
+
+
+_NATIVE_VAE_DROPOUT = nn.Dropout.forward
 
 
 class AttnBlock(nn.Module):

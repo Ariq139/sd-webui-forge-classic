@@ -153,6 +153,14 @@ class FeedForward(nn.Module):
             from backend.sampling.invariant_cache import cache_dependencies_safe
             from backend.operations_mixed_precision import try_native_int8_input_act
             if cache_dependencies_safe(self):
+                from backend.operations import ForgeOperations
+                from backend.tokenwise_workspace import try_tokenwise
+                if all(type(layer) in (nn.Linear, ForgeOperations.Linear) for layer in (self.net[0].proj, self.net[2])):
+                    bounded = try_tokenwise(hidden_states, self.net[2].out_features,
+                        3 * self.net[0].proj.out_features, (self,),
+                        lambda piece: self.net[2](self.net[1](self.net[0](piece))))
+                    if bounded is not None:
+                        return bounded
                 hidden = self.net[0].proj(hidden_states)
                 fused = try_native_int8_input_act(self.net[2], hidden, "gelu_tanh")
                 if fused is not None:
@@ -316,8 +324,10 @@ class QwenImageTransformerBlock(nn.Module):
 
         img_normed = self.img_norm1(hidden_states)
         img_modulated, img_gate1 = self._modulate(img_normed, img_mod1)
+        del img_normed
         txt_normed = self.txt_norm1(encoder_hidden_states)
         txt_modulated, txt_gate1 = self._modulate(txt_normed, txt_mod1)
+        del txt_normed
 
         img_attn_output, txt_attn_output = self.attn(
             hidden_states=img_modulated,
@@ -326,15 +336,20 @@ class QwenImageTransformerBlock(nn.Module):
             image_rotary_emb=image_rotary_emb,
         )
 
+        del img_modulated, txt_modulated
         hidden_states = hidden_states + img_gate1 * img_attn_output
         encoder_hidden_states = encoder_hidden_states + txt_gate1 * txt_attn_output
+        del img_attn_output, txt_attn_output
 
         img_normed2 = self.img_norm2(hidden_states)
         img_modulated2, img_gate2 = self._modulate(img_normed2, img_mod2)
+        del img_normed2
         hidden_states = torch.addcmul(hidden_states, img_gate2, self.img_mlp(img_modulated2))
+        del img_modulated2
 
         txt_normed2 = self.txt_norm2(encoder_hidden_states)
         txt_modulated2, txt_gate2 = self._modulate(txt_normed2, txt_mod2)
+        del txt_normed2
         encoder_hidden_states = torch.addcmul(encoder_hidden_states, txt_gate2, self.txt_mlp(txt_modulated2))
 
         return encoder_hidden_states, hidden_states

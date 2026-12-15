@@ -147,6 +147,14 @@ def run_native_mlp(module, x):
         kind = "gelu_tanh"
     else:
         return module(x)
+    from backend.tokenwise_workspace import try_tokenwise
+    # Only dense resident modules are eligible; quantized or offloaded
+    # projections keep the established packed/fused path.
+    from backend.operations import ForgeOperations
+    if type(module[0]) in (nn.Linear, ForgeOperations.Linear) and type(module[2]) in (nn.Linear, ForgeOperations.Linear):
+        bounded = try_tokenwise(x, module[2].out_features, 3 * module[0].out_features, (module,), module)
+        if bounded is not None:
+            return bounded
     hidden = module[0](x)
     fused = try_native_int8_input_act(module[2], hidden, kind)
     return module[2](act(hidden)) if fused is None else fused
@@ -418,9 +426,16 @@ class DoubleStreamBlock(nn.Module):
             (img_mod1, img_mod2), (txt_mod1, txt_mod2) = vec
 
         # prepare image for attention
-        img_modulated = apply_norm_scale_shift(self.img_norm1, img, img_mod1.scale, img_mod1.shift, modulation_dims_img)
-        img_qkv = self.img_attn.qkv(img_modulated)
-        del img_modulated
+        from backend.tokenwise_workspace import try_modulated_projection
+        img_qkv = None
+        if type(self) is DoubleStreamBlock and modulation_dims_img is None:
+            img_qkv = try_modulated_projection(img, self.img_norm1, img_mod1.scale, img_mod1.shift,
+                self.img_attn.qkv, transformer_options,
+                lambda piece: self.img_attn.qkv(apply_norm_scale_shift(self.img_norm1, piece, img_mod1.scale, img_mod1.shift)))
+        if img_qkv is None:
+            img_modulated = apply_norm_scale_shift(self.img_norm1, img, img_mod1.scale, img_mod1.shift, modulation_dims_img)
+            img_qkv = self.img_attn.qkv(img_modulated)
+            del img_modulated
         img_q, img_k, img_v = img_qkv.view(img_qkv.shape[0], img_qkv.shape[1], 3, self.num_heads, -1).permute(2, 0, 3, 1, 4)
         del img_qkv
         rope_spec = (_rope_assembly_spec(self, img_q, pe, txt.shape[1], transformer_options)
@@ -544,7 +559,15 @@ class SingleStreamBlock(nn.Module):
         else:
             mod = vec
 
-        qkv, mlp = torch.split(self.linear1(apply_norm_scale_shift(self.pre_norm, x, mod.scale, mod.shift, modulation_dims)), [3 * self.hidden_size, self.mlp_hidden_dim_first], dim=-1)
+        from backend.tokenwise_workspace import try_modulated_projection
+        projected = None
+        if type(self) is SingleStreamBlock and modulation_dims is None:
+            projected = try_modulated_projection(x, self.pre_norm, mod.scale, mod.shift, self.linear1, transformer_options,
+                lambda piece: self.linear1(apply_norm_scale_shift(self.pre_norm, piece, mod.scale, mod.shift)))
+        if projected is None:
+            projected = self.linear1(apply_norm_scale_shift(self.pre_norm, x, mod.scale, mod.shift, modulation_dims))
+        qkv, mlp = torch.split(projected, [3 * self.hidden_size, self.mlp_hidden_dim_first], dim=-1)
+        del projected
 
         q, k, v = qkv.view(qkv.shape[0], qkv.shape[1], 3, self.num_heads, -1).permute(2, 0, 3, 1, 4)
         del qkv

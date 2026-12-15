@@ -130,6 +130,7 @@ class JointAttention(nn.Module):
             output = attention_function(xq.movedim(1, 2), xk.movedim(1, 2), xv.movedim(1, 2), self.n_local_heads, x_mask,
                                         skip_reshape=True, transformer_options=transformer_options)
 
+        del xq, xk, xv
         return self.out(output)
 
 
@@ -148,6 +149,14 @@ class FeedForward(nn.Module):
         return silu_gate(x1, x3, fix_fp16=True)
 
     def forward(self, x):
+        if type(self) is FeedForward and single_gpu_flag("remaining_experiments") and native_bound_method(self._forward_silu_gating, _NATIVE_LUMINA_GATING):
+            from backend.operations import ForgeOperations
+            from backend.tokenwise_workspace import try_tokenwise
+            if all(type(layer) in (nn.Linear, ForgeOperations.Linear) for layer in (self.w1, self.w2, self.w3)):
+                bounded = try_tokenwise(x, self.w2.out_features, 3 * self.w1.out_features, (self,),
+                    lambda piece: self.w2(self._forward_silu_gating(self.w1(piece), self.w3(piece))))
+                if bounded is not None:
+                    return bounded
         with shared_activation_scope(x, (self.w1, self.w3), allow_lora=type(self) is FeedForward):
             pair = try_packed_gate_up(x, self.w1, self.w3, allow_lora=type(self) is FeedForward)
             w1, w3 = (self.w1(x), self.w3(x)) if pair is None else pair

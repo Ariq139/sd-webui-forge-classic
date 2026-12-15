@@ -128,13 +128,23 @@ class WanI2VCrossAttention(WanSelfAttention):
 
         # compute query, key, value
         q = self.norm_q(self.q(x))
+        from backend.single_gpu_fastpaths import single_gpu_flag
+        from backend.sampling.invariant_cache import cache_dependencies_safe
+        late_text = (single_gpu_flag("remaining_experiments") and type(self) is WanI2VCrossAttention
+                     and cache_dependencies_safe(self)
+                     and not any(getattr(layer, "weight_function", None) or getattr(layer, "bias_function", None)
+                                 for layer in (self.k, self.v, self.k_img, self.v_img)))
+        if not late_text:
+            k = self.norm_k(self.k(context))
+            v = self.v(context)
         k_img = self.norm_k_img(self.k_img(context_img))
         v_img = self.v_img(context_img)
         img_x = attention_function(q, k_img, v_img, heads=self.num_heads)
         del k_img, v_img
-        # Build text operands only after image attention releases its inputs.
-        k = self.norm_k(self.k(context))
-        v = self.v(context)
+        # Only the audited opt-in path changes projection order.
+        if late_text:
+            k = self.norm_k(self.k(context))
+            v = self.v(context)
         x = attention_function(q, k, v, heads=self.num_heads)
         del q, k, v
 

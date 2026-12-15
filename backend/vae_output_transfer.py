@@ -48,7 +48,8 @@ class OutputTransfer:
         size = value.numel() * value.element_size()
         if (type(value) is not torch.Tensor or value.device != self.device
                 or value.dtype not in (torch.float16, torch.bfloat16)
-                or not value.is_contiguous() or not 0 < size <= self.MAX_BYTES
+                or not (value.is_contiguous() or value.ndim == 4 and value.is_contiguous(memory_format=torch.channels_last))
+                or not 0 < size <= self.MAX_BYTES
                 or torch.cuda.is_current_stream_capturing()
                 or not mm.PINNING_ENABLED or mm.PINNING_SUSPENDED
                 or mm.host_pressure_level() != 0
