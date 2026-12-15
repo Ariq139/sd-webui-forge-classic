@@ -85,6 +85,7 @@ class PrefetchSession:
         self.ordinary = None
         self.streamed_scratch = None
         self.streamed_prefix = None
+        self.small_m_layout = self.small_m_candidates = None
         # Sticky only for this sampler invocation, not subsequent requests.
         self.batch_acceleration_failed = False
 
@@ -167,6 +168,7 @@ class PrefetchSession:
 
     def release_weight_idle(self):
         self.streamed_scratch = self.streamed_prefix = None
+        self.small_m_layout = self.small_m_candidates = None
         if self.pool is not None:
             self.pool.clear()
 
@@ -267,7 +269,8 @@ def retained_transfer_bytes():
     prefix = getattr(session, "streamed_prefix", None)
     return (pending + active_bytes + sum(p.bytes for p in pools)
             + (streamed.bytes if streamed is not None else 0)
-            + (prefix.bytes if prefix is not None else 0))
+            + (prefix.bytes if prefix is not None else 0)
+            + (session.small_m_layout[-1] if session is not None and session.small_m_layout is not None else 0))
 
 
 def request_workspace_cap():
@@ -286,7 +289,8 @@ def transfer_budget_with_activations(budget):
     streamed = session.streamed_scratch if session is not None else None
     prefix = getattr(session, "streamed_prefix", None)
     streamed_bytes = ((streamed.bytes if streamed is not None else 0)
-                      + (prefix.bytes if prefix is not None else 0))
+                      + (prefix.bytes if prefix is not None else 0)
+                      + (session.small_m_layout[-1] if session is not None and session.small_m_layout is not None else 0))
     # The ordinary prefetch pool and streamed projection storage share the cap.
     allowed = max(0, allowed - streamed_bytes)
     from backend.krea_batch_policy import batch_guard_active, batch_workspace_ready

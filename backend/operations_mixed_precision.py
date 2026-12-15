@@ -411,6 +411,12 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                 return self._forward(input, *args, **kwargs)
 
             def _forward(self, input, *args, **kwargs):
+                if (getattr(cli_args, "krea_comfy_memory", False)
+                        and getattr(self.weight, "_layout_cls", None) == "AsymW4A8Int8Layout"):
+                    from backend.small_m_layout import try_small_m_linear
+                    optimized = try_small_m_linear(self, input)
+                    if optimized is not None:
+                        return optimized
                 if getattr(cli_args, "krea_streamed_int8", False):
                     from backend.krea_streamed_int8 import try_streamed_int8
                     streamed = try_streamed_int8(self, input)

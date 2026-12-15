@@ -39,10 +39,16 @@ def allocate_parts(parts, device):
     import torch
     if not arena_enabled(parts):
         return tuple(torch.empty_like(part, device=device) for part in parts)
-    offsets, size = arena_offsets(part_sizes(parts))
+    return allocate_arena(parts, device)[1]
+
+
+def allocate_arena(parts, device):
+    import torch
+    sizes = part_sizes(parts)
+    offsets, size = arena_offsets(sizes)
     owner = torch.empty(size, dtype=torch.uint8, device=device)
-    return tuple(owner[offset:offset + length].view(part.dtype).view(part.shape)
-                 for part, offset, length in zip(parts, offsets, part_sizes(parts)))
+    return owner, tuple(owner[offset:offset + length].view(part.dtype).view(part.shape)
+                        for part, offset, length in zip(parts, offsets, sizes))
 
 
 def owned_storage_bytes(values):
