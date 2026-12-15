@@ -35,7 +35,15 @@ def cuda_free_bytes(device):
     """
     import torch
     free = torch.cuda.mem_get_info(device)[0]
-    from backend import memory_management as mm
+    return clamp_physical_free(free, device)
+
+
+def clamp_physical_free(free, device):
+    import sys
+    import torch
+    # Telemetry is optional and must not import or initialize the model
+    # manager when the caller is a standalone graph or transfer test.
+    mm = sys.modules.get("backend.memory_management")
     if not getattr(mm, "PYNVML_IS_AVAILABLE", False):
         return free
     global _PROBE

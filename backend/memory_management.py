@@ -1481,18 +1481,8 @@ def get_free_memory(dev: torch.device = None, torch_free_too: bool = False) -> i
             mem_free_total = mem_free_cuda + mem_free_torch
 
             if PYNVML_IS_AVAILABLE:
-                try:
-                    # CUDA indices can be reordered by CUDA_VISIBLE_DEVICES.
-                    # Match physical devices by UUID, not NVML index.
-                    uuid = getattr(torch.cuda.get_device_properties(dev), "uuid", None)
-                    if uuid is not None:
-                        uuid = str(uuid)
-                        nvml_handle = pynvml.nvmlDeviceGetHandleByUUID(uuid if uuid.startswith(("GPU-", "MIG-")) else "GPU-" + uuid)
-                        nvml_mem = pynvml.nvmlDeviceGetMemoryInfo(nvml_handle)
-                        mem_free_total = min(mem_free_cuda, nvml_mem.free) + mem_free_torch
-                except Exception:
-                    # CUDA's own per-device free memory remains a safe fallback.
-                    pass
+                from backend.physical_vram import clamp_physical_free
+                mem_free_total = clamp_physical_free(mem_free_cuda, dev) + mem_free_torch
 
     if torch_free_too:
         return (mem_free_total, mem_free_torch)

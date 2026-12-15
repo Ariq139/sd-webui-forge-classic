@@ -190,6 +190,10 @@ def weights_manual_cast(
     # never a reconstructed dense weight or a custom weight transform.
     if layer.weight is not None and not weight_has_function and not bias_has_function and fp8_scale is None:
         weight = take_prefetched_weight(layer, layer.weight, target_device, weight_args.get("dtype"))
+        if (weight is None and target_device.type == "cuda" and layer.weight.device.type == "cpu"
+                and getattr(layer, "_forge_demand_pin", False)):
+            from backend.deferred_pins import ensure_demand_pin
+            ensure_demand_pin(layer)
 
     needs_offload_transfer = (
         weight is None and layer.weight is not None and layer.weight.device != target_device

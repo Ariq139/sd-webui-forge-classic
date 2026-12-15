@@ -50,7 +50,12 @@ def defer_pin_job(patcher, name, parameter):
         return False
     module = patcher.model.get_submodule(name)
     storage = _storage(module)
-    return storage is not None and not all(part.is_pinned() for part in storage.parts)
+    deferred = storage is not None and not all(part.is_pinned() for part in storage.parts)
+    if deferred:
+        # A projection that misses prefetch/streaming still gets its normal
+        # registration before its first ordinary weight transfer.
+        module._forge_demand_pin = True
+    return deferred
 
 
 def may_pin_on_demand(module):
@@ -80,6 +85,9 @@ def ensure_demand_pin(module):
         return False
     # Never retry an incomplete registration: the patcher still owns any
     # successfully pinned parts and will unregister them at placement time.
-    return pin_once(state._forge_pin_attempts, key,
-                    lambda: state.patcher.pin_weight_to_device(key),
-                    lambda: storage.matches(module.weight) and all(part.is_pinned() for part in storage.parts))
+    pinned = pin_once(state._forge_pin_attempts, key,
+                      lambda: state.patcher.pin_weight_to_device(key),
+                      lambda: storage.matches(module.weight) and all(part.is_pinned() for part in storage.parts))
+    if pinned:
+        module._forge_demand_pin = False
+    return pinned
