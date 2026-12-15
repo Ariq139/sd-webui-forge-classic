@@ -41,11 +41,23 @@ def transfer_fields(raw, params, device):
 @contextmanager
 def dequantize_packed_rows(weight, start, stop, device):
     from backend.embedding_rows import select_fields
-    indices = torch.arange(start, stop, dtype=torch.long, device=weight.device)
-    subset = select_fields(weight._layout_cls, weight._qdata, weight._params, indices)
-    if subset is None:
-        raise ValueError("Unsupported packed row subset")
-    raw, params = subset
+    if weight._layout_cls == "TensorCoreMXFP8Layout":
+        # Complete 128-row blocks preserve the original blocked-scale
+        # storage order; no whole-weight unswizzle or requantization.
+        p = weight._params
+        n,k = p.orig_shape
+        if n%128 or k%128 or start%128 or stop%128:
+            raise ValueError("MXFP8 row tile is not block aligned")
+        cols = k//32
+        scale = p.scale.reshape(-1,128*cols)[start//128:stop//128].reshape(-1,cols).contiguous()
+        raw = weight._qdata[start:stop].contiguous()
+        params = replace(p,orig_shape=(stop-start,k),scale=scale)
+    else:
+        indices = torch.arange(start, stop, dtype=torch.long, device=weight.device)
+        subset = select_fields(weight._layout_cls, weight._qdata, weight._params, indices)
+        if subset is None:
+            raise ValueError("Unsupported packed row subset")
+        raw, params = subset
     if weight._layout_cls == "TensorCoreNVFP4Layout" and raw.shape[0] % 16:
         # CK NVFP4 pads qdata in 16-row geometry and scales in 128 rows.
         raw = F.pad(raw, (0, 0, 0, -raw.shape[0] % 16))
@@ -89,11 +101,17 @@ def try_bounded_mixed_linear(layer, x, *, allow_lora=False):
     rows = min(n, max(1, min(16 * 1024**2, int(available)) // per_row))
     if rows >= 128:
         rows -= rows % 128
+    minimum = 1
+    if w._layout_cls == "TensorCoreMXFP8Layout":
+        if rows < 128:
+            return None
+        rows = 128 * (1 << ((rows//128).bit_length()-1))
+        minimum = 128
     if rows >= n:
         return None
     decode = lambda start, stop: dequantize_packed_rows(w, start, stop, x.device)
     return retry_row_tiles(lambda count: linear_row_tiles(x, n, count, decode, b), rows,
-                           lambda: memory_management.soft_empty_cache(force=True))
+                           lambda: memory_management.soft_empty_cache(force=True), minimum=minimum)
 
 
 def retry_row_tiles(run, rows, cleanup, *, minimum=1):

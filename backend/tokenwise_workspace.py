@@ -16,7 +16,7 @@ def chunk_rows(batch, tokens, width, element, *, limit=16 * MIB):
     return rows
 
 
-def resident_plain(module, x):
+def resident_plain(module, x, *, allow_cpu=False):
     from backend.operations import ForgeOperations
     from backend.sampling.invariant_cache import cache_dependencies_safe
     if not cache_dependencies_safe(module):
@@ -31,7 +31,8 @@ def resident_plain(module, x):
                       ForgeOperations.Linear._forge_native_forward if type(layer) is ForgeOperations.Linear else None)
             if native is None or getattr(layer.forward, "__func__", None) is not native:
                 return False
-        if any(type(p) is not torch.nn.Parameter or p.device != x.device
+        if any(type(p) is not torch.nn.Parameter
+               or (p.device != x.device and not (allow_cpu and p.device.type == "cpu"))
                or p.dtype != x.dtype or p.requires_grad for p in layer.parameters(recurse=False)):
             return False
         if any(type(b) is not torch.Tensor or b.device != x.device for b in layer.buffers(recurse=False)):

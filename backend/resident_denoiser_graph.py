@@ -66,6 +66,8 @@ class ReplaySlot:
         self.owner_refs = ()
         self.partial_krea = False
         self.partial_native_stage = False
+        self.stage_mirror = None
+        self.external_bytes = 0
         self.capture_margin = _HEADROOM
 
     def clear(self):
@@ -75,6 +77,8 @@ class ReplaySlot:
         finally:
             self.key = self.stream = self.graph = self.inputs = self.output = None
             self.owner_refs = ()
+            self.stage_mirror = None
+            self.external_bytes = 0
 
     def disable(self):
         self.disabled = True
@@ -95,7 +99,8 @@ class ReplaySlot:
         from backend.physical_vram import cuda_free_bytes
         if self.graph is None:
             static_bytes = sum(v.numel() * v.element_size() for v in values.values() if type(v) is torch.Tensor)
-            if static_bytes >= self.budget or cuda_free_bytes(device) < self.budget + self.capture_margin:
+            if (static_bytes + self.external_bytes >= self.budget
+                    or cuda_free_bytes(device) < self.budget - self.external_bytes + self.capture_margin):
                 self.disable()
                 return None
         current = torch.cuda.current_stream(device)
@@ -125,7 +130,7 @@ class ReplaySlot:
                 observed = max(0, torch.cuda.memory_allocated(device) - baseline,
                                torch.cuda.memory_reserved(device) - reserved_before,
                                peak - baseline if peak > prior_peak else 0)
-                if observed > self.budget:
+                if observed + self.external_bytes > self.budget:
                     self.disable()
                 return result
             self.disable()
@@ -145,7 +150,8 @@ class ReplaySlot:
                     # Recheck physical headroom after the static copies, before
                     # entering capture (where eager retry is not generally safe).
                     allocated = max(0, torch.cuda.memory_allocated(device) - baseline)
-                    if allocated >= self.budget or cuda_free_bytes(device) < self.capture_margin + self.budget - allocated:
+                    if (allocated + self.external_bytes >= self.budget
+                            or cuda_free_bytes(device) < self.capture_margin + self.budget - self.external_bytes - allocated):
                         self.disable()
                         return None
                     self.graph = torch.cuda.CUDAGraph()
@@ -159,7 +165,7 @@ class ReplaySlot:
                 with torch.cuda.graph(self.graph, stream=self.stream):
                     self.output = invoke(self.inputs)
                 self.graph.replay()
-                over_budget = max(torch.cuda.memory_allocated(device) - baseline,
+                over_budget = self.external_bytes + max(torch.cuda.memory_allocated(device) - baseline,
                                   torch.cuda.memory_reserved(device) - reserved) > self.budget
             else:
                 update_static(self.inputs, values)
@@ -236,7 +242,7 @@ def graph_replay_ready():
 def release_graph_for_pressure(device, required, free_memory):
     """Release optional completed graph ownership before model eviction."""
     slot = _SLOT.get()
-    if (slot is None or slot.graph is None or slot.stream is None
+    if (slot is None or (slot.graph is None and slot.stage_mirror is None) or slot.stream is None
             or slot.stream.device != device or torch.cuda.is_current_stream_capturing()
             or torch.cuda.current_stream(device) == slot.stream):
         return False
@@ -255,7 +261,7 @@ def graph_candidate(enabled):
         _CANDIDATE.reset(token)
 
 
-def model_stamp(model, device, *, krea=False, extra_namespaces=()):
+def model_stamp(model, device, *, krea=False, extra_namespaces=(), allow_cpu=False):
     from backend.quant_ops import QuantizedTensor, TensorWiseINT8Layout
     from backend.sampling.invariant_cache import cache_dependencies_safe
     if not cache_dependencies_safe(model):
@@ -273,7 +279,9 @@ def model_stamp(model, device, *, krea=False, extra_namespaces=()):
         stamps.append((id(child), type(child), type(child).forward))
         owners.append(weakref.ref(child))
     for name, value in (*model.named_parameters(), *model.named_buffers()):
-        if value.device != device or value.requires_grad:
+        if ((value.device != device and not (allow_cpu and value.device.type == "cpu"
+                                                and type(value) is torch.nn.Parameter))
+                or value.requires_grad):
             return None
         owners.append(weakref.ref(value))
         if type(value) is QuantizedTensor:

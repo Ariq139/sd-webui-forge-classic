@@ -3,10 +3,20 @@
 Views are never resized or individually recycled. Existing transfer events
 own the entire allocation; padding is included in the live budget.
 """
+from functools import lru_cache
+
 ALIGNMENT = 256
 
 
 def arena_offsets(sizes):
+    sizes = tuple(sizes)
+    if any(type(size) is not int or size <= 0 for size in sizes):
+        raise ValueError("Invalid transfer part size")
+    return _compiled_offsets(sizes)
+
+
+@lru_cache(maxsize=256)
+def _compiled_offsets(sizes):
     offsets = []
     end = 0
     for size in sizes:

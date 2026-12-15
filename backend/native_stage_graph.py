@@ -91,11 +91,16 @@ def _run(model, block, index, x, options, prepare, invoke, geometry):
         return None
     if slot.graph is None and not _copies_idle(x.device):
         return None
+    plan = None
     if not resident_plain(block, x):
-        if slot.partial_native_stage:
-            slot.disable()
-        return None
-    weights = model_stamp(block, x.device, extra_namespaces=("backend.nn.wan", "backend.nn.qwen21"))
+        from backend.staged_weight_graph import stage_plan
+        plan = stage_plan(block, x, slot.budget)
+        if plan is None:
+            if slot.partial_native_stage:
+                slot.disable()
+            return None
+    weights = model_stamp(block, x.device, allow_cpu=plan is not None,
+                          extra_namespaces=("backend.nn.wan", "backend.nn.qwen21"))
     if weights is None:
         if slot.partial_native_stage:
             slot.disable()
@@ -103,7 +108,7 @@ def _run(model, block, index, x, options, prepare, invoke, geometry):
     from backend.physical_vram import cuda_free_bytes
     from backend.prefetch_runtime import retained_transfer_bytes
     slot.capture_margin = _HEADROOM + retained_transfer_bytes()
-    if slot.graph is None and cuda_free_bytes(x.device) < slot.budget + slot.capture_margin:
+    if slot.graph is None and cuda_free_bytes(x.device) < slot.budget - slot.external_bytes + slot.capture_margin:
         slot.disable()
         return None
     from backend.krea_batch_policy import try_readonly_optional
@@ -125,8 +130,27 @@ def _run(model, block, index, x, options, prepare, invoke, geometry):
         return None
     stamps, owners = weights
     metadata = {name: options[name] for name in ("block_index", "block_type", "total_blocks") if name in options}
-    key = (id(model), index, geometry, tuple(sorted(metadata.items())), stamps, signature)
+    layout = None if plan is None else (plan[0],plan[2],plan[3])
+    key = (id(model), index, geometry, tuple(sorted(metadata.items())), stamps, signature, layout)
+    if slot.key is not None and (key != slot.key or any(ref() is None for ref in slot.owner_refs)):
+        slot.disable()
+        return None
+    if plan is not None and slot.stage_mirror is None:
+        from backend.staged_weight_graph import allocate_mirror
+        mirror = try_readonly_optional(lambda: allocate_mirror(plan,x.device),
+                                       feature="staged_weight_graph")
+        if mirror is None:
+            slot.disable()
+            return None
+        slot.stage_mirror = mirror
+        slot.external_bytes = plan[3]
     slot.partial_native_stage = True
+
+    def call(*args, **kwargs):
+        if slot.stage_mirror is None:
+            return block(*args, **kwargs)
+        return torch.func.functional_call(block,slot.stage_mirror[1],args,kwargs,
+                                          tie_weights=False,strict=False)
 
     def run(inputs):
         from backend.performance_profile import suppress_features
@@ -138,7 +162,7 @@ def _run(model, block, index, x, options, prepare, invoke, geometry):
               sampling_invariant_scope(0), suspend_weight_prefetch(), wan_context_scope(None, None)):
             # Qwen's block updates residuals in place. Warmup/capture and
             # recoverable allocation failures must not mutate caller storage.
-            return invoke(inputs, current_options)
+            return invoke(inputs, current_options, call)
 
     with record_region("forge::native_resident_stage_graph"):
         return slot.run(key, x.device, values, run, owners=owners)
@@ -154,8 +178,8 @@ def try_wan_stage_graph(model, block, index, x, e, freqs, context, options):
     def prepare():
         return {"e": e, "freqs": freqs, "context": context}
 
-    def invoke(inputs, current_options):
-        return block(inputs["x"].clone(), e=inputs["e"], freqs=inputs["freqs"],
+    def invoke(inputs, current_options, call):
+        return call(inputs["x"].clone(), e=inputs["e"], freqs=inputs["freqs"],
                      context=inputs["context"], context_img_len=None, transformer_options=current_options)
     return _run(model, block, index, x, options, prepare, invoke, ("wan",))
 
@@ -179,9 +203,9 @@ def try_qwen21_stage_graph(model, block, index, x, mod, pe, segments, prefix, op
 
     length = x.shape[1]
 
-    def invoke(inputs, current_options):
+    def invoke(inputs, current_options, call):
         current_mod = tuple(tuple(inputs[f"mod:{i}:{j}"] for j in range(2)) for i in range(4)) + (inputs["zero"],)
         current_segments = [(0, prefix, inputs["mask"]), (prefix, length, None)]
-        return block(inputs["x"].clone(), current_mod, inputs["pe"],
+        return call(inputs["x"].clone(), current_mod, inputs["pe"],
                      block_causal_attention(current_segments, current_options), prefix, current_options)
     return _run(model, block, index, x, options, prepare, invoke, ("qwen21", prefix, x.shape[1]))

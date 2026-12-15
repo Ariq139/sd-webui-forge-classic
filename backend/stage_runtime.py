@@ -87,7 +87,12 @@ def native_stage_scope(model, x, options, *, enabled):
                     runtime = StageDispatch(stages, pipeline=StagePipeline(blocks, specs, pools=pools, headrooms=headrooms))
             elif not shard and not has_legacy_prefetch(model) and model_hooks_safe(model, {}, blocks):
                 from backend.weight_prefetch import weight_prefetch_scope
-                scope = weight_prefetch_scope(x.device, options, owner=model, signature=(tuple(x.shape), x.dtype))
+                staged = False
+                if getattr(args, "experimental_staged_weight_graphs", False):
+                    from backend.staged_weight_graph import prefer_staged_graph
+                    staged = prefer_staged_graph(model,x,options,blocks)
+                if not staged:
+                    scope = weight_prefetch_scope(x.device, options, owner=model, signature=(tuple(x.shape), x.dtype))
     with scope as prefetch:
         if prefetch is not None:
             runtime = StageDispatch(stages, prefetch=prefetch)

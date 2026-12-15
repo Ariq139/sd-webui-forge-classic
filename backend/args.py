@@ -15,6 +15,7 @@ performance_group.add_argument("--experimental", "--experimental-performance", "
                                dest="experimental_performance", action="store_true",
                                help="Enable newer memory, transfer, graph and compiler experiments; established guarded optimizations are automatic. --experimental-performance and --experimental-comfy-memory are compatibility aliases")
 parser.add_argument("--experimental-resident-stage-graphs", action="store_true", help="With --experimental, test one dense resident Wan or Qwen21 CUDA block graph; requires target-device validation")
+parser.add_argument("--experimental-staged-weight-graphs", action="store_true", help="With --experimental and --experimental-resident-stage-graphs, test a bounded fixed-address mirror of one CPU-offloaded native block")
 parser.add_argument("--experimental-gds-checkpoint", action="store_true", help="With --experimental, use optional KvikIO/cuFile for eligible Linux CUDA checkpoint destinations")
 parser.add_argument("--experimental-complex-adapter-bypass", action="store_true", help="With --experimental, test factorized additive LoHa/LoKr linear execution instead of dense weight merging")
 parser.add_argument("--residency-plan", type=str, default=None, metavar="JSON", help="Optional trace-guided residency plan for the same checkpoint")
