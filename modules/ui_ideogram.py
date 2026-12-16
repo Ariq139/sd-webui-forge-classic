@@ -58,7 +58,9 @@ def _save_option(name: str, value):
 
 
 def _sync_preset_controls(preset: str):
-    if preset != "ideogram":
+    from modules_forge.main_entry import preset_architecture
+
+    if preset_architecture(preset) != "ideogram":
         return [gr.skip() for _ in _preset_components]
 
     auto_vae_tiling = _auto_vae_tiling_value()

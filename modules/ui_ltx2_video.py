@@ -110,7 +110,9 @@ def _save_option(name: str, value):
 
 
 def _sync_preset_controls(preset: str):
-    if preset != "ltx2":
+    from modules_forge.main_entry import preset_architecture
+
+    if preset_architecture(preset) != "ltx2":
         return [gr.skip() for _ in _ltx_components]
 
     auto_vae_tiling = _auto_vae_tiling_value()

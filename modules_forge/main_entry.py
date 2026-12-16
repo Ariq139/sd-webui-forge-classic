@@ -758,6 +758,7 @@ def _load_presets(ui_checkpoint: str, ui_vae: list[str], ui_forge_unet_dtype: st
     ui_ltx2_video.unload()
     ui_ideogram.unload()
 
+    ui_forge_preset = preset_architecture(ui_forge_preset)
     if ui_forge_preset in NATIVE_PIPELINE_PRESETS:
         try:
             from modules import sd_models
