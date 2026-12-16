@@ -287,7 +287,7 @@ def create_output_panel(tabname, outdir, toprow=None):
                         # send the selected image's file object to the backend.
                         res.gallery.select(
                             fn=update_generation_info,
-                            js="(x, y, z) => [x, y, selected_gallery_index()]",
+                            js="(x, y, z) => [x, y, forgeGalleryEventSelectionIndex()]",
                             inputs=[res.generation_info, res.infotext, gallery_index],
                             outputs=[res.infotext],
                             queue=False,
