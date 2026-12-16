@@ -82,12 +82,13 @@ def _write_png(image, filename, info, quality):
         data = PngImagePlugin.PngInfo()
         for key, value in info:
             data.add_text(key, value)
-    fd, temp = tempfile.mkstemp(prefix=".forge-png-", suffix=".tmp", dir=os.path.dirname(filename))
-    os.close(fd)
+    temp = None
     try:
+        fd, temp = tempfile.mkstemp(prefix=".forge-png-", suffix=".tmp", dir=os.path.dirname(filename))
+        os.close(fd)
         image.save(temp, format="PNG", quality=quality, pnginfo=data)
         os.replace(temp, filename)
     finally:
         image.close()  # Only the copy; the gallery retains the original.
-        if os.path.exists(temp):
+        if temp is not None and os.path.exists(temp):
             os.unlink(temp)

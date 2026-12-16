@@ -55,10 +55,14 @@ _MAX_VALIDATIONS = 64
 def _validated_key(kernel_key, qdata, scale, bias):
     tensors = (qdata, scale) if bias is None else (qdata, scale, bias)
     try:
-        versions = tuple(t._version for t in tensors)
-    except RuntimeError:
+        # Tensor.data replacement can change storage without incrementing
+        # _version. Cover rebinding as well as genuine in-place edits.
+        identities = tuple((id(t), t._version, t.untyped_storage().data_ptr(),
+                            t.storage_offset(), tuple(t.shape), tuple(t.stride()),
+                            t.dtype, t.device) for t in tensors)
+    except (RuntimeError, AttributeError, TypeError):
         return None, tensors
-    return (kernel_key, tuple((id(t), version) for t, version in zip(tensors, versions))), tensors
+    return (kernel_key, identities), tensors
 
 
 def _validated_hit(stamp, tensors):
@@ -75,6 +79,10 @@ def _validated_hit(stamp, tensors):
 
 
 def launch(x, qdata, scale, bias):
+    if (type(x) is not torch.Tensor or not x.is_cuda or x.dtype != torch.float32
+            or not x.is_contiguous() or x.requires_grad or torch.is_grad_enabled()
+            or torch.compiler.is_compiling() or torch.cuda.is_current_stream_capturing()):
+        return None
     n, k = qdata.shape
     m = x.numel() // k
     if not (0 < m <= 2048 and k % 32 == 0 and n >= 64):

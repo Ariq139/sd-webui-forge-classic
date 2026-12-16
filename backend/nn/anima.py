@@ -170,10 +170,9 @@ class SelfCrossAttention(nn.Module):
             with shared_activation_scope(context, (self.k_proj, self.v_proj), allow_lora=type(self) is SelfCrossAttention):
                 packed = try_packed_projection_group(context, self.k_proj, self.v_proj, allow_lora=True) if type(self) is SelfCrossAttention else None
                 k, v = (self.k_proj(context), self.v_proj(context)) if packed is None else packed
-        q, k, v = map(
-            lambda t: rearrange(t, "b ... (h d) -> b ... h d", h=self.n_heads, d=self.head_dim),
-            (q, k, v),
-        )
+        q = rearrange(q, "b ... (h d) -> b ... h d", h=self.n_heads, d=self.head_dim)
+        k = rearrange(k, "b ... (h d) -> b ... h d", h=self.n_heads, d=self.head_dim)
+        v = rearrange(v, "b ... (h d) -> b ... h d", h=self.n_heads, d=self.head_dim)
 
         if self.is_SelfAttn and rope_emb is not None:
             q_scale, _, q_offload_stream = weights_manual_cast(self.q_norm, q)
