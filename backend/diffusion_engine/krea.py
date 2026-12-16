@@ -43,6 +43,7 @@ class Krea2(ForgeDiffusionEngine):
         self.forge_objects_after_applying_lora = self.forge_objects.shallow_copy()
 
         self.is_wan = True
+        self.use_shift = True
 
     def clear_raw_conditioning_cache(self):
         self.text_processing_engine_qwen.prompt_cache.clear()

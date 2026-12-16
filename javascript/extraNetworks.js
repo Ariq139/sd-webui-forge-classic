@@ -680,8 +680,7 @@ const extraNetworksRelatedCategories = {
 };
 
 function extraNetworksCurrentPreset() {
-    const presetInput = gradioApp().querySelector("#forge_ui_preset input");
-    return (presetInput?.value || "").toLowerCase();
+    return (gradioApp().querySelector("#forge_preset_architecture [data-forge-architecture]")?.dataset.forgeArchitecture || "").toLowerCase();
 }
 
 function extraNetworksCategoryPriorityOrder() {

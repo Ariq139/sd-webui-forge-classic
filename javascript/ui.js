@@ -905,7 +905,7 @@ function forgeSyncScrollableTabs() {
         if (!ready) {
             // Preserve preset visibility in Gradio's fallback menu.
             if (wrapper.parentElement.id === "tabs") {
-                const preset = root.querySelector("#forge_ui_preset input")?.value?.trim().toLowerCase();
+                const preset = root.querySelector("#forge_preset_architecture [data-forge-architecture]")?.dataset.forgeArchitecture;
                 const presets = {"LTX Video":"ltx2", "Ideogram 4":"ideogram"};
                 for (const button of wrapper.querySelectorAll(":scope > .overflow-menu > .overflow-dropdown > button")) {
                     const required = presets[button.textContent.trim()];

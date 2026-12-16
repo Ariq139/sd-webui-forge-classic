@@ -1,3 +1,4 @@
+import html
 import logging
 import math
 import os.path
@@ -22,7 +23,7 @@ from modules import (
     shared_items,
     ui_common,
 )
-from modules_forge.presets import PresetArch, get_capabilities, is_video, use_distill, use_shift
+from modules_forge.presets import Preset, PresetArch, get_capabilities, load_presets, reset_registration
 from modules_forge.native_models import compatible_model_directories, is_compatible_model, select_model_path
 
 logger = logging.getLogger("ui_models")
@@ -149,6 +150,39 @@ def vram_mode_change(mode: str, save: bool = True) -> bool:
     return True
 
 
+_presets: dict[str, Preset] = {}
+_default_presets: dict[str, Preset] = {}
+
+
+def preset_architecture(name: str) -> str:
+    preset = _presets.get(name)
+    return preset.arch if preset else name
+
+
+def selected_preset_name() -> str:
+    name = shared.opts.forge_preset_name
+    if name in _presets and preset_architecture(name) == shared.opts.forge_preset:
+        return name
+    default = _default_presets.get(shared.opts.forge_preset)
+    return default.name if default else next(iter(_presets))
+
+
+def preset_model_setting(arch, key, legacy, default):
+    name = selected_preset_name()
+    models = shared.opts.forge_preset_models
+    if key in models.get(name, {}):
+        return models[name][key]
+    if _default_presets.get(arch) is _presets.get(name):
+        return getattr(shared.opts, f"{legacy}_{arch}", default)
+    return default
+
+
+def save_preset_model_setting(key, value):
+    name = selected_preset_name()
+    models = shared.opts.forge_preset_models
+    return shared.opts.set("forge_preset_models", {**models, name: {**models.get(name, {}), key: value}})
+
+
 def make_checkpoint_manager_ui():
     global ui_forge_preset, ui_checkpoint, ui_vae, ui_forge_unet_dtype, ui_forge_vram_mode, _event_refresh
 
@@ -159,15 +193,13 @@ def make_checkpoint_manager_ui():
             shared.opts.set("sd_model_checkpoint", next(iter(sd_models.checkpoints_list.values())).name)
 
     ckpt_list, vae_list = refresh_models()
-    preset = getattr(shared.opts, "forge_preset", "sd")
-    allowed_presets = [p for p in PresetArch.choices() if p not in shared.cmd_opts.disable_preset]
+    global _default_presets, _presets
+    _default_presets, _presets = load_presets(set(shared.cmd_opts.disable_preset), main=True, legacy_options=shared.opts.data)
+    allowed_presets = list(_presets)
+    preset = preset_architecture(selected_preset_name()) if allowed_presets else None
     if not allowed_presets:
         raise ValueError("Forge requires at least one enabled UI preset")
-    if preset not in allowed_presets:
-        fallback = "sd" if "sd" in allowed_presets else allowed_presets[0]
-        logger.warning("Invalid or disabled saved preset %r; selecting %s", preset, fallback)
-        shared.opts.set("forge_preset", fallback)
-        preset = fallback
+    shared.opts.set("forge_preset", preset)
     ckpt_list = checkpoint_choices(preset, ckpt_list)
     checkpoint_value = checkpoint_value_for_preset(preset, ckpt_list)
     module_choices_value = module_choices()
@@ -186,8 +218,8 @@ def make_checkpoint_manager_ui():
 
     ui_forge_preset = gr.Dropdown(
         label="UI Preset",
-        value=shared.opts.forge_preset,
-        choices=sorted(p for p in PresetArch.choices() if p not in shared.cmd_opts.disable_preset) if shared.cmd_opts.sort_preset else [p for p in PresetArch.choices() if p not in shared.cmd_opts.disable_preset],
+        value=selected_preset_name(),
+        choices=sorted(allowed_presets) if shared.cmd_opts.sort_preset else allowed_presets,
         elem_id="forge_ui_preset",
     )
 
@@ -246,8 +278,8 @@ def make_checkpoint_manager_ui():
 
     def current_preset_only(callback):
         def apply(value, preset):
-            if preset == shared.opts.forge_preset:
-                callback(value, preset)
+            if preset == selected_preset_name():
+                callback(value, preset_architecture(preset))
         return wrap_queued_call(apply)
 
     ui_checkpoint.input(current_preset_only(checkpoint_change), inputs=[ui_checkpoint, ui_forge_preset], queue=False, show_progress=False)
@@ -275,7 +307,7 @@ def module_dropdown_update(preset: str):
 
     choices = module_choices()
     value = [] if preset in NATIVE_PIPELINE_PRESETS else valid_module_values(
-        getattr(shared.opts, f"forge_additional_modules_{preset}", []), choices
+        preset_model_setting(preset, "modules", "forge_additional_modules", []), choices
     )
     return gr.update(
         value=value,
@@ -320,7 +352,7 @@ def checkpoint_value_for_preset(preset: str, choices: list[str]) -> str | None:
     if preset in NATIVE_PIPELINE_PRESETS:
         value = ltx2_model_value() if preset == PresetArch.ltx2.name else ideogram_model_value()
         return value if value in choices else None
-    value = getattr(shared.opts, f"forge_checkpoint_{preset}", None) or shared.opts.sd_model_checkpoint
+    value = preset_model_setting(preset, "checkpoint", "forge_checkpoint", None) or shared.opts.sd_model_checkpoint
     value = str(value or "").strip()
     if value.lower() in {"none", "null"}:
         value = ""
@@ -444,12 +476,13 @@ def checkpoint_change(ckpt_name: str, preset: str, save=True, refresh=True) -> b
 
     new_ckpt_info = sd_models.get_closet_checkpoint_match(ckpt_name)
     current_ckpt_info = sd_models.get_closet_checkpoint_match(getattr(shared.opts, "sd_model_checkpoint", ""))
+    selection_changed = preset is not None and save_preset_model_setting("checkpoint", ckpt_name)
     if new_ckpt_info == current_ckpt_info:
-        return False
+        if save and selection_changed:
+            shared.opts.save(shared.config_filename)
+        return selection_changed
 
     shared.opts.set("sd_model_checkpoint", ckpt_name)
-    if preset is not None:
-        shared.opts.set(f"forge_checkpoint_{preset}", ckpt_name)
 
     if save:
         shared.opts.save(shared.config_filename)
@@ -480,12 +513,13 @@ def modules_change(module_values: list, preset: str, save=True, refresh=True) ->
     modules.sort()
 
     # skip further processing if value unchanged
+    selection_changed = preset is not None and save_preset_model_setting("modules", modules)
     if modules == getattr(shared.opts, "forge_additional_modules", []):
-        return False
+        if save and selection_changed:
+            shared.opts.save(shared.config_filename)
+        return selection_changed
 
     shared.opts.set("forge_additional_modules", modules)
-    if preset is not None:
-        shared.opts.set(f"forge_additional_modules_{preset}", modules)
 
     if save:
         shared.opts.save(shared.config_filename)
@@ -499,7 +533,7 @@ def dtype_change(dtype: str, preset: str, save=True, refresh=True) -> bool:
 
     shared.opts.set("forge_unet_storage_dtype", dtype)
     if preset is not None:
-        shared.opts.set(f"forge_unet_storage_dtype_{preset}", dtype)
+        save_preset_model_setting("dtype", dtype)
 
     if save:
         shared.opts.save(shared.config_filename)
@@ -514,24 +548,24 @@ def restore_standard_preset(preset: str):
         preset,
         shared_items.list_checkpoint_tiles(shared.opts.sd_checkpoint_dropdown_use_short),
     )
-    checkpoint = str(getattr(shared.opts, f"forge_checkpoint_{preset}", "") or "").strip()
+    checkpoint = str(preset_model_setting(preset, "checkpoint", "forge_checkpoint", "") or "").strip()
     if checkpoint not in choices:
         checkpoint = str(getattr(shared.opts, "sd_model_checkpoint", "") or "").strip()
     if checkpoint not in choices:
         checkpoint = choices[0] if choices else ""
 
-    modules = getattr(shared.opts, f"forge_additional_modules_{preset}", [])
+    modules = preset_model_setting(preset, "modules", "forge_additional_modules", [])
     modules = list(modules) if isinstance(modules, (list, tuple)) else []
     modules = [module_list[os.path.basename(module)] for module in modules if os.path.basename(module) in module_list]
-    dtype = getattr(shared.opts, f"forge_unet_storage_dtype_{preset}", "Automatic")
+    dtype = preset_model_setting(preset, "dtype", "forge_unet_storage_dtype", "Automatic")
 
     shared.opts.set("forge_additional_modules", modules)
-    shared.opts.set(f"forge_additional_modules_{preset}", modules)
+    save_preset_model_setting("modules", modules)
     shared.opts.set("forge_unet_storage_dtype", dtype)
-    shared.opts.set(f"forge_unet_storage_dtype_{preset}", dtype)
+    save_preset_model_setting("dtype", dtype)
     if checkpoint:
         shared.opts.set("sd_model_checkpoint", checkpoint)
-        shared.opts.set(f"forge_checkpoint_{preset}", checkpoint)
+        save_preset_model_setting("checkpoint", checkpoint)
     shared.opts.save(shared.config_filename)
     refresh_model_loading_parameters(refresh=bool(checkpoint))
 
@@ -584,6 +618,13 @@ def forge_main_entry():
             batch_count.step = 1
             batch_count.info = "0 = infinite"
 
+    hires_preset_fields = {
+        "sampler": get_a1111_ui_component("txt2img", "hr_sampler_name"),
+        "scheduler": get_a1111_ui_component("txt2img", "hr_scheduler"),
+        "width": get_a1111_ui_component("txt2img", "hr_resize_x"),
+        "height": get_a1111_ui_component("txt2img", "hr_resize_y"),
+    }
+    preset_arch_marker = gr.HTML("", elem_id="forge_preset_architecture", elem_classes=["forge-workspace-hidden"])
     output_targets = [
         ui_checkpoint,
         ui_vae,
@@ -616,22 +657,38 @@ def forge_main_entry():
         ui_img2img_batch_size,
         ui_txt2img_batch_count,
         ui_img2img_batch_count,
+        *[component for component in hires_preset_fields.values() if component is not None],
+        preset_arch_marker,
     ]
 
     from modules.call_queue import wrap_queued_call
 
+    def preset_updates(preset, checkpoint=None, **kwargs):
+        updates = on_preset_change(preset, checkpoint, **kwargs)
+        hires = _presets[selected_preset_name()].hr
+        for field, component in hires_preset_fields.items():
+            if component is not None:
+                value = getattr(hires, field)
+                updates.append(gr.update(value=value) if checkpoint is None and value else gr.skip())
+        updates.append(f'<span data-forge-architecture="{html.escape(preset, quote=True)}"></span>')
+        return updates
+
     # Commit preset and model state together, under the generation queue lock.
-    def apply_preset(preset):
-        if preset != shared.opts.forge_preset:
+    def apply_preset(name):
+        if name not in _presets:
+            return [gr.skip() for _ in output_targets]
+        preset = preset_architecture(name)
+        if name != selected_preset_name():
+            shared.opts.set("forge_preset_name", name)
             shared.opts.set("forge_preset", preset)
             shared.opts.save(shared.config_filename)
             _load_presets(None, None, None, preset)
-        return on_preset_change(preset)
+        return preset_updates(preset)
 
     def checkpoint_update(preset, checkpoint, t2i_cfg, hr_cfg, i2i_cfg):
-        if preset != shared.opts.forge_preset:
+        if preset != selected_preset_name():
             return [gr.skip() for _ in output_targets]
-        return on_preset_change(preset, checkpoint, current_cfg=(t2i_cfg, hr_cfg, i2i_cfg))
+        return preset_updates(preset_architecture(preset), checkpoint, current_cfg=(t2i_cfg, hr_cfg, i2i_cfg))
 
     # Only user input may commit a preset or reset generation fields.
     # A freshly connected browser must not enqueue a model change or wait
@@ -657,8 +714,9 @@ def forge_main_entry():
             # A redundant Dropdown output can reset its open/filter state
             # during hydration. Only synchronize when the server's preset
             # actually differs from the browser's component value.
-            preset_value = gr.skip() if browser_preset == preset else preset
-            return [preset_value, *on_preset_change(preset, apply_global=False), "<span data-forge-preset-ready='1'></span>"]
+            name = selected_preset_name()
+            preset_value = gr.skip() if browser_preset == name else name
+            return [preset_value, *preset_updates(preset, apply_global=False), "<span data-forge-preset-ready='1'></span>"]
         except Exception:
             logger.exception("Forge preset initialization failed")
             # Keep the ready marker absent. The browser must not restore
@@ -677,7 +735,7 @@ def forge_main_entry():
         if tab is None:
             continue
         ui_forge_preset.change(
-            fn=lambda preset, tab_id=tab_id: gr.update(visible=preset_tab_visible(tab_id, preset)),
+            fn=lambda preset, tab_id=tab_id: gr.update(visible=preset_tab_visible(tab_id, preset_architecture(preset))),
             inputs=[ui_forge_preset],
             outputs=[tab],
             queue=False,
@@ -727,22 +785,23 @@ def on_preset_change(preset: str, checkpoint_override: str | None = None, *, app
     capabilities = get_capabilities(preset, checkpoint)
     flux_schnell = preset == PresetArch.flux.name and "schnell" in str(checkpoint).lower()
 
-    if use_shift(preset):
-        d_args = {"visible": getattr(shared.opts, f"{preset}_show_shift", True), "label": "Shift"}
-    elif use_distill(preset) and not flux_schnell:
-        d_args = {"visible": True, "label": "Distilled CFG Scale"}
-    else:
-        d_args = {"visible": False}
+    defaults = _presets[selected_preset_name()]
+    is_flux = preset == PresetArch.flux.name
+    d_args = {
+        "visible": defaults.distill and not flux_schnell if is_flux else defaults.shift,
+        "label": "Distilled CFG Scale" if is_flux else "Shift",
+    }
+    cfg2 = "dcfg" if is_flux else "shift"
 
-    if (fps := is_video(preset)) > 1:
+    if (fps := defaults.fps or _default_presets[preset].fps) > 1:
         max_frames = fps * (30 if preset == PresetArch.ltx2.name else 15) + 1
         min_frames = 9 if preset == PresetArch.ltx2.name else 1
-        batch_args_t2i = {"minimum": min_frames, "maximum": max_frames, "step": 8 if preset == PresetArch.ltx2.name else fps, "label": "Frames", "value": getattr(shared.opts, f"{preset}_t2i_batch_size", 1)}
+        batch_args_t2i = {"minimum": min_frames, "maximum": max_frames, "step": 8 if preset == PresetArch.ltx2.name else fps, "label": "Frames", "value": defaults.t2i.batch_size}
     else:
-        batch_args_t2i = {"minimum": 1, "maximum": 8, "step": 1, "label": "Batch Size", "value": getattr(shared.opts, f"{preset}_t2i_batch_size", 1)}
+        batch_args_t2i = {"minimum": 1, "maximum": 8, "step": 1, "label": "Batch Size", "value": defaults.t2i.batch_size}
 
     batch_args_i2i = batch_args_t2i.copy()
-    batch_args_i2i["value"] = getattr(shared.opts, f"{preset}_i2i_batch_size", 1)
+    batch_args_i2i["value"] = defaults.i2i.batch_size
     if preset == PresetArch.ltx2.name:
         for frame_args in (batch_args_t2i, batch_args_i2i):
             # Bring legacy persisted frame values onto the supported UI lattice.
@@ -751,9 +810,9 @@ def on_preset_change(preset: str, checkpoint_override: str | None = None, *, app
 
     native_pipeline = preset in NATIVE_PIPELINE_PRESETS
     ideogram = preset == PresetArch.ideogram.name
-    t2i_cfg = getattr(shared.opts, f"{preset}_t2i_cfg", 1.0)
-    i2i_cfg = getattr(shared.opts, f"{preset}_i2i_cfg", 1.0)
-    hr_cfg = getattr(shared.opts, f"{preset}_t2i_hr_cfg", 1.0)
+    t2i_cfg = defaults.t2i.cfg
+    i2i_cfg = defaults.i2i.cfg
+    hr_cfg = defaults.hr.cfg
     # A checkpoint switch within the same preset changes capability/visibility
     # rules, not the user's parameter values. A real preset change still
     # applies its configured defaults.
@@ -812,12 +871,12 @@ def on_preset_change(preset: str, checkpoint_override: str | None = None, *, app
             interactive=bool(checkpoint_list),
         ),
         module_dropdown_update(preset),
-        gr.update(value=getattr(shared.opts, f"forge_unet_storage_dtype_{preset}", "Automatic"), visible=not native_pipeline, interactive=not native_pipeline),
+        gr.update(value=preset_model_setting(preset, "dtype", "forge_unet_storage_dtype", "Automatic"), visible=not native_pipeline, interactive=not native_pipeline),
         vram_mode_update(apply_global=apply_global),
         # ui_txt2img_steps, ui_txt2img_hr_steps, ui_img2img_steps
-        parameter_update(value=v) if (v := getattr(shared.opts, f"{preset}_t2i_step", 20)) > 0 else gr.skip(),
-        parameter_update(value=v, visible=not native_pipeline, interactive=not native_pipeline) if (v := getattr(shared.opts, f"{preset}_t2i_hr_step", 20)) > 0 else gr.skip(),
-        parameter_update(value=v, visible=not ideogram, interactive=not ideogram) if (v := getattr(shared.opts, f"{preset}_i2i_step", 20)) > 0 else gr.skip(),
+        parameter_update(value=v) if (v := defaults.t2i.step) > 0 else gr.skip(),
+        parameter_update(value=v, visible=not native_pipeline, interactive=not native_pipeline) if (v := defaults.hr.step) > 0 else gr.skip(),
+        parameter_update(value=v, visible=not ideogram, interactive=not ideogram) if (v := defaults.i2i.step) > 0 else gr.skip(),
         gr.update(visible=capabilities["hires"] and capabilities["txt2img"], interactive=capabilities["hires"] and capabilities["txt2img"]),
         gr.update(visible=capabilities["txt2img"], interactive=capabilities["negative_prompt"] and cfg_enabled(t2i_cfg)),
         gr.update(visible=capabilities["hires"] and capabilities["negative_prompt"], interactive=capabilities["negative_prompt"] and cfg_enabled(hr_cfg)),
@@ -825,23 +884,23 @@ def on_preset_change(preset: str, checkpoint_override: str | None = None, *, app
         gr.update(visible=capabilities["img2img"] and capabilities["img2img_denoising"], interactive=capabilities["img2img"] and capabilities["img2img_denoising"]),
         gr.update(visible=False),
         # ui_txt2img_sampler, ui_img2img_sampler, ui_txt2img_scheduler, ui_img2img_scheduler
-        parameter_update(value=getattr(shared.opts, f"{preset}_t2i_sampler", "Euler"), visible=capabilities["txt2img"] and capabilities["standard_sampling"], interactive=capabilities["txt2img"] and capabilities["standard_sampling"]),
-        parameter_update(value=getattr(shared.opts, f"{preset}_i2i_sampler", "Euler"), visible=capabilities["img2img"] and not native_pipeline, interactive=capabilities["img2img"] and not native_pipeline),
-        parameter_update(value=getattr(shared.opts, f"{preset}_t2i_scheduler", "Simple"), visible=capabilities["txt2img"] and capabilities["standard_sampling"], interactive=capabilities["txt2img"] and capabilities["standard_sampling"]),
-        parameter_update(value=getattr(shared.opts, f"{preset}_i2i_scheduler", "Simple"), visible=capabilities["img2img"] and not native_pipeline, interactive=capabilities["img2img"] and not native_pipeline),
+        parameter_update(value=defaults.t2i.sampler, visible=capabilities["txt2img"] and capabilities["standard_sampling"], interactive=capabilities["txt2img"] and capabilities["standard_sampling"]),
+        parameter_update(value=defaults.i2i.sampler, visible=capabilities["img2img"] and not native_pipeline, interactive=capabilities["img2img"] and not native_pipeline),
+        parameter_update(value=defaults.t2i.scheduler, visible=capabilities["txt2img"] and capabilities["standard_sampling"], interactive=capabilities["txt2img"] and capabilities["standard_sampling"]),
+        parameter_update(value=defaults.i2i.scheduler, visible=capabilities["img2img"] and not native_pipeline, interactive=capabilities["img2img"] and not native_pipeline),
         # ui_txt2img_width, ui_img2img_width, ui_txt2img_height, ui_img2img_height
-        parameter_update(value=v, visible=capabilities["txt2img"], interactive=capabilities["txt2img"]) if (v := getattr(shared.opts, f"{preset}_t2i_width", 1024)) > 0 else gr.skip(),
-        parameter_update(value=v, visible=capabilities["img2img"], interactive=capabilities["img2img"]) if (v := getattr(shared.opts, f"{preset}_i2i_width", 1024)) > 0 else gr.skip(),
-        parameter_update(value=v, visible=capabilities["txt2img"], interactive=capabilities["txt2img"]) if (v := getattr(shared.opts, f"{preset}_t2i_height", 1024)) > 0 else gr.skip(),
-        parameter_update(value=v, visible=capabilities["img2img"], interactive=capabilities["img2img"]) if (v := getattr(shared.opts, f"{preset}_i2i_height", 1024)) > 0 else gr.skip(),
+        parameter_update(value=v, visible=capabilities["txt2img"], interactive=capabilities["txt2img"]) if (v := defaults.t2i.width) > 0 else gr.skip(),
+        parameter_update(value=v, visible=capabilities["img2img"], interactive=capabilities["img2img"]) if (v := defaults.i2i.width) > 0 else gr.skip(),
+        parameter_update(value=v, visible=capabilities["txt2img"], interactive=capabilities["txt2img"]) if (v := defaults.t2i.height) > 0 else gr.skip(),
+        parameter_update(value=v, visible=capabilities["img2img"], interactive=capabilities["img2img"]) if (v := defaults.i2i.height) > 0 else gr.skip(),
         # ui_txt2img_cfg, ui_txt2img_hr_cfg, ui_img2img_cfg
         parameter_update(force_value=not capabilities["cfg"], value=t2i_cfg, visible=capabilities["txt2img"], interactive=capabilities["cfg"]),
         parameter_update(force_value=not capabilities["cfg"], value=hr_cfg, visible=capabilities["hires"] and capabilities["txt2img"], interactive=capabilities["cfg"]),
         parameter_update(force_value=not capabilities["cfg"], value=i2i_cfg, visible=capabilities["img2img"], interactive=capabilities["cfg"]),
         # ui_txt2img_distilled_cfg, ui_img2img_distilled_cfg, ui_txt2img_hr_distilled_cfg
-        parameter_update(value=getattr(shared.opts, f"{preset}_t2i_dcfg", 3.0), **d_args),
-        parameter_update(value=getattr(shared.opts, f"{preset}_t2i_hr_dcfg", 3.0), **d_args),
-        parameter_update(value=getattr(shared.opts, f"{preset}_i2i_dcfg", 3.0), **d_args),
+        parameter_update(value=getattr(defaults.t2i, cfg2), **d_args),
+        parameter_update(value=getattr(defaults.hr, cfg2), **d_args),
+        parameter_update(value=getattr(defaults.i2i, cfg2), **d_args),
         # ui_txt2img_batch_size, ui_img2img_batch_size
         parameter_update(force_value=not capabilities["txt2img_batch_size"], **t2i_batch_size_args),
         parameter_update(force_value=not capabilities["img2img_batch_size"], **i2i_batch_size_args),
@@ -862,6 +921,7 @@ def capture_callbacks():
     global _CALLBACK_SET
     _CALLBACK_SET = False
     _refresh_callbacks.clear()
+    reset_registration()
 
 
 def on_refresh_checkpoint(callback: Callable, inputs: list[gr.components.Component] = None, outputs: list[gr.components.Component] = None):

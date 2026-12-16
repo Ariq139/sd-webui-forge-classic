@@ -100,7 +100,7 @@ class State:
         log.info("Received stop generating request")
 
     def nextjob(self):
-        if shared.opts.live_previews_enable and shared.opts.show_progress_every_n_steps == -1:
+        if shared.opts.live_previews_enable and self._live_preview_interval(shared.opts.use_live_previews_percent) < 0:
             self.do_set_current_image()
 
         self.job_no += 1
@@ -162,13 +162,21 @@ class State:
 
         devices.torch_gc()
 
+    def _live_preview_interval(self, use_percent: bool) -> int:
+        if use_percent:
+            percent: float = shared.opts.show_progress_every_n_percent
+            return -1 if percent > 0.95 else max(round(self.sampling_steps * percent), 1)
+        else:
+            return shared.opts.show_progress_every_n_steps
+
     @torch.inference_mode()
     def set_current_image(self):
-        if not shared.opts.live_previews_enable or shared.opts.show_progress_every_n_steps == -1:
+        interval: int = self._live_preview_interval(shared.opts.use_live_previews_percent)
+        if not shared.opts.live_previews_enable or interval < 0:
             return
         if self.preview_step >= self.sampling_steps:
             return
-        if self.preview_step - self.current_image_sampling_step >= shared.opts.show_progress_every_n_steps:
+        if self.preview_step - self.current_image_sampling_step >= interval:
             self.do_set_current_image()
 
     @torch.inference_mode()
@@ -194,7 +202,7 @@ class State:
                 else:
                     self.assign_current_image(modules.sd_samplers.sample_to_image(self.current_latent))
 
-            self.current_image_sampling_step = self.sampling_step
+            self.current_image_sampling_step = self.preview_step
 
         except Exception:
             errors.record_exception()

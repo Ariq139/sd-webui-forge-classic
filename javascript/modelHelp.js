@@ -23,9 +23,9 @@
     onAfterUiUpdate(() => {
         if (link == null) return;
 
-        const preset = document.getElementById("forge_ui_preset")?.querySelector("input");
-        if (preset == null) return;
-        if (["sd", "xl"].includes(preset.value)) {
+        const preset = gradioApp().querySelector("#forge_preset_architecture [data-forge-architecture]")?.dataset.forgeArchitecture;
+        if (!preset) return;
+        if (["sd", "xl"].includes(preset)) {
             link.style.visibility = "hidden";
             return;
         }

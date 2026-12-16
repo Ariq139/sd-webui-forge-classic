@@ -148,15 +148,21 @@ def _sync_preset_controls(preset: str):
 
 
 def _sync_model_to_page(preset: str, model_path: str):
-    return (model_path or "") if preset == "ltx2" else gr.skip()
+    from modules_forge.main_entry import preset_architecture
+
+    return (model_path or "") if preset_architecture(preset) == "ltx2" else gr.skip()
 
 
 def _sync_model_to_quicksettings(preset: str, model_path: str):
-    return model_path if preset == "ltx2" else gr.skip()
+    from modules_forge.main_entry import preset_architecture
+
+    return model_path if preset_architecture(preset) == "ltx2" else gr.skip()
 
 
 def _sync_decoder_to_page(preset: str, decoder: str):
-    return decoder if preset == "ltx2" else gr.skip()
+    from modules_forge.main_entry import preset_architecture
+
+    return decoder if preset_architecture(preset) == "ltx2" else gr.skip()
 
 
 def bind_preset(preset_component, checkpoint_component=None, decoder_component=None):

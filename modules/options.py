@@ -215,6 +215,11 @@ class Options:
         except FileNotFoundError:
             self.data = {}
 
+        accordion = self.data.get("quicksettings_accordion")
+        if isinstance(accordion, bool):
+            starts_closed = self.data.get("quicksettings_accordion_starts_closed", False)
+            self.data["quicksettings_accordion"] = ("Closed" if starts_closed else "Opened") if accordion else "Off"
+
         bad_settings = 0
         for k, v in self.data.items():
             info = self.data_labels.get(k, None)

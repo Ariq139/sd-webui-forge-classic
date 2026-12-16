@@ -187,6 +187,7 @@ def sample_euler(model, x, sigmas, extra_args=None, callback=None, disable=None,
             dt = sigmas[i + 1] - sigma_hat
             # Euler method
             x = x + d * dt
+        del denoised, d
     return x
 
 
@@ -213,6 +214,7 @@ def sample_euler_ancestral(model, x, sigmas, extra_args=None, callback=None, dis
             # Euler method
             dt = sigma_down - sigmas[i]
             x = x + d * dt + noise_sampler(sigmas[i], sigmas[i + 1]) * s_noise * sigma_up
+            del denoised, d
     return x
 
 
@@ -241,6 +243,7 @@ def sample_euler_ancestral_RF(model, x, sigmas, extra_args=None, callback=None, 
             # Euler method
             sigma_down_i_ratio = sigma_down / sigmas[i]
             x = sigma_down_i_ratio * x + (1 - sigma_down_i_ratio) * denoised
+            del denoised
             if eta > 0:
                 x = (alpha_ip1 / alpha_down) * x + noise_sampler(sigmas[i], sigmas[i + 1]) * s_noise * renoise_coeff
     return x
@@ -355,6 +358,7 @@ def sample_lms(model, x, sigmas, extra_args=None, callback=None, disable=None, o
             cur_order = min(i + 1, order)
             coeffs = [linear_multistep_coeff(cur_order, sigmas_cpu, i, j) for j in range(cur_order)]
             x = x + sum(coeff * d for coeff, d in zip(coeffs, reversed(ds)))
+        del denoised
     return x
 
 
@@ -547,6 +551,7 @@ def sample_dpmpp_2m(model, x, sigmas, extra_args=None, callback=None, disable=No
                     r = h_last / h
                     denoised_d = (1 + 1 / (2 * r)) * denoised - (1 / (2 * r)) * old_denoised
                     x = (sigma_fn(t_next) / sigma_fn(t)) * x - (-h).expm1() * denoised_d
+            del denoised_d
             old_denoised = denoised
     return x
 
@@ -656,12 +661,14 @@ def sample_dpmpp_3m_sde(model, x, sigmas, extra_args=None, callback=None, disabl
                 phi_2 = h_eta.neg().expm1() / h_eta + 1
                 phi_3 = phi_2 / h_eta - 0.5
                 x = x + (alpha_t * phi_2) * d1 - (alpha_t * phi_3) * d2
+                del d1_0, d1_1, d1, d2
             elif h_1 is not None:
                 # DPM-Solver++(2M) SDE
                 r = h_1 / h
                 d = (denoised - denoised_1) / r
                 phi_2 = h_eta.neg().expm1() / h_eta + 1
                 x = x + (alpha_t * phi_2) * d
+                del d
 
             if eta > 0 and s_noise > 0:
                 x = x + noise_sampler(sigmas[i], sigmas[i + 1]) * sigmas[i + 1] * (-2 * h * eta).expm1().neg().sqrt() * s_noise
@@ -686,6 +693,7 @@ def sample_lcm(model, x, sigmas, extra_args=None, callback=None, disable=None, n
         x = denoised
         if sigma_control.value(i + 1) > 0:
             x = model.inner_model.predictor.noise_scaling(sigmas[i + 1], noise_sampler(sigmas[i], sigmas[i + 1]), x)
+        del denoised
     return x
 
 
@@ -842,6 +850,7 @@ def res_multistep(model, x, sigmas, extra_args=None, callback=None, disable=None
                 d = to_d(x, sigmas[i], denoised)
                 dt = sigma_down - sigmas[i]
                 x = x + d * dt
+            del d
         else:
             # Second order multistep method in https://arxiv.org/pdf/2308.02157
             t, t_old, t_next, t_prev = t_fn(sigmas[i]), t_fn(old_sigma_down), t_fn(sigma_down), t_fn(sigmas[i - 1])
@@ -972,6 +981,7 @@ def sample_er_sde(model, x, sigmas, extra_args=None, callback=None, disable=None
                     s_u = torch.sum((lambda_pos - er_lambda_s) / scaled_pos) * lambda_step_size
                     denoised_u = (denoised_d - old_denoised_d) / ((er_lambda_s - er_lambdas[i - 2]) / 2)
                     x = x + alpha_t * ((dt**2) / 2 + s_u * noise_scaler(er_lambda_t)) * denoised_u
+                    del denoised_u
                 old_denoised_d = denoised_d
 
             if s_noise > 0:
