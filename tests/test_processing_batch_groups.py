@@ -29,6 +29,78 @@ class ProcessingBatchGroupTests(unittest.TestCase):
 
         cls.processing = processing
 
+    def test_krea_dynamic_prompts_keep_distinct_pairs_in_separate_batches(self):
+        from backend.diffusion_engine.krea import Krea2
+
+        p = self.processing.StableDiffusionProcessingTxt2Img(
+            prompt="template", negative_prompt="", batch_size=2, n_iter=2,
+            seed=100, subseed=200,
+        )
+        p.all_prompts = ["cat", "dog", "cat", "dog"]
+        p.all_negative_prompts = ["clean", "noisy", "clean", "noisy"]
+        p.all_seeds = [100, 101, 102, 103]
+        p.all_subseeds = [200, 201, 202, 203]
+        p.disable_extra_networks = True
+        krea = object.__new__(Krea2)
+
+        with mock.patch.object(self.processing.shared, "sd_model", krea):
+            self.processing._split_batches_for_extra_networks(p)
+
+        # Group by resolved positive AND negative prompt. Sampling may
+        # reorder homogeneous groups; the output ledger restores image order.
+        self.assertEqual(p._extra_network_batch_plan, [[0, 2], [1, 3]])
+        self.assertEqual(p.n_iter, 2)
+        batches = [
+            [(p.all_prompts[index], p.all_negative_prompts[index], p.all_seeds[index])
+             for index in indices]
+            for indices in p._extra_network_batch_plan
+        ]
+        self.assertEqual(batches, [
+            [("cat", "clean", 100), ("cat", "clean", 102)],
+            [("dog", "noisy", 101), ("dog", "noisy", 103)],
+        ])
+        output = ["cat0", "cat2", "dog1", "dog3"]
+        records = [(0, 0, 0, 1), (2, 1, 1, 2), (1, 2, 2, 3), (3, 3, 3, 4)]
+        ordered, _ = restore_grouped_output_order(output, records, [])
+        self.assertEqual(ordered, ["cat0", "dog1", "cat2", "dog3"])
+
+    def test_krea_negative_prompts_alone_split_a_batch(self):
+        from backend.diffusion_engine.krea import Krea2
+
+        p = self.processing.StableDiffusionProcessingTxt2Img(
+            prompt="fixed", batch_size=3, n_iter=1,
+        )
+        p.all_prompts = ["same", "same", "same"]
+        p.all_negative_prompts = ["x", "y", "x"]
+        with mock.patch.object(self.processing.shared, "sd_model", object.__new__(Krea2)):
+            self.processing._split_batches_for_extra_networks(p)
+        self.assertEqual(p._extra_network_batch_plan, [[0, 2], [1]])
+
+    def test_other_models_do_not_split_on_dynamic_prompt_text_alone(self):
+        p = self.processing.StableDiffusionProcessingTxt2Img(
+            prompt="template", batch_size=3, n_iter=1,
+        )
+        p.all_prompts = ["a", "b", "c"]
+        p.all_negative_prompts = ["", "", ""]
+        with mock.patch.object(self.processing.shared, "sd_model", object()):
+            self.processing._split_batches_for_extra_networks(p)
+        self.assertIsNone(p._extra_network_batch_plan)
+        self.assertEqual(p.batch_size, 3)
+        self.assertEqual(p.n_iter, 1)
+
+    def test_krea_reuses_full_batch_for_identical_expanded_prompts(self):
+        from backend.diffusion_engine.krea import Krea2
+
+        p = self.processing.StableDiffusionProcessingTxt2Img(
+            prompt="template", batch_size=4, n_iter=1,
+        )
+        p.all_prompts = ["same"] * 4
+        p.all_negative_prompts = [""] * 4
+        with mock.patch.object(self.processing.shared, "sd_model", object.__new__(Krea2)):
+            self.processing._split_batches_for_extra_networks(p)
+        self.assertIsNone(p._extra_network_batch_plan)
+        self.assertEqual(p.batch_size, 4)
+
     def test_infinite_refresh_reruns_prompt_processing_after_lora_grouping(self):
         processing = self.processing
         p = processing.StableDiffusionProcessingTxt2Img(
