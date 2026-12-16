@@ -2289,24 +2289,37 @@ body.resizing .resize-handle {
     }
 
     #quicksettings {
-        flex-wrap: wrap !important;
         gap: 0.5rem !important;
     }
 
-    #quicksettings > * {
+    /* #quicksettings is a vertical Gradio Column containing two Rows.
+       Do not apply a horizontal 18rem flex basis to the Column's children:
+       in a column it becomes a vertical minimum and leaves a large blank
+       region between Quicksettings and the generation tabs on phones. */
+    #quicksettings > .quicksettings_row {
+        flex: 0 0 auto !important;
+        width: 100% !important;
+        min-width: 0 !important;
+        flex-wrap: wrap !important;
+        align-items: flex-start;
+    }
+
+    /* Apply horizontal sizing only inside the actual Gradio Rows. */
+    #quicksettings .quicksettings_row > * {
         min-width: min(100%, 18rem) !important;
+        width: auto !important;
         flex: 1 1 18rem !important;
     }
 
     /* The desktop quicksetting inputs are intentionally compact. On mobile,
        make the whole stacked control the dropdown hit target. */
-    #quicksettings > #forge_ui_preset input,
-    #quicksettings > #forge_ui_dtype input,
-    #quicksettings > #forge_vram_mode input {
+    #quicksettings .quicksettings_row #forge_ui_preset input,
+    #quicksettings .quicksettings_row #forge_ui_dtype input,
+    #quicksettings .quicksettings_row #forge_vram_mode input {
         width: 100% !important;
     }
 
-    #quicksettings > #forge_refresh_checkpoint {
+    #quicksettings .quicksettings_row > #forge_refresh_checkpoint {
         flex: 0 0 2.5rem !important;
         width: 2.5rem !important;
         min-width: 2.5rem !important;
