@@ -931,14 +931,20 @@ def _refresh_infinite_batch(p: StableDiffusionProcessing):
     seed_offset = 0 if seed_is_sequence or p.subseed_strength != 0 else offset
     subseed_offset = 0 if subseed_is_sequence else offset
 
-    # Reset the prompt arrays before rerunning optional processing scripts.
-    # Dynamic Prompts then sees the original template and expands a fresh
-    # batch, while no extension simply keeps the static prompt.
+    # Re-read selected styles so edits made during an infinite job take effect
+    # on the next logical cycle, never on a partially completed LoRA group.
+    # Keep the raw template to avoid accumulating duplicate style fragments.
+    if p.styles:
+        shared.prompt_styles.reload()
+    styled_prompt = shared.prompt_styles.apply_styles_to_prompt(base_prompt, p.styles)
+    styled_negative_prompt = shared.prompt_styles.apply_negative_styles_to_prompt(base_negative_prompt, p.styles)
     p.prompt = base_prompt
     p.negative_prompt = base_negative_prompt
     p.batch_size = batch_size
-    p.all_prompts = [base_prompt]
-    p.all_negative_prompts = [base_negative_prompt]
+    p.all_prompts = [styled_prompt]
+    p.all_negative_prompts = [styled_negative_prompt]
+    p.main_prompt = styled_prompt
+    p.main_negative_prompt = styled_negative_prompt
     p.n_iter = 1
     p.seed = int(base_seeds[0]) + seed_offset
     p.subseed = int(base_subseeds[0]) + subseed_offset
@@ -952,6 +958,9 @@ def _refresh_infinite_batch(p: StableDiffusionProcessing):
     ]
 
     inf.reset_hr_prompts(p, batch_size)
+    if getattr(p, "enable_hr", False):
+        p.all_hr_prompts = [shared.prompt_styles.apply_styles_to_prompt(x, p.styles) for x in p.all_hr_prompts]
+        p.all_hr_negative_prompts = [shared.prompt_styles.apply_negative_styles_to_prompt(x, p.styles) for x in p.all_hr_negative_prompts]
     if p.scripts is not None:
         p.scripts.process(p)
 
@@ -1232,18 +1241,19 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
         p.extra_generation_params["Batch count"] = "Infinite"
 
     p.fill_fields_from_opts()
+    if p.infinite_generation:
+        # Preserve raw prompts before setup_prompts applies initial styles.
+        # Every subsequent cycle must regenerate from these original inputs.
+        p._infinite_prompt_template = p.prompt[0] if isinstance(p.prompt, list) else p.prompt
+        p._infinite_negative_prompt_template = p.negative_prompt[0] if isinstance(p.negative_prompt, list) else p.negative_prompt
+        p._infinite_batch_size = p.batch_size
     p.setup_prompts()
 
-    if p.infinite_generation:
-        # Keep the styled template and requested batch size stable. LoRA
-        # grouping may reduce p.batch_size for the current pass, but a fresh
-        # prompt script run must still see the original request.
-        p._infinite_prompt_template = p.all_prompts[0]
-        p._infinite_negative_prompt_template = p.all_negative_prompts[0]
-        p._infinite_batch_size = p.batch_size
-        if getattr(p, "enable_hr", False):
-            p._infinite_hr_prompts_template = list(p.all_hr_prompts)
-            p._infinite_hr_negative_prompts_template = list(p.all_hr_negative_prompts)
+    if p.infinite_generation and getattr(p, "enable_hr", False):
+        # setup_prompts resolves empty HR prompts to the raw first-pass
+        # templates. Keep those inputs for future style reloads.
+        p._infinite_hr_prompts_template = list(p.hr_prompt) if isinstance(p.hr_prompt, list) else [p.hr_prompt]
+        p._infinite_hr_negative_prompts_template = list(p.hr_negative_prompt) if isinstance(p.hr_negative_prompt, list) else [p.hr_negative_prompt]
 
     if isinstance(seed, list):
         p.all_seeds = seed
