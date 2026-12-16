@@ -1,6 +1,25 @@
 // Prompt-style editors stay mounted in their original Gradio component tree.
 // Opening/closing is a DOM operation, not a queued Gradio event.
 let forgeActiveStyleDialog = null;
+// A Gradio dropdown can remove its option on mousedown before the click
+// arrives. Remember where that interaction started, not just the click target.
+let forgeStylePointerStartedInside = false;
+
+function forgeStyleDialogPointerDown(event) {
+    const active = forgeActiveStyleDialog;
+    if (!active) {
+        forgeStylePointerStartedInside = false;
+        return;
+    }
+    const path = event.composedPath();
+    const bounds = active.dialog.getBoundingClientRect();
+    const inBounds = event.clientX >= bounds.left && event.clientX <= bounds.right &&
+        event.clientY >= bounds.top && event.clientY <= bounds.bottom;
+    // Fixed-position dropdown options may extend outside the editor rectangle.
+    // Distinguish a child option from a click on the popover backdrop.
+    forgeStylePointerStartedInside = path.includes(active.dialog) &&
+        (path[0] !== active.dialog || inBounds);
+}
 
 function forgeStyleDialogElement(id) {
     return gradioApp().getElementById(id) || document.getElementById(id);
@@ -10,6 +29,7 @@ function forgeCloseStyleDialog(id, restoreFocus = true) {
     const active = forgeActiveStyleDialog;
     if (!active || (id && active.dialog.id !== id)) return;
     forgeActiveStyleDialog = null;
+    forgeStylePointerStartedInside = false;
     active.mountObserver?.disconnect();
     if (active.dialog.hasAttribute("popover")) {
         try { active.dialog.hidePopover(); } catch (_) {}
@@ -54,6 +74,8 @@ function forgeOpenStyleDialog(trigger, id) {
 }
 
 function forgeStyleDialogClick(event) {
+    const pointerStartedInside = forgeStylePointerStartedInside;
+    forgeStylePointerStartedInside = false;
     const path = event.composedPath();
     const trigger = path.find(node => node.matches?.(".forge-style-dialog-trigger"));
     if (trigger) {
@@ -83,10 +105,19 @@ function forgeStyleDialogClick(event) {
         return;
     }
     const bounds = active.dialog.getBoundingClientRect();
-    // Native popover backdrop clicks may be retargeted to the dialog.
-    const outside = !path.includes(active.dialog) || (event.detail > 0 &&
+    // Fixed-position Gradio options can be outside the dialog rectangle.
+    // Only direct, out-of-bounds dialog targets can be backdrop dismissals.
+    // If an option unmounted on mousedown, its subsequent click can be
+    // retargeted outside the dialog. Consume that click, not the editor.
+    const backdrop = !pointerStartedInside && path[0] === active.dialog && event.detail > 0 &&
         (event.clientX < bounds.left || event.clientX > bounds.right ||
-         event.clientY < bounds.top || event.clientY > bounds.bottom));
+         event.clientY < bounds.top || event.clientY > bounds.bottom);
+    const outside = !pointerStartedInside && (!path.includes(active.dialog) || backdrop);
+    if (pointerStartedInside && !path.includes(active.dialog)) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        return;
+    }
     if (outside) {
         event.preventDefault();
         event.stopImmediatePropagation();
@@ -121,6 +152,8 @@ function forgeCheckStyleDialogMount() {
         forgeCloseStyleDialog(active.dialog.id, false);
 }
 
+document.addEventListener("pointerdown", forgeStyleDialogPointerDown, true);
+document.addEventListener("pointercancel", () => { forgeStylePointerStartedInside = false; }, true);
 document.addEventListener("click", forgeStyleDialogClick, true);
 document.addEventListener("keydown", forgeStyleDialogKey, true);
 window.addEventListener("pagehide", () => forgeCloseStyleDialog(null, false));

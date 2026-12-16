@@ -82,7 +82,14 @@ async def async_move_files_to_cache(data, block, postprocess=False, check_in_upl
 
     async def _move_to_cache(d: dict):
         payload = FileData(**d)
-        payload.path = payload.path.rsplit("?", 1)[0]
+        raw_path = payload.path
+        payload.path = raw_path.rsplit("?", 1)[0]
+        # The saved filename's mtime is a browser cache-buster, not part
+        # of the filesystem path. Preserve it only for files we explicitly
+        # registered, never for client-supplied or arbitrary query strings.
+        version = raw_path[len(payload.path) + 1:] if raw_path != payload.path else ""
+        cache_buster = ("?" + version if version and version.replace(".", "", 1).isdigit()
+                        and check_tmp_file(shared.demo, payload.path) else "")
 
         if payload.url and postprocess and client_utils.is_http_url_like(payload.url):
             payload.path = payload.url
@@ -92,6 +99,10 @@ async def async_move_files_to_cache(data, block, postprocess=False, check_in_upl
             if check_tmp_file(shared.demo, payload.path):
                 temp_file_path = payload.path
             else:
+                # Respect Gradio's blocked/allowed-path security contract for
+                # paths not explicitly registered by this server instance.
+                if not client_utils.is_http_url_like(payload.path):
+                    gradio.processing_utils._check_allowed(payload.path, check_in_upload_folder)
                 if check_in_upload_folder and not client_utils.is_http_url_like(payload.path):
                     path = os.path.abspath(payload.path)
                     if not is_in_or_equal(path, get_upload_folder()):
@@ -113,7 +124,7 @@ async def async_move_files_to_cache(data, block, postprocess=False, check_in_upl
             url = payload.path
         else:
             url = f"{url_prefix}{payload.path}"
-        payload.url = url
+        payload.url = url + cache_buster if not client_utils.is_http_url_like(url) else url
 
         return payload.model_dump()
 

@@ -42,6 +42,30 @@ class GalleryBrowserTests(unittest.TestCase):
         self.addCleanup(lambda: self.assertEqual(errors, []))
         return page
 
+    def test_gallery_select_index_precedes_gradio_selected_class_update(self):
+        page = self.page(390)
+        page.set_content("""<!doctype html>
+            <div id="tabs"><div class="tab-wrapper"><div class="tab-container">
+                <button role="tab" aria-selected="true" data-tab-id="txt2img"></button>
+            </div></div></div>
+            <div id="txt2img_gallery" class="gradio-gallery">
+                <button id="first" class="thumbnail-item thumbnail-small selected">First</button>
+                <button id="second" class="thumbnail-item thumbnail-small">Second</button>
+            </div><button id="outside">Outside</button>""")
+        page.evaluate("window.gradioApp = () => document")
+        js = (ROOT / "javascript" / "ui.js").read_text()
+        part = js[js.index("function active_gallery()"):js.index("function gallery_container_buttons(")]
+        page.add_script_tag(content=part)
+
+        # The capture listener sees the newly clicked item before Gradio
+        # updates .selected; a second read cannot reuse the stale click.
+        page.locator("#second").click()
+        self.assertEqual(page.evaluate("forgeGalleryEventSelectionIndex()"), 1)
+        self.assertEqual(page.evaluate("forgeGalleryEventSelectionIndex()"), 0)
+        page.locator("#second").click()
+        page.locator("#outside").click()
+        self.assertEqual(page.evaluate("forgeGalleryEventSelectionIndex()"), 0)
+
     def test_responsive_gallery_and_native_progress_style(self):
         page = self.page(390)
         page.set_content("""<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">

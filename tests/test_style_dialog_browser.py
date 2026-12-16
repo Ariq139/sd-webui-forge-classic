@@ -115,6 +115,60 @@ class StyleDialogBrowserTests(unittest.TestCase):
         trigger.click()
         self.assertTrue(dialog.is_visible())
 
+    def test_fixed_position_style_selection_keeps_editor_open(self):
+        # Gradio's options are position:fixed and can extend beyond the
+        # editor bounds. Mousedown may remove an option before click arrives.
+        for fallback in (False, True):
+            with self.subTest(fallback=fallback):
+                page = self.fixture(fallback=fallback)
+                page.locator('#txt2img_styles_edit_button').click()
+                dialog = page.locator('#txt2img_styles_dialog')
+                page.evaluate('''() => {
+                    const dialog = document.querySelector('#txt2img_styles_dialog');
+                    dialog.style.height = '230px';
+                    dialog.style.maxHeight = '230px';
+                    const bounds = dialog.getBoundingClientRect();
+                    const option = document.createElement('button');
+                    option.id = 'style_option';
+                    option.setAttribute('role', 'option');
+                    option.textContent = 'Selected style';
+                    option.style.cssText = `position:fixed;left:${bounds.left+30}px;top:${bounds.bottom+12}px;width:160px;height:40px;z-index:3000`;
+                    option.onclick = () => { calls.selected = (calls.selected || 0) + 1; };
+                    dialog.querySelector('.styler').append(option);
+                }''')
+                bounds = dialog.bounding_box()
+                option = page.locator('#style_option')
+                rect = option.bounding_box()
+                self.assertGreater(rect['y'], bounds['y'] + bounds['height'])
+                coords = {'clientX': rect['x'] + 10, 'clientY': rect['y'] + 10}
+                option.dispatch_event('pointerdown', {'pointerType': 'touch', **coords})
+                option.dispatch_event('click', {'detail': 1, **coords})
+                self.assertEqual(page.evaluate('calls.selected'), 1)
+                self.assertTrue(dialog.is_visible())
+
+                # Simulate selection removing its option on mousedown.
+                page.evaluate('''() => {
+                    const option = document.createElement('button');
+                    option.id = 'removing_style_option';
+                    option.addEventListener('mousedown', () => {
+                        calls.selected++;
+                        option.remove();
+                    });
+                    document.querySelector('#txt2img_styles_dialog .styler').append(option);
+                }''')
+                removing = page.locator('#removing_style_option')
+                removing.dispatch_event('pointerdown', {'pointerType': 'touch', **coords})
+                removing.dispatch_event('mousedown')
+                page.locator('#outside').dispatch_event('click', {'detail': 1, **coords})
+                self.assertEqual(page.evaluate('calls.selected'), 2)
+                self.assertEqual(page.evaluate('calls.outside'), 0)
+                self.assertTrue(dialog.is_visible())
+
+                page.locator('#outside').dispatch_event('pointerdown', {'pointerType': 'touch'})
+                page.locator('#outside').dispatch_event('click', {'detail': 1})
+                self.assertFalse(dialog.is_visible())
+                self.assertEqual(page.evaluate('calls.outside'), 0)
+
     def test_missing_dialog_reports_retry(self):
         page = self.fixture()
         page.evaluate("window.removedDialog=document.querySelector('#txt2img_styles_dialog'); removedDialog.remove()")

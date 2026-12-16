@@ -30,6 +30,31 @@ function selected_gallery_index() {
     return all_gallery_buttons().findIndex(elem => elem.classList.contains("selected"));
 }
 
+// Gradio 5 fires Gallery.select from a Svelte reactive update, which can
+// precede the selected thumbnail's DOM class update. Capture the clicked
+// thumbnail index before Gradio's event handler runs. The payload passed to
+// the backend contains only an integer, never its output file object.
+let forgePendingGallerySelection = null;
+document.addEventListener("click", event => {
+    const thumbnail = event.target?.closest?.(".thumbnail-item.thumbnail-small, .thumbnail-item.thumbnail-lg");
+    const gallery = active_gallery();
+    if (!thumbnail || !gallery?.contains(thumbnail)) {
+        forgePendingGallerySelection = null;
+        return;
+    }
+    const index = all_gallery_buttons().indexOf(thumbnail);
+    forgePendingGallerySelection = index >= 0 ? {gallery, index, time: performance.now()} : null;
+}, true);
+document.addEventListener("keydown", () => { forgePendingGallerySelection = null; }, true);
+
+function forgeGalleryEventSelectionIndex() {
+    const pending = forgePendingGallerySelection;
+    forgePendingGallerySelection = null;
+    if (pending?.gallery === active_gallery() && performance.now() - pending.time < 2000)
+        return pending.index;
+    return selected_gallery_index();
+}
+
 function gallery_container_buttons(gallery_container) {
     return gradioApp().querySelectorAll(`#${gallery_container} .thumbnail-item.thumbnail-small, #${gallery_container} .thumbnail-item.thumbnail-lg`);
 }

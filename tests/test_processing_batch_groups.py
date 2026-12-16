@@ -29,6 +29,78 @@ class ProcessingBatchGroupTests(unittest.TestCase):
 
         cls.processing = processing
 
+    def test_krea_dynamic_prompts_keep_distinct_pairs_in_separate_batches(self):
+        from backend.diffusion_engine.krea import Krea2
+
+        p = self.processing.StableDiffusionProcessingTxt2Img(
+            prompt="template", negative_prompt="", batch_size=2, n_iter=2,
+            seed=100, subseed=200,
+        )
+        p.all_prompts = ["cat", "dog", "cat", "dog"]
+        p.all_negative_prompts = ["clean", "noisy", "clean", "noisy"]
+        p.all_seeds = [100, 101, 102, 103]
+        p.all_subseeds = [200, 201, 202, 203]
+        p.disable_extra_networks = True
+        krea = object.__new__(Krea2)
+
+        with mock.patch.object(self.processing.shared, "sd_model", krea):
+            self.processing._split_batches_for_extra_networks(p)
+
+        # Group by resolved positive AND negative prompt. Sampling may
+        # reorder homogeneous groups; the output ledger restores image order.
+        self.assertEqual(p._extra_network_batch_plan, [[0, 2], [1, 3]])
+        self.assertEqual(p.n_iter, 2)
+        batches = [
+            [(p.all_prompts[index], p.all_negative_prompts[index], p.all_seeds[index])
+             for index in indices]
+            for indices in p._extra_network_batch_plan
+        ]
+        self.assertEqual(batches, [
+            [("cat", "clean", 100), ("cat", "clean", 102)],
+            [("dog", "noisy", 101), ("dog", "noisy", 103)],
+        ])
+        output = ["cat0", "cat2", "dog1", "dog3"]
+        records = [(0, 0, 0, 1), (2, 1, 1, 2), (1, 2, 2, 3), (3, 3, 3, 4)]
+        ordered, _ = restore_grouped_output_order(output, records, [])
+        self.assertEqual(ordered, ["cat0", "dog1", "cat2", "dog3"])
+
+    def test_krea_negative_prompts_alone_split_a_batch(self):
+        from backend.diffusion_engine.krea import Krea2
+
+        p = self.processing.StableDiffusionProcessingTxt2Img(
+            prompt="fixed", batch_size=3, n_iter=1,
+        )
+        p.all_prompts = ["same", "same", "same"]
+        p.all_negative_prompts = ["x", "y", "x"]
+        with mock.patch.object(self.processing.shared, "sd_model", object.__new__(Krea2)):
+            self.processing._split_batches_for_extra_networks(p)
+        self.assertEqual(p._extra_network_batch_plan, [[0, 2], [1]])
+
+    def test_other_models_do_not_split_on_dynamic_prompt_text_alone(self):
+        p = self.processing.StableDiffusionProcessingTxt2Img(
+            prompt="template", batch_size=3, n_iter=1,
+        )
+        p.all_prompts = ["a", "b", "c"]
+        p.all_negative_prompts = ["", "", ""]
+        with mock.patch.object(self.processing.shared, "sd_model", object()):
+            self.processing._split_batches_for_extra_networks(p)
+        self.assertIsNone(p._extra_network_batch_plan)
+        self.assertEqual(p.batch_size, 3)
+        self.assertEqual(p.n_iter, 1)
+
+    def test_krea_reuses_full_batch_for_identical_expanded_prompts(self):
+        from backend.diffusion_engine.krea import Krea2
+
+        p = self.processing.StableDiffusionProcessingTxt2Img(
+            prompt="template", batch_size=4, n_iter=1,
+        )
+        p.all_prompts = ["same"] * 4
+        p.all_negative_prompts = [""] * 4
+        with mock.patch.object(self.processing.shared, "sd_model", object.__new__(Krea2)):
+            self.processing._split_batches_for_extra_networks(p)
+        self.assertIsNone(p._extra_network_batch_plan)
+        self.assertEqual(p.batch_size, 4)
+
     def test_infinite_refresh_reruns_prompt_processing_after_lora_grouping(self):
         processing = self.processing
         p = processing.StableDiffusionProcessingTxt2Img(
@@ -74,6 +146,80 @@ class ProcessingBatchGroupTests(unittest.TestCase):
         processing._take_infinite_group(p)
         self.assertEqual(p.all_prompts, ["choice-105"])
         self.assertEqual(p.all_seeds, [105])
+
+    def test_infinite_style_reload_uses_raw_templates_and_new_csv_definitions(self):
+        processing = self.processing
+        p = processing.StableDiffusionProcessingTxt2Img(
+            prompt="raw {cat|dog}", negative_prompt="negative", styles=["art"],
+            batch_size=2, n_iter=1, seed=100, subseed=200, infinite_generation=True,
+        )
+        p._infinite_prompt_template = "raw {cat|dog}"
+        p._infinite_negative_prompt_template = "negative"
+        p._infinite_batch_size = 2
+        p._infinite_base_seeds = [100, 101]
+        p._infinite_base_subseeds = [200, 201]
+        p._infinite_next_seed_offset = 2
+
+        style = {"positive": "painted", "negative": "clean"}
+        calls = []
+        class FakeStyles:
+            def reload(self):
+                calls.append("reload")
+            def apply_styles_to_prompt(self, prompt, names):
+                self_names = list(names)
+                assert self_names == ["art"]
+                return f"{prompt}, {style['positive']}"
+            def apply_negative_styles_to_prompt(self, prompt, names):
+                return f"{prompt}, {style['negative']}"
+
+        def record_cycle(p):
+            calls.append((p.prompt, list(p.all_prompts), list(p.all_negative_prompts)))
+
+        runner = mock.MagicMock()
+        runner.process.side_effect = record_cycle
+        p.scripts_value = runner
+        with mock.patch.object(processing.shared, "prompt_styles", FakeStyles()):
+            processing._refresh_infinite_batch(p)
+            style.update(positive="sketched", negative="soft")
+            processing._refresh_infinite_batch(p)
+
+        self.assertEqual(calls, [
+            "reload", ("raw {cat|dog}", ["raw {cat|dog}, painted"], ["negative, clean"]),
+            "reload", ("raw {cat|dog}", ["raw {cat|dog}, sketched"], ["negative, soft"]),
+        ])
+        self.assertEqual(p.main_prompt, "raw {cat|dog}, sketched")
+        self.assertEqual(p.main_negative_prompt, "negative, soft")
+        self.assertEqual(p.all_prompts, ["raw {cat|dog}, sketched"] * 2)
+
+    def test_infinite_style_reload_reapplies_hires_styles_without_duplication(self):
+        processing = self.processing
+        p = processing.StableDiffusionProcessingTxt2Img(
+            prompt="base", negative_prompt="", styles=["art"], batch_size=2, n_iter=1,
+            seed=100, subseed=200, enable_hr=True, hr_prompt="hr raw",
+            hr_negative_prompt="hr negative", infinite_generation=True,
+        )
+        p._infinite_prompt_template = "base"
+        p._infinite_negative_prompt_template = ""
+        p._infinite_hr_prompts_template = ["hr raw"]
+        p._infinite_hr_negative_prompts_template = ["hr negative"]
+        p._infinite_batch_size = 2
+        p._infinite_base_seeds = [100, 101]
+        p._infinite_base_subseeds = [200, 201]
+        class FakeStyles:
+            def reload(self):
+                pass
+            def apply_styles_to_prompt(self, text, names):
+                return text + ", style"
+            def apply_negative_styles_to_prompt(self, text, names):
+                return text + ", anti-style"
+
+        with mock.patch.object(processing.shared, "prompt_styles", FakeStyles()):
+            processing._refresh_infinite_batch(p)
+            self.assertEqual(p.all_hr_prompts, ["hr raw, style"] * 2)
+            self.assertEqual(p.all_hr_negative_prompts, ["hr negative, anti-style"] * 2)
+            processing._refresh_infinite_batch(p)
+            self.assertEqual(p.all_hr_prompts, ["hr raw, style"] * 2)
+            self.assertEqual(p.all_hr_negative_prompts, ["hr negative, anti-style"] * 2)
 
     def test_infinite_static_seed_offsets_do_not_overlap(self):
         p = self.processing.StableDiffusionProcessingTxt2Img(

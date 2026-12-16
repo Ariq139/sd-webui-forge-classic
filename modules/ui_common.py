@@ -30,12 +30,6 @@ def update_generation_info(generation_info, html_info, img_index):
     return html_info
 
 
-def update_selected_generation_info(generation_info, html_info, evt: gr.SelectData):
-    # The Gallery select event carries the exact index before the DOM has
-    # necessarily rendered its new selected thumbnail.
-    return update_generation_info(generation_info, html_info, evt.index)
-
-
 def plaintext_to_html(text, classname=None):
     content = "<br>\n".join(html.escape(x) for x in (text or "").split("\n"))
 
@@ -219,7 +213,11 @@ def create_output_panel(tabname, outdir, toprow=None):
 
         try:
             if "Sub" in shared.opts.open_dir_button_choice:
-                image_dir = os.path.split(images[index]["name"].rsplit("?", 1)[0])[0]
+                # Gradio 5 Gallery.preprocess supplies (filepath, caption)
+                # tuples; older galleries used {"name": filepath} dictionaries.
+                selected = images[index]
+                image_path = selected.get("name") if isinstance(selected, dict) else selected[0]
+                image_dir = os.path.split(os.fspath(image_path).rsplit("?", 1)[0])[0]
                 if "temp" in shared.opts.open_dir_button_choice or not ui_tempdir.is_gradio_temp_path(image_dir):
                     f = image_dir
         except Exception:
@@ -282,9 +280,15 @@ def create_output_panel(tabname, outdir, toprow=None):
                             queue=False,
                             show_progress="hidden",
                         )
+                        # Gradio 5.29 validates file objects inside SelectData
+                        # against its upload cache, even for already-authorized
+                        # Forge gallery outputs stored in the output directory.
+                        # Only pass the selection index as a normal input; never
+                        # send the selected image's file object to the backend.
                         res.gallery.select(
-                            fn=update_selected_generation_info,
-                            inputs=[res.generation_info, res.infotext],
+                            fn=update_generation_info,
+                            js="(x, y, z) => [x, y, forgeGalleryEventSelectionIndex()]",
+                            inputs=[res.generation_info, res.infotext, gallery_index],
                             outputs=[res.infotext],
                             queue=False,
                             trigger_mode="always_last",
