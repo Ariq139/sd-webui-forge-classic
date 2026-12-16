@@ -838,7 +838,13 @@ def _split_batches_for_extra_networks(p: StableDiffusionProcessing):
         p._infinite_source_indices = None
     if len(p.all_prompts or ()) <= 1:
         return
-    if not p.infinite_generation and (p.disable_extra_networks or p.batch_size <= 1):
+    # Krea's Qwen3VL -> text-fusion path has a separate heterogeneous-text
+    # batching contract. Until its native multi-prompt path is validated,
+    # never feed two distinct resolved prompt pairs to one denoiser batch.
+    # Other architectures retain their normal full-batch performance.
+    from backend.diffusion_engine.krea import Krea2
+    krea_text_sensitive = type(p.sd_model) is Krea2
+    if not p.infinite_generation and (p.batch_size <= 1 or (p.disable_extra_networks and not krea_text_sensitive)):
         return
 
     signatures = [None] * len(p.all_prompts) if p.disable_extra_networks else [_extra_network_signature(prompt) for prompt in p.all_prompts]
@@ -846,6 +852,14 @@ def _split_batches_for_extra_networks(p: StableDiffusionProcessing):
         signatures = [
             (signature, _extra_network_signature(p.all_hr_prompts[index]))
             for index, signature in enumerate(signatures)
+        ]
+    if krea_text_sensitive:
+        # Use both positive and negative resolved texts, including each
+        # Dynamic Prompts expansion. Grouping must not silently substitute the
+        # first batch's conditioning when later image prompts differ.
+        signatures = [
+            (signature, prompt, negative)
+            for signature, prompt, negative in zip(signatures, p.all_prompts, p.all_negative_prompts)
         ]
     if p.infinite_generation:
         # Keep consecutive selections together so no expanded prompt is lost
@@ -866,7 +880,7 @@ def _split_batches_for_extra_networks(p: StableDiffusionProcessing):
                 if items is not None and len(items) >= len(signatures):
                     values[field] = [items[i] for i in group]
             p._infinite_pending_groups.append(values)
-        logger.info("Different extra-network selections detected; infinite generation will process %s groups without dropping prompts.", len(groups))
+        logger.info("Different per-image conditioning selections detected; infinite generation will process %s groups without dropping prompts.", len(groups))
         _take_infinite_group(p)
         return
 
@@ -875,13 +889,13 @@ def _split_batches_for_extra_networks(p: StableDiffusionProcessing):
 
     batch_plan = batch_planning.group_extra_network_batches(signatures, p.batch_size)
     if batch_plan is None:
-        logger.info("Different extra-network selections are batch-aligned; keeping the requested batch size.")
+        logger.info("Different per-image conditioning selections are batch-aligned; keeping the requested batch size.")
         return
 
     p._extra_network_batch_plan = batch_plan
     p.n_iter = len(batch_plan)
     logger.info(
-        "Different extra-network selections detected; regrouped %s images into %s homogeneous batches.",
+        "Different per-image conditioning selections detected; regrouped %s images into %s homogeneous batches.",
         len(signatures),
         len(batch_plan),
     )
