@@ -987,8 +987,23 @@ table.popup-table .link {
    Its delayed visibility update cannot be required to reveal the dialog
    after the live node is moved into the popup outside the Gradio root.
    Only override visibility for the editor while it is in the popup. */
+.global-popup-inner:has(> .edit-user-metadata) {
+    width: min(64em, calc(100vw - 1rem));
+    padding: clamp(0.5rem, 2vw, 2rem);
+}
+
 .global-popup-inner > .edit-user-metadata {
     display: flex !important;
+    width: 100%;
+    min-width: 0;
+    max-height: calc(100dvh - 2rem);
+    overflow-y: auto;
+}
+
+@media (max-width: 600px) {
+    .global-popup-inner > .edit-user-metadata {
+        padding: 1rem !important;
+    }
 }
 
 
