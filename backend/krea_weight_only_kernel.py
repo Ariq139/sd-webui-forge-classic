@@ -80,7 +80,7 @@ def _validated_hit(stamp, tensors):
 
 def launch(x, qdata, scale, bias):
     if (type(x) is not torch.Tensor or not x.is_cuda or x.dtype != torch.float32
-            or not x.is_contiguous() or x.requires_grad or torch.is_grad_enabled()
+            or not x.is_contiguous() or x.requires_grad
             or torch.compiler.is_compiling() or torch.cuda.is_current_stream_capturing()):
         return None
     n, k = qdata.shape
