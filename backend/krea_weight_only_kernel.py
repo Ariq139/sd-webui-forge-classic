@@ -4,6 +4,9 @@ The caller has already applied the original rotation. TF32x3 accumulation is
 experimental; sampled output columns must agree with the ordinary FP32 path
 before a geometry is admitted. Unsupported Triton versions fall back.
 """
+from collections import OrderedDict
+from weakref import ref
+
 import torch
 import triton
 import triton.language as tl
@@ -11,6 +14,7 @@ from triton.compiler.errors import CompilationError
 from triton.runtime.errors import OutOfResources
 
 from backend.krea_weight_validation import sampled_weight_matches
+from backend.sm86_int8_policy import weight_only_tile
 from backend.preparation_timing import phase
 
 
@@ -40,8 +44,34 @@ def _weight_only(A, Q, S, B, Y, M, N: tl.constexpr, K: tl.constexpr,
              (row[:, None] < M) & (col[None, :] < N))
 
 
-_VALIDATED = set()
+# Successful numerical admission belongs to a specific versioned weight, not
+# just a GEMM shape. Store weak references so no model or GPU tensor is kept
+# alive across generations. Bounded metadata only; no extra weight copies.
+_VALIDATED = OrderedDict()
 _FAILED = set()
+_MAX_VALIDATIONS = 64
+
+
+def _validated_key(kernel_key, qdata, scale, bias):
+    tensors = (qdata, scale) if bias is None else (qdata, scale, bias)
+    try:
+        versions = tuple(t._version for t in tensors)
+    except RuntimeError:
+        return None, tensors
+    return (kernel_key, tuple((id(t), version) for t, version in zip(tensors, versions))), tensors
+
+
+def _validated_hit(stamp, tensors):
+    if stamp is None:
+        return False
+    owners = _VALIDATED.get(stamp)
+    if owners is None:
+        return False
+    if all(owner() is tensor for owner, tensor in zip(owners, tensors)):
+        _VALIDATED.move_to_end(stamp)
+        return True
+    _VALIDATED.pop(stamp, None)
+    return False
 
 
 def launch(x, qdata, scale, bias):
@@ -49,27 +79,36 @@ def launch(x, qdata, scale, bias):
     m = x.numel() // k
     if not (0 < m <= 2048 and k % 32 == 0 and n >= 64):
         return None
-    key = (x.device, m, n, k, scale.numel() == 1, bias is not None,
-           torch.get_float32_matmul_precision(), bool(torch.backends.cuda.matmul.allow_tf32))
+    capability = torch.cuda.get_device_capability(x.device)
+    tile = weight_only_tile(m, n, k, capability)
+    key = (x.device, capability, m, n, k, scale.numel() == 1, bias is not None,
+           torch.get_float32_matmul_precision(), bool(torch.backends.cuda.matmul.allow_tf32), tile)
     if key in _FAILED:
         return None
-    out = x.new_empty((m, n))
+    stamp, tensors = _validated_key(key, qdata, scale, bias)
     try:
+        out = x.new_empty((m, n))
         with phase("kernel/Krea weight-only dispatch"):
-            _weight_only[(triton.cdiv(m, 16), triton.cdiv(n, 64))](
+            bm, bn, bk = tile
+            _weight_only[(triton.cdiv(m, bm), triton.cdiv(n, bn))](
                 x, qdata, scale, bias if bias is not None else scale, out,
                 m, n, k, scale.numel() == 1, bias is not None,
-                16, 64, 32, num_warps=4, enable_fp_fusion=False)
-    except (CompilationError, OutOfResources):
+                bm, bn, bk, num_warps=4, enable_fp_fusion=False)
+    except (CompilationError, OutOfResources, torch.cuda.OutOfMemoryError):
+        # Optional kernel must never turn its own allocation failure into a
+        # failed generation; the caller can run its ordinary native path.
         _FAILED.add(key)
         return None
-    if key not in _VALIDATED:
-        # Binary reuse across prompt lengths does not waive the existing
-        # numerical admission check for each actual geometry.
+    if not _validated_hit(stamp, tensors):
+        # New weight owners/versions must requalify even with identical shape.
         with phase("kernel/Krea weight-only validation"):
             valid = sampled_weight_matches(out, x, qdata, scale, bias)
         if not valid:
             _FAILED.add(key)
             return None
-        _VALIDATED.add(key)
+        if stamp is not None:
+            _VALIDATED[stamp] = tuple(ref(t) for t in tensors)
+            _VALIDATED.move_to_end(stamp)
+            while len(_VALIDATED) > _MAX_VALIDATIONS:
+                _VALIDATED.popitem(last=False)
     return out.reshape(*x.shape[:-1], n)

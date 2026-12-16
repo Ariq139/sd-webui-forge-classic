@@ -1,5 +1,6 @@
 """A bounded stream-local activation workspace shared by native Krea projections."""
 from contextlib import contextmanager
+from math import prod
 
 import torch
 
@@ -22,7 +23,7 @@ class ActivationScratch:
 
     @contextmanager
     def borrow(self, like, shape):
-        count = shape[0] * shape[1]
+        count = prod(shape)
         if self.busy or count * like.element_size() > self.cap:
             yield like.new_empty(shape)
             return

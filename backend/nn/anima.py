@@ -410,28 +410,21 @@ class Block(nn.Module):
         )
         x_B_T_H_W_D = cast_gated_residual(x_B_T_H_W_D, gate_self_attn_B_T_1_1_D, result_B_T_H_W_D, residual_dtype)
 
-        def _x_fn(_x_B_T_H_W_D: torch.Tensor, layer_norm_cross_attn: Callable, _scale_cross_attn_B_T_1_1_D: torch.Tensor, _shift_cross_attn_B_T_1_1_D: torch.Tensor, transformer_options: Optional[dict] = {}) -> torch.Tensor:
-            _normalized_x_B_T_H_W_D = _fn(_x_B_T_H_W_D, layer_norm_cross_attn, _scale_cross_attn_B_T_1_1_D, _shift_cross_attn_B_T_1_1_D)
-            _result_B_T_H_W_D = rearrange(
-                self.cross_attn(
-                    rearrange(_normalized_x_B_T_H_W_D.to(compute_dtype), "b t h w d -> b (t h w) d"),
-                    crossattn_emb,
-                    rope_emb=rope_emb_L_1_1_D,
-                    transformer_options=transformer_options,
-                ),
-                "b (t h w) d -> b t h w d",
-                t=T,
-                h=H,
-                w=W,
-            )
-            return _result_B_T_H_W_D
-
-        result_B_T_H_W_D = _x_fn(
-            x_B_T_H_W_D,
-            self.layer_norm_cross_attn,
-            scale_cross_attn_B_T_1_1_D,
-            shift_cross_attn_B_T_1_1_D,
-            transformer_options=transformer_options,
+        # Avoid rebuilding a Python closure per block/step. Keep the native
+        # norm -> cast -> attention -> reshape order (including dtype behavior).
+        normalized_cross = _fn(
+            x_B_T_H_W_D, self.layer_norm_cross_attn,
+            scale_cross_attn_B_T_1_1_D, shift_cross_attn_B_T_1_1_D,
+        )
+        result_B_T_H_W_D = rearrange(
+            self.cross_attn(
+                rearrange(normalized_cross.to(compute_dtype), "b t h w d -> b (t h w) d"),
+                crossattn_emb,
+                rope_emb=rope_emb_L_1_1_D,
+                transformer_options=transformer_options,
+            ),
+            "b (t h w) d -> b t h w d",
+            t=T, h=H, w=W,
         )
         x_B_T_H_W_D = cast_gated_residual(x_B_T_H_W_D, gate_cross_attn_B_T_1_1_D, result_B_T_H_W_D, residual_dtype)
 

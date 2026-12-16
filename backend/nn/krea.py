@@ -204,30 +204,27 @@ class SwiGLU(nn.Module):
             pair = try_packed_gate_up(x, self.gate, self.up, allow_lora=type(self) is SwiGLU)
             gate = self.gate(x) if pair is None else pair[0]
             up = None
-
-            def up_projection():
-                return self.up(x) if pair is None else pair[1]
             if (single_gpu_flag("native_int8_mlp_activation") and gate.dtype == torch.bfloat16
                     and type(self) is SwiGLU and cache_dependencies_safe(self)):
-                up = up_projection()
+                up = (self.up(x) if pair is None else pair[1])
                 fused = try_native_int8_input_act(self.down, (gate, up), "swiglu",
                                                   residual=residual, residual_scale=residual_scale)
                 if fused is not None:
                     return fused
                 hidden = silu_gate(gate, up) if fusion_enabled(gate) else F.silu(gate).mul_(up)
             elif fusion_enabled(gate):
-                hidden = silu_gate(gate, up_projection())
+                hidden = silu_gate(gate, (self.up(x) if pair is None else pair[1]))
             elif text_only:
-                up = up_projection()
+                up = (self.up(x) if pair is None else pair[1])
                 hidden = owned_swiglu(self, x, gate, up)
                 if hidden is None:
                     hidden = F.silu(gate).mul_(up)
             else:
-                hidden = F.silu(gate).mul_(up_projection())
+                hidden = F.silu(gate).mul_((self.up(x) if pair is None else pair[1]))
         # Release wide activation owners before the next projection only
         # for the admitted txt2img path. Image/reference execution is unchanged.
         if text_only:
-            del pair, gate, up, up_projection
+            del pair, gate, up
         update = self.down(hidden)
         return update if residual is None else residual.addcmul_(residual_scale, update)
 
