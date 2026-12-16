@@ -364,3 +364,9 @@ class WanVAE(nn.Module, ProcessLatent, ConfigMixin):
                 out_ = self.decoder(x[:, :, 1 + 2 * (i - 1) : 1 + 2 * i, :, :], feat_cache=feat_map, feat_idx=conv_idx)
                 out += out_
         return torch.cat(out, 2)
+
+
+_NATIVE_WAN_DECODE = WanVAE.decode
+_NATIVE_WAN_DECODER_FORWARD = Decoder3d.forward
+_NATIVE_WAN_RUN_UP = Decoder3d.run_up
+_NATIVE_WAN_RESAMPLE_FORWARD = Resample.forward

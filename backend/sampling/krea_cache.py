@@ -104,6 +104,10 @@ def clear_current_krea_cache():
         cache.clear()
 
 
+def persistent_text_candidate():
+    return _CACHE.get() is not None and _CONDITION_KEY.get() is not None
+
+
 def _safe_transformer_options(options):
     if not isinstance(options, dict):
         return False
@@ -116,6 +120,9 @@ def _safe_transformer_options(options):
 
 def cached_krea_text_features(module, context, transformer_options, compute, *, dependencies=()):
     """Return cached Krea text features when the semantic conditioning key is stable."""
+    # Sampling-local hits do not predict a hit on the next fresh load.
+    # Persistent text output lookup records cross-sampler feedback instead.
+
     cache = _CACHE.get()
     condition_key = _CONDITION_KEY.get()
     if (cache is None or condition_key is None or not isinstance(context, torch.Tensor)

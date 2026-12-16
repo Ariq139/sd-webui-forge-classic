@@ -11,7 +11,8 @@ from backend.packed_weight_identity import TransferSource
 @lru_cache(maxsize=1)
 def _layout_types():
     try:
-        if version("comfy-kitchen") != "0.2.40":
+        from backend.kitchen_compat import native_abi_enabled
+        if not native_abi_enabled():
             return None
         from comfy_kitchen.tensor import QuantizedTensor, TensorWiseINT8Layout
     except (ImportError, PackageNotFoundError):
@@ -75,7 +76,13 @@ def int8_storage(source):
     if source._layout_cls != "TensorWiseINT8Layout":
         return None
     p = source._params
-    if (type(p) is not types[1] or not p.is_weight or p.transposed
+    from backend.kitchen_compat import canonical_int8_params
+    from dataclasses import fields
+    expected_fields = {"scale", "orig_dtype", "orig_shape", "is_weight", "convrot", "convrot_groupsize", "transposed"}
+    if hasattr(p, "tiled"):
+        expected_fields.add("tiled")
+    if (type(p) is not types[1] or {f.name for f in fields(p)} != expected_fields
+            or not p.is_weight or not canonical_int8_params(p)
             or p.orig_dtype not in (torch.float16, torch.bfloat16, torch.float32)):
         return None
     q, s = source._qdata, p.scale
@@ -94,7 +101,8 @@ def int8_storage(source):
 @lru_cache(maxsize=1)
 def _extra_layout_types():
     try:
-        if version("comfy-kitchen") != "0.2.40":
+        from backend.kitchen_compat import native_abi_enabled
+        if not native_abi_enabled():
             return None
         from comfy_kitchen.tensor import (
             QuantizedTensor, TensorCoreFP8Layout, TensorCoreAWQW4A16Layout,
@@ -144,14 +152,15 @@ def _layout_fields(layout, q, p):
                                 ("linear_dtype", p.linear_dtype), ("transposed", False))
     elif layout == "AsymW4A8Int8Layout":
         g, r = p.group_size, p.convrot_groupsize
-        if (not p.mma_packed and type(g) is int and g >= 4 and type(r) is int and r > 0
+        if (not p.mma_packed and getattr(p, "decode_lut", None) is None
+                and type(g) is int and g >= 4 and type(r) is int and r > 0
                 and k % 16 == k % g == k % r == 0 and (16 % g == 0 or g % 16 == 0)
                 and q.dtype == torch.int8 and q.shape[0] == n and q.shape[1] * 8 in (4 * k, 6 * k)
                 and tuple(p.scale.shape) == (n, k // g) and p.scale.dtype in (torch.float8_e4m3fn, torch.float32)
                 and type(p.s_channel) is torch.Tensor and tuple(p.s_channel.shape) == (n,)
                 and p.s_channel.dtype == torch.float32):
             names = ["scale", "s_channel"]
-            optional = []
+            optional = [("decode_lut", None)] if hasattr(p, "decode_lut") else []
             for field, shape in (("correction", (k // g, n)), ("codebook", (16,))):
                 value = getattr(p, field)
                 if value is None:
@@ -252,19 +261,25 @@ def rowwise_storage_supported(source):
         if min(n, k) <= 0:
             return False
         if layout == "TensorWiseINT8Layout":
-            if (type(p) is not base[1] or not p.is_weight or p.convrot
+            if (type(p) is not base[1] or not p.is_weight or p.convrot or getattr(p, "tiled", False)
                     or q.dtype != torch.int8 or tuple(q.shape) != (n, k)
                     or p.scale.dtype != torch.float32
                     or not (p.scale.numel() == 1 or p.scale.numel() == n and p.scale.shape[0] == n)):
                 return False
             names = ("scale",)
-        elif layout in ("TensorCoreAWQW4A16Layout", "TensorCoreNVFP4Layout", "AsymW4A8Int8Layout"):
+        elif layout in ("TensorCoreAWQW4A16Layout", "TensorCoreNVFP4Layout", "AsymW4A8Int8Layout",
+                        "TensorCoreFP8Layout", "TensorCoreFP8E4M3Layout", "TensorCoreFP8E5M2Layout",
+                        "TensorCoreConvRotW4A4Layout", "TensorCoreMXFP8Layout"):
             if type(p) is not extra[1].get(layout):
                 return False
             spec = _layout_fields(layout, q, p)
-            if spec is None or layout == "AsymW4A8Int8Layout" and q.shape[1] * 2 != k:
+            if spec is None:
                 return False
             names, metadata = spec
+            if layout == "TensorCoreMXFP8Layout" and (n % 128 or k % 128):
+                return False
+            if layout == "TensorCoreConvRotW4A4Layout" and (p.scale.ndim not in (1,2) or p.scale.shape[0] != n):
+                return False
             if {f.name for f in fields(p)} != set(names) | {"orig_shape", "orig_dtype"} | {key for key, _ in metadata}:
                 return False
         else:

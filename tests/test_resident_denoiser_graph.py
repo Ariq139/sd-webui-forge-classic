@@ -81,3 +81,77 @@ def test_ineligible_call_discards_previous_slot():
         assert slot.disabled and slot.key is None
     finally:
         graph._SLOT.reset(token)
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_warmup_oom_disables_optional_capture_and_allows_eager_call():
+    device = torch.device("cuda", torch.cuda.current_device())
+    if torch.cuda.mem_get_info(device)[0] < 768 * 1024**2:
+        pytest.skip("insufficient graph headroom")
+    slot = ReplaySlot(128 * 1024**2)
+    x = torch.ones(2, 16, device=device)
+    def invoke(values):
+        values["x"].clone().add_(1)
+        raise torch.cuda.OutOfMemoryError("simulated optional warmup failure")
+    try:
+        with torch.no_grad():
+            assert slot.run("shape", device, {"x": x}, invoke) is None
+            assert slot.disabled and slot.key is None and slot.graph is None
+            torch.testing.assert_close(x + 1, torch.full_like(x, 2))
+    finally:
+        slot.clear()
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_graph_result_clone_oom_transfers_ownership_and_retires(monkeypatch):
+    from backend import resident_denoiser_graph as graph
+    device = torch.device("cuda", torch.cuda.current_device())
+    if torch.cuda.mem_get_info(device)[0] < 1024**3:
+        pytest.skip("insufficient graph headroom")
+    slot = ReplaySlot(512 * 1024**2)
+    x = torch.ones(2, 16, device=device)
+    def invoke(values):
+        return values["x"] * 2 + 1
+    def fail_clone(value):
+        raise torch.cuda.OutOfMemoryError("simulated graph result allocation failure")
+    try:
+        with torch.no_grad():
+            first = slot.run("shape", device, {"x": x}, invoke)
+            if first is None or slot.disabled:
+                pytest.skip("conservative graph budget")
+            x.fill_(2)
+            monkeypatch.setattr(graph, "clone_graph_output", fail_clone)
+            second = slot.run("shape", device, {"x": x}, invoke)
+            assert slot.disabled and slot.graph is None and slot.output is None
+            x.fill_(3)
+            torch.testing.assert_close(first, torch.full_like(x, 3))
+            torch.testing.assert_close(second, torch.full_like(x, 5))
+            assert slot.run("shape", device, {"x": x}, invoke) is None
+    finally:
+        slot.clear()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_native_stage_capture_body_oom_retries_only_after_clean_exit():
+    device = torch.device("cuda",torch.cuda.current_device())
+    if torch.cuda.mem_get_info(device)[0] < 1024**3:
+        pytest.skip("insufficient graph headroom")
+    slot = ReplaySlot(128*1024**2)
+    slot.partial_native_stage = True
+    x = torch.ones((2,16),device=device)
+    def invoke(values):
+        result = values["x"] + 2
+        if torch.cuda.is_current_stream_capturing():
+            # A Python-injected typed error does not itself invalidate the
+            # CUDA capture; test the normal end_capture recovery boundary.
+            raise torch.cuda.OutOfMemoryError("injected capture body OOM")
+        return result
+    try:
+        with torch.no_grad():
+            first = slot.run("native",device,{"x":x},invoke)
+            if slot.disabled or first is None:
+                pytest.skip("conservative warmup admission declined")
+            torch.testing.assert_close(first,x+2)
+            assert slot.run("native",device,{"x":x},invoke) is None
+            assert slot.disabled and slot.graph is None
+            torch.testing.assert_close(invoke({"x":x}),x+2)
+    finally:
+        slot.clear()

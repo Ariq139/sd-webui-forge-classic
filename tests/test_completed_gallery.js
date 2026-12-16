@@ -266,3 +266,57 @@ test("OOM retry first reported by a page response discards old-attempt cards", a
     assert.equal(g.state.page,null);
     assert.equal(g.state.wanted,-1);
 });
+
+
+test("live selection keeps stable result identity and per-image metadata", () => {
+    const {ForgeCompletedGallery} = require("../javascript/completedGallery.js");
+    const gallery = new ForgeCompletedGallery("txt2img", {});
+    gallery.state.reset("task-a");
+    const a = {entry:{id:1,available:true,infotext:"prompt A"},url:"blob:a"};
+    const b = {entry:{id:2,available:true,infotext:"prompt B"},url:"blob:b"};
+    gallery.cards.set(1,a);
+    gallery.cards.set(2,b);
+    gallery.syncSelection([a.entry,b.entry]);
+    assert.equal(gallery.cards.get(gallery.selectedId).entry.infotext,"prompt B");
+    gallery.selectCard(a);
+    assert.equal(gallery.cards.get(gallery.selectedId).url,"blob:a");
+    assert.equal(gallery.cards.get(gallery.selectedId).entry.infotext,"prompt A");
+});
+
+
+test("secondary disclosure collapses once per delivered task, not on server completion", () => {
+    const {ForgeCompletedGallery} = require("../javascript/completedGallery.js");
+    let delivered = false;
+    const gallery = new ForgeCompletedGallery("txt2img", {
+        nativeDelivered: (tab, token) => tab === "txt2img" && token === "a" && delivered
+    });
+    gallery.setTask("a");
+    gallery.panel = {open:true, remove() {}};
+    gallery.state.observe(page(25, 2, 25));
+    gallery.state.observe({...page(26, 2, 25), finished:true});
+    gallery.syncSecondaryDisclosure();
+    assert.equal(gallery.panel.open, true);
+    delivered = true;
+    gallery.syncSecondaryDisclosure();
+    assert.equal(gallery.panel.open, false);
+    assert.equal(gallery.secondaryOpen, false);
+    // A manually reopened disclosure stays open.
+    gallery.panel.open = true;
+    gallery.secondaryOpen = true;
+    gallery.syncSecondaryDisclosure();
+    assert.equal(gallery.panel.open, true);
+    gallery.setTask("b");
+    assert.equal(gallery.secondaryOpen, true);
+    assert.equal(gallery.secondaryAutoCollapsed, false);
+    gallery.syncSecondaryDisclosure();
+    assert.equal(gallery.secondaryOpen, true);
+});
+
+test("native delivery before the second gallery mounts defaults to collapsed", () => {
+    const {ForgeCompletedGallery} = require("../javascript/completedGallery.js");
+    const gallery = new ForgeCompletedGallery("img2img", {nativeDelivered: () => true});
+    gallery.setTask("a");
+    gallery.syncSecondaryDisclosure();
+    assert.equal(gallery.panel, null);
+    assert.equal(gallery.secondaryOpen, false);
+});

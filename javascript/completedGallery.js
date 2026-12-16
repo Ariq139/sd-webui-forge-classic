@@ -1,4 +1,5 @@
-// A separate gallery: never overwrite Gradio's final gallery or its metadata.
+// One bounded completed-result store, projected into the main live gallery
+// and the optional second gallery. Never mutate Gradio's final result value.
 class ForgeCompletedPageState {
     constructor() {
         this.reset(null);
@@ -58,6 +59,11 @@ class ForgeCompletedGallery {
         this.env = env;
         this.state = new ForgeCompletedPageState();
         this.panel = null;
+        this.secondaryOpen = true;
+        this.secondaryAutoCollapsed = false;
+        this.primaryPanel = null;
+        this.primaryAnchor = null;
+        this.primaryNodes = null;
         this.cards = new Map();
         this.pageRequest = null;
         this.mediaRequest = null;
@@ -172,6 +178,8 @@ class ForgeCompletedGallery {
         this.clearCards();
         this.panel?.remove();
         this.panel = null;
+        this.secondaryOpen = true;
+        this.secondaryAutoCollapsed = false;
         this.state.reset(token);
         this.pageError = "";
         this.retryThumbnails = false;
@@ -203,6 +211,7 @@ class ForgeCompletedGallery {
         for (const card of this.cards.values()) this.releaseCard(card);
         this.cards.clear();
         this.selectedId = null;
+        this.dropPrimary();
     }
 
     releaseCard(card) {
@@ -210,6 +219,7 @@ class ForgeCompletedGallery {
         card.image.removeAttribute("src");
         if (card.url) URL.revokeObjectURL(card.url);
         card.node.remove();
+        card.primaryNode?.remove();
     }
 
     pause() {
@@ -254,10 +264,179 @@ class ForgeCompletedGallery {
         return this.refresh(true);
     }
 
+    dropPrimary() {
+        if (!this.primaryPanel) return;
+        this.primaryPanel.remove();
+        this.primaryAnchor?.classList.remove("forge-primary-live-active", "forge-primary-show-sampling");
+        for (const card of this.cards.values()) {
+            card.primaryNode?.remove();
+            delete card.primaryNode;
+            delete card.primaryImage;
+        }
+        this.primaryPanel = this.primaryAnchor = this.primaryNodes = null;
+    }
+
+    // Both projections use the very same card and object URL, not a second
+    // preview request or the previous Gradio gallery's index/infotext.
+    makePrimary() {
+        const panel = document.createElement("section");
+        panel.className = "forge-completed-panel forge-primary-live-gallery";
+        panel.setAttribute("aria-label", "Main live results");
+        const make = (tag, cls) => {
+            const node = document.createElement(tag);
+            if (cls) node.className = cls;
+            return node;
+        };
+        const button = (text, label, callback) => {
+            const node = make("button", "forge-gallery-button");
+            node.type = "button";
+            node.textContent = text;
+            node.setAttribute("aria-label", label);
+            node.addEventListener("click", callback);
+            return node;
+        };
+        const title = make("p", "forge-completed-status");
+        const main = make("button", "forge-primary-live-image");
+        main.type = "button";
+        main.setAttribute("aria-label", "Open selected image at full resolution");
+        const image = make("img");
+        image.alt = "Selected completed image";
+        image.decoding = "async";
+        const placeholder = make("span");
+        main.append(image, placeholder);
+        main.addEventListener("click", () => {
+            const card = this.cards.get(this.selectedId);
+            if (this.hasCard(card) && typeof openCompletedModal === "function") openCompletedModal(this, card);
+        });
+        const nav = make("div", "forge-gallery-pager");
+        const move = delta => {
+            if (this.state.move(delta)) {
+                this.selectNewest = false;
+                this.rememberPage();
+                this.refresh(true);
+            }
+        };
+        const prev = button("‹", "Previous live result page", () => move(-1));
+        const next = button("›", "Next live result page", () => move(1));
+        const page = make("span", "forge-gallery-page-label");
+        const latest = button("Latest", "Follow newest live results", () => this.latest());
+        const sampling = button("Sampling preview", "Toggle sampling preview", () => {
+            this.primaryAnchor?.classList.toggle("forge-primary-show-sampling");
+            this.syncPrimary();
+        });
+        nav.append(prev, page, next, latest, sampling);
+        const grid = make("div", "forge-completed-grid forge-primary-live-thumbnails");
+        const actions = make("div", "forge-completed-image-actions forge-completed-toolbar");
+        const actionButtons = [];
+        for (const [action, label] of [["download","Download"],["save","Save"],["zip","ZIP"],
+                ["img2img","img2img"],["inpaint","Inpaint"],["extras","Extras"]]) {
+            const el = button(label, label + " selected live result", () => {
+                const card = this.cards.get(this.selectedId);
+                if (!this.hasCard(card)) return;
+                if (action === "download") this.download(card);
+                else this.action(card, action);
+            });
+            actions.append(el);
+            actionButtons.push(el);
+        }
+        const info = make("pre", "forge-primary-live-info");
+        panel.append(title, main, nav, grid, actions, info);
+        this.primaryPanel = panel;
+        this.primaryNodes = {title, main, image, placeholder, prev, next, page, latest, sampling,
+            grid, actionButtons, info};
+    }
+
+    syncPrimary() {
+        const page = this.state.page;
+        const entries = page?.entries || [];
+        const anchor = this.env.primary?.(this.tab, this.state.token) && this.env.anchor(this.tab);
+        if (!anchor?.isConnected || this.paused ||
+                !entries.some(entry => this.hasCard(this.cards.get(entry.id)))) {
+            this.dropPrimary();
+            return;
+        }
+        if (!this.primaryPanel) this.makePrimary();
+        if (this.primaryAnchor !== anchor) {
+            this.primaryAnchor?.classList.remove("forge-primary-live-active", "forge-primary-show-sampling");
+            this.primaryAnchor = anchor;
+        }
+        if (this.primaryPanel.parentNode !== anchor) anchor.prepend(this.primaryPanel);
+        anchor.classList.add("forge-primary-live-active");
+        const nodes = this.primaryNodes;
+        const setText = (el, value) => { if (el.textContent !== value) el.textContent = value; };
+        const setAttr = (el, key, value) => { if (el.getAttribute(key) !== value) el.setAttribute(key, value); };
+        const setDisabled = (el, value) => { if (el.disabled !== value) el.disabled = value; };
+        const selected = this.cards.get(this.selectedId);
+        const available = this.hasCard(selected);
+        for (const [index, entry] of entries.entries()) {
+            const card = this.cards.get(entry.id);
+            if (!card) continue;
+            if (!card.primaryNode) {
+                const node = document.createElement("button");
+                node.type = "button";
+                node.className = "forge-completed-preview";
+                node.setAttribute("aria-label", "Select completed image " + entry.ordinal);
+                const image = document.createElement("img");
+                image.alt = "Completed image " + entry.ordinal;
+                image.loading = "lazy";
+                image.decoding = "async";
+                const caption = document.createElement("span");
+                caption.className = "forge-completed-ordinal";
+                caption.textContent = "#" + entry.ordinal;
+                node.append(image, caption);
+                node.addEventListener("click", () => this.selectCard(card));
+                card.primaryNode = node;
+                card.primaryImage = image;
+            }
+            if (nodes.grid.children[index] !== card.primaryNode)
+                nodes.grid.insertBefore(card.primaryNode, nodes.grid.children[index] || null);
+            if (card.url) setAttr(card.primaryImage, "src", card.url);
+            setDisabled(card.primaryNode, !this.hasCard(card));
+            setAttr(card.primaryNode, "aria-pressed", String(card === selected && available));
+        }
+        if (available && selected.url) {
+            setAttr(nodes.image, "src", selected.url);
+            nodes.image.hidden = false;
+            nodes.placeholder.hidden = true;
+        } else {
+            nodes.image.removeAttribute("src");
+            nodes.image.hidden = true;
+            nodes.placeholder.hidden = false;
+            setText(nodes.placeholder, available ?
+                (selected.failed ? "Preview unavailable. Open original or tap Latest to retry." : "Loading completed image…") :
+                "Select an available image");
+        }
+        setDisabled(nodes.main, !available);
+        setText(nodes.title, "Live results · " + this.state.summary.completed +
+            (available ? " · #" + selected.entry.ordinal + " · Seed " + selected.entry.seed +
+                " · " + selected.entry.width + "×" + selected.entry.height : "") +
+            (this.pageError ? " · " + this.pageError : ""));
+        setText(nodes.info, available ? selected.entry.infotext : "");
+        setText(nodes.page, (page.page + 1) + " / " + page.pages);
+        setDisabled(nodes.prev, !!this.pageRequest || page.page === 0);
+        setDisabled(nodes.next, !!this.pageRequest || page.page + 1 >= page.pages);
+        setAttr(nodes.latest, "aria-pressed", String(this.state.wanted === -1));
+        nodes.sampling.hidden = !anchor.querySelector(".livePreview");
+        setAttr(nodes.sampling, "aria-pressed", String(anchor.classList.contains("forge-primary-show-sampling")));
+        for (const [index, el] of nodes.actionButtons.entries())
+            setDisabled(el, !available || !!this.viewerNavigation || (index === 0 && !!this.downloadRequest));
+    }
+
+    syncSecondaryDisclosure() {
+        // Collapse once per task only after the actual native result arrives.
+        // Server completion can precede Gradio delivery by several seconds.
+        // A manual reopen must survive subsequent polling and DOM updates.
+        if (!this.secondaryAutoCollapsed && this.env.nativeDelivered?.(this.tab, this.state.token)) {
+            this.secondaryAutoCollapsed = true;
+            this.secondaryOpen = false;
+            if (this.panel?.open) this.panel.open = false;
+        }
+    }
+
     makePanel() {
         const panel = document.createElement("details");
         panel.className = "forge-completed-gallery forge-completed-panel";
-        panel.open = true;
+        panel.open = this.secondaryOpen;
         const title = document.createElement("summary");
         title.textContent = "Completed images";
         const label = document.createElement("p");
@@ -320,7 +499,11 @@ class ForgeCompletedGallery {
         const empty = document.createElement("p");
         empty.className = "forge-completed-empty";
         empty.textContent = "No completed images yet.";
-        panel.addEventListener("toggle", () => { if (panel.open) this.pump(); });
+        panel.addEventListener("toggle", () => {
+            if (this.panel !== panel) return;
+            this.secondaryOpen = panel.open;
+            if (panel.open) this.pump();
+        });
         panel.append(title, nav, label, grid, empty, selection, actions, parameters);
         this.panel = panel;
         this.nodes = {title, label, prev, next, latest, pageLabel, grid, empty, selection,
@@ -356,11 +539,14 @@ class ForgeCompletedGallery {
             const disabled = !available || !!this.viewerNavigation || (el === download && !!this.downloadRequest);
             if (el.disabled !== disabled) el.disabled = disabled;
         }
+        this.syncPrimary();
     }
 
     reconcile() {
+        this.syncSecondaryDisclosure();
         if (!this.env.enabled()) {
             if (this.panel) {
+                this.secondaryOpen = this.panel.open;
                 this.cancel();
                 this.clearCards();
                 this.panel.remove();
@@ -374,6 +560,8 @@ class ForgeCompletedGallery {
         const created = !this.panel;
         if (created) this.makePanel();
         if (this.panel.previousElementSibling !== anchor) anchor.after(this.panel);
+        const secondaryHidden = this.env.secondary?.() === false;
+        if (this.panel.hidden !== secondaryHidden) this.panel.hidden = secondaryHidden;
         if (created && this.state.page) this.render(this.state.page.entries);
         const summary = this.state.summary, page = this.state.page;
         const count = summary.expected === null ? String(summary.completed) : summary.completed + "/" + summary.expected;
@@ -532,8 +720,13 @@ class ForgeCompletedGallery {
     }
 
     async pump() {
-        if (this.paused || this.mediaRequest || !this.panel?.open || !this.env.visible()) return;
-        const card = [...this.cards.values()].find(item => !item.url && !item.failed);
+        if (this.paused || this.mediaRequest || !this.env.visible() ||
+                (!(this.panel?.open && !this.panel.hidden) && !this.primaryPanel)) return;
+        const selected = this.cards.get(this.selectedId);
+        // Fetch the newly selected result first, then fill the rest of the
+        // page. Both galleries receive each image from this one request.
+        const card = selected && !selected.url && !selected.failed ? selected :
+            [...this.cards.values()].find(item => !item.url && !item.failed);
         if (!card) return;
         const controller = new AbortController();
         controller.imageId = card.entry.id;
@@ -552,9 +745,14 @@ class ForgeCompletedGallery {
             if (controller.signal.aborted || this.state.token !== token || this.cards.get(card.entry.id) !== card) return;
             card.url = URL.createObjectURL(blob);
             card.image.src = card.url;
+            this.updateSelection();
             if (typeof updateCompletedModalThumbnail === "function") updateCompletedModalThumbnail(this, card);
         } catch (_) {
-            if (!controller.signal.aborted || this.mediaRequest === controller) card.failed = true;
+            if ((!controller.signal.aborted || this.mediaRequest === controller) &&
+                    this.state.token === token && this.cards.get(card.entry.id) === card) {
+                card.failed = true;
+                this.updateSelection();
+            }
         } finally {
             clearTimeout(timeout);
             if (this.mediaRequest === controller) {

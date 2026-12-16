@@ -15,6 +15,53 @@ function toggleCss(key, css, enable) {
     }
 }
 
+// Category disclosure belongs to the individual page, not the current
+// filter. Retain manual choices across card refreshes and restore them
+// after a search temporarily expands matching categories.
+const extraNetworkGroupStates = new Map();
+const extraNetworkGroupBindings = new WeakSet();
+const extraNetworkPromptBindings = new WeakSet();
+const activePromptFields = Object.create(null);
+let extraNetworkLastPreset = null;
+
+// A prompt may be remounted without refreshing its Extra Networks pane.
+// Track focus by field identity, not the lifetime of the original textarea.
+document.addEventListener("focusin", event => {
+    const target = event.composedPath().find(node => node?.matches?.("textarea[data-testid='textbox']"));
+    const field = target?.closest("#txt2img_prompt, #txt2img_neg_prompt, #img2img_prompt, #img2img_neg_prompt");
+    if (!field) return;
+    const tab = field.id.split("_")[0];
+    activePromptFields[tab] = field.id;
+    activePromptTextarea[tab] = target;
+}, true);
+
+function extraNetworkGroupKey(page, group) {
+    return page + ":" + (group.dataset.category || "");
+}
+
+function syncExtraNetworkSearchGroups(page, cardsContainer, searching, resetCategories = null) {
+    for (const group of cardsContainer.querySelectorAll(":scope > .extra-network-category")) {
+        const key = extraNetworkGroupKey(page, group);
+        if (resetCategories && group.dataset.autoOpenRelated !== "false")
+            extraNetworkGroupStates.set(key, resetCategories.has((group.dataset.category || "").toLowerCase()));
+        if (!extraNetworkGroupStates.has(key)) extraNetworkGroupStates.set(key, group.open);
+        if (!extraNetworkGroupBindings.has(group)) {
+            extraNetworkGroupBindings.add(group);
+            group.addEventListener("toggle", () => {
+                if (!group.isConnected) return;
+                const search = gradioApp().getElementById(page + "_extra_search");
+                if (!search?.value.trim() && !group.hidden)
+                    extraNetworkGroupStates.set(key, group.open);
+            });
+        }
+        const match = !!group.querySelector(".card:not(.hidden)");
+        const hidden = searching && !match;
+        if (group.hidden !== hidden) group.hidden = hidden;
+        const open = searching ? match : extraNetworkGroupStates.get(key);
+        if (group.open !== open) group.open = open;
+    }
+}
+
 function setupExtraNetworksForTab(tabname) {
     function registerPrompt(tabname, id) {
         let textarea = gradioApp().querySelector("#" + id + " textarea[data-testid='textbox']");
@@ -23,11 +70,12 @@ function setupExtraNetworksForTab(tabname) {
             return;
         }
 
-        if (!activePromptTextarea[tabname]) {
-            activePromptTextarea[tabname] = textarea;
-        }
-
+        if (!activePromptFields[tabname]) activePromptFields[tabname] = tabname + "_prompt";
+        if (activePromptFields[tabname] === id) activePromptTextarea[tabname] = textarea;
+        if (extraNetworkPromptBindings.has(textarea)) return;
+        extraNetworkPromptBindings.add(textarea);
         textarea.addEventListener("focus", function () {
+            activePromptFields[tabname] = id;
             activePromptTextarea[tabname] = textarea;
         });
     }
@@ -62,10 +110,34 @@ function setupExtraNetworksForTab(tabname) {
     extraTabs.querySelectorAll(".extra-network-pane[id$='_pane']").forEach(function (pane) {
         // tabname_full = {tabname}_{extra_networks_tabname}
         let tabname_full = pane.id.slice(0, -"_pane".length);
-        let search = pane.querySelector("#" + tabname_full + "_extra_search");
-        let sort_dir = pane.querySelector("#" + tabname_full + "_extra_sort_dir");
-        let refresh = pane.querySelector("#" + tabname_full + "_extra_refresh");
+        // A refreshed HTML pane creates fresh controls while the previous
+        // controls still live above the pane. Move/replace them first so
+        // filtering never reads duplicate IDs or stale search text.
+        let oldControls = controlsDiv.querySelector("#" + tabname_full + "_controls");
+        let controls = pane.querySelector("#" + tabname_full + "_controls") || oldControls;
+        if (!controls) return;
+        let search = controls.querySelector("#" + tabname_full + "_extra_search");
+        let sort_dir = controls.querySelector("#" + tabname_full + "_extra_sort_dir");
+        let refresh = controls.querySelector("#" + tabname_full + "_extra_refresh");
         let currentSort = "";
+        if (oldControls && oldControls !== controls) {
+            const oldSearch = oldControls.querySelector("#" + tabname_full + "_extra_search");
+            if (search && oldSearch) search.value = oldSearch.value;
+            const oldDir = oldControls.querySelector("#" + tabname_full + "_extra_sort_dir");
+            if (oldDir && sort_dir) {
+                sort_dir.dataset.sortdir = oldDir.dataset.sortdir;
+                sort_dir.title = oldDir.title;
+            }
+            const oldSort = oldControls.querySelector(".extra-network-control--sort.extra-network-control--enabled")?.dataset.sortkey;
+            if (oldSort) for (const el of controls.querySelectorAll(".extra-network-control--sort"))
+                el.classList.toggle("extra-network-control--enabled", el.dataset.sortkey === oldSort);
+            const oldPriority = oldControls.querySelector("#" + tabname_full + "_extra_group_priority");
+            const priority = controls.querySelector("#" + tabname_full + "_extra_group_priority");
+            if (oldPriority && priority)
+                priority.classList.toggle("extra-network-control--enabled", oldPriority.classList.contains("extra-network-control--enabled"));
+            oldControls.remove();
+        }
+        if (controls.parentElement !== controlsDiv) controlsDiv.appendChild(controls);
 
         // If any of the buttons above don't exist, we want to skip this iteration of the loop.
         if (!search || !sort_dir || !refresh) {
@@ -108,6 +180,7 @@ function setupExtraNetworksForTab(tabname) {
                 elem.classList.toggle("hidden", !visible);
             });
 
+            syncExtraNetworkSearchGroups(tabname_full, cardsContainer, !!searchTerm);
             applySort(force);
         };
 
@@ -189,16 +262,10 @@ function setupExtraNetworksForTab(tabname) {
         extraNetworksApplySort[tabname_full] = applySort;
         extraNetworksApplyFilter[tabname_full] = applyFilter;
 
-        let controls = pane.querySelector("#" + tabname_full + "_controls");
-        if (controls) {
-            let oldControls = controlsDiv.querySelector("#" + tabname_full + "_controls");
-            if (oldControls && oldControls !== controls) {
-                oldControls.remove();
-            }
-            controlsDiv.appendChild(controls);
-        }
-
-        if (pane.offsetParent !== null) {
+        // The outer img2img/txt2img tab may be hidden; use the inner
+        // tab's own visibility instead of offsetParent on the entire page.
+        const pageTab = pane.closest(".tabitem");
+        if (pageTab ? getComputedStyle(pageTab).display !== "none" : pane.offsetParent !== null) {
             extraNetworksShowControlsForPage(tabname, tabname_full);
         }
     });
@@ -317,90 +384,85 @@ window.addEventListener("resize", function () {
 });
 
 function setupExtraNetworks() {
+    if (extraNetworkLastPreset === null) extraNetworkLastPreset = extraNetworksCurrentPreset();
     setupExtraNetworksForTab("txt2img");
     setupExtraNetworksForTab("img2img");
 }
 
-const re_extranet = /<([^:^>]+:[^:]+):[\d.]+>(.*)/s;
-const re_extranet_g = /<([^:^>]+:[^:]+):[\d.]+>/g;
-const re_extranet_neg = /\(([^:^>]+:[\d.]+)\)/;
-const re_extranet_g_neg = /\(([^:^>]+:[\d.]+)\)/g;
+// Parse the network identity separately from its weights. Forge accepts
+// signed, scheduled, named and distinct TE/UNet weights.
+const re_extranet = /<(\w+):([^:>]+)(?::[^>]*)?>(.*)/s;
+const re_extranet_g = /<(\w+):([^:>]+)(?::[^>]*)?>/g;
+const re_extranet_neg = /\(([^:()]+):[-+]?(?:\d+(?:\.\d*)?|\.\d+)\)/;
+const re_extranet_g_neg = /\(([^:()]+):[-+]?(?:\d+(?:\.\d*)?|\.\d+)\)/g;
 
 function extraNetworksTextSeparator() {
-    // Older or partially initialized options payloads may not contain the
-    // separator. A LoRA card should still insert one normal leading space.
     return typeof opts !== "undefined" && typeof opts.extra_networks_add_text_separator === "string"
-        ? opts.extra_networks_add_text_separator
-        : " ";
+        ? opts.extra_networks_add_text_separator : " ";
 }
 
 function tryToRemoveExtraNetworkFromPrompt(textarea, text, isNeg) {
-    let m = text.match(isNeg ? re_extranet_neg : re_extranet);
-    let replaced = false;
-    let newTextareaText;
-    let extraTextBeforeNet = extraNetworksTextSeparator();
-    if (m) {
-        let extraTextAfterNet = m[2];
-        let partToSearch = m[1];
-        let foundAtPosition = -1;
-        newTextareaText = textarea.value.replaceAll(isNeg ? re_extranet_g_neg : re_extranet_g, function (found, net, pos) {
-            m = found.match(isNeg ? re_extranet_neg : re_extranet);
-            if (m[1] == partToSearch) {
-                replaced = true;
-                foundAtPosition = pos;
-                return "";
-            }
-            return found;
-        });
-        if (foundAtPosition >= 0) {
-            if (extraTextAfterNet && newTextareaText.substr(foundAtPosition, extraTextAfterNet.length) == extraTextAfterNet) {
-                newTextareaText =
-                    newTextareaText.substr(0, foundAtPosition) +
-                    newTextareaText.substr(foundAtPosition + extraTextAfterNet.length);
-            }
-            if (
-                newTextareaText.substr(foundAtPosition - extraTextBeforeNet.length, extraTextBeforeNet.length) ==
-                extraTextBeforeNet
-            ) {
-                newTextareaText =
-                    newTextareaText.substr(0, foundAtPosition - extraTextBeforeNet.length) +
-                    newTextareaText.substr(foundAtPosition);
-            }
+    if (!textarea || typeof text !== "string" || !text) return false;
+    const original = textarea.value;
+    const separator = extraNetworksTextSeparator();
+    const network = text.match(re_extranet);
+    const weighted = !network && isNeg && text.match(re_extranet_neg);
+    let result = "", cursor = 0, removed = false;
+    const remove = (start, end, suffix = "") => {
+        // Remove the exact separator/activation text only where adjacent.
+        if (suffix && original.startsWith(suffix, end)) end += suffix.length;
+        if (separator && start - separator.length >= cursor &&
+                original.slice(start - separator.length, start) === separator) start -= separator.length;
+        result += original.slice(cursor, start);
+        cursor = end;
+        removed = true;
+    };
+    if (network || weighted) {
+        const pattern = network ? re_extranet_g : re_extranet_g_neg;
+        for (const match of original.matchAll(pattern)) {
+            if (match.index < cursor) continue;
+            if (network ? match[1] === network[1] && match[2] === network[2] : match[1] === weighted[1])
+                remove(match.index, match.index + match[0].length, network ? network[3] : "");
         }
     } else {
-        newTextareaText = textarea.value.replaceAll(new RegExp(`((?:${extraTextBeforeNet})?${text})`, "g"), "");
-        replaced = newTextareaText != textarea.value;
+        // Textual-inversion names and user activation text are literals,
+        // never regular expressions. Don't delete a short word inside a
+        // longer one merely because they share a prefix.
+        const word = /[\p{L}\p{N}_]/u;
+        let pos = 0;
+        while ((pos = original.indexOf(text, pos)) !== -1) {
+            const end = pos + text.length;
+            const left = pos > 0 && word.test(original[pos - 1]) && word.test(text[0]);
+            const right = end < original.length && word.test(original[end]) && word.test(text[text.length - 1]);
+            if (!left && !right && pos >= cursor) remove(pos, end);
+            pos = end;
+        }
     }
-
-    if (replaced) {
-        textarea.value = newTextareaText;
-        return true;
-    }
-
-    return false;
+    if (removed) textarea.value = result + original.slice(cursor);
+    return removed;
 }
 
 function updatePromptArea(text, textArea, isNeg) {
+    if (!textArea || typeof text !== "string" || !text) return;
     if (!tryToRemoveExtraNetworkFromPrompt(textArea, text, isNeg)) {
-        textArea.value = textArea.value + extraNetworksTextSeparator() + text;
+        textArea.value += (textArea.value ? extraNetworksTextSeparator() : "") + text;
     }
-
     updateInput(textArea);
 }
 
 function cardClicked(tabname, textToAdd, textToAddNegative, allowNegativePrompt) {
-    if (textToAddNegative.length > 0) {
-        updatePromptArea(textToAdd, gradioApp().querySelector("#" + tabname + "_prompt textarea[data-testid='textbox']"));
-        updatePromptArea(
-            textToAddNegative,
-            gradioApp().querySelector("#" + tabname + "_neg_prompt textarea[data-testid='textbox']"),
-            true,
-        );
+    const root = gradioApp();
+    const positive = root.querySelector("#" + tabname + "_prompt textarea[data-testid='textbox']");
+    const negative = root.querySelector("#" + tabname + "_neg_prompt textarea[data-testid='textbox']");
+    if (textToAddNegative) {
+        updatePromptArea(textToAdd, positive, false);
+        updatePromptArea(textToAddNegative, negative, true);
     } else {
-        let textarea = allowNegativePrompt
-            ? activePromptTextarea[tabname]
-            : gradioApp().querySelector("#" + tabname + "_prompt textarea[data-testid='textbox']");
-        updatePromptArea(textToAdd, textarea);
+        // Resolve the actual mounted textarea; never edit a stale node
+        // retained from a previous prompt layout or preset.
+        const target = allowNegativePrompt && activePromptFields[tabname] === tabname + "_neg_prompt" && negative
+            ? negative : positive;
+        updatePromptArea(textToAdd, target, target === negative);
     }
 }
 
@@ -422,7 +484,7 @@ function extraNetworksSearchButton(tabname, extra_networks_tabname, event) {
     if (!searchTextarea) {
         return;
     }
-    let button = event.target;
+    let button = event.currentTarget || event.target;
     let text = button.classList.contains("search-all") ? "" : button.textContent.trim();
 
     searchTextarea.value = text;
@@ -476,7 +538,8 @@ function extraNetworksTreeProcessDirectoryClick(event, btn, tabname, extra_netwo
 
     function _remove_selected_from_all() {
         // Removes the `selected` attribute from all buttons.
-        let sels = document.querySelectorAll("div.tree-list-content");
+        // Only this page's folder selection should change.
+        let sels = btn.closest(".extra-network-pane")?.querySelectorAll("div.tree-list-content") || [];
         [...sels].forEach((el) => {
             delete el.dataset.selected;
         });
@@ -500,7 +563,8 @@ function extraNetworksTreeProcessDirectoryClick(event, btn, tabname, extra_netwo
     }
 
     // If user clicks on the chevron, then we do not select the folder.
-    if (true_targ.matches(".tree-list-item-action--leading, .tree-list-item-action-chevron")) {
+    if (!ul) return;
+    if (true_targ.closest?.(".tree-list-item-action--leading, .tree-list-item-action-chevron")) {
         _expand_or_collapse(ul, btn);
     } else {
         // User clicked anywhere else on the button.
@@ -681,43 +745,27 @@ function extraNetworksControlGroupPriorityOnClick(event, tabname, extra_networks
 }
 
 function refreshExtraNetworkCategoryOpenState() {
-    // Reapply the server state after a preset replaces hidden panes.
-    const firstCategory = gradioApp().querySelector("details.extra-network-category");
-    if (firstCategory && firstCategory.dataset.autoOpenRelated === "false") {
-        // Preserve the current state when auto-open is disabled.
-        return;
-    }
-
-    const openCategories = new Set(extraNetworksRelatedCategories[extraNetworksCurrentPreset()] || []);
+    const preset = extraNetworksCurrentPreset();
+    if (extraNetworkLastPreset === preset) return;
+    extraNetworkLastPreset = preset;
+    const openCategories = new Set(extraNetworksRelatedCategories[preset] || []);
     openCategories.add("unknown");
-
-    gradioApp().querySelectorAll("details.extra-network-category").forEach((group) => {
-        const category = (group.dataset.category || "").toLowerCase();
-        group.open = openCategories.has(category);
-    });
+    const root = gradioApp();
+    for (const pane of root.querySelectorAll(".extra-network-pane[id$='_pane']")) {
+        const page = pane.id.slice(0, -"_pane".length);
+        const cards = root.getElementById(page + "_cards");
+        const search = root.getElementById(page + "_extra_search");
+        if (cards) syncExtraNetworkSearchGroups(page, cards, !!search?.value.trim(), openCategories);
+    }
 }
 
 function clickLoraRefresh() {
-    const targets = [
-        "txt2img_lora",
-        "txt2img_checkpoints",
-        "txt2img_textural_inversion",
-        "img2img_lora",
-        "img2img_checkpoints",
-        "img2img_textural_inversion",
-    ];
-    targets.forEach(function (t) {
-        const tab = gradioApp().getElementById(t + "-button");
-        if (tab && tab.getAttribute("aria-selected") == "true") {
-            const applyFunction = extraNetworksApplyFilter[t];
-            if (applyFunction) {
-                applyFunction(true);
-            }
-        }
-    });
+    // Only a real preset change resets auto-related disclosure. Ordinary
+    // refreshes, filtering and manual expansion are independent.
+    refreshExtraNetworkCategoryOpenState();
+    for (const apply of Object.values(extraNetworksApplyFilter)) apply(true);
     extraNetworksReapplyCategoryPriority("txt2img");
     extraNetworksReapplyCategoryPriority("img2img");
-    refreshExtraNetworkCategoryOpenState();
 }
 
 function extraNetworksControlRefreshOnClick(event, tabname, extra_networks_tabname) {

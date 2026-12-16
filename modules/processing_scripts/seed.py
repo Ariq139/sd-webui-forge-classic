@@ -85,7 +85,6 @@ def connect_reuse_seed(seed: gr.Number, reuse_seed: gr.Button, generation_info: 
     """
 
     def copy_seed(gen_info_string: str, index):
-        res = -1
         try:
             gen_info = json.loads(gen_info_string)
             from modules import ui_result_utils
@@ -95,16 +94,18 @@ def connect_reuse_seed(seed: gr.Number, reuse_seed: gr.Button, generation_info: 
                 index = ui_result_utils.first_image_index(gen_info)
             infotext = ui_result_utils.image_infotext(gen_info, index)
             if not infotext:
-                return [gr.skip(), gr.skip()]
+                return gr.skip()
             gen_parameters = infotext_utils.parse_generation_parameters(infotext, [])
             value = ui_result_utils.reusable_seed(gen_parameters, is_subseed)
             if value is None:
-                return [gr.skip(), gr.skip()]
-            res = value
+                return gr.skip()
+            return str(value) if isinstance(seed, gr.Textbox) else value
         except Exception:
             if gen_info_string:
                 errors.report(f"Error retrieving seed from generation info: {gen_info_string}", exc_info=True)
 
-        return [res, gr.skip()]
+        return gr.skip()
 
-    reuse_seed.click(fn=copy_seed, _js="(x, y) => [x, selected_gallery_index()]", show_progress=False, inputs=[generation_info, seed], outputs=[seed, seed])
+    tab = generation_info.elem_id.removeprefix("generation_info_")
+    reuse_seed.click(fn=copy_seed, _js=f"(x, y) => forgeReuseSeedArgs('{tab}', x)",
+                     queue=False, show_progress="hidden", inputs=[generation_info, seed], outputs=[seed])

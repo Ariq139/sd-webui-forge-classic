@@ -16,12 +16,22 @@ _BOOLEAN_FIELDS = (
     "nunchaku_rope_cache", "fused_flux_residual", "fused_flux_attention_assembly",
     "fused_flux_rms_rope_assembly", "pin_shared_memory", "adaptive_prefetch",
     "krea_hot_residency", "krea_edit_prefetch", "remaining_experiments", "memory_safeguards",
+    "krea_text_pairs", "krea_text_weight_only_triton", "krea_text_int8_activations",
+    "krea_txt2img_bounded_swiglu", "krea_txt2img_partial_graph", "krea_txt2img_modulation_cache",
+    "krea_reference_preparation", "krea_streamed_int8", "krea_final_image_queries",
+    "wan_decoder_residency", "wan_single_frame_conv2d", "vae_host_tile_transfer",
+    "krea_norm_weight_cache", "krea_fit_packing", "krea_fit_text_fusion", "vae_phase_residency",
+    "krea_resident_transfers", "krea_comfy_memory", "anima_shared_modulation",
 )
-_COMMON_EXPERIMENTS = (
-    "activation_space_lora", "krea_reference_cache", "flux_reference_cache",
+# Established non-JIT shortcuts. Promote on the NVIDIA Ampere+ class
+# used for the Krea/Anima stability report; retain native workload guards.
+_GUARDED_SHORTCUTS = (
+    "activation_space_lora", "krea_reference_cache",
     "assembled_condition_cache", "conditioning_reconstruction_cache",
     "qwen_batched_prompts", "target_only_output_head", "vae_direct_pixels",
-    "fast_image_postprocess", "remaining_experiments",
+)
+_COMMON_EXPERIMENTS = (
+    "flux_reference_cache", "fast_image_postprocess", "remaining_experiments",
 )
 
 
@@ -191,19 +201,46 @@ def configure_performance(args, *, backend, capability, vram_bytes, ram_bytes, g
             args.weight_prefetch_mib = min(budget, 64) if ram_bytes < 24 * _GIB else budget
             args.reuse_prefetch_buffers = args.adaptive_prefetch = True
 
-    if experimental:
+    # Do not automatically promote to other device classes based on a
+    # stability report for native Krea/Anima on Ampere. Compilation and
+    # broad umbrella experiments remain separate from the default policy.
+    established = ampere_plus and not fp32
+    if established or experimental:
         args.invariant_cache_mib = 16 if vram_bytes < 6 * _GIB else 32
-        for name in _COMMON_EXPERIMENTS:
+        for name in _GUARDED_SHORTCUTS:
             setattr(args, name, True)
         args.krea_edit_prefetch = bool(args.weight_prefetch_mib)
         args.static_sigma_control = backend in ("cuda", "rocm")
         args.shared_activation_quantization = bool(tensor_int8 and not fp32)
         args.native_shared_int8_rows = args.shared_qkv_output = bool(ampere_plus and cuda_kernels and not fp32)
-        args.nunchaku_rope_cache = bool(ampere_plus and not fp32)
         args.pack_int8_gate_up = args.pack_int8_qkv = bool(ampere_plus and cuda_kernels and transfer_mode and not fp32)
+        args.native_int8_mlp_activation = bool(tensor_int8 and cuda_kernels and not fp32)
+        args.anima_shared_modulation = bool(ampere_plus and not fp32)
+
+    if experimental:
+        for name in _COMMON_EXPERIMENTS:
+            setattr(args, name, True)
+        # One experimental switch. Prefer quality-preserving text paths;
+        # do not automatically quantize encoder activations.
+        args.krea_text_pairs = args.krea_txt2img_modulation_cache = bool(ampere_plus and not fp32)
+        args.krea_text_weight_only_triton = bool(ampere_plus and triton_supported and not fp32)
+        args.krea_txt2img_bounded_swiglu = bool(ampere_plus and cuda_kernels and not fp32)
+        args.krea_txt2img_partial_graph = bool(ampere_plus and graph_supported and not fp32)
+        args.krea_reference_preparation = bool(ampere_plus and transfer_mode and not fp32)
+        args.krea_streamed_int8 = bool(ampere_plus and cuda_kernels and transfer_mode and not fp32)
+        args.krea_final_image_queries = bool(ampere_plus and not fp32)
+        args.wan_decoder_residency = args.wan_single_frame_conv2d = bool(ampere_plus and transfer_mode and not fp32)
+        args.vae_host_tile_transfer = bool(ampere_plus and transfer_mode and not fp32)
+        args.krea_norm_weight_cache = bool(ampere_plus and transfer_mode and not fp32)
+        args.krea_fit_packing = args.krea_fit_text_fusion = bool(ampere_plus and transfer_mode and not fp32)
+        args.vae_phase_residency = bool(ampere_plus and transfer_mode and not fp32)
+        args.krea_resident_transfers = bool(ampere_plus and transfer_mode and not fp32)
+        # Comfy-inspired memory and graph work uses the same opt-in as the
+        # other new experiments; no second launch switch is required.
+        args.krea_comfy_memory = args.krea_resident_transfers
+        args.nunchaku_rope_cache = bool(ampere_plus and not fp32)
         args.fused_flux_residual = True
         args.fused_denoiser_pointwise = bool(triton_supported and (ampere_plus or backend == "rocm") and not fp32)
-        args.native_int8_mlp_activation = bool(tensor_int8 and cuda_kernels and not fp32)
         args.fused_flux_rms_rope_assembly = args.fused_flux_attention_assembly = bool(ampere_plus and triton_supported and not fp32)
         args.flux_fused_qk_rope = bool((cuda_kernels or triton_supported) and backend in ("cuda", "rocm") and not fp32)
         args.segmented_int8_linear = bool(ampere_plus and cuda_kernels and triton_supported and not fp32)

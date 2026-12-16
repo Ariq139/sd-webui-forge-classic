@@ -85,19 +85,22 @@ def try_resident_mlp(module, x):
     if count <= rows or count < 64:
         return None
     weights = tuple(layer.weight for layer in layers)
-    if all(w.device == x.device for w in weights):
-        return resident_mlp(x, *weights, module.activation, rows)
-    # One matrix transfer per projection, without requiring all three
-    # matrices to fit simultaneously. One full gate activation is retained
-    # instead of full gate, up, product and down temporaries.
+    # Tiling is a memory fallback, not a replacement for an admitted
+    # full-size GEMM. This also avoids repeated small dispatches in batches.
     from backend import memory_management
+    from backend.optional_memory_policy import use_bounded_workspace
     intermediate_bytes = count * layers[0].out_features * x.element_size()
     result_bytes = count * layers[-1].out_features * x.element_size()
     transfer_bytes = max(w.numel() * w.element_size() if w.device != x.device else 0 for w in weights)
-    required = transfer_bytes + intermediate_bytes + result_bytes + 3 * rows * layers[0].out_features * x.element_size()
-    if memory_management.get_free_memory(x.device) < required + 384 * 1024**2:
+    resident = all(w.device == x.device for w in weights)
+    tile = 3 * rows * layers[0].out_features * x.element_size()
+    native = transfer_bytes + 3 * intermediate_bytes + result_bytes
+    bounded = transfer_bytes + result_bytes + tile + (0 if resident else intermediate_bytes)
+    if not use_bounded_workspace(x.device, native, bounded, 384 * 1024**2):
         return None
     try:
+        if resident:
+            return resident_mlp(x, *weights, module.activation, rows)
         return stationary_offloaded_mlp(x, *weights, module.activation, rows)
     except torch.OutOfMemoryError:
         pass
@@ -161,6 +164,11 @@ def try_owned_intermediate_norm(value, norm):
         return None
     rows = max(1, 8 * 1024**2 // max(1, value.shape[-1] * value.element_size()))
     if value.numel() // value.shape[-1] <= rows:
+        return None
+    from backend.optional_memory_policy import use_bounded_workspace
+    native = value.numel() * value.element_size()
+    bounded = rows * value.shape[-1] * value.element_size()
+    if not use_bounded_workspace(value.device, native, bounded, 384 * 1024**2):
         return None
     return normalize_owned_tiles(value, norm, rows)
 

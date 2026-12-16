@@ -59,6 +59,17 @@ def merge_lora_to_weight(patches: list[tuple], weight: torch.Tensor, key: str, c
         if isinstance(v, weight_adapter.WeightAdapterBase):
             from backend.single_gpu_fastpaths import single_gpu_flag
             from modules_forge.packages.comfy.weight_adapter.lora import LoRAAdapter
+            output = None
+            if (identity_function and offset is None and strength_model == 1.0
+                    and single_gpu_flag("krea_comfy_memory")):
+                from backend.kitchen_adapter_fusion import try_adapter_merge
+                output = try_adapter_merge(weight, v, strength, computation_dtype)
+                if output is None:
+                    from backend.bounded_complex_adapter import try_bounded_complex_merge
+                    output = try_bounded_complex_merge(weight, v, strength, computation_dtype)
+            if output is not None:
+                weight = output
+                continue
             if (type(v) is LoRAAdapter and identity_function and offset is None
                     and single_gpu_flag("memory_safeguards")):
                 output = v.calculate_weight(weight, key, strength, strength_model, offset, function,

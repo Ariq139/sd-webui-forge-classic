@@ -27,7 +27,10 @@ from backend.operations import (
     weights_manual_cast,
 )
 from backend.quant_ops import ck
-from backend.sampling.invariant_cache import cached_invariant, invariants_enabled, call_native_with_options
+from backend.sampling.invariant_cache import (
+    cached_invariant, cached_invariant_available, cached_invariant_kind_available,
+    invariants_enabled, call_native_with_options,
+)
 from backend.activation_quantization import shared_activation_scope
 from backend.gate_up_packing import try_packed_projection_group
 from backend.weight_prefetch import weight_prefetch_scope
@@ -167,10 +170,9 @@ class SelfCrossAttention(nn.Module):
             with shared_activation_scope(context, (self.k_proj, self.v_proj), allow_lora=type(self) is SelfCrossAttention):
                 packed = try_packed_projection_group(context, self.k_proj, self.v_proj, allow_lora=True) if type(self) is SelfCrossAttention else None
                 k, v = (self.k_proj(context), self.v_proj(context)) if packed is None else packed
-        q, k, v = map(
-            lambda t: rearrange(t, "b ... (h d) -> b ... h d", h=self.n_heads, d=self.head_dim),
-            (q, k, v),
-        )
+        q = rearrange(q, "b ... (h d) -> b ... h d", h=self.n_heads, d=self.head_dim)
+        k = rearrange(k, "b ... (h d) -> b ... h d", h=self.n_heads, d=self.head_dim)
+        v = rearrange(v, "b ... (h d) -> b ... h d", h=self.n_heads, d=self.head_dim)
 
         if self.is_SelfAttn and rope_emb is not None:
             q_scale, _, q_offload_stream = weights_manual_cast(self.q_norm, q)
@@ -358,7 +360,7 @@ class Block(nn.Module):
         cached_mods = scheduled_modulations(self, emb_B_T_D)
         if cached_mods is not None:
             mods = cached_mods
-        elif (type(self) is Block and single_gpu_flag("remaining_experiments")
+        elif (type(self) is Block and (single_gpu_flag("anima_shared_modulation") or single_gpu_flag("remaining_experiments"))
                 and emb_B_T_D.is_cuda and not torch.is_grad_enabled()
                 and not torch.cuda.is_current_stream_capturing()
                 and all(type(b) is nn.Sequential and len(b) == 3
@@ -407,28 +409,21 @@ class Block(nn.Module):
         )
         x_B_T_H_W_D = cast_gated_residual(x_B_T_H_W_D, gate_self_attn_B_T_1_1_D, result_B_T_H_W_D, residual_dtype)
 
-        def _x_fn(_x_B_T_H_W_D: torch.Tensor, layer_norm_cross_attn: Callable, _scale_cross_attn_B_T_1_1_D: torch.Tensor, _shift_cross_attn_B_T_1_1_D: torch.Tensor, transformer_options: Optional[dict] = {}) -> torch.Tensor:
-            _normalized_x_B_T_H_W_D = _fn(_x_B_T_H_W_D, layer_norm_cross_attn, _scale_cross_attn_B_T_1_1_D, _shift_cross_attn_B_T_1_1_D)
-            _result_B_T_H_W_D = rearrange(
-                self.cross_attn(
-                    rearrange(_normalized_x_B_T_H_W_D.to(compute_dtype), "b t h w d -> b (t h w) d"),
-                    crossattn_emb,
-                    rope_emb=rope_emb_L_1_1_D,
-                    transformer_options=transformer_options,
-                ),
-                "b (t h w) d -> b t h w d",
-                t=T,
-                h=H,
-                w=W,
-            )
-            return _result_B_T_H_W_D
-
-        result_B_T_H_W_D = _x_fn(
-            x_B_T_H_W_D,
-            self.layer_norm_cross_attn,
-            scale_cross_attn_B_T_1_1_D,
-            shift_cross_attn_B_T_1_1_D,
-            transformer_options=transformer_options,
+        # Avoid rebuilding a Python closure per block/step. Keep the native
+        # norm -> cast -> attention -> reshape order (including dtype behavior).
+        normalized_cross = _fn(
+            x_B_T_H_W_D, self.layer_norm_cross_attn,
+            scale_cross_attn_B_T_1_1_D, shift_cross_attn_B_T_1_1_D,
+        )
+        result_B_T_H_W_D = rearrange(
+            self.cross_attn(
+                rearrange(normalized_cross.to(compute_dtype), "b t h w d -> b (t h w) d"),
+                crossattn_emb,
+                rope_emb=rope_emb_L_1_1_D,
+                transformer_options=transformer_options,
+            ),
+            "b (t h w) d -> b t h w d",
+            t=T, h=H, w=W,
         )
         x_B_T_H_W_D = cast_gated_residual(x_B_T_H_W_D, gate_cross_attn_B_T_1_1_D, result_B_T_H_W_D, residual_dtype)
 
@@ -441,6 +436,32 @@ class Block(nn.Module):
         result_B_T_H_W_D = self.mlp(normalized_x_B_T_H_W_D.to(compute_dtype))
         x_B_T_H_W_D = cast_gated_residual(x_B_T_H_W_D, gate_mlp_B_T_1_1_D, result_B_T_H_W_D, residual_dtype)
         return x_B_T_H_W_D
+
+
+def cached_cross_attention_modules(block, context, options, dtype, device):
+    """Avoid staging Anima cross-K/V weights when their exact output is cached.
+
+    Only the look-ahead scheduler consumes this hint. The real attention
+    forward still checks the cache and performs its usual weight cast on a
+    miss, including after a condition or model revision change.
+    """
+    if (type(block) is not Block
+            or getattr(block.forward, "__func__", None) is not _NATIVE_ANIMA_BLOCK_FORWARD):
+        return ()
+    attention = block.cross_attn
+    if (type(attention) is not SelfCrossAttention or attention.is_SelfAttn
+            or getattr(attention.forward, "__func__", None) is not _NATIVE_ANIMA_CROSS_FORWARD):
+        return ()
+    dependencies = (attention.k_proj, attention.v_proj, attention.k_norm, attention.v_norm)
+    # No H2D benefit when all four weights are already resident. Avoid
+    # constructing/cache-probing keys for those blocks.
+    if not any(isinstance(getattr(layer, "weight", None), torch.Tensor)
+               and layer.weight.device.type == "cpu" for layer in dependencies):
+        return ()
+    if not cached_invariant_available(attention, "anima_cross_kv", context, options,
+                                      geometry=(dtype, device), dependencies=dependencies):
+        return ()
+    return frozenset(dependencies)
 
 
 class Anima(nn.Module):
@@ -581,6 +602,25 @@ class Anima(nn.Module):
         with weight_prefetch_scope(x_B_T_H_W_D.device, block_kwargs['transformer_options'], enabled=not shard and not self.training,
                                    owner=self if type(self) is Anima else None,
                                    signature=(tuple(x_B_T_H_W_D.shape), t_embedding_B_T_D.dtype)) as prefetch:
+            if (prefetch is not None and type(self) is Anima
+                    and single_gpu_flag("remaining_experiments")
+                    and cached_invariant_kind_available("anima_cross_kv")
+                    and invariants_enabled(self, crossattn_emb, block_kwargs["transformer_options"])):
+                # Bind the context/compute geometry for this evaluation only.
+                # No previous step's decision survives a new condition.
+                options = block_kwargs["transformer_options"]
+                compute_dtype, compute_device = t_embedding_B_T_D.dtype, x_B_T_H_W_D.device
+                hints = {}
+
+                def cached_modules(block):
+                    # A block may be staged twice by adaptive look-ahead.
+                    # Compute the advisory decision only once per evaluation.
+                    if block not in hints:
+                        hints[block] = cached_cross_attention_modules(
+                            block, crossattn_emb, options, compute_dtype, compute_device)
+                    return hints[block]
+
+                prefetch.cached_module_filter = cached_modules
             for index, block in enumerate(self.blocks):
                 if prefetch is not None:
                     prefetch.stage_ahead(self.blocks, index, t_embedding_B_T_D.dtype)
@@ -778,3 +818,5 @@ class LLMAdapter(nn.Module):
 
 _NATIVE_ANIMA_PREPARE = Anima.prepare_embedded_sequence
 _NATIVE_ANIMA_POSITION_FORWARD = VideoRopePosition3DEmb.forward
+_NATIVE_ANIMA_BLOCK_FORWARD = Block.forward
+_NATIVE_ANIMA_CROSS_FORWARD = SelfCrossAttention.forward

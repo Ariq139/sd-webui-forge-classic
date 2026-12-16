@@ -97,6 +97,14 @@ class Task:
                 pass
             _recover_from_oom()
 
+            # Interrupt may arrive during the lengthy OOM cleanup. Do not
+            # start a fresh generation after the user asked to stop.
+            from modules import shared
+            if (getattr(shared.state, "interrupted", False) or
+                    getattr(shared.state, "stopping_generation", False)):
+                last_exception = "Generation interrupted during OOM recovery"
+                return
+
             try:
                 self.result = self.func(*self.args, **self.kwargs)
                 last_exception = None

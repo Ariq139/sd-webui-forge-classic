@@ -53,6 +53,10 @@ def update_static(destination, values):
             destination[k].copy_(v)
 
 
+def clone_graph_output(value):
+    return value.clone()
+
+
 class ReplaySlot:
     """A single graph, never a shape-indexed collection of graph pools."""
     def __init__(self, budget):
@@ -60,6 +64,14 @@ class ReplaySlot:
         self.disabled = False
         self.key = self.stream = self.graph = self.inputs = self.output = None
         self.owner_refs = ()
+        self.partial_krea = False
+        self.partial_native_stage = False
+        self.stage_mirror = None
+        self.external_bytes = 0
+        self.native_stage_declined = set()
+        self.native_stage_block_ref = None
+        self.warmup_allocation_bound = None
+        self.capture_margin = _HEADROOM
 
     def clear(self):
         try:
@@ -68,6 +80,10 @@ class ReplaySlot:
         finally:
             self.key = self.stream = self.graph = self.inputs = self.output = None
             self.owner_refs = ()
+            self.stage_mirror = None
+            self.external_bytes = 0
+            self.native_stage_block_ref = None
+            self.warmup_allocation_bound = None
 
     def disable(self):
         self.disabled = True
@@ -85,50 +101,122 @@ class ReplaySlot:
         if self.key is None:
             self.key = key
             self.owner_refs = owners
-        if self.graph is None and torch.cuda.mem_get_info(device)[0] < self.budget + _HEADROOM:
-            self.clear()
-            self.disabled = True
-            return None
+        from backend.physical_vram import cuda_free_bytes
+        if self.graph is None:
+            static_bytes = sum(v.numel() * v.element_size() for v in values.values() if type(v) is torch.Tensor)
+            if (static_bytes + self.external_bytes >= self.budget
+                    or self.partial_native_stage and self.stream is not None
+                    and (self.warmup_allocation_bound is None
+                         or static_bytes + self.external_bytes + self.warmup_allocation_bound > self.budget)
+                    or cuda_free_bytes(device) < self.budget - self.external_bytes + self.capture_margin):
+                self.disable()
+                return None
         current = torch.cuda.current_stream(device)
         if self.stream is None:
             # Warm up exactly once on the stream that will perform capture.
-            self.stream = torch.cuda.Stream(device=device)
-            baseline = torch.cuda.memory_allocated(device)
-            self.stream.wait_stream(current)
-            with torch.cuda.stream(self.stream):
-                result = invoke(values)
-            current.wait_stream(self.stream)
-            result.record_stream(current)
-            # Do not reset the user's allocator peak counters. An older larger
-            # peak can conservatively disable this experiment.
-            if torch.cuda.max_memory_allocated(device) - baseline > self.budget:
-                self.clear()
-                self.disabled = True
-            return result
+            try:
+                self.stream = torch.cuda.Stream(device=device)
+                baseline = torch.cuda.memory_allocated(device)
+                reserved_before = torch.cuda.memory_reserved(device)
+                prior_peak = torch.cuda.max_memory_allocated(device)
+                # For the additional native stages use the cumulative
+                # allocated-byte counter as a conservative upper bound even
+                # when a previous job has a higher global peak. Do not reset
+                # another profiler's process-wide statistics.
+                prior_total = (torch.cuda.memory_stats(device).get("allocated_bytes.all.allocated")
+                               if self.partial_native_stage else None)
+                self.stream.wait_stream(current)
+                with torch.cuda.stream(self.stream):
+                    for value in values.values():
+                        if type(value) is torch.Tensor:
+                            value.record_stream(self.stream)
+                    result = invoke(values)
+            except torch.cuda.OutOfMemoryError:
+                # No capture has started. The audited warmup owns its
+                # residuals; after draining, the ordinary call may retry.
+                pass
+            else:
+                current.wait_stream(self.stream)
+                result.record_stream(current)
+                # A process-wide high-water mark from an earlier job is not
+                # the peak of this warmup. Do not reset global profiler stats.
+                peak = torch.cuda.max_memory_allocated(device)
+                observed = max(0, torch.cuda.memory_allocated(device) - baseline,
+                               torch.cuda.memory_reserved(device) - reserved_before,
+                               peak - baseline if peak > prior_peak else 0)
+                if self.partial_native_stage and prior_total is not None:
+                    after_total = torch.cuda.memory_stats(device).get("allocated_bytes.all.allocated")
+                    if after_total is not None and after_total >= prior_total:
+                        self.warmup_allocation_bound = max(observed, after_total - prior_total)
+                if (observed + self.external_bytes > self.budget
+                        or self.partial_native_stage and
+                        (self.warmup_allocation_bound is None
+                         or self.warmup_allocation_bound + self.external_bytes + static_bytes > self.budget)):
+                    self.disable()
+                return result
+            self.disable()
+            torch.cuda.empty_cache()
+            return None
         self.stream.wait_stream(current)
         with torch.cuda.stream(self.stream):
+            # Input copies on the graph stream can outlive caller references.
+            for value in values.values():
+                if type(value) is torch.Tensor:
+                    value.record_stream(self.stream)
             if self.graph is None:
                 baseline = torch.cuda.memory_allocated(device)
                 reserved = torch.cuda.memory_reserved(device)
-                self.inputs = static_inputs(values)
-                self.graph = torch.cuda.CUDAGraph()
-                # Capture errors propagate. Retrying an invalidated CUDA stream
-                # or a device error as an eager call is not safe.
+                try:
+                    self.inputs = static_inputs(values)
+                    # Recheck physical headroom after the static copies, before
+                    # entering capture (where eager retry is not generally safe).
+                    allocated = max(0, torch.cuda.memory_allocated(device) - baseline)
+                    if (allocated + self.external_bytes >= self.budget
+                            or cuda_free_bytes(device) < self.capture_margin + self.budget - self.external_bytes - allocated):
+                        self.disable()
+                        return None
+                    self.graph = torch.cuda.CUDAGraph()
+                except torch.cuda.OutOfMemoryError:
+                    # Static copies can fail before graph capture begins.
+                    self.disable()
+                    torch.cuda.empty_cache()
+                    return None
+                # Catch only a typed allocation OOM *inside* the capture
+                # body for the new explicitly opted-in stages. A successful
+                # context exit proves that end_capture returned normally.
+                # If CUDA invalidated capture or teardown itself fails, let
+                # that error propagate: eager retry is unsafe in that case.
+                capture_oom = False
                 with torch.cuda.graph(self.graph, stream=self.stream):
-                    self.output = invoke(self.inputs)
+                    try:
+                        self.output = invoke(self.inputs)
+                    except torch.cuda.OutOfMemoryError:
+                        if not self.partial_native_stage:
+                            raise
+                        capture_oom = True
+                if capture_oom:
+                    self.disable()
+                    torch.cuda.empty_cache()
+                    return None
                 self.graph.replay()
-                over_budget = max(torch.cuda.memory_allocated(device) - baseline,
+                over_budget = self.external_bytes + max(torch.cuda.memory_allocated(device) - baseline,
                                   torch.cuda.memory_reserved(device) - reserved) > self.budget
             else:
                 update_static(self.inputs, values)
                 self.graph.replay()
                 over_budget = False
-            result = self.output.clone()
+            try:
+                result = clone_graph_output(self.output)
+            except torch.cuda.OutOfMemoryError:
+                # Replay has already completed its logical work. Transfer
+                # ownership of the static result and retire the graph, rather
+                # than retrying the model or reusing an aliased output.
+                result = self.output
+                over_budget = True
         current.wait_stream(self.stream)
         result.record_stream(current)
         if over_budget:
-            self.clear()
-            self.disabled = True
+            self.disable()
         return result
 
 
@@ -157,7 +245,7 @@ def sampling_graph_scope():
         raise
     else:
         if slot is not None:
-            if bulk is not None and slot.graph is not None and not slot.disabled:
+            if bulk is not None and slot.graph is not None and not slot.disabled and not slot.partial_krea and not slot.partial_native_stage:
                 # Recheck every weight stamp and input signature before replay.
                 # The loader evicts this dormant graph before weight mutation
                 # or a competing memory request.
@@ -168,15 +256,41 @@ def sampling_graph_scope():
         _SLOT.reset(token)
 
 
-def discard_resident_graph():
+def discard_resident_graph(model=None):
     slot = _SLOT.get()
     if slot is not None and slot.key is not None:
-        slot.disable()
+        if model is None or slot.key[0] in (id(model), id(getattr(model, "diffusion_model", None))):
+            slot.disable()
 
 
 def graph_scope_active():
     slot = _SLOT.get()
     return slot is not None and not slot.disabled
+
+
+def graph_replay_ready():
+    slot = _SLOT.get()
+    return slot is not None and not slot.disabled and slot.graph is not None
+
+
+def native_graph_block_ready(block):
+    slot = _SLOT.get()
+    return (slot is not None and not slot.disabled and slot.partial_native_stage
+            and slot.graph is not None and slot.native_stage_block_ref is not None
+            and slot.native_stage_block_ref() is block)
+
+
+def release_graph_for_pressure(device, required, free_memory):
+    """Release optional completed graph ownership before model eviction."""
+    slot = _SLOT.get()
+    if (slot is None or (slot.graph is None and slot.stage_mirror is None) or slot.stream is None
+            or slot.stream.device != device or torch.cuda.is_current_stream_capturing()
+            or torch.cuda.current_stream(device) == slot.stream):
+        return False
+    if free_memory(device) >= required:
+        return False
+    slot.disable()
+    return True
 
 
 @contextmanager
@@ -188,7 +302,7 @@ def graph_candidate(enabled):
         _CANDIDATE.reset(token)
 
 
-def model_stamp(model, device):
+def model_stamp(model, device, *, krea=False, extra_namespaces=(), allow_cpu=False):
     from backend.quant_ops import QuantizedTensor, TensorWiseINT8Layout
     from backend.sampling.invariant_cache import cache_dependencies_safe
     if not cache_dependencies_safe(model):
@@ -197,7 +311,8 @@ def model_stamp(model, device):
     for child in model.modules():
         namespace = type(child).__module__
         if (not (namespace in ("backend.nn.flux", "backend.nn.lumina", "backend.operations", "backend.operations_mixed_precision")
-                 or namespace.startswith("torch.nn.modules."))
+                 or krea and namespace == "backend.nn.krea"
+                 or namespace in extra_namespaces or namespace.startswith("torch.nn.modules."))
                 or any(name in vars(child) for name in ("forward", "_forward", "forward_orig", "process_img"))
                 or getattr(child, "weight_function", None) or getattr(child, "bias_function", None)
                 or getattr(child, "forge_force_cast_weights", False) or getattr(child, "weight_scale", None) is not None):
@@ -205,7 +320,9 @@ def model_stamp(model, device):
         stamps.append((id(child), type(child), type(child).forward))
         owners.append(weakref.ref(child))
     for name, value in (*model.named_parameters(), *model.named_buffers()):
-        if value.device != device or value.requires_grad:
+        if ((value.device != device and not (allow_cpu and value.device.type == "cpu"
+                                                and type(value) is torch.nn.Parameter))
+                or value.requires_grad):
             return None
         owners.append(weakref.ref(value))
         if type(value) is QuantizedTensor:
@@ -251,6 +368,17 @@ def try_resident_graph(model, x, t, context, options, extra):
     from backend.performance import profiler_enabled, record_region
     from backend.nn.flux import IntegratedFluxTransformer2DModel
     from backend.nn.lumina import NextDiT
+    from backend.nn.krea import SingleStreamDiT
+    from backend.krea_txt2img import experiment
+    if type(model) is SingleStreamDiT and experiment("krea_txt2img_partial_graph"):
+        # The whole denoiser cannot fit a typical 8 GiB device. The native
+        # Krea loop may capture one resident block instead.
+        return None
+    if getattr(args, "experimental_resident_stage_graphs", False):
+        from backend.native_stage_graph import native_stage_graph_inputs
+        if native_stage_graph_inputs(model, x, options, extra):
+            # The normal stage loop owns the individual resident block.
+            return None
     if (type(model) not in (IntegratedFluxTransformer2DModel, NextDiT)
             or type(x) is not torch.Tensor or not x.is_cuda or x.ndim != 4 or x.shape[0] != 1
             or x.dtype not in (torch.float16, torch.bfloat16) or torch.is_grad_enabled()
@@ -286,4 +414,126 @@ def try_resident_graph(model, x, t, context, options, extra):
                          transformer_options=transformer_options, **kwargs)
 
     with record_region("forge::resident_denoiser_graph"):
+        return slot.run(key, x.device, values, invoke, owners=owners)
+
+
+def krea_graph_plan(model, x, options):
+    from backend.krea_txt2img import current_text_sampling, experiment
+    from backend.krea_batch_policy import batch_guard_active
+    from backend.nn.krea import SingleStreamBlock
+    from backend.performance import profiler_enabled
+    from backend import attention
+    slot = _SLOT.get()
+    state = current_text_sampling()
+    if (slot is None or slot.disabled or not _CANDIDATE.get()
+            or state is None or state.model is not model or not state.immutable()
+            or not experiment("krea_txt2img_partial_graph") or batch_guard_active()
+            or type(x) is not torch.Tensor or not x.is_cuda or x.ndim != 3 or x.shape[0] != 1
+            or x.dtype not in (torch.float16, torch.bfloat16) or not x.is_contiguous()
+            or torch.is_grad_enabled() or torch.compiler.is_compiling()
+            or torch.cuda.is_current_stream_capturing() or torch.is_autocast_enabled(x.device.type)
+            or torch.version.hip or torch.cuda.get_device_capability(x.device) < (8, 0)
+            or profiler_enabled() or attention.attention_function is not attention.attention_pytorch
+            or type(options) is not dict or options.keys() - _SAFE_OPTIONS):
+        if slot is not None and slot.partial_krea and slot.key is not None:
+            slot.disable()
+        return None
+    from backend.args import args
+    from backend.performance_profile import feature_value
+    from backend.krea_transfer_policy import graph_worth_trying
+    from backend.prefetch_runtime import retained_transfer_bytes
+    from backend import memory_management
+    from backend.physical_vram import cuda_free_bytes
+    from backend.graph_span_policy import choose_span, enough_graph_memory
+    coexist = experiment("krea_comfy_memory")
+    budget = memory_management.runtime_prefetch_budget(feature_value(args, "weight_prefetch_mib", 0) * 1024**2)
+    free = cuda_free_bytes(x.device)
+    if coexist:
+        from backend.krea_batch_policy import workspace_margin
+        margin = workspace_margin(x.numel() // x.shape[-1], x.shape[-1],
+                                  max(b.mlp.gate.out_features for b in model.blocks), x.element_size())
+        # The graph is optional; preserve native activation and transfer reserves.
+        margin = max(_HEADROOM, margin or _HEADROOM)
+        slot.capture_margin = margin + budget
+        admitted = enough_graph_memory(free, slot.budget, margin, budget, captured=slot.graph is not None)
+    else:
+        offloaded = any(p.device != x.device for p in model.parameters())
+        admitted = graph_worth_trying(offloaded=offloaded, prefetch_budget=budget,
+                                     staging_active=retained_transfer_bytes() > 0,
+                                     enough_headroom=slot.graph is not None or free >= slot.budget + _HEADROOM)
+    if not admitted:
+        if slot.partial_krea and slot.key is not None:
+            slot.disable()
+        return None
+    if slot.key is not None:
+        if not slot.partial_krea:
+            slot.disable()
+            return None
+        span = slot.key[1]
+        if isinstance(span, tuple) and len(span) == 2 and 0 <= span[0] < span[1] <= len(model.blocks):
+            return span
+        slot.disable()
+        return None
+    # Exactly one span and one graph pool. Weight pointers must already be
+    # stable and resident; no speculative placement to make a graph eligible.
+    if coexist:
+        eligible = [type(block) is SingleStreamBlock and model_stamp(block, x.device, krea=True) is not None
+                    for block in model.blocks]
+        return choose_span(eligible, maximum=2)
+    for index, block in enumerate(model.blocks):
+        if type(block) is SingleStreamBlock and model_stamp(block, x.device, krea=True) is not None:
+            return index, index + 1
+    return None
+
+
+def try_krea_block_graph(model, block, index, x, tvec, freqs, options):
+    return try_krea_span_graph(model, (index, index + 1), x, tvec, freqs, options)
+
+
+def try_krea_span_graph(model, span, x, tvec, freqs, options):
+    from backend.krea_txt2img import suspend_text_sampling
+    from backend.performance_profile import suppress_features
+    from backend.sampling.invariant_cache import sampling_invariant_scope
+    from backend.performance import record_region
+    slot = _SLOT.get()
+    if slot is None or slot.disabled:
+        return None
+    from backend.nn.krea import SingleStreamBlock
+    blocks = tuple(model.blocks[i] for i in range(*span))
+    if not blocks or any(type(block) is not SingleStreamBlock for block in blocks):
+        slot.disable()
+        return None
+    stamps = [model_stamp(block, x.device, krea=True) for block in blocks]
+    if any(stamp is None for stamp in stamps):
+        slot.disable()
+        return None
+    weights = tuple(stamp[0] for stamp in stamps)
+    owners = tuple(owner for stamp in stamps for owner in stamp[1])
+    # Krea block consumes only x, modulation, rotary frequencies and no mask.
+    # Preserve native options for the already-audited scalar/list/tensor fields.
+    values = dict(x=x, tvec=tvec.contiguous(), freqs=freqs.contiguous())
+    values.update({"option:" + k: v for k, v in options.items()})
+    if any(type(v) is torch.Tensor and v.device != x.device for v in values.values()):
+        slot.disable()
+        return None
+    signature = input_signature(values)
+    if signature is None:
+        slot.disable()
+        return None
+    key = (id(model), span, weights, signature)
+    slot.partial_krea = True
+
+    def invoke(inputs):
+        transformer_options = {k: inputs["option:" + k] for k in options}
+        # SingleStreamBlock mutates its residual. Clone the static input on
+        # EVERY execution, so graph replay cannot accumulate old residuals.
+        from backend.weight_prefetch import suspend_weight_prefetch
+        with suppress_features((*_INCOMPATIBLE_FLAGS, "memory_safeguards")), sampling_invariant_scope(0), suspend_text_sampling(), suspend_weight_prefetch():
+            output = inputs["x"].clone()
+            for block in blocks:
+                output = block(output, inputs["tvec"], inputs["freqs"], None,
+                               transformer_options=transformer_options)
+            return output
+
+    with record_region("forge::krea_txt2img_partial_graph"):
         return slot.run(key, x.device, values, invoke, owners=owners)

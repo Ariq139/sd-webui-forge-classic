@@ -778,6 +778,8 @@ function forgeEnsurePresetHydration() {
                 }
             },
             status(failed) {
+                // A timeout can fire without any Gradio DOM mutation.
+                if (typeof forgeSyncStartupIndicator === "function") forgeSyncStartupIndicator();
                 for (const tab of ["txt2img", "img2img"]) {
                     const root = gradioApp();
                     if (failed && root.getElementById(tab + "_workspace_status")?.querySelector("[data-forge-init-retry]")) continue;
@@ -854,6 +856,8 @@ function forgeWorkspaceDraftRequest(tab) {
 }
 
 function forgeWorkspaceDraftMessage(tab, message) {
+    // Draft completion/cancellation may not mutate a mounted gallery.
+    if (typeof forgeSyncStartupIndicator === "function") forgeSyncStartupIndicator();
     const root = gradioApp(), anchor = root.getElementById(tab + "_gallery_container");
     if (!anchor) return;
     let status = root.getElementById(tab + "_workspace_status");

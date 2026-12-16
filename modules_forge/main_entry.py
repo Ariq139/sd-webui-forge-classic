@@ -1,4 +1,5 @@
 import logging
+import math
 import os.path
 import sys
 from typing import Callable
@@ -627,16 +628,18 @@ def forge_main_entry():
             _load_presets(None, None, None, preset)
         return on_preset_change(preset)
 
-    def checkpoint_update(preset, checkpoint):
+    def checkpoint_update(preset, checkpoint, t2i_cfg, hr_cfg, i2i_cfg):
         if preset != shared.opts.forge_preset:
             return [gr.skip() for _ in output_targets]
-        return on_preset_change(preset, checkpoint)
+        return on_preset_change(preset, checkpoint, current_cfg=(t2i_cfg, hr_cfg, i2i_cfg))
 
     # Only user input may commit a preset or reset generation fields.
     # A freshly connected browser must not enqueue a model change or wait
     # for an hours-long generation before its workspace can hydrate.
     ui_forge_preset.input(wrap_queued_call(apply_preset), inputs=[ui_forge_preset], outputs=output_targets, queue=False, show_progress=False).then(js="clickLoraRefresh", fn=None, queue=False, show_progress=False)
-    ui_checkpoint.input(wrap_queued_call(checkpoint_update), inputs=[ui_forge_preset, ui_checkpoint], outputs=output_targets, queue=False, show_progress=False)
+    ui_checkpoint.input(wrap_queued_call(checkpoint_update),
+                        inputs=[ui_forge_preset, ui_checkpoint, ui_txt2img_cfg, ui_txt2img_hr_cfg, ui_img2img_cfg],
+                        outputs=output_targets, queue=False, show_progress=False)
     preset_hydrated = gr.HTML("", elem_id="forge_preset_hydrated", elem_classes=["forge-workspace-hidden"])
     preset_initialize = gr.Button("Initialize preset", elem_id="forge_preset_initialize",
                                   elem_classes=["forge-workspace-hidden"])
@@ -712,7 +715,7 @@ def _load_presets(ui_checkpoint: str, ui_vae: list[str], ui_forge_unet_dtype: st
     restore_standard_preset(ui_forge_preset)
 
 
-def on_preset_change(preset: str, checkpoint_override: str | None = None, *, apply_global=True):
+def on_preset_change(preset: str, checkpoint_override: str | None = None, *, apply_global=True, current_cfg=None):
     assert preset is not None
     if apply_global:
         preset_changed = shared.opts.set("forge_preset", preset)
@@ -751,6 +754,25 @@ def on_preset_change(preset: str, checkpoint_override: str | None = None, *, app
     t2i_cfg = getattr(shared.opts, f"{preset}_t2i_cfg", 1.0)
     i2i_cfg = getattr(shared.opts, f"{preset}_i2i_cfg", 1.0)
     hr_cfg = getattr(shared.opts, f"{preset}_t2i_hr_cfg", 1.0)
+    # A checkpoint switch within the same preset changes capability/visibility
+    # rules, not the user's parameter values. A real preset change still
+    # applies its configured defaults.
+    preserve_values = checkpoint_override is not None
+    if preserve_values and current_cfg is not None:
+        def valid_cfg(value, default):
+            try:
+                value = float(value)
+                return value if math.isfinite(value) else default
+            except (TypeError, ValueError, OverflowError):
+                return default
+        t2i_cfg, hr_cfg, i2i_cfg = (
+            valid_cfg(value, default) for value, default in zip(current_cfg, (t2i_cfg, hr_cfg, i2i_cfg))
+        )
+
+    def parameter_update(*, force_value=False, **kwargs):
+        if preserve_values and not force_value:
+            kwargs.pop("value", None)
+        return gr.update(**kwargs) if kwargs else gr.skip()
 
     def cfg_enabled(value):
         try:
@@ -793,9 +815,9 @@ def on_preset_change(preset: str, checkpoint_override: str | None = None, *, app
         gr.update(value=getattr(shared.opts, f"forge_unet_storage_dtype_{preset}", "Automatic"), visible=not native_pipeline, interactive=not native_pipeline),
         vram_mode_update(apply_global=apply_global),
         # ui_txt2img_steps, ui_txt2img_hr_steps, ui_img2img_steps
-        gr.update(value=v) if (v := getattr(shared.opts, f"{preset}_t2i_step", 20)) > 0 else gr.skip(),
-        gr.update(value=v, visible=not native_pipeline, interactive=not native_pipeline) if (v := getattr(shared.opts, f"{preset}_t2i_hr_step", 20)) > 0 else gr.skip(),
-        gr.update(value=v, visible=not ideogram, interactive=not ideogram) if (v := getattr(shared.opts, f"{preset}_i2i_step", 20)) > 0 else gr.skip(),
+        parameter_update(value=v) if (v := getattr(shared.opts, f"{preset}_t2i_step", 20)) > 0 else gr.skip(),
+        parameter_update(value=v, visible=not native_pipeline, interactive=not native_pipeline) if (v := getattr(shared.opts, f"{preset}_t2i_hr_step", 20)) > 0 else gr.skip(),
+        parameter_update(value=v, visible=not ideogram, interactive=not ideogram) if (v := getattr(shared.opts, f"{preset}_i2i_step", 20)) > 0 else gr.skip(),
         gr.update(visible=capabilities["hires"] and capabilities["txt2img"], interactive=capabilities["hires"] and capabilities["txt2img"]),
         gr.update(visible=capabilities["txt2img"], interactive=capabilities["negative_prompt"] and cfg_enabled(t2i_cfg)),
         gr.update(visible=capabilities["hires"] and capabilities["negative_prompt"], interactive=capabilities["negative_prompt"] and cfg_enabled(hr_cfg)),
@@ -803,28 +825,28 @@ def on_preset_change(preset: str, checkpoint_override: str | None = None, *, app
         gr.update(visible=capabilities["img2img"] and capabilities["img2img_denoising"], interactive=capabilities["img2img"] and capabilities["img2img_denoising"]),
         gr.update(visible=False),
         # ui_txt2img_sampler, ui_img2img_sampler, ui_txt2img_scheduler, ui_img2img_scheduler
-        gr.update(value=getattr(shared.opts, f"{preset}_t2i_sampler", "Euler"), visible=capabilities["txt2img"] and capabilities["standard_sampling"], interactive=capabilities["txt2img"] and capabilities["standard_sampling"]),
-        gr.update(value=getattr(shared.opts, f"{preset}_i2i_sampler", "Euler"), visible=capabilities["img2img"] and not native_pipeline, interactive=capabilities["img2img"] and not native_pipeline),
-        gr.update(value=getattr(shared.opts, f"{preset}_t2i_scheduler", "Simple"), visible=capabilities["txt2img"] and capabilities["standard_sampling"], interactive=capabilities["txt2img"] and capabilities["standard_sampling"]),
-        gr.update(value=getattr(shared.opts, f"{preset}_i2i_scheduler", "Simple"), visible=capabilities["img2img"] and not native_pipeline, interactive=capabilities["img2img"] and not native_pipeline),
+        parameter_update(value=getattr(shared.opts, f"{preset}_t2i_sampler", "Euler"), visible=capabilities["txt2img"] and capabilities["standard_sampling"], interactive=capabilities["txt2img"] and capabilities["standard_sampling"]),
+        parameter_update(value=getattr(shared.opts, f"{preset}_i2i_sampler", "Euler"), visible=capabilities["img2img"] and not native_pipeline, interactive=capabilities["img2img"] and not native_pipeline),
+        parameter_update(value=getattr(shared.opts, f"{preset}_t2i_scheduler", "Simple"), visible=capabilities["txt2img"] and capabilities["standard_sampling"], interactive=capabilities["txt2img"] and capabilities["standard_sampling"]),
+        parameter_update(value=getattr(shared.opts, f"{preset}_i2i_scheduler", "Simple"), visible=capabilities["img2img"] and not native_pipeline, interactive=capabilities["img2img"] and not native_pipeline),
         # ui_txt2img_width, ui_img2img_width, ui_txt2img_height, ui_img2img_height
-        gr.update(value=v, visible=capabilities["txt2img"], interactive=capabilities["txt2img"]) if (v := getattr(shared.opts, f"{preset}_t2i_width", 1024)) > 0 else gr.skip(),
-        gr.update(value=v, visible=capabilities["img2img"], interactive=capabilities["img2img"]) if (v := getattr(shared.opts, f"{preset}_i2i_width", 1024)) > 0 else gr.skip(),
-        gr.update(value=v, visible=capabilities["txt2img"], interactive=capabilities["txt2img"]) if (v := getattr(shared.opts, f"{preset}_t2i_height", 1024)) > 0 else gr.skip(),
-        gr.update(value=v, visible=capabilities["img2img"], interactive=capabilities["img2img"]) if (v := getattr(shared.opts, f"{preset}_i2i_height", 1024)) > 0 else gr.skip(),
+        parameter_update(value=v, visible=capabilities["txt2img"], interactive=capabilities["txt2img"]) if (v := getattr(shared.opts, f"{preset}_t2i_width", 1024)) > 0 else gr.skip(),
+        parameter_update(value=v, visible=capabilities["img2img"], interactive=capabilities["img2img"]) if (v := getattr(shared.opts, f"{preset}_i2i_width", 1024)) > 0 else gr.skip(),
+        parameter_update(value=v, visible=capabilities["txt2img"], interactive=capabilities["txt2img"]) if (v := getattr(shared.opts, f"{preset}_t2i_height", 1024)) > 0 else gr.skip(),
+        parameter_update(value=v, visible=capabilities["img2img"], interactive=capabilities["img2img"]) if (v := getattr(shared.opts, f"{preset}_i2i_height", 1024)) > 0 else gr.skip(),
         # ui_txt2img_cfg, ui_txt2img_hr_cfg, ui_img2img_cfg
-        gr.update(value=t2i_cfg, visible=capabilities["txt2img"], interactive=capabilities["cfg"]),
-        gr.update(value=hr_cfg, visible=capabilities["hires"] and capabilities["txt2img"], interactive=capabilities["cfg"]),
-        gr.update(value=i2i_cfg, visible=capabilities["img2img"], interactive=capabilities["cfg"]),
+        parameter_update(force_value=not capabilities["cfg"], value=t2i_cfg, visible=capabilities["txt2img"], interactive=capabilities["cfg"]),
+        parameter_update(force_value=not capabilities["cfg"], value=hr_cfg, visible=capabilities["hires"] and capabilities["txt2img"], interactive=capabilities["cfg"]),
+        parameter_update(force_value=not capabilities["cfg"], value=i2i_cfg, visible=capabilities["img2img"], interactive=capabilities["cfg"]),
         # ui_txt2img_distilled_cfg, ui_img2img_distilled_cfg, ui_txt2img_hr_distilled_cfg
-        gr.update(value=getattr(shared.opts, f"{preset}_t2i_dcfg", 3.0), **d_args),
-        gr.update(value=getattr(shared.opts, f"{preset}_t2i_hr_dcfg", 3.0), **d_args),
-        gr.update(value=getattr(shared.opts, f"{preset}_i2i_dcfg", 3.0), **d_args),
+        parameter_update(value=getattr(shared.opts, f"{preset}_t2i_dcfg", 3.0), **d_args),
+        parameter_update(value=getattr(shared.opts, f"{preset}_t2i_hr_dcfg", 3.0), **d_args),
+        parameter_update(value=getattr(shared.opts, f"{preset}_i2i_dcfg", 3.0), **d_args),
         # ui_txt2img_batch_size, ui_img2img_batch_size
-        gr.update(**t2i_batch_size_args),
-        gr.update(**i2i_batch_size_args),
-        gr.update(**t2i_batch_count_args),
-        gr.update(**i2i_batch_count_args),
+        parameter_update(force_value=not capabilities["txt2img_batch_size"], **t2i_batch_size_args),
+        parameter_update(force_value=not capabilities["img2img_batch_size"], **i2i_batch_size_args),
+        parameter_update(force_value=not capabilities["txt2img_batch_count"], **t2i_batch_count_args),
+        parameter_update(force_value=not capabilities["img2img_batch_count"], **i2i_batch_count_args),
     ]
 
 

@@ -27,6 +27,7 @@ import sys
 import time
 import weakref
 from contextlib import nullcontext
+from contextvars import ContextVar
 from enum import Enum
 from typing import TYPE_CHECKING
 
@@ -36,6 +37,7 @@ import torch
 from backend.args import args, use_single_gpu_if_secondary_unavailable
 from backend.logging import setup_logger
 from backend.preparation_timing import timed
+from backend.placement_scope import applied_scope, requested_scope, placement_size
 from backend.quant_ops import QuantizedTensor, ck
 
 if TYPE_CHECKING:
@@ -580,13 +582,13 @@ class LoadedModel:
         return self._model()
 
     def model_memory(self):
-        return self.model.model_size()
+        return placement_size(self.model)
 
     def model_loaded_memory(self):
         return self.model.loaded_size()
 
     def model_offloaded_memory(self):
-        return self.model.model_size() - self.model.loaded_size()
+        return max(0, self.model_memory() - self.model.loaded_size())
 
     def model_memory_required(self, device):
         if device == self.model.current_device:
@@ -605,7 +607,7 @@ class LoadedModel:
             and self.real_model is not None and self.real_model() is model.model
             and self._resident_state == resident_state
             and model.current_device == self.device
-            and model.loaded_size() >= model.model_size()
+            and model.loaded_size() >= placement_size(model)
             and not model.model.model_lowvram
             and model.model.current_weight_patches_uuid == model.patches_uuid
             and not model.object_patches and not model.weight_wrapper_patches
@@ -737,6 +739,28 @@ def minimum_inference_memory() -> float:
     return (1024 * 1024 * 1024) * 0.8 + extra_reserved_memory()
 
 
+def reconcile_placement_scope(patcher, *, force_full_load=False):
+    root = patcher.model
+    desired = () if force_full_load else requested_scope(root)
+    previous = applied_scope(root)
+    if desired == previous:
+        return
+    # Drain only the model whose placement contract changed. Do not evict
+    # the denoiser, nor leave a stale LoadedModel pointing at old accounting.
+    for loaded in list(current_loaded_models):
+        owner = loaded.model
+        if owner is not None and owner.model is root:
+            if not loaded.model_unload():
+                raise RuntimeError("Could not release previous scoped model placement")
+            current_loaded_models.remove(loaded)
+    if getattr(root, "model_loaded_weight_memory", 0):
+        patcher.detach()
+    root._forge_placement_scope = desired
+    if desired:
+        logger.info("Scoped placement: %.0f MiB of unused weights remain on CPU",
+                    sum(size for _, size in desired) / 1024**2)
+
+
 @timed("placement/reclaim VRAM")
 def free_memory(memory_required: float, device: torch.device, keep_loaded: list["LoadedModel"] = []):
     from backend.prefetch_runtime import release_idle_prefetch
@@ -744,6 +768,11 @@ def free_memory(memory_required: float, device: torch.device, keep_loaded: list[
     release_idle_prefetch()
     reclaim_host_pins()
     bulk = current_bulk()
+    if device.type == "cuda":
+        from backend.single_gpu_fastpaths import single_gpu_flag
+        if single_gpu_flag("krea_comfy_memory"):
+            from backend.resident_denoiser_graph import release_graph_for_pressure
+            release_graph_for_pressure(device, memory_required, get_free_memory)
     if bulk is not None and bulk.graph is not None and device.type == "cuda":
         if DISABLE_SMART_MEMORY or get_free_memory(device) < memory_required + 512 * 1024**2:
             evict_bulk_graph()
@@ -752,12 +781,19 @@ def free_memory(memory_required: float, device: torch.device, keep_loaded: list[
     can_unload = []
     unloaded_models = []
     synchronized = False
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    from backend.vae_phase_policy import phase_kind, phase_eviction_rank
+    phase_priority = (device.type == "cuda" and single_gpu_flag("vae_phase_residency")
+                      and bool(keep_loaded)
+                      and all(m.model is not None and phase_kind(m.model.model) is not None
+                              for m in keep_loaded))
 
     for i in range(len(current_loaded_models) - 1, -1, -1):
         shift_model = current_loaded_models[i]
         if shift_model.uses_device(device):
             if shift_model not in keep_loaded and not shift_model.is_dead():
-                can_unload.append((-shift_model.model_offloaded_memory(), sys.getrefcount(shift_model.model), shift_model.model_memory(), i))
+                rank = phase_eviction_rank(shift_model.model.model, phase_priority) if phase_priority else 0
+                can_unload.append((rank, -shift_model.model_offloaded_memory(), sys.getrefcount(shift_model.model), shift_model.model_memory(), i))
                 shift_model.currently_used = False
 
     for x in sorted(can_unload):
@@ -814,6 +850,8 @@ def load_models_gpu(models: list["ModelPatcher"], memory_required: float = 0, fo
             models_temp.add(mm)
 
     models = models_temp
+    for model in models:
+        reconcile_placement_scope(model, force_full_load=force_full_load or force_patch_weights)
 
     if host_pressure_level() >= 2:
         target_models = {id(patcher.model) for patcher in models}
@@ -1449,18 +1487,8 @@ def get_free_memory(dev: torch.device = None, torch_free_too: bool = False) -> i
             mem_free_total = mem_free_cuda + mem_free_torch
 
             if PYNVML_IS_AVAILABLE:
-                try:
-                    # CUDA indices can be reordered by CUDA_VISIBLE_DEVICES.
-                    # Match physical devices by UUID, not NVML index.
-                    uuid = getattr(torch.cuda.get_device_properties(dev), "uuid", None)
-                    if uuid is not None:
-                        uuid = str(uuid)
-                        nvml_handle = pynvml.nvmlDeviceGetHandleByUUID(uuid if uuid.startswith(("GPU-", "MIG-")) else "GPU-" + uuid)
-                        nvml_mem = pynvml.nvmlDeviceGetMemoryInfo(nvml_handle)
-                        mem_free_total = min(mem_free_cuda, nvml_mem.free) + mem_free_torch
-                except Exception:
-                    # CUDA's own per-device free memory remains a safe fallback.
-                    pass
+                from backend.physical_vram import clamp_physical_free
+                mem_free_total = clamp_physical_free(mem_free_cuda, dev) + mem_free_torch
 
     if torch_free_too:
         return (mem_free_total, mem_free_torch)
@@ -1797,10 +1825,16 @@ def host_pressure_level(force=False):
     if not single_gpu_flag("memory_safeguards"):
         return 0
     try:
-        return _HOST_PRESSURE.sample(force)
+        level = _HOST_PRESSURE.sample(force)
     except (OSError, RuntimeError, ValueError):
         # A failed optional probe must not make generation unusable.
         return 0
+    if level:
+        # Shadow sources are ordinary pageable owners. The placement batch
+        # independently retains in-flight copy sources until its barrier.
+        from backend.resident_shadows import reclaim_shadows
+        reclaim_shadows()
+    return level
 
 
 def runtime_prefetch_budget(budget):
@@ -1852,28 +1886,95 @@ def spill_text_encoder(patcher):
         logger.info("Host memory pressure: file-backed %.0f MiB of inactive text encoder weights", size / 1024**2)
 
 
+_PIN_DRAINED_DEVICES = ContextVar("forge_pin_drained_devices", default=frozenset())
+
+
+def _pin_cuda_devices(device):
+    devices = {d for d in STREAMS if is_device_cuda(d)}
+    if is_device_cuda(device):
+        devices.add(device)
+    return {torch.device("cuda", d.index if d.index is not None else torch.cuda.current_device())
+            for d in devices}
+
+
+def drain_pin_transfers(device):
+    """Drain outstanding H2D users once before releasing registrations."""
+    if not torch.cuda.is_initialized():
+        return
+    from backend.weight_prefetch import prefetch_active
+    for target in _pin_cuda_devices(device) - _PIN_DRAINED_DEVICES.get():
+        with torch.cuda.device(target):
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("Cannot release pinned weights during CUDA graph capture")
+            if prefetch_active():
+                torch.cuda.synchronize(target)
+            else:
+                streams = {torch.cuda.current_stream(target)}
+                for owner, owned_streams in STREAMS.items():
+                    if is_device_cuda(owner) and torch.device("cuda", owner.index if owner.index is not None else torch.cuda.current_device()) == target:
+                        streams.update(owned_streams)
+                for stream in streams:
+                    if not stream.query():
+                        stream.synchronize()
+
+
 def reclaim_host_pins():
     """Release owned registrations only at model-placement boundaries."""
     global PINNING_SUSPENDED
-    if not TOTAL_PINNED_MEMORY or host_pressure_level(force=True) < 2:
+    from backend.resident_shadows import has_shadows
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    trim_optional = single_gpu_flag("remaining_experiments")
+    if not TOTAL_PINNED_MEMORY and not has_shadows() and not trim_optional:
         return 0
+    pressure = host_pressure_level(force=True)
     device = get_torch_device()
     if not is_device_cuda(device) or torch.cuda.is_current_stream_capturing():
         return 0
     from backend.weight_prefetch import prefetch_active
     if prefetch_active():
         return 0
-    # A registration can be used by multiple streams. Keep owners and all
-    # allocation references intact until every outstanding copy completes.
-    torch.cuda.synchronize(device)
-    before = TOTAL_PINNED_MEMORY
-    failures = []
+    if trim_optional and pressure:
+        from backend.text_processing.krea_text_cache import reclaim_prompt_caches
+        from backend.krea_txt2img_cache import clear_persistent_krea_outputs
+        from modules.batch_resources import current_bulk, evict_bulk_graph
+        reclaim_prompt_caches()
+        clear_persistent_krea_outputs()
+        bulk = current_bulk()
+        if bulk is not None:
+            bulk.conditions.clear()
+            bulk.modulations.clear()
+        if pressure >= 2:
+            from backend.prefetch_runtime import release_idle_prefetch
+            release_idle_prefetch()
+            evict_bulk_graph()
+    if not TOTAL_PINNED_MEMORY or pressure < 2:
+        return 0
+    # Collect owners before the barrier. Reclaiming registrations is a
+    # single placement transaction; do not query/synchronize every stream
+    # again for each patcher that shares this already-drained device.
+    patchers = []
     seen = set()
+    devices = _pin_cuda_devices(device)
     for loaded in list(current_loaded_models):
         patcher = loaded.model
         if patcher is not None and getattr(patcher, "pinned", None) and id(patcher.pinned) not in seen:
             seen.add(id(patcher.pinned))
+            patchers.append(patcher)
+            devices.update(_pin_cuda_devices(getattr(patcher, "load_device", None)))
+    for target in devices:
+        with torch.cuda.device(target):
+            if torch.cuda.is_current_stream_capturing():
+                return 0
+    for target in devices:
+        torch.cuda.synchronize(target)
+    before = TOTAL_PINNED_MEMORY
+    failures = []
+    token = _PIN_DRAINED_DEVICES.set(frozenset(devices))
+    try:
+        for patcher in patchers:
             failures.extend(patcher.unpin_all_weights(best_effort=True))
+    finally:
+        _PIN_DRAINED_DEVICES.reset(token)
     if failures:
         PINNING_SUSPENDED = True
         logger.warning("Host pin reclamation could not release %d registrations; new registrations suspended. Owners retained: %s",
@@ -2114,7 +2215,9 @@ def _pin_raw_memory_locked(tensor):
     size = tensor.numel() * tensor.element_size()
     level = host_pressure_level()
     limit = 0 if level >= 2 else MAX_PINNED_MEMORY // 2 if level == 1 else MAX_PINNED_MEMORY
-    if (TOTAL_PINNED_MEMORY + size) > limit:
+    # Request-owned Torch pinned tile sources also consume physical RAM.
+    from backend.host_tile_ring import retained_host_ring_bytes
+    if (TOTAL_PINNED_MEMORY + retained_host_ring_bytes() + size) > limit:
         return False
 
     # Skip pinning when host memory is low.

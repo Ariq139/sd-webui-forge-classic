@@ -41,19 +41,41 @@ def _convrot_rotate_input(module: torch.nn.Linear, x: torch.Tensor) -> bool:
     return module._full_precision_mm and isinstance(weight, QuantizedTensor) and weight._layout_cls == "TensorWiseINT8Layout" and getattr(weight._params, "convrot", False) and not getattr(weight._params, "transposed", False) and not isinstance(x, QuantizedTensor) and x.numel() // max(x.shape[-1], 1) < module.out_features and len(module.weight_function) == 0 and not getattr(module, "forge_force_cast_weights", False)
 
 
-def _convrot_linear(x: torch.Tensor, weight: QuantizedTensor, bias: torch.Tensor) -> torch.Tensor:
+def _convrot_linear(x: torch.Tensor, weight: QuantizedTensor, bias: torch.Tensor, module=None) -> torch.Tensor:
     qdata, scale = TensorWiseINT8Layout.get_plain_tensors(weight)
     group_size = weight._params.convrot_groupsize
     x = ck.tensor.int8_utils._rotate_activation(x, ck.tensor.int8_utils._build_hadamard(group_size, device=x.device, dtype=x.dtype), group_size)
     scale = scale.to(dtype=x.dtype).reshape(-1)
     from backend.bounded_mixed_linear import try_convrot_row_tiles
-    bounded = try_convrot_row_tiles(x, qdata, scale, bias)
+    from backend.text_processing.krea_text_experiments import active_text_linear, try_fused_convrot
+    safe_text = x.is_cuda and active_text_linear(module)
+    if safe_text:
+        fused = try_fused_convrot(module, x, qdata, scale, bias)
+        if fused is not None:
+            return fused
+    bounded = try_convrot_row_tiles(x, qdata, scale, bias, allow_safe=safe_text)
     if bounded is not None:
         return bounded
-    if x.dtype == torch.float16:
-        return torch.nn.functional.linear(x, qdata.to(dtype=x.dtype) * scale.reshape(-1, 1), bias)
-    out = torch.nn.functional.linear(x, qdata.to(dtype=x.dtype)) * scale
-    return out if bias is None else out + bias
+
+    def dense():
+        w = qdata.to(dtype=x.dtype)
+        if x.dtype == torch.float16:
+            w.mul_(scale.reshape(-1, 1))
+            return torch.nn.functional.linear(x, w, bias)
+        out = torch.nn.functional.linear(x, w) * scale
+        return out if bias is None else out + bias
+
+    try:
+        return dense()
+    except torch.OutOfMemoryError:
+        if not safe_text:
+            raise
+    # Only retry the read-only linear after unwinding its failed allocation.
+    memory_management.soft_empty_cache(force=True)
+    bounded = try_convrot_row_tiles(x, qdata, scale, bias, allow_safe=True, force=True)
+    if bounded is None:
+        raise torch.OutOfMemoryError("Krea text ConvRot linear could not allocate bounded output tiles")
+    return bounded
 
 
 @torch.compiler.disable
@@ -260,11 +282,39 @@ def _load_quantized_module(module: torch.nn.Module, super_load, state_dict: dict
         else:
             raise ValueError(f"Unsupported quantization format: {module.quant_format}")
 
-        params = layout_cls.Params(**scales, orig_dtype=compute_dtype, orig_shape=module._orig_shape)
-        module.weight = torch.nn.Parameter(
-            QuantizedTensor(weight.to(device=device, dtype=qconfig["storage_t"]), module.layout_type, params),
-            requires_grad=False,
-        )
+        from backend.single_gpu_fastpaths import single_gpu_flag
+        # A deferred native packed payload can be read as a normal versioned
+        # tensor without a second large allocation. Clone only small
+        # versionless companions; large eager payloads retain the old path.
+        generalized = single_gpu_flag("krea_comfy_memory")
+        known_format = module.quant_format in (
+            "int8_tensorwise", "float8_e4m3fn", "float8_e5m2", "nvfp4", "mxfp8",
+            "convrot_w4a4", "awq_w4a16", *_GROUPED_INT8_FORMATS)
+        small_inference = sum(t.numel() * t.element_size() for t in scales.values()
+                              if isinstance(t, torch.Tensor) and t.is_inference()) if generalized else 0
+        versioned = (single_gpu_flag("krea_resident_transfers")
+                     and (module.quant_format == "int8_tensorwise" or generalized and known_format)
+                     and device is not None and torch.device(device).type == "cpu"
+                     and weight.device.type == "cpu" and weight.dtype == qconfig["storage_t"]
+                     and not weight.is_inference()
+                     and (small_inference <= 256 * 1024 if generalized
+                          else scales["scale"].numel() * scales["scale"].element_size() <= 256 * 1024))
+        if versioned:
+            with torch.inference_mode(False), torch.no_grad():
+                for name, value in scales.items():
+                    if isinstance(value, torch.Tensor) and value.is_inference():
+                        scales[name] = value.clone()
+                params = layout_cls.Params(**scales, orig_dtype=compute_dtype, orig_shape=module._orig_shape)
+                module.weight = torch.nn.Parameter(
+                    QuantizedTensor(weight.to(device=device, dtype=qconfig["storage_t"]), module.layout_type, params),
+                    requires_grad=False,
+                )
+        else:
+            params = layout_cls.Params(**scales, orig_dtype=compute_dtype, orig_shape=module._orig_shape)
+            module.weight = torch.nn.Parameter(
+                QuantizedTensor(weight.to(device=device, dtype=qconfig["storage_t"]), module.layout_type, params),
+                requires_grad=False,
+            )
 
         if load_extra_params:
             for param_name in qconfig["parameters"]:
@@ -370,6 +420,22 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                 return self._forward(input, *args, **kwargs)
 
             def _forward(self, input, *args, **kwargs):
+                if (getattr(cli_args, "krea_comfy_memory", False)
+                        and getattr(self.weight, "_layout_cls", None) == "AsymW4A8Int8Layout"):
+                    from backend.small_m_layout import try_small_m_linear
+                    optimized = try_small_m_linear(self, input)
+                    if optimized is not None:
+                        return optimized
+                if getattr(cli_args, "krea_streamed_int8", False):
+                    from backend.krea_streamed_int8 import try_streamed_int8
+                    streamed = try_streamed_int8(self, input)
+                    if streamed is not None:
+                        return streamed
+                if getattr(cli_args, "krea_text_int8_activations", False):
+                    from backend.text_processing.krea_text_experiments import try_int8_activations
+                    accelerated = try_int8_activations(self, input)
+                    if accelerated is not None:
+                        return accelerated
                 input_shape = input.shape
                 reshaped_nd = False
 
@@ -417,7 +483,7 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                     weight, bias, signal = weights_manual_cast(self, x=input, dtype=self.weight.dtype)
                     with main_stream_worker(weight, bias, signal):
                         if isinstance(weight, QuantizedTensor):
-                            return _convrot_linear(input, weight, bias)
+                            return _convrot_linear(input, weight, bias, self)
                         return torch.nn.functional.linear(input, weight.to(dtype=input.dtype), bias)
 
                 if full_precision and isinstance(self.weight, QuantizedTensor):
@@ -441,12 +507,17 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                         from backend.performance_profile import feature_value
                         if (weight_only_quant and feature_value(cli_args, "shared_activation_quantization")
                                 and isinstance(weight, QuantizedTensor) and weight._layout_cls == "TensorWiseINT8Layout"
+                                and not getattr(weight._params, "tiled", False)
                                 and getattr(weight._params, "is_weight", True)
                                 and getattr(weight._params, "convrot_groupsize", 256) == 256):
                             raw_weight, scale = TensorWiseINT8Layout.get_plain_tensors(weight)
                             output = try_shared_int8_linear(input, raw_weight, scale, bias,
                                                             convrot=getattr(weight._params, "convrot", False),
                                                             transposed=getattr(weight._params, "transposed", False), module=self)
+                        if (output is None and weight_only_quant and activation_loras is None
+                                and feature_value(cli_args, "remaining_experiments")):
+                            from backend.chunked_int8_projection import try_chunked_int8
+                            output = try_chunked_int8(self, input, weight, bias)
                         if output is None:
                             output = torch.nn.functional.linear(input, weight, bias)
 
@@ -677,6 +748,7 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
 
                 return super().forward(input)
 
+    MixedPrecisionOps.Linear._forge_native_apply = MixedPrecisionOps.Linear._apply
     MixedPrecisionOps.Linear._forge_native_linear_methods = (MixedPrecisionOps.Linear.forward, MixedPrecisionOps.Linear._forward)
     return MixedPrecisionOps
 
@@ -734,6 +806,12 @@ def linear_input_act(linear: torch.nn.Linear, x: torch.Tensor, input_act: str, a
             return out
         return torch.addcmul(residual, out, residual_scale)
 
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    if single_gpu_flag("krea_comfy_memory") and input_act in ("rms_norm", "situ"):
+        compound = try_native_int8_input_act(linear, x, input_act, act_weight=act_weight,
+                                            act_eps=act_eps, residual=residual, residual_scale=residual_scale)
+        if compound is not None:
+            return compound
     weight = linear.weight
     full_precision_mm = getattr(linear, "_full_precision_mm", False)
 
@@ -745,12 +823,24 @@ def linear_input_act(linear: torch.nn.Linear, x: torch.Tensor, input_act: str, a
 
         return _residual_out(linear(_eager_input_act(x, input_act, act_weight, act_eps)))
 
+    # Keep the original module forward authoritative for tiled layouts.
+    # Mixed-dtype dispatch is experimental and only for audited native leaves.
+    if (getattr(weight._params, "tiled", False)
+            or (single_gpu_flag("krea_comfy_memory") and is_native_mixed_linear(linear)
+                and weight.dtype != x.dtype and not linear.weight_function and not linear.bias_function)):
+        return _residual_out(linear(_eager_input_act(x, input_act, act_weight, act_eps)))
     weight, bias, offload_stream = weights_manual_cast(linear, x)
     with main_stream_worker(weight, bias, offload_stream):
         if not isinstance(weight, QuantizedTensor):
             return _residual_out(torch.nn.functional.linear(_eager_input_act(x, input_act, act_weight, act_eps), weight, bias))
 
         qdata, scale = TensorWiseINT8Layout.get_plain_tensors(weight)
+        if (single_gpu_flag("remaining_experiments") and residual is None
+                and act_weight is None and residual_scale is None):
+            from backend.chunked_int8_projection import try_chunked_int8
+            bounded = try_chunked_int8(linear, x, weight, bias, input_act=input_act)
+            if bounded is not None:
+                return bounded
         with record_region("forge::int8_linear"):
             return ck.int8_linear(
                 x,
@@ -768,7 +858,8 @@ def linear_input_act(linear: torch.nn.Linear, x: torch.Tensor, input_act: str, a
             )
 
 
-def try_native_int8_input_act(linear, x, input_act):
+def try_native_int8_input_act(linear, x, input_act, *, act_weight=None, act_eps=0.0,
+                             residual=None, residual_scale=None):
     """Opt-in activation fusion only for the pinned native ConvRot implementation.
 
     Unlike linear_input_act, this helper deliberately does not bypass the
@@ -781,9 +872,12 @@ def try_native_int8_input_act(linear, x, input_act):
     from backend.single_gpu_fastpaths import single_gpu_flag
     from backend.sampling.invariant_cache import cache_dependencies_safe
 
-    if not single_gpu_flag("native_int8_mlp_activation") or torch.is_grad_enabled():
+    from backend.krea_batch_policy import optional_failed
+    if (not single_gpu_flag("native_int8_mlp_activation") or torch.is_grad_enabled()
+            or optional_failed("native_int8_mlp_activation")):
         return None
-    sample = x[0] if isinstance(x, tuple) else x
+    extended = input_act in ("rms_norm", "situ") or residual is not None
+    sample = x[0] if isinstance(x, tuple) and x else x
     if (type(sample) is not torch.Tensor or not sample.is_cuda
             or sample.dtype not in (torch.float16, torch.bfloat16)
             or torch.is_autocast_enabled(sample.device.type)
@@ -794,6 +888,9 @@ def try_native_int8_input_act(linear, x, input_act):
             or getattr(linear, "input_scale", None) is not None
             or QUANT_ALGOS.get(getattr(linear, "quant_format", None), {}).get("quantize_input", True)):
         return None
+    if extended and (not single_gpu_flag("krea_comfy_memory")
+                     or torch.compiler.is_compiling() or torch.cuda.is_current_stream_capturing()):
+        return None
     loras = mixed_int8_activation_lora(linear) if linear.weight_function else None
     if linear.weight_function and loras is None:
         return None
@@ -803,6 +900,7 @@ def try_native_int8_input_act(linear, x, input_act):
             or not getattr(weight._params, "is_weight", True)
             or not getattr(weight._params, "convrot", False)
             or getattr(weight._params, "transposed", False)
+            or getattr(weight._params, "tiled", False)
             or getattr(weight._params, "convrot_groupsize", 256) != 256):
         return None
     if isinstance(x, tuple):
@@ -812,12 +910,37 @@ def try_native_int8_input_act(linear, x, input_act):
             return None
         k = sample.shape[-1]
     else:
-        if input_act not in ("gelu_tanh", "swiglu"):
+        if input_act not in ("gelu_tanh", "swiglu", "situ", "rms_norm"):
             return None
-        if input_act == "swiglu" and sample.shape[-1] % 2:
+        gated = input_act in ("swiglu", "situ")
+        if gated and sample.shape[-1] % 2:
             return None
-        k = sample.shape[-1] // (2 if input_act == "swiglu" else 1)
+        k = sample.shape[-1] // (2 if gated else 1)
     if not k or k != linear.in_features or k % 256:
+        return None
+    if input_act == "rms_norm":
+        import math
+        if (type(act_weight) not in (torch.Tensor, torch.nn.Parameter)
+                or act_weight.shape != (k,) or act_weight.device != sample.device
+                or act_weight.dtype != sample.dtype or not act_weight.is_contiguous()
+                or not isinstance(act_eps, (int, float)) or not math.isfinite(act_eps) or act_eps <= 0):
+            return None
+    elif act_weight is not None:
+        return None
+    if extended and loras is not None:
+        # Fused normalization/residual must not bypass adapter semantics.
+        return None
+    if residual is not None:
+        if (type(residual) is not torch.Tensor or type(residual_scale) is not torch.Tensor
+                or residual.shape != (*sample.shape[:-1], linear.out_features)
+                or residual_scale.numel() != linear.out_features
+                or residual_scale.ndim == 0 or residual_scale.shape[-1] != linear.out_features
+                or any(t.device != sample.device or t.dtype != sample.dtype or not t.is_contiguous()
+                       for t in (residual, residual_scale))
+                or residual.requires_grad or residual_scale.requires_grad):
+            return None
+        residual_scale = residual_scale.reshape(-1)
+    elif residual_scale is not None:
         return None
     original = x
     if loras is not None:
@@ -843,7 +966,8 @@ def try_native_int8_input_act(linear, x, input_act):
     # the authoritative original module path rather than guess at fusion.
     from importlib.metadata import version, PackageNotFoundError
     try:
-        if version("comfy-kitchen") != "0.2.40":
+        from backend.kitchen_compat import native_abi_enabled
+        if not native_abi_enabled():
             return None
         from comfy_kitchen.backends import cuda
         from comfy_kitchen import registry
@@ -852,26 +976,42 @@ def try_native_int8_input_act(linear, x, input_act):
         max_k = cuda._CONVROT_FUSED_MAX_K
     except (ImportError, AttributeError, PackageNotFoundError):
         return None
-    if k > max_k or not capacity(sample.reshape(-1, sample.shape[-1]), k, 256):
+    if k > max_k:
         return None
-    if isinstance(x, tuple):
-        # Gate/up activations are small relative to the weights, but packing
-        # is still a measured experiment, not a guaranteed latency win.
-        if torch.cuda.mem_get_info(sample.device)[0] < 256 * 1024**2 + sum(t.numel() * t.element_size() for t in x):
+    # Keep all speculative allocations in the same read-only frame, so a
+    # failed concatenation, projection or adapter releases its temporary
+    # storage before the authoritative ordinary forward is attempted.
+    from backend.krea_batch_policy import try_readonly_optional
+
+    def project():
+        if not capacity(sample.reshape(-1, sample.shape[-1]), k, 256):
             return None
-        x = torch.cat(x, dim=-1)
-    kwargs = dict(x=x, weight=raw, weight_scale=scale, bias=bias,
-                  out_dtype=x.dtype, convrot=True, convrot_groupsize=256,
-                  input_act=input_act, input_act_weight=None, input_act_eps=0.0,
-                  residual=None, residual_scale=None)
-    try:
-        if registry.get_capable_backend("int8_linear", kwargs) != "cuda":
+        if isinstance(x, tuple):
+            if torch.cuda.mem_get_info(sample.device)[0] < 256 * 1024**2 + sum(t.numel() * t.element_size() for t in x):
+                return None
+            packed = torch.cat(x, dim=-1)
+        else:
+            packed = x
+        kwargs = dict(x=packed, weight=raw, weight_scale=scale, bias=bias,
+                      out_dtype=packed.dtype, convrot=True, convrot_groupsize=256,
+                      input_act=input_act, input_act_weight=act_weight, input_act_eps=act_eps,
+                      residual=residual, residual_scale=residual_scale)
+        try:
+            if registry.get_capable_backend("int8_linear", kwargs) != "cuda":
+                return None
+        except NoCapableBackendError:
             return None
-    except NoCapableBackendError:
-        return None
-    with record_region("forge::native_int8_mlp_activation"):
-        output = ck.int8_linear(**kwargs)
-    if loras is None:
-        return output
-    hidden = F.silu(original[0]).mul_(original[1]) if isinstance(original, tuple) else _eager_input_act(original, input_act)
-    return apply_activation_space_lora(output, hidden, loras, owned_output=True)
+        output = None
+        if (not extended and loras is None and not isinstance(original, tuple)
+                and single_gpu_flag("remaining_experiments")):
+            from backend.chunked_int8_projection import try_chunked_int8
+            output = try_chunked_int8(linear, packed, weight, bias, input_act=input_act)
+        if output is None:
+            with record_region("forge::native_int8_compound" if extended else "forge::native_int8_mlp_activation"):
+                output = ck.int8_linear(**kwargs)
+        if loras is None:
+            return output
+        hidden = F.silu(original[0]).mul_(original[1]) if isinstance(original, tuple) else _eager_input_act(original, input_act)
+        return apply_activation_space_lora(output, hidden, loras, owned_output=True)
+
+    return try_readonly_optional(project, feature="native_int8_mlp_activation")

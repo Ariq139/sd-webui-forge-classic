@@ -42,11 +42,18 @@ class TransferTiming:
         self.pending = deque()
         self.copy_ms = self.compute_ms = 0.0
         self.samples = 0
+        self.wait_pending = deque()
+        self.wait_ms = 0.0
+        self.wait_samples = 0
         self.deep = True
 
     def submit(self, copy, compute):
         if len(self.pending) < _MAX_PENDING:
             self.pending.append((copy, compute))
+
+    def submit_wait(self, start, end):
+        if len(self.wait_pending) < _MAX_PENDING:
+            self.wait_pending.append((start, end))
 
     def poll(self):
         remaining = deque()
@@ -62,12 +69,21 @@ class TransferTiming:
             self.compute_ms += alpha * (b - self.compute_ms)
             self.samples += 1
         self.pending = remaining
+        waiting = deque()
+        for start, end in self.wait_pending:
+            if not end.query():
+                waiting.append((start, end))
+                continue
+            elapsed = start.elapsed_time(end)
+            if math.isfinite(elapsed) and elapsed >= 0:
+                alpha = 1.0 if not self.wait_samples else 0.25
+                self.wait_ms += alpha * (elapsed - self.wait_ms)
+                self.wait_samples += 1
+        self.wait_pending = waiting
         if self.samples >= 3:
-            # Hysteresis avoids alternating look-ahead when durations are close.
-            if self.copy_ms < 0.60 * self.compute_ms:
-                self.deep = False
-            elif self.copy_ms > 0.85 * self.compute_ms:
-                self.deep = True
+            from backend.prefetch_lookahead_policy import prefer_deeper
+            self.deep = prefer_deeper(self.copy_ms, self.compute_ms,
+                                      self.wait_ms, self.wait_samples, self.deep)
         return self.deep
 
 
@@ -75,6 +91,7 @@ class PrefetchSession:
     def __init__(self):
         self.key = self.owner = None
         self.bulk_key = None
+        self.profile_key = None
         self.pool = None
         self.timing = None
         self.headroom = None
@@ -82,13 +99,19 @@ class PrefetchSession:
         self.stage_pools = {}
         self.stage_headrooms = {}
         self.ordinary = None
+        self.streamed_scratch = None
+        self.streamed_prefix = None
+        self.small_m_layout = self.small_m_candidates = None
+        from backend.packed_projection_reuse import PackedProjectionCache
+        self.packed_projections = PackedProjectionCache()
         # Sticky only for this sampler invocation, not subsequent requests.
         self.batch_acceleration_failed = False
+        self.failed_optional_features = set()
 
     def close_ordinary(self):
-        if self.ordinary is not None:
-            self.ordinary.close()
-            self.ordinary = None
+        ordinary, self.ordinary = self.ordinary, None
+        if ordinary is not None:
+            ordinary.close()
 
     def acquire(self, owner, device, signature, budget, persistent):
         self.close_ordinary()
@@ -113,13 +136,45 @@ class PrefetchSession:
                     self.timing.copy_ms, self.timing.compute_ms = copy_ms, compute_ms
                     self.timing.samples, self.timing.deep = samples, deep
                     self.headroom.margin = min(self.headroom.ceiling, max(self.headroom.floor, margin))
+            self.profile_key = None
+            from backend.krea_txt2img import current_text_sampling
+            state = current_text_sampling()
+            if state is not None and state.model is owner and state.immutable():
+                from backend.krea_transfer_policy import timing_key, restore_timing
+                self.profile_key = timing_key(owner, state.revision, device, signature, budget, persistent)
+                restore_timing(owner, self.profile_key, self.timing, self.headroom)
             if persistent:
                 self.pool = StagingBufferPool(budget)
         return self.timing, self.pool
 
     def trim_idle(self):
+        if self.packed_projections.bytes:
+            from backend import memory_management
+            from backend.physical_vram import cuda_free_bytes
+            if memory_management.host_pressure_level() or (self.key is not None
+                    and cuda_free_bytes(self.key[1]) < 512 * _MIB):
+                self.packed_projections.clear()
+        if self.streamed_scratch is not None and getattr(self.streamed_scratch, "host_ring", None) is not None:
+            from backend import memory_management
+            if memory_management.host_pressure_level():
+                # Streamed copies were drained by their owning call.
+                self.streamed_scratch.host_ring = None
         if self.pool is not None:
-            self.pool.trim(min(_MAX_IDLE, self.pool.budget // 2))
+            cap = min(_MAX_IDLE, self.pool.budget // 2)
+            from backend.single_gpu_fastpaths import single_gpu_flag
+            from backend.krea_txt2img import current_text_sampling
+            if self.pool.bytes and self.key is not None and self.headroom is not None and single_gpu_flag("krea_fit_packing"):
+                state = current_text_sampling()
+                if state is not None and state.model is self.owner and state.immutable():
+                    from backend.physical_vram import cuda_free_bytes
+                    from backend.model_fit import optional_budget
+                    device = self.key[1]
+                    cap = optional_budget(cap, 0, cuda_free_bytes(device), self.headroom.margin)
+            self.pool.trim(cap)
+        if self.streamed_prefix is not None and self.key is not None:
+            from backend.physical_vram import cuda_free_bytes
+            if cuda_free_bytes(self.key[1]) < 512 * _MIB:
+                self.streamed_prefix = None
 
     def acquire_stage_pools(self, owner, signature, budgets):
         self.close_ordinary()
@@ -137,6 +192,9 @@ class PrefetchSession:
             pool.trim(min(cap, pool.budget // 2))
 
     def release_weight_idle(self):
+        self.streamed_scratch = self.streamed_prefix = None
+        self.small_m_layout = self.small_m_candidates = None
+        self.packed_projections.reset()
         if self.pool is not None:
             self.pool.clear()
 
@@ -156,6 +214,10 @@ class PrefetchSession:
 
     def reset(self, *, remember=False):
         try:
+            if remember and self.profile_key is not None and self.timing is not None:
+                from backend.krea_transfer_policy import remember_timing
+                self.timing.poll()
+                remember_timing(self.owner, self.profile_key, self.timing, self.headroom)
             if remember and self.bulk_key is not None and self.timing is not None:
                 from modules.batch_resources import current_bulk
                 from weakref import ref
@@ -171,7 +233,7 @@ class PrefetchSession:
         finally:
             self.release_weight_idle()
             self.key = self.owner = self.pool = self.timing = self.headroom = None
-            self.bulk_key = None
+            self.bulk_key = self.profile_key = None
             self.reset_stages()
             self.close_ordinary()
 
@@ -199,6 +261,8 @@ def release_idle_prefetch():
     session = _SESSION.get()
     if session is not None:
         session.release_idle()
+    from backend.krea_txt2img import clear_activation_scratch
+    clear_activation_scratch()
 
 
 def reset_sampling_prefetch():
@@ -227,7 +291,13 @@ def retained_transfer_bytes():
     active_bytes, active_pool = current_prefetch_charge()
     if active_pool is not None and not any(p is active_pool for p in pools):
         pools.append(active_pool)
-    return pending + active_bytes + sum(p.bytes for p in pools)
+    streamed = session.streamed_scratch if session is not None else None
+    prefix = getattr(session, "streamed_prefix", None)
+    return (pending + active_bytes + sum(p.bytes for p in pools)
+            + (streamed.bytes if streamed is not None else 0)
+            + (prefix.bytes if prefix is not None else 0)
+            + (session.small_m_layout[-1] if session is not None and session.small_m_layout is not None else 0)
+            + getattr(getattr(session, "packed_projections", None), "bytes", 0))
 
 
 def request_workspace_cap():
@@ -242,6 +312,15 @@ def transfer_budget_with_activations(budget):
     from backend import memory_management
     from backend.single_gpu_fastpaths import single_gpu_flag
     allowed = memory_management.runtime_prefetch_budget(budget)
+    session = current_prefetch_session()
+    streamed = session.streamed_scratch if session is not None else None
+    prefix = getattr(session, "streamed_prefix", None)
+    streamed_bytes = ((streamed.bytes if streamed is not None else 0)
+                      + (prefix.bytes if prefix is not None else 0)
+                      + (session.small_m_layout[-1] if session is not None and session.small_m_layout is not None else 0)
+            + getattr(getattr(session, "packed_projections", None), "bytes", 0))
+    # The ordinary prefetch pool and streamed projection storage share the cap.
+    allowed = max(0, allowed - streamed_bytes)
     from backend.krea_batch_policy import batch_guard_active, batch_workspace_ready
     if batch_guard_active():
         if not batch_workspace_ready():
@@ -249,10 +328,12 @@ def transfer_budget_with_activations(budget):
         from backend.activation_quantization import retained_activation_bytes
         from backend.sampling.invariant_cache import retained_invariant_bytes
         return min(allowed, remaining_workspace_budget(request_workspace_cap(),
-                                                       retained_activation_bytes(), retained_invariant_bytes()))
-    if not single_gpu_flag("remaining_experiments"):
+                                                       retained_activation_bytes(), retained_invariant_bytes(),
+                                                       streamed_bytes))
+    if not (single_gpu_flag("remaining_experiments") or single_gpu_flag("shared_activation_quantization")):
         return allowed
     from backend.activation_quantization import retained_activation_bytes
-    from backend.sampling.invariant_cache import retained_adaptive_invariant_bytes
+    from backend.sampling.invariant_cache import retained_invariant_bytes
     return min(allowed, remaining_workspace_budget(request_workspace_cap(), retained_activation_bytes(),
-                                                   retained_adaptive_invariant_bytes()))
+                                                   retained_invariant_bytes(),
+                                                   streamed_bytes))

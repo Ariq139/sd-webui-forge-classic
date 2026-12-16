@@ -117,17 +117,19 @@ class Toprow:
             self.submit = gr.Button("Generate", elem_id=f"{self.id_part}_generate", variant="primary", tooltip="Right click generate forever menu")
 
             def interrupt_function():
-                from modules.infinite_generation import stop_after_current
+                from modules.progress import legacy_generation_control
+                if legacy_generation_control("interrupt") == "stopping":
+                    gr.Info("Generation will stop after the current batch. Click again to stop immediately.")
 
-                if stop_after_current(shared.state, shared.opts.interrupt_after_current):
-                    shared.state.stop_generating()
-                    gr.Info("Generation will stop after finishing this image, click again to stop immediately.")
-                else:
-                    shared.state.interrupt()
+            def skip_function():
+                from modules.progress import legacy_generation_control
+                legacy_generation_control("skip")
 
-            self.skip.click(fn=shared.state.skip)
-            self.interrupt.click(fn=interrupt_function, _js='function(){ showSubmitInterruptingPlaceholder("' + self.id_part + '"); }')
-            self.interrupting.click(fn=interrupt_function)
+            # Never put control requests behind inference on Gradio's queue.
+            # Private browser jobs use the capability-scoped HTTP endpoint.
+            self.skip.click(fn=skip_function, queue=False, show_progress="hidden", trigger_mode="multiple")
+            self.interrupt.click(fn=interrupt_function, queue=False, show_progress="hidden", trigger_mode="multiple")
+            self.interrupting.click(fn=interrupt_function, queue=False, show_progress="hidden", trigger_mode="multiple")
 
     def create_tools_row(self):
         with gr.Row(elem_id=f"{self.id_part}_tools"):

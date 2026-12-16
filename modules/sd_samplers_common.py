@@ -18,6 +18,7 @@ from PIL import Image
 from backend import memory_management
 from backend.args import dynamic_args
 from backend.sampling.sampling_function import sampling_cleanup, sampling_prepare
+from backend.krea_txt2img import krea_txt2img_sampling
 from modules import (
     batch_planning,
     devices,

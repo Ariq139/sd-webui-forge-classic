@@ -16,7 +16,9 @@ _BATCH_FEATURES = ("remaining_experiments", "shared_activation_quantization",
                    "pack_int8_qkv", "weight_prefetch_mib", "adaptive_prefetch",
                    "reuse_prefetch_buffers", "krea_reference_cache",
                    "resident_denoiser_graph_mib", "krea_hot_residency",
-                   "cuda_stream", "shared_qkv_output")
+                   "cuda_stream", "shared_qkv_output", "krea_comfy_memory",
+                   "krea_resident_transfers", "krea_fit_packing", "krea_fit_text_fusion",
+                   "krea_txt2img_bounded_swiglu", "krea_txt2img_modulation_cache", "krea_streamed_int8")
 # CPU coalescing changes no GPU placement budget. Runtime admission is
 # separate and still requires a live workspace and native INT8 operands.
 _PLACEMENT_FEATURES = frozenset(("pack_int8_gate_up", "pack_int8_qkv"))
@@ -60,9 +62,9 @@ def limited_krea_batch(model, shape, device):
                              for name in ("gpu_only", "highvram", "novram")))
 
 
-def estimate_extra(model, shape, element_size):
+def estimate_extra(model, shape, element_size, *, text_tokens=1024):
     return extra_activation_bytes(shape, model.patch, model.first.out_features,
-                                  model.blocks[0].mlp.gate.out_features, element_size)
+                                  model.blocks[0].mlp.gate.out_features, element_size, text_tokens=text_tokens)
 
 
 def batch_guard_active():
@@ -163,10 +165,38 @@ def decline_batch_acceleration():
             state.session.batch_acceleration_failed = True
 
 
-def try_batch_optional(run, *, cleanup=None):
+def optional_failed(feature):
+    from backend.prefetch_runtime import current_prefetch_session
+    session = current_prefetch_session()
+    return session is not None and feature in session.failed_optional_features
+
+
+def try_readonly_optional(run, *, feature=None, cleanup=None):
+    """Decline a read-only fast path on allocation OOM, outside CUDA capture."""
+    import torch
+    if feature is not None and optional_failed(feature):
+        return None
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        return run()
+    try:
+        return run()
+    except torch.cuda.OutOfMemoryError:
+        # Drop the failed frame before the caller retries the ordinary path.
+        pass
+    if feature is not None:
+        from backend.prefetch_runtime import current_prefetch_session
+        session = current_prefetch_session()
+        if session is not None:
+            session.failed_optional_features.add(feature)
+    if cleanup is not None:
+        cleanup()
+    return None
+
+
+def try_batch_optional(run, *, feature=None, cleanup=None):
     """Retry only a read-only optional operation, never an in-place model block."""
     if not batch_guard_active():
-        return run()
+        return try_readonly_optional(run, feature=feature, cleanup=cleanup)
     if not batch_workspace_ready():
         return None
     import torch

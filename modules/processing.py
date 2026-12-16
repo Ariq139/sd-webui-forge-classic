@@ -249,6 +249,9 @@ class StableDiffusionProcessing:
         self.cached_uc = [None, None, None]
         StableDiffusionProcessing.cached_c = [None, None, None]
         StableDiffusionProcessing.cached_uc = [None, None, None]
+        clear_raw = getattr(sd_models.model_data.sd_model, "clear_raw_conditioning_cache", None)
+        if callable(clear_raw):
+            clear_raw()
 
     def __post_init__(self):
         assert self.sampler_index is None
@@ -1057,13 +1060,19 @@ def process_images_inner(p: StableDiffusionProcessing) -> Processed:
         return _process_images_inner(p)
 
 
-def _bulk_plain_txt2img(p, attribute, *, require_bulk=True):
+def _bulk_plain_txt2img(p, attribute, *, require_bulk=True, allow_krea_gallery=False):
     from modules.batch_resources import current_bulk
+    wan = shared.sd_model.is_wan
+    if wan and allow_krea_gallery and not args.dynamic_args.wan:
+        from backend.diffusion_engine.krea import Krea2
+        # Krea uses a Wan VAE but ordinary txt2img emits still images.
+        # Admit only this exact engine for gallery storage, not other bulk paths.
+        wan = type(shared.sd_model) is not Krea2
     selected = p.script_args.get(0, 0) if isinstance(p.script_args, dict) else (p.script_args[0] if p.script_args else 0)
     return ((not require_bulk or current_bulk() is not None) and type(p) is StableDiffusionProcessingTxt2Img
             and not p.infinite_generation and not p.refiner_checkpoint_info
             and not getattr(p, "enable_hr", False) and not getattr(p, "txt2img_upscale", False)
-            and not shared.sd_model.is_wan and not args.dynamic_args.pid
+            and not wan and not args.dynamic_args.pid
             and not p._retain_all_latents and not p._retain_all_pixels and not selected
             and (p.scripts is None or not scripts_require_latents(p.scripts, p.script_args, attribute)))
 
@@ -1264,14 +1273,14 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
         and (p.scripts is None or not scripts_require_latents(p.scripts, p.script_args, "requires_all_results"))
         and completed_gallery.enable(progress.current_task, grid_requested_images, p.infinite_generation)
     )
-    # Feed the native main gallery the actual postprocessed image as well as
-    # the approximate sampler frames. Keep this independent of the optional
-    # completed-image ledger, and never expose images for an API/video request.
-    preview_completed = (
+    # The normal completed ledger avoids duplicate encoding. Keep the
+    # bounded native preview available if publishing the latest result fails.
+    preview_fallback = (
         progress.current_recovery_owner is not None and not p.is_api
         and not _is_video and not opts.do_not_show_images
         and opts.live_previews_enable
     )
+    preview_completed = preview_fallback and not stream_completed
     grouped_img2img = isinstance(p, StableDiffusionProcessingImg2Img) and (batch_plan is not None or p.infinite_generation)
     if grouped_img2img:
         if _is_video or args.dynamic_args.pid or getattr(p, "init_latent", None) is not None:
@@ -1298,7 +1307,7 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
         single_gpu_flag("memory_safeguards") and getattr(p, "_forge_native_ui_request", False)
         and not p.is_api and progress.current_recovery_owner is not None
         and images.save_image is images._NATIVE_SAVE_IMAGE
-        and _bulk_plain_txt2img(p, "requires_all_results", require_bulk=False)
+        and _bulk_plain_txt2img(p, "requires_all_results", require_bulk=False, allow_krea_gallery=True)
         and not getattr(p, "is_xyz_pass", False)
         and p.save_samples() and not opts.return_mask and not opts.return_mask_composite
         and not getattr(opts, "forge_bulk_gallery_mib", 0)
@@ -1710,10 +1719,25 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
 
             p._current_output_index = None
 
-            # Publish the completed batch's latest image to the same bounded
-            # live-preview stream used by the main gallery, before the
-            # secondary ledger announces the batch. Do not change gallery
-            # contents, generation_info, output ordering, or saved images.
+            if completed_batch is not None:
+                # Publish only after all per-image postprocessing and saving.
+                # Drain async saves so the ledger can keep file references.
+                if completed_batch and not state.interrupted and not state.skipped:
+                    if async_save:
+                        flush_saves()
+                    published = False
+                    for completed_image, completed_seed, completed_text in completed_batch:
+                        try:
+                            published = completed_gallery.publish(progress.current_task, completed_image, completed_seed, completed_text)
+                        except Exception:
+                            published = False
+                            logger.warning("Unable to publish completed image", exc_info=True)
+                    if not published and preview_fallback:
+                        last_completed_image = completed_batch[-1][0]
+                completed_batch.clear()
+
+            # Do not duplicate a successful ledger image. If the latest
+            # publication failed, expose a bounded real-image native preview.
             if last_completed_image is not None and not state.interrupted and not state.skipped:
                 try:
                     preview = last_completed_image.copy()
@@ -1722,20 +1746,6 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
                 except Exception:
                     logger.warning("Unable to update completed batch preview", exc_info=True)
             last_completed_image = None
-
-            if completed_batch is not None:
-                # Publish only after all per-image postprocessing and saving.
-                # Drain the last async PNG at this boundary so the ledger
-                # can retain its disk reference rather than a duplicate image.
-                if completed_batch and not state.interrupted and not state.skipped:
-                    if async_save:
-                        flush_saves()
-                    for completed_image, completed_seed, completed_text in completed_batch:
-                        try:
-                            completed_gallery.publish(progress.current_task, completed_image, completed_seed, completed_text)
-                        except Exception:
-                            logger.warning("Unable to publish completed image", exc_info=True)
-                completed_batch.clear()
 
             if file_gallery:
                 if async_save:

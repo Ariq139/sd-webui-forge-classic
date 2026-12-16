@@ -34,3 +34,20 @@ def test_stream_optional_value_and_unknown_flag():
         configure_legacy_performance(parser.parse_args(["--cuda-stream"]))
     with pytest.raises(SystemExit):
         parser.parse_args(["--unknown-legacy-feature"])
+
+@pytest.mark.parametrize("flags", [
+    ["--experimental"],
+    ["--experimental-performance"],
+    ["--experimental-comfy-memory"],
+    ["--experimental", "--experimental-performance", "--experimental-comfy-memory"],
+    ["--experimental-performance", "--experimental-comfy-memory"],
+])
+def test_experimental_memory_alias_uses_one_profile(flags):
+    parsed = parser.parse_args(flags)
+    assert parsed.experimental_performance and not parsed.disable_auto_performance
+
+
+@pytest.mark.parametrize("flag", ["--experimental", "--experimental-performance", "--experimental-comfy-memory"])
+def test_experimental_alias_conflicts_with_baseline_optout(flag):
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--disable-auto-performance", flag])

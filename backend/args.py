@@ -11,7 +11,13 @@ parser.add_argument("--gpu-device-id", type=int, default=None, metavar="DEVICE_I
 parser.add_argument("--disable-gpu-warning", action="store_true", help="Disable the low VRAM warnings")
 performance_group = parser.add_mutually_exclusive_group()
 performance_group.add_argument("--disable-auto-performance", action="store_true", help="Disable automatic performance optimizations for troubleshooting")
-performance_group.add_argument("--experimental-performance", action="store_true", help="Enable compatible experimental performance optimizations; hardware and workload select the paths")
+performance_group.add_argument("--experimental", "--experimental-performance", "--experimental-comfy-memory",
+                               dest="experimental_performance", action="store_true",
+                               help="Enable newer memory, transfer, graph and compiler experiments; established guarded optimizations are automatic. --experimental-performance and --experimental-comfy-memory are compatibility aliases")
+parser.add_argument("--experimental-resident-stage-graphs", action="store_true", help="With --experimental, test one dense resident Wan or Qwen21 CUDA block graph; requires target-device validation")
+parser.add_argument("--experimental-staged-weight-graphs", action="store_true", help="With --experimental and --experimental-resident-stage-graphs, test a bounded fixed-address mirror of one CPU-offloaded native block")
+parser.add_argument("--experimental-gds-checkpoint", action="store_true", help="With --experimental, use optional KvikIO/cuFile for eligible Linux CUDA checkpoint destinations")
+parser.add_argument("--experimental-complex-adapter-bypass", action="store_true", help="With --experimental, test factorized additive LoHa/LoKr linear execution instead of dense weight merging")
 parser.add_argument("--residency-plan", type=str, default=None, metavar="JSON", help="Optional trace-guided residency plan for the same checkpoint")
 
 parser.add_argument("--text-enc-device", type=str, default=None, metavar="DEVICE", help='Set the device to load text encoder (e.g. "cuda:1")')
@@ -162,7 +168,7 @@ def configure_legacy_performance(parsed):
     if legacy:
         warnings.warn("Retired performance flags accepted but ignored: " +
                       ", ".join("--" + name for name in legacy) +
-                      ". Hardware policy selects compatible paths; use --experimental-performance only if desired.",
+                      ". Hardware policy selects compatible paths; use --experimental only if desired.",
                       FutureWarning, stacklevel=1)
     return parsed
 

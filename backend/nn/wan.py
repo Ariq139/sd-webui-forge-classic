@@ -81,6 +81,7 @@ class WanSelfAttention(nn.Module):
             transformer_options=transformer_options,
         )
 
+        del q, k
         x = self.o(x)
         return x
 
@@ -95,11 +96,20 @@ class WanT2VCrossAttention(WanSelfAttention):
         """
         # compute query, key, value
         q = self.norm_q(self.q(x))
-        k = self.norm_k(self.k(context))
-        v = self.v(context)
+        from backend.cross_model_invariants import wan_context_options
+        options = wan_context_options(context) if type(self) is WanT2VCrossAttention else None
+        if options is not None and getattr(self.forward, "__func__", None) is _NATIVE_WAN_T2V_FORWARD:
+            from backend.sampling.invariant_cache import cached_invariant
+            k, v = cached_invariant(self, "wan_text_kv", context, options,
+                                    lambda: (self.norm_k(self.k(context)), self.v(context)),
+                                    geometry=(x.device, x.dtype), dependencies=(self.k, self.v, self.norm_k), bounded=True)
+        else:
+            k = self.norm_k(self.k(context))
+            v = self.v(context)
 
         # compute attention
         x = attention_function(q, k, v, heads=self.num_heads)
+        del q, k, v
 
         x = self.o(x)
         return x
@@ -126,13 +136,25 @@ class WanI2VCrossAttention(WanSelfAttention):
 
         # compute query, key, value
         q = self.norm_q(self.q(x))
-        k = self.norm_k(self.k(context))
-        v = self.v(context)
+        from backend.single_gpu_fastpaths import single_gpu_flag
+        from backend.sampling.invariant_cache import cache_dependencies_safe
+        late_text = (single_gpu_flag("remaining_experiments") and type(self) is WanI2VCrossAttention
+                     and cache_dependencies_safe(self)
+                     and not any(getattr(layer, "weight_function", None) or getattr(layer, "bias_function", None)
+                                 for layer in (self.k, self.v, self.k_img, self.v_img)))
+        if not late_text:
+            k = self.norm_k(self.k(context))
+            v = self.v(context)
         k_img = self.norm_k_img(self.k_img(context_img))
         v_img = self.v_img(context_img)
         img_x = attention_function(q, k_img, v_img, heads=self.num_heads)
-        # compute attention
+        del k_img, v_img
+        # Only the audited opt-in path changes projection order.
+        if late_text:
+            k = self.norm_k(self.k(context))
+            v = self.v(context)
         x = attention_function(q, k, v, heads=self.num_heads)
+        del q, k, v
 
         # output
         x = x + img_x
@@ -208,7 +230,14 @@ class WanAttentionBlock(nn.Module):
 
         # cross-attention & ffn
         x = x + self.cross_attn(self.norm3(x), context, context_img_len=context_img_len)
-        y = self.ffn(self.norm2(x) * (1 + repeat_e(e[4], x)) + repeat_e(e[3], x))
+        from backend.single_gpu_fastpaths import single_gpu_flag
+        ffn_input = self.norm2(x) * (1 + repeat_e(e[4], x)) + repeat_e(e[3], x)
+        if single_gpu_flag("remaining_experiments"):
+            from backend.nn.flux import run_native_mlp
+            y = run_native_mlp(self.ffn, ffn_input)
+        else:
+            y = self.ffn(ffn_input)
+        del ffn_input
         x = x + y * repeat_e(e[5], x)
         return x
 
@@ -341,6 +370,7 @@ class WanModel(nn.Module):
         clip_fea=None,
         freqs=None,
         transformer_options={},
+        _native_cache_options=None,
         **kwargs,
     ):
 
@@ -354,8 +384,14 @@ class WanModel(nn.Module):
         e = e.reshape(t.shape[0], -1, e.shape[-1])
         e0 = self.time_projection(e).unflatten(2, (6, self.dim))
 
-        # context
-        context = self.text_embedding(context)
+        # Context is independent of the denoising timestep. Keep the original
+        # projection and all ordinary calls when the sampler contract is absent.
+        if _native_cache_options is not None:
+            from backend.sampling.invariant_cache import cached_invariant
+            context = cached_invariant(self, "wan_text_projection", context, _native_cache_options,
+                                       lambda: self.text_embedding(context), dependencies=(self.text_embedding,), bounded=True)
+        else:
+            context = self.text_embedding(context)
 
         context_img_len = None
         if clip_fea is not None:
@@ -369,22 +405,49 @@ class WanModel(nn.Module):
         transformer_options["total_blocks"] = len(self.blocks)
         transformer_options["block_type"] = "double"
         shard = getattr(self, "_anima_shard_devices", None)
-        for i, block in enumerate(self.blocks):
-            if shard and i == shard[2]:
-                x, context, e0, freqs = (_shard_to(value, shard[1]) for value in (x, context, e0, freqs))
-            transformer_options["block_index"] = i
-            if ("double_block", i) in blocks_replace:
-
-                def block_wrap(args):
-                    out = {}
-                    out["img"] = block(args["img"], context=args["txt"], e=args["vec"], freqs=args["pe"], context_img_len=context_img_len, transformer_options=args["transformer_options"])
-                    return out
-
-                out = blocks_replace[("double_block", i)]({"img": x, "txt": context, "vec": e0, "pe": freqs, "transformer_options": transformer_options}, {"original_block": block_wrap})
-                x = out["img"]
-            else:
-                with torch.cuda.device(x.device) if shard else nullcontext():
-                    x = run_stage(block, x, x, e=e0, freqs=freqs, context=context, context_img_len=context_img_len, transformer_options=transformer_options)
+        from backend.cross_model_invariants import wan_context_scope
+        from backend.weight_prefetch import cached_module_filter_scope
+        cache_scope = filter_scope = nullcontext()
+        if _native_cache_options is not None:
+            cache_scope = wan_context_scope(context, _native_cache_options)
+            from backend.sampling.invariant_cache import cached_invariant_kind_available
+            if cached_invariant_kind_available("wan_text_kv"):
+                hints = {}
+                def cached_modules(block):
+                    if block not in hints:
+                        hints[block] = _wan_cached_modules(block, context, _native_cache_options, x.device, x.dtype)
+                    return hints[block]
+                filter_scope = cached_module_filter_scope(cached_modules)
+        stage_graph_enabled = False
+        if _native_cache_options is not None and context_img_len is None:
+            from backend.native_stage_graph import enabled as stage_graphs_enabled
+            stage_graph_enabled = stage_graphs_enabled()
+        with cache_scope, filter_scope:
+            for i, block in enumerate(self.blocks):
+                if shard and i == shard[2]:
+                    x, context, e0, freqs = (_shard_to(value, shard[1]) for value in (x, context, e0, freqs))
+                transformer_options["block_index"] = i
+                if ("double_block", i) in blocks_replace:
+    
+                    def block_wrap(args):
+                        out = {}
+                        out["img"] = block(args["img"], context=args["txt"], e=args["vec"], freqs=args["pe"], context_img_len=context_img_len, transformer_options=args["transformer_options"])
+                        return out
+    
+                    out = blocks_replace[("double_block", i)]({"img": x, "txt": context, "vec": e0, "pe": freqs, "transformer_options": transformer_options}, {"original_block": block_wrap})
+                    x = out["img"]
+                else:
+                    with torch.cuda.device(x.device) if shard else nullcontext():
+                        graphed = None
+                        if stage_graph_enabled:
+                            from backend.native_stage_graph import try_wan_stage_graph
+                            from backend.stage_runtime import try_stage_graph
+                            graphed = try_stage_graph(block, x, lambda prefetch:
+                                try_wan_stage_graph(self, block, i, x, e0, freqs, context,
+                                                    transformer_options, prefetch=prefetch))
+                        x = (run_stage(block, x, x, e=e0, freqs=freqs, context=context, context_img_len=context_img_len, transformer_options=transformer_options)
+                             if graphed is None else graphed)
+                        del graphed
 
         # head
         if shard:
@@ -397,6 +460,16 @@ class WanModel(nn.Module):
 
     def forward(self, x, timestep, context, clip_fea=None, time_dim_concat=None, transformer_options={}, **kwargs):
         bs, c, t, h, w = x.shape
+        cache_options = None
+        if (type(self) is WanModel and self.model_type == "t2v" and c == self.in_dim
+                and clip_fea is None and time_dim_concat is None
+                and getattr(self.forward, "__func__", None) is _NATIVE_WAN_FORWARD
+                and getattr(self.forward_orig, "__func__", None) is _NATIVE_WAN_FORWARD_ORIG
+                and type(self.rope_embedder) is EmbedND
+                and getattr(self.rope_embedder.forward, "__func__", None) is _NATIVE_WAN_ROPE_FORWARD):
+            from backend.cross_model_invariants import native_text_cache
+            if native_text_cache(self, x, context, transformer_options, kwargs):
+                cache_options = dict(transformer_options)
 
         if c < self.in_dim:
             assert args.dynamic_args.concat_latent is not None
@@ -418,13 +491,26 @@ class WanModel(nn.Module):
             x = torch.cat([x, time_dim_concat], dim=2)
             t_len = (x.shape[2] + (patch_size[0] // 2)) // patch_size[0]
 
-        img_ids = torch.zeros((t_len, h_len, w_len, 3), device=x.device, dtype=x.dtype)
-        img_ids[:, :, :, 0] = img_ids[:, :, :, 0] + torch.linspace(0, t_len - 1, steps=t_len, device=x.device, dtype=x.dtype).reshape(-1, 1, 1)
-        img_ids[:, :, :, 1] = img_ids[:, :, :, 1] + torch.linspace(0, h_len - 1, steps=h_len, device=x.device, dtype=x.dtype).reshape(1, -1, 1)
-        img_ids[:, :, :, 2] = img_ids[:, :, :, 2] + torch.linspace(0, w_len - 1, steps=w_len, device=x.device, dtype=x.dtype).reshape(1, 1, -1)
-        img_ids = repeat(img_ids, "t h w c -> b (t h w) c", b=bs)
+        def build_freqs():
+            img_ids = torch.zeros((t_len, h_len, w_len, 3), device=x.device, dtype=x.dtype)
+            img_ids[:, :, :, 0] = img_ids[:, :, :, 0] + torch.linspace(0, t_len - 1, steps=t_len, device=x.device, dtype=x.dtype).reshape(-1, 1, 1)
+            img_ids[:, :, :, 1] = img_ids[:, :, :, 1] + torch.linspace(0, h_len - 1, steps=h_len, device=x.device, dtype=x.dtype).reshape(1, -1, 1)
+            img_ids[:, :, :, 2] = img_ids[:, :, :, 2] + torch.linspace(0, w_len - 1, steps=w_len, device=x.device, dtype=x.dtype).reshape(1, 1, -1)
+            img_ids = repeat(img_ids, "t h w c -> b (t h w) c", b=bs)
+    
+            freqs = self.rope_embedder(img_ids).movedim(1, 2)
+            return freqs
 
-        freqs = self.rope_embedder(img_ids).movedim(1, 2)
+        if cache_options is not None:
+            from backend.sampling.invariant_cache import cached_invariant
+            freqs = cached_invariant(self.rope_embedder, "wan_rope", x, cache_options, build_freqs,
+                                     geometry_only=True, geometry=(bs, t_len, h_len, w_len,
+                                     tuple(self.rope_embedder.axes_dim), self.rope_embedder.theta),
+                                     dependencies=(self.rope_embedder,), bounded=True)
+            return self.forward_orig(x, timestep, context, clip_fea=clip_fea, freqs=freqs,
+                                     transformer_options=transformer_options, _native_cache_options=cache_options,
+                                     **kwargs)[:, :, :t, :h, :w]
+        freqs = build_freqs()
         return self.forward_orig(x, timestep, context, clip_fea=clip_fea, freqs=freqs, transformer_options=transformer_options, **kwargs)[:, :, :t, :h, :w]
 
     def unpatchify(self, x, grid_sizes):
@@ -437,3 +523,29 @@ class WanModel(nn.Module):
         u = torch.einsum("bfhwpqrc->bcfphqwr", u)
         u = u.reshape(b, c, *[i * j for i, j in zip(grid_sizes, self.patch_size)])
         return u
+
+
+_NATIVE_WAN_FORWARD = WanModel.forward
+_NATIVE_WAN_FORWARD_ORIG = WanModel.forward_orig
+_NATIVE_WAN_BLOCK_FORWARD = WanAttentionBlock.forward
+_NATIVE_WAN_T2V_FORWARD = WanT2VCrossAttention.forward
+_NATIVE_WAN_ROPE_FORWARD = EmbedND.forward
+
+
+def _wan_cached_modules(block, context, options, device, dtype):
+    from backend.sampling.invariant_cache import cached_invariant_available
+    if (type(block) is not WanAttentionBlock
+            or getattr(block.forward, "__func__", None) is not _NATIVE_WAN_BLOCK_FORWARD):
+        return ()
+    attention = block.cross_attn
+    if (type(attention) is not WanT2VCrossAttention
+            or getattr(attention.forward, "__func__", None) is not _NATIVE_WAN_T2V_FORWARD):
+        return ()
+    dependencies = (attention.k, attention.v, attention.norm_k)
+    if not any(isinstance(getattr(layer, "weight", None), torch.Tensor)
+               and layer.weight.device.type == "cpu" for layer in dependencies):
+        return ()
+    if not cached_invariant_available(attention, "wan_text_kv", context, options,
+                                      geometry=(device, dtype), dependencies=dependencies):
+        return ()
+    return frozenset(dependencies)

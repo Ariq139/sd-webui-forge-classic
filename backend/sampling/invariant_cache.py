@@ -29,6 +29,7 @@ class InvariantCache:
         self.adapter_bytes = 0
         self.entries = {}
         self.sources = {}
+        self.complex_declined = set()
         self.revision = None
         self.adapter_hits = self.adapter_misses = self.adapter_bypasses = 0
         self.peak_adapter_bytes = 0
@@ -98,6 +99,7 @@ class InvariantCache:
     def clear(self):
         self.entries.clear()
         self.sources.clear()
+        self.complex_declined.clear()
         self.bytes_used = 0
         self.adapter_bytes = 0
 
@@ -220,15 +222,7 @@ def cache_dependencies_safe(*dependencies):
                for child in dependency.modules())
 
 
-def cached_invariant(module, kind, tensor, options, compute, *, geometry=(), clone=False,
-                     geometry_only=False, dependencies=()):
-    """Cache only an explicitly proved invariant, never a denoiser output."""
-    if not invariants_enabled(module, tensor, options):
-        return compute()
-    cache = _CACHE.get()
-    if dependencies and not cache_dependencies_safe(*dependencies):
-        cache.clear()
-        return compute()
+def _invariant_key(module, kind, tensor, geometry, geometry_only):
     try:
         version = tensor._version
     except RuntimeError:
@@ -241,6 +235,88 @@ def cached_invariant(module, kind, tensor, options, compute, *, geometry=(), clo
     try:
         hash(key)
     except TypeError:
+        return None
+    return key
+
+
+def cached_invariant_kind_available(kind):
+    """Cheap once-per-evaluation admission for cache-aware scheduling."""
+    cache = _CACHE.get()
+    revision, condition = _REVISION.get(), _CONDITION.get()
+    if cache is None or revision is None or condition is None:
+        return False
+    return any(type(key) is tuple and len(key) == 10 and type(key[3]) is str
+               and key[3] == kind and key[0] == revision and key[1] == condition
+               for key in cache.entries)
+
+
+def cached_invariant_available(module, kind, tensor, options, *, geometry=(),
+                               geometry_only=False, dependencies=()):
+    """Read-only scheduling hint: exactly the key the consumer would look up.
+
+    Never compute, clone, admit, evict or return the cached tensor here.
+    A later invalidation or cache miss still follows the normal consumer.
+    """
+    if not invariants_enabled(module, tensor, options):
+        return False
+    key = _invariant_key(module, kind, tensor, geometry, geometry_only)
+    if key is None or _CACHE.get().entries.get(key) is None:
+        return False
+    return not dependencies or cache_dependencies_safe(*dependencies)
+
+
+def optional_invariant_slot(module, kind, tensor, options, geometry, size):
+    """Reserve no new memory; check a bounded optional multi-tensor entry.
+
+    The caller publishes only complete, independent outputs. Existing entries
+    can be probed even when there is no room to admit another one.
+    """
+    if size <= 0 or not invariants_enabled(module, tensor, options):
+        return None
+    cache = _CACHE.get()
+    key = _invariant_key(module, kind, tensor, geometry, False)
+    if key is None:
+        return None
+    if key in cache.entries:
+        return cache, key
+    if not optional_invariant_room(cache, tensor.device, size):
+        return None
+    return cache, key
+
+
+def optional_invariant_room(cache, device, size):
+    from backend.prefetch_runtime import request_workspace_cap, retained_transfer_bytes
+    from backend.activation_quantization import retained_activation_bytes
+    from backend.physical_vram import cuda_free_bytes
+    if size > cache.max_bytes - cache.bytes_used or size > cache.max_bytes - cache.adapter_reserve - (cache.bytes_used - cache.adapter_bytes):
+        return False
+    capacity = request_workspace_cap()
+    # Keep most of the shared workspace available to weight transfers.
+    if size <= 0 or cache.bytes_used + size > capacity // 4:
+        return False
+    free_workspace = capacity - retained_transfer_bytes() - retained_activation_bytes() - cache.bytes_used
+    return size <= free_workspace and cuda_free_bytes(device) >= size + 512 * 1024**2
+
+
+def drop_optional_invariant(cache, key):
+    # Only non-adapter entries are passed here. Adapter eviction has its own
+    # accounting and source-retirement rules.
+    value = cache.entries.pop(key, None)
+    if value is not None:
+        cache.bytes_used -= _bytes(value)
+
+
+def cached_invariant(module, kind, tensor, options, compute, *, geometry=(), clone=False,
+                     geometry_only=False, dependencies=(), bounded=False):
+    """Cache only an explicitly proved invariant, never a denoiser output."""
+    if not invariants_enabled(module, tensor, options):
+        return compute()
+    cache = _CACHE.get()
+    if dependencies and not cache_dependencies_safe(*dependencies):
+        cache.clear()
+        return compute()
+    key = _invariant_key(module, kind, tensor, geometry, geometry_only)
+    if key is None:
         return compute()
     value = cache.entries.get(key)
     if value is not None:
@@ -248,8 +324,117 @@ def cached_invariant(module, kind, tensor, options, compute, *, geometry=(), clo
             return value.clone() if clone else value
     with record_region("forge::invariant_cache_miss::" + kind):
         value = compute()
+    if bounded and (not tensor.is_cuda or not optional_invariant_room(cache, tensor.device, _bytes(value))):
+        return value
     if cache.put(key, value) and clone:
         return value.clone()
+    return value
+
+
+def cached_krea_norm_weight(module, inputs, compute):
+    """Reuse the exact native FP32 scale-plus-one, within the existing cache."""
+    cache = _CACHE.get()
+    if (cache is None or _REVISION.get() is None or cache.revision != _REVISION.get()
+            or type(inputs) is not torch.Tensor or not inputs.is_cuda
+            or inputs.dtype not in (torch.float16, torch.bfloat16)
+            or torch.is_grad_enabled() or torch.compiler.is_compiling()
+            or torch.is_autocast_enabled(inputs.device.type)):
+        return compute()
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    from backend.krea_txt2img import current_text_sampling
+    from backend.krea_batch_policy import batch_guard_active
+    if not single_gpu_flag("krea_norm_weight_cache") or batch_guard_active():
+        return compute()
+    state = current_text_sampling()
+    if state is None or not state.immutable() or not cache_dependencies_safe(module):
+        return compute()
+    from backend.krea_norm_cache import reuse_norm_weight
+
+    def on_hit():
+        with record_region("forge::krea_norm_weight_cache_hit"):
+            pass
+
+    with torch.cuda.device(inputs.device):
+        if torch.cuda.is_current_stream_capturing():
+            return compute()
+        return reuse_norm_weight(cache, module.scale, inputs.device,
+                                 torch.cuda.current_stream(inputs.device).cuda_stream,
+                                 compute, on_hit=on_hit)
+
+
+def _drop_complex_group(cache, owner_key):
+    previous = cache.sources.pop(owner_key, None)
+    if previous is not None:
+        value = cache.entries.pop(previous[0], None)
+        if value is not None:
+            size = _bytes(value)
+            cache.bytes_used -= size
+            cache.adapter_bytes -= size
+
+
+def drop_complex_adapter_group(layer):
+    cache = _CACHE.get()
+    if cache is not None:
+        _drop_complex_group(cache, ("complex_factors", id(layer)))
+
+
+def cached_complex_adapter_group(layer, inputs, plans, size, prepare):
+    """A complete versioned factor group shares the ordinary adapter budget.
+
+    The source owners and prepared tensors have sampling/revision lifetime.
+    Standard transfer-priority adapter reclamation can evict the whole group.
+    """
+    cache = _CACHE.get()
+    if (cache is None or _REVISION.get() is None or cache.revision != _REVISION.get()
+            or not inputs.is_cuda or torch.is_grad_enabled() or torch.compiler.is_compiling()
+            or torch.cuda.is_current_stream_capturing() or not 0 < size <= 16*1024**2):
+        return None
+    owner_key = ("complex_factors", id(layer))
+    if owner_key in cache.complex_declined:
+        return None
+    from backend.resident_denoiser_graph import tensor_stamp
+    sources = tuple(t for plan in plans for t in plan[1] if t is not None)
+    stamps = tuple(tensor_stamp(t,storage=True) for t in sources)
+    if any(stamp is None for stamp in stamps):
+        _drop_complex_group(cache, owner_key)
+        cache.complex_declined.add(owner_key)
+        return None
+    signature = tuple((plan[0], plan[2], plan[3],
+                       tuple(None if t is None else id(t) for t in plan[1])) for plan in plans)
+    key = ("adapter", owner_key, stamps, inputs.device, signature,
+           torch.get_float32_matmul_precision(), torch.backends.cuda.matmul.allow_tf32)
+    previous = cache.sources.get(owner_key)
+    if previous is not None:
+        if (previous[0] == key and previous[1] is layer
+                and len(previous[2]) == len(sources)
+                and all(a is b for a,b in zip(previous[2], sources))):
+            value = cache.entries.get(key)
+            if value is not None:
+                from backend.prefetch_runtime import request_workspace_cap
+                if cache.bytes_used <= request_workspace_cap()//4:
+                    cache.adapter_hits += 1
+                    return value
+                _drop_complex_group(cache, owner_key)
+                cache.complex_declined.add(owner_key)
+                return None
+        _drop_complex_group(cache, owner_key)
+    from backend.prefetch_runtime import request_workspace_cap, retained_transfer_bytes
+    from backend.activation_quantization import retained_activation_bytes
+    from backend.physical_vram import cuda_free_bytes
+    cap = request_workspace_cap()
+    if (cache.bytes_used + size > min(cache.max_bytes, cap//4)
+            or size + cache.bytes_used + retained_transfer_bytes() + retained_activation_bytes() > cap
+            or cache.adapter_limit is not None and cache.adapter_bytes + size > cache.adapter_limit
+            or cuda_free_bytes(inputs.device) < size + 512*1024**2):
+        return None
+    cache.adapter_misses += 1
+    value = prepare()
+    if (tuple(tensor_stamp(t,storage=True) for t in sources) != stamps
+            or _bytes(value) > size or not cache.put(key,value,adapter=True)):
+        # Avoid preparing the same unadmittable group every denoising step.
+        cache.complex_declined.add(owner_key)
+        return None
+    cache.sources[owner_key] = (key, layer, sources)
     return value
 
 

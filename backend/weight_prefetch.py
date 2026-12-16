@@ -23,8 +23,36 @@ _SAFE_OPTIONS = frozenset({"cond_or_uncond", "sigmas", "cond_mark", "cond_indice
 _MIN_HEADROOM = 384 * 1024 * 1024
 
 
+@contextmanager
+def suspend_weight_prefetch():
+    token = _ACTIVE.set(None)
+    try:
+        yield
+    finally:
+        _ACTIVE.reset(token)
+
+
 def prefetch_active():
     return _ACTIVE.get() is not None
+
+
+def active_weight_prefetch():
+    return _ACTIVE.get()
+
+
+@contextmanager
+def cached_module_filter_scope(callback):
+    """Attach an evaluation-local advisory filter to the existing dispatcher."""
+    state = _ACTIVE.get()
+    if state is None:
+        yield
+        return
+    previous = state.cached_module_filter
+    state.cached_module_filter = callback
+    try:
+        yield
+    finally:
+        state.cached_module_filter = previous
 
 
 def has_prefetched_weights(modules):
@@ -59,6 +87,22 @@ class WeightPrefetch:
         self._reusable = set()
         self._completed_consumers = set()
         self._residency_samples = {}
+        # One immutable module walk per block during this forward only. Module
+        # graphs can be rebuilt between denoiser calls without stale entries.
+        self._module_snapshots = {}
+        self.krea_offloaded = None
+        self.krea_live_margin = 0
+        self.keep_native_contents = False
+        # A native model may identify weights whose invariant outputs are
+        # already cached. This is a look-ahead hint, not a compute shortcut.
+        self.cached_module_filter = None
+
+    def _modules(self, block):
+        cached = self._module_snapshots.get(block)
+        if cached is None:
+            cached = tuple(block.modules())
+            self._module_snapshots[block] = cached
+        return cached
 
     def _retire(self, entry, event, *, reusable=False):
         self.retired.append((entry, event))
@@ -93,14 +137,32 @@ class WeightPrefetch:
 
     def _reap(self):
         remaining = []
+        # Several allocations often share a single completion event. Query
+        # that CUDA event once, without synchronizing the CPU or GPU.
+        completed = {}
         for entry, event in self.retired:
-            if event.query():
+            if event not in completed:
+                completed[event] = event.query()
+            if completed[event]:
                 self.bytes -= entry[-1]
                 if id(entry) in self._reusable:
                     self._reusable.discard(id(entry))
                     values = entry[2] if entry[4] == "quantized" else (entry[2],)
                     from backend import memory_management
-                    self.pool.offer(values, transfer_budget_with_activations(self.budget) - self.bytes)
+                    content = None
+                    if self.keep_native_contents:
+                        from backend.transfer_content_identity import TransferContent
+                        source, version, _, ready, packed, _ = entry
+                        # _reusable is set only for unused copies or explicitly
+                        # acknowledged native consumers. Do not add consumer
+                        # eligibility merely because a format has an adapter.
+                        metadata = _gguf_metadata(source) if packed is True else ()
+                        tag = TransferContent(source, version, packed, metadata)
+                        if tag.matches(source):
+                            content = (tag, ready)
+                    from backend.transfer_arena import arena_enabled
+                    self.pool.offer(values, transfer_budget_with_activations(self.budget) - self.bytes,
+                                    content=content, allow_arena=arena_enabled(values))
             else:
                 remaining.append((entry, event))
         self.retired = remaining
@@ -111,6 +173,20 @@ class WeightPrefetch:
         deep = self.timing.poll() if self.timing is not None else True
         if index + 1 >= len(blocks):
             return
+        if self.krea_offloaded is not None:
+            from backend.krea_txt2img import prefetch_targets
+            from backend.performance_profile import feature_value, should_stage_second
+            targets = prefetch_targets(self.krea_offloaded, index,
+                                       deep and feature_value(args, "adaptive_prefetch"))
+            if not targets:
+                return
+            first = blocks[targets[0]]
+            measure = self.timing is not None and index % 4 == 0 and len(self.timing.pending) < 16
+            self.stage(first, dtype, measure=measure)
+            if len(targets) == 2 and should_stage_second(self.budget, self.bytes,
+                                                       any(m in self.pending for m in self._modules(first))):
+                self.stage(blocks[targets[1]], dtype)
+            return
         first = blocks[index + 1]
         # Sample one block in four; do not synchronize to obtain measurements.
         measure = self.timing is not None and index % 4 == 0 and len(self.timing.pending) < 16
@@ -118,7 +194,7 @@ class WeightPrefetch:
         from backend.performance_profile import feature_value
         if (deep and feature_value(args, "adaptive_prefetch") and index + 2 < len(blocks)):
             from backend.performance_profile import should_stage_second
-            if should_stage_second(self.budget, self.bytes, any(m in self.pending for m in first.modules())):
+            if should_stage_second(self.budget, self.bytes, any(m in self.pending for m in self._modules(first))):
                 self.stage(blocks[index + 2], dtype)
 
     @contextmanager
@@ -138,6 +214,12 @@ class WeightPrefetch:
     def stage(self, block, dtype, *, measure=False):
         if block is None:
             return
+        if getattr(args, "experimental_resident_stage_graphs", False):
+            from backend.resident_denoiser_graph import native_graph_block_ready
+            # Advisory only: the graph revalidates weights and inputs. If it
+            # declines, the ordinary block may cast its canonical weights.
+            if native_graph_block_ready(block):
+                return
         from backend.krea_batch_policy import batch_guard_active, batch_workspace_ready, batch_optional_allowance, decline_batch_acceleration
         guarded = batch_guard_active()
         if guarded and not batch_workspace_ready(self.device):
@@ -147,10 +229,16 @@ class WeightPrefetch:
         # in-flight and retired buffers are still charged until completion.
         from backend import memory_management
         allowance = transfer_budget_with_activations(self.budget) - self.bytes
+        session = current_prefetch_session()
+        packed_cache = getattr(session, "packed_projections", None)
         if self.pool is not None:
+            # Prefer reusable ordinary staging storage to a combined cache.
+            if (not guarded and packed_cache is not None
+                    and packed_cache.reclaim_for_transfer(self.pool.bytes - max(0, allowance))):
+                allowance = transfer_budget_with_activations(self.budget) - self.bytes
             self.pool.trim(max(0, allowance))
         from backend.sampling.invariant_cache import reclaim_adapters_for_transfer, reclaimable_adapter_bytes
-        if allowance <= 0 and not reclaimable_adapter_bytes():
+        if allowance <= 0 and not reclaimable_adapter_bytes() and not (not guarded and packed_cache is not None and packed_cache.bytes):
             return
         from backend.operations_gguf import ParameterGGUF
 
@@ -158,8 +246,9 @@ class WeightPrefetch:
         copy_start = None
         from backend.anima_schedule import cached_modulation_modules
         cached_modules = cached_modulation_modules(block)
-        for module in block.modules():
-            if module in cached_modules:
+        skip = self.cached_module_filter(block) if self.cached_module_filter is not None else ()
+        for module in self._modules(block):
+            if module in cached_modules or module in skip:
                 continue
             source = getattr(module, "weight", None)
             if (not isinstance(source, torch.Tensor) or source.device.type != "cpu"
@@ -198,18 +287,34 @@ class WeightPrefetch:
             else:
                 continue
             parts = raw if packed == "quantized" else (raw,)
-            if any(not part.is_contiguous() or not part.is_pinned() for part in parts):
+            if any(not part.is_contiguous() for part in parts):
                 continue
+            needs_pin = any(not part.is_pinned() for part in parts)
+            if needs_pin:
+                from backend.deferred_pins import may_pin_on_demand
+                if packed is True or not may_pin_on_demand(module):
+                    continue
             try:
                 version = storage if packed == "quantized" else TransferSource(
                     source, raw, _gguf_metadata(source) if packed else ())
             except RuntimeError:
                 continue
             parts = storage.transfer_parts if packed == "quantized" else (version.raw,)
-            size = sum(part.numel() * part.element_size() for part in parts)
+            from backend.transfer_arena import transfer_size, allocate_parts, owned_storage_bytes
+            size = transfer_size(parts)
             if not size:
                 continue
             if size > allowance:
+                # Combined projections are optional. Release their owners
+                # before losing a valid native look-ahead transfer. A sticky
+                # decline prevents rebuilding the same cache each block.
+                if (not guarded and packed_cache is not None
+                        and packed_cache.reclaim_for_transfer(size - allowance)):
+                    allowance = transfer_budget_with_activations(self.budget) - self.bytes
+                    if checked_memory:
+                        from backend.physical_vram import cuda_free_bytes
+                        margin = self.headroom.margin if self.headroom is not None else _MIN_HEADROOM
+                        allowance = min(allowance, max(0, cuda_free_bytes(self.device) - max(margin, self.krea_live_margin)))
                 # Adapter reuse is optional. Do not let it starve a valid
                 # native base transfer that otherwise fits the same budget.
                 deficit = size - allowance
@@ -222,9 +327,10 @@ class WeightPrefetch:
                 if guarded:
                     allowance = batch_optional_allowance(self.device, allowance)
                 else:
-                    free, _ = torch.cuda.mem_get_info(self.device)
+                    from backend.physical_vram import cuda_free_bytes
+                    free = cuda_free_bytes(self.device)
                     margin = self.headroom.margin if self.headroom is not None else _MIN_HEADROOM
-                    allowance = min(allowance, max(0, free - margin))
+                    allowance = min(allowance, max(0, free - max(margin, self.krea_live_margin)))
                 checked_memory = True
                 if allowance <= 0:
                     if self.pool is not None:
@@ -232,24 +338,48 @@ class WeightPrefetch:
                     break
                 if size > allowance:
                     continue
+            if self.keep_native_contents and self.pool is not None:
+                cached = self.pool.take_cached(parts, self.device, source, max_bytes=size)
+                if cached is not None:
+                    values, ready = cached
+                    size = owned_storage_bytes(values)
+                    value = values if packed == "quantized" else values[0]
+                    self.pending[module] = (source, version, value, ready, packed, size)
+                    self.bytes += size
+                    allowance -= size
+                    with record_region("forge::weight_prefetch_content_hit"):
+                        pass
+                    if allowance <= 0:
+                        break
+                    continue
+            if needs_pin:
+                from backend.deferred_pins import ensure_demand_pin
+                if not ensure_demand_pin(module) or not all(part.is_pinned() for part in parts):
+                    continue
             if self.stream is None:
                 try:
                     self.stream = torch.cuda.Stream(device=self.device)
                 except torch.cuda.OutOfMemoryError:
-                    if not guarded:
-                        raise
-                    decline_batch_acceleration()
+                    # Stream allocation is speculative for every model.
+                    # Ordinary transfers can succeed without prefetch.
+                    if guarded:
+                        decline_batch_acceleration()
+                    if self.headroom is not None:
+                        self.headroom.failed()
+                    if self.pool is not None:
+                        self.pool.clear()
                     break
             with torch.cuda.stream(self.stream):
                 try:
-                    values = self.pool.take(parts, self.device) if self.pool is not None else None
+                    values = self.pool.take(parts, self.device, max_bytes=size) if self.pool is not None else None
                     if values is None:
                         if self.pool is not None:
                             self.pool.trim(transfer_budget_with_activations(self.budget) - self.bytes - size)
-                        values = tuple(torch.empty_like(part, device=self.device) for part in parts)
+                        values = allocate_parts(parts, self.device)
                     else:
                         with record_region("forge::weight_prefetch_buffer_reuse"):
                             pass
+                    size = owned_storage_bytes(values)
                     value = values if packed == "quantized" else values[0]
                 except torch.cuda.OutOfMemoryError:
                     # Only a failed speculative allocation is recoverable here.
@@ -315,16 +445,26 @@ class WeightPrefetch:
             part.record_stream(current)
         self.in_use[module] = (entry, current)
         if ticket is not None:
-            ticket.accept(wait_start, current)
+            wait_end = ticket.accept(wait_start, current)
+            if self.timing is not None and wait_start is not None and wait_end is not None:
+                # Reuse the residency sampler's CUDA events rather than
+                # recording additional per-weight timing markers.
+                self.timing.submit_wait(wait_start, wait_end)
         if packed == "quantized":
             return version.rebuild(value)
         return source.copy_with_data(value) if packed else value
+
+    def drain_copies_for_capture(self):
+        # Do not begin CUDA capture while this runtime owns queued H2D.
+        # Completed copies remain charged and available to following stages.
+        if self.stream is not None:
+            self.stream.synchronize()
 
     def discard(self, block):
         # One completion event per compute stream, after the block's kernels
         # have been submitted. Do not uncharge consumed or unused copies early.
         consumed = {}
-        for module in block.modules():
+        for module in self._modules(block):
             self._residency_samples.pop(module, None)
             entry = self.pending.pop(module, None)
             if entry is not None:
@@ -361,6 +501,7 @@ class WeightPrefetch:
         self._reusable.clear()
         self._completed_consumers.clear()
         self._residency_samples.clear()
+        self._module_snapshots.clear()
         if self.pool is not None and not preserve_pool:
             self.pool.clear()
         self.bytes = 0
@@ -401,8 +542,12 @@ def weight_prefetch_scope(device, options, enabled=True, *, owner=None, signatur
         session.release_weight_idle()
     headroom = session.headroom if shared else None
     state = WeightPrefetch(device, budget, reuse_buffers=reuse, pool=pool, timing=timing, headroom=headroom) if enabled else None
+    if state is not None:
+        from backend.single_gpu_fastpaths import single_gpu_flag
+        state.keep_native_contents = bool(shared and not batch_guard_active()
+                                          and single_gpu_flag("krea_comfy_memory"))
     token = _ACTIVE.set(state)
-    completed = False
+    completed = clean = False
     try:
         yield state
         completed = True
@@ -412,14 +557,15 @@ def weight_prefetch_scope(device, options, enabled=True, *, owner=None, signatur
                 state.close(preserve_pool=completed and pool is not None)
             if shared and completed:
                 session.trim_idle()
-        except BaseException:
-            if shared:
-                session.reset()
-            raise
+            clean = True
         finally:
-            if shared and not completed:
-                session.reset()
-            _ACTIVE.reset(token)
+            # Even when cleanup itself raises, do not leak this request's
+            # active prefetch object into the next generation.
+            try:
+                if shared and (not completed or not clean):
+                    session.reset()
+            finally:
+                _ACTIVE.reset(token)
 
 
 def take_prefetched_weight(module, source, device, dtype):

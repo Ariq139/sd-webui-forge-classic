@@ -50,13 +50,17 @@ def _destination_bytes(cache):
 
 
 def retained_activation_bytes():
+    from backend.krea_txt2img import retained_txt2img_scratch_bytes
+    scratch = retained_txt2img_scratch_bytes()
     active = _ACTIVE.get()
     if active is None:
-        return 0
-    return _retained_bytes(active[1]) + _destination_bytes(active[1])
+        return scratch
+    return scratch + _retained_bytes(active[1]) + _destination_bytes(active[1])
 
 
 def _activation_budget(source):
+    from backend.krea_txt2img import retained_txt2img_scratch_bytes
+    scratch = retained_txt2img_scratch_bytes()
     from backend.krea_batch_policy import batch_guard_active, batch_workspace_ready
     if batch_guard_active():
         if not batch_workspace_ready(source.device):
@@ -64,13 +68,15 @@ def _activation_budget(source):
         from backend.prefetch_runtime import request_workspace_cap, retained_transfer_bytes, remaining_workspace_budget
         from backend.sampling.invariant_cache import retained_invariant_bytes
         return min(64 * 1024**2, remaining_workspace_budget(request_workspace_cap(), retained_transfer_bytes(),
-                                                            retained_invariant_bytes()))
-    if source.is_cuda and feature_value(args, "remaining_experiments"):
+                                                            retained_invariant_bytes(), scratch))
+    if source.is_cuda and (feature_value(args, "remaining_experiments") or feature_value(args, "shared_activation_quantization")):
         from backend.prefetch_runtime import request_workspace_cap, retained_transfer_bytes, remaining_workspace_budget
-        from backend.sampling.invariant_cache import retained_adaptive_invariant_bytes
+        from backend.sampling.invariant_cache import retained_invariant_bytes
+        # Default native rows share the same live cap as transfer buffers.
+        # Charge all retained invariants, including non-adaptive caches.
         return min(MAX_SHARED_BYTES, remaining_workspace_budget(request_workspace_cap(), retained_transfer_bytes(),
-                                                                 retained_adaptive_invariant_bytes()))
-    return MAX_SHARED_BYTES
+                                                                 retained_invariant_bytes(), scratch))
+    return max(0, MAX_SHARED_BYTES - scratch)
 
 
 def _can_retain(cache, source, size):
@@ -162,6 +168,11 @@ def active_lora_plan(layer):
     return (True, plans[layer]) if layer in plans else (False, None)
 
 
+def lora_down_is_shared(inputs, down):
+    active = _ACTIVE.get()
+    return active is not None and active[0] is inputs and id(down) in active[1].get(_LORA_REPEATED_DOWN, ())
+
+
 def shared_lora_hidden(inputs, down, compute):
     """Only reuse an identical down factor on the same read-only group input."""
     active = _ACTIVE.get()
@@ -225,15 +236,19 @@ def quantize_shared_activation(source, reshaped, layout, scale, quantize):
 
 @lru_cache(maxsize=1)
 def _eager_int8_backend():
-    # Match the exact arithmetic and dispatch of Forge's pinned dependency.
-    # Do not silently substitute this composition on a different version.
-    from importlib.metadata import PackageNotFoundError
+    # Audited: int8_linear, quantize_int8_rowwise, _int8_matmul_accumulate
+    # and _int8_mm_n_alignment have identical bodies in .40, .43 and .44.
+    # Native shared rows also pass through this discovery gate.
+    from backend.kitchen_compat import native_abi_enabled
+    if not native_abi_enabled():
+        return None
     try:
-        if version("comfy-kitchen") != "0.2.40":
-            return None
         from comfy_kitchen.backends.eager import quantization
+        if not all(callable(getattr(quantization, name, None))
+                   for name in ("quantize_int8_rowwise", "_int8_matmul_accumulate")):
+            return None
         return quantization
-    except (ImportError, PackageNotFoundError):
+    except ImportError:
         return None
 
 
@@ -310,6 +325,36 @@ def _eager_linear_from_shared_rows(source, weight, weight_scale, bias, cache, qu
     if bias is not None:
         output = output + bias.to(device=output.device, dtype=output.dtype).reshape(1, -1)
     return output.reshape(*source.shape[:-1], weight.shape[0])
+
+
+def streamed_native_rows(source, convrot, cuda, stream, *, reserved=0):
+    """Reuse exactly the native CUTLASS producer within the existing group.
+
+    The caller has already admitted the original geometry and every streamed
+    tile. No new cache scope, persistent activation, or backend substitution.
+    """
+    active = _ACTIVE.get()
+    cache = active[1].get(_NATIVE_CACHE) if active is not None else None
+    if active is not None and active[0] is source and cache is not None:
+        from backend.native_int8_rows import _native_rows, shared_rows
+        from backend.prefetch_runtime import request_workspace_cap, retained_transfer_bytes, remaining_workspace_budget
+        from backend.sampling.invariant_cache import retained_invariant_bytes
+        budget = min(_activation_budget(source), remaining_workspace_budget(
+            request_workspace_cap(), retained_transfer_bytes(), retained_invariant_bytes(), reserved))
+        budget = max(0, budget - _retained_bytes(active[1], include_native=False)
+                     - _destination_bytes(active[1]))
+        value = shared_rows(source, convrot, stream, cache,
+                            lambda flat, rotated: _native_rows(cuda, flat, rotated, stream), budget=budget)
+        if value is not None:
+            return value
+    from backend.native_int8_rows import _native_rows
+    return _native_rows(cuda, source.reshape(-1, source.shape[-1]), convrot, stream)
+
+
+def clear_streamed_native_rows(source):
+    active = _ACTIVE.get()
+    if active is not None and active[0] is source:
+        active[1].get(_NATIVE_CACHE, {}).clear()
 
 
 def try_shared_int8_linear(source, weight, weight_scale, bias, *, convrot=False, transposed=False, module=None):

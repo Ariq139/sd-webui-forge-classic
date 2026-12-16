@@ -111,7 +111,7 @@ def condition_cache_allowed(model_options):
     )
 
 
-def get_area_and_mult(conds, x_in, timestep_in, condition_cache=None, direct_full_area=False):
+def get_area_and_mult(conds, x_in, timestep_in, condition_cache=None, direct_full_area=False, uniform_weights=False):
     batch_size = x_in.shape[0]
     batch_indices = conds.get("batch_indices")
     if batch_indices is not None:
@@ -158,6 +158,10 @@ def get_area_and_mult(conds, x_in, timestep_in, condition_cache=None, direct_ful
         # Every channel uses the same mask. Keep it as a read-only broadcast
         # instead of materializing a second copy for each latent channel.
         mult = mask.unsqueeze(1).expand(-1, input_x.shape[1], -1, -1)
+    elif (uniform_weights and batch_indices is None and type(strength) in (int, float)
+          and tuple(area) == (x_in.shape[2], x_in.shape[3], 0, 0)):
+        # Keep tensor dtype/promotion semantics, but broadcast a single value.
+        mult = input_x.new_full((1,) * input_x.ndim, strength)
     else:
         mult = torch.full_like(input_x, strength)
 
@@ -365,17 +369,37 @@ def calc_cond_uncond_batch(model, cond, uncond, x_in, timestep, model_options, c
     direct = (uncond is not None and len(cond) == len(uncond) == 1
               and _native_full_area_cfg(model, x_in, model_options, condition_cache)
               and _unit_full_area(cond[0], x_in) and _unit_full_area(uncond[0], x_in))
-    out_cond = None if direct else torch.zeros_like(x_in)
-    out_count = None if direct else torch.full_like(x_in, 1e-37)
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    lazy = (not direct and x_in.is_cuda and x_in.ndim == 4
+            and type(x_in) is torch.Tensor and not torch.is_grad_enabled()
+            and single_gpu_flag("remaining_experiments")
+            and not torch.cuda.is_current_stream_capturing()
+            and "model_function_wrapper" not in model_options
+            and not model_options.get("transformer_options", {}).get("patches")
+            and not model_options.get("transformer_options", {}).get("patches_replace"))
+    if lazy:
+        from backend.conditioning_accumulator import ConditioningAccumulator
+        accumulators = [ConditioningAccumulator(x_in),
+                        ConditioningAccumulator(x_in) if uncond is not None else None]
+    out_cond = None if direct or lazy else torch.zeros_like(x_in)
+    out_count = None if direct or lazy else torch.full_like(x_in, 1e-37)
 
-    out_uncond = None if direct else (torch.zeros_like(x_in) if uncond is not None or materialize_uncond else None)
-    out_uncond_count = torch.full_like(x_in, 1e-37) if uncond is not None and not direct else None
+    out_uncond = None if direct or lazy else (torch.zeros_like(x_in) if uncond is not None or materialize_uncond else None)
+    out_uncond_count = torch.full_like(x_in, 1e-37) if uncond is not None and not direct and not lazy else None
 
     COND = 0
     UNCOND = 1
 
+    stage_graph_ok = False
+    if getattr(args, "experimental_resident_stage_graphs", False) and uncond is None and len(cond) == 1:
+        from backend.native_stage_graph import graph_model_candidate
+        from backend.resident_denoiser_graph import graph_scope_active
+        stage_graph_ok = (condition_cache is not None and graph_scope_active()
+                          and graph_model_candidate(model, x_in, model_options)
+                          and _unit_full_area(cond[0], x_in))
+
     to_run = []
-    area_kwargs = {"direct_full_area": True} if direct else {}
+    area_kwargs = {"direct_full_area": True} if direct else ({"uniform_weights": True} if lazy else {})
     for x in cond:
         p = get_area_and_mult(x, x_in, timestep, condition_cache, **area_kwargs)
         if p is None:
@@ -417,10 +441,22 @@ def calc_cond_uncond_batch(model, cond, uncond, x_in, timestep, model_options, c
                 logger.warning('You can add "--reserve-vram 2" to keep a larger headroom')
                 logger.warning('You can also (not recommended) add "--disable-gpu-warning" to remove this warning')
 
+        # The old admission check saw eagerly allocated full accumulators
+        # and weights. Lazy allocation must not turn their temporarily free
+        # bytes into permission to enlarge a denoiser/CFG batch.
+        admission_free = free_memory
+        if lazy:
+            deferred = sum(acc.deferred_bytes() for acc in accumulators if acc is not None)
+            if uncond is None and materialize_uncond:
+                deferred += x_in.numel() * x_in.element_size()
+            deferred += sum(max(0, item.input_x.numel() - item.mult.numel()) * item.mult.element_size()
+                            for item, _ in to_run if item.mult is not None and item.mult.numel() == 1)
+            admission_free = max(0, free_memory - deferred)
+
         for i in range(1, len(to_batch_temp) + 1):
             batch_amount = to_batch_temp[: len(to_batch_temp) // i]
             input_shape = [len(batch_amount) * first_shape[0]] + list(first_shape)[1:]
-            if model.memory_required(input_shape) < free_memory:
+            if model.memory_required(input_shape) < admission_free:
                 to_batch = batch_amount
                 break
 
@@ -512,7 +548,11 @@ def calc_cond_uncond_batch(model, cond, uncond, x_in, timestep, model_options, c
             if "model_function_wrapper" in model_options:
                 output = model_options["model_function_wrapper"](model.apply_model, {"input": input_x, "timestep": timestep_, "c": c, "cond_or_uncond": cond_or_uncond}).chunk(batch_chunks)
             else:
-                with krea_text_fusion_condition(krea_condition_key), invariant_condition(krea_condition_key):
+                stage_graph_scope = contextlib.nullcontext()
+                if stage_graph_ok and krea_condition_key is not None and batch_chunks == 1 and control is None and patches is None:
+                    from backend.resident_denoiser_graph import graph_candidate
+                    stage_graph_scope = graph_candidate(True)
+                with krea_text_fusion_condition(krea_condition_key), invariant_condition(krea_condition_key), stage_graph_scope:
                     output = model.apply_model(input_x, timestep_, **c).chunk(batch_chunks)
         del input_x
 
@@ -523,6 +563,13 @@ def calc_cond_uncond_batch(model, cond, uncond, x_in, timestep, model_options, c
                     out_cond = prediction
                 else:
                     out_uncond = prediction
+            del output
+            continue
+
+        if lazy:
+            for o in range(batch_chunks):
+                accumulators[cond_or_uncond[o]].add(output[o], mult[o], area[o], batch_indices)
+            del output, mult
             continue
 
         rows = slice(None) if batch_indices is None else batch_indices
@@ -533,9 +580,14 @@ def calc_cond_uncond_batch(model, cond, uncond, x_in, timestep, model_options, c
             else:
                 out_uncond[rows, :, area[o][2] : area[o][0] + area[o][2], area[o][3] : area[o][1] + area[o][3]] += output[o] * mult[o]
                 out_uncond_count[rows, :, area[o][2] : area[o][0] + area[o][2], area[o][3] : area[o][1] + area[o][3]] += mult[o]
-        del mult
+        del mult, output
 
     if direct:
+        return out_cond, out_uncond
+    if lazy:
+        out_cond = accumulators[0].finish()
+        out_uncond = (accumulators[1].finish() if uncond is not None
+                      else torch.zeros_like(x_in) if materialize_uncond else None)
         return out_cond, out_uncond
     out_cond /= out_count
     del out_count
@@ -609,6 +661,11 @@ def calc_single_condition(model, cond, x, timestep, model_options, condition_cac
     from backend.resident_denoiser_graph import graph_scope_active, graph_candidate
     graph_ok = (graph_scope_active() and _native_full_area_cfg(model, x, model_options, condition_cache)
                 and _unit_full_area(item, x) and _standard_condition_fields(conditioning))
+    if (not graph_ok and getattr(args, "experimental_resident_stage_graphs", False)
+            and invariant_key is not None and graph_scope_active()):
+        from backend.native_stage_graph import graph_model_candidate
+        graph_ok = (graph_model_candidate(model, x, model_options)
+                    and _unit_full_area(item, x) and _standard_condition_fields(conditioning))
     from backend.anima_schedule import native_schedule_model
     with (record_region("forge::single_condition_cfg1"), invariant_condition(invariant_key),
           krea_text_fusion_condition(krea_key), graph_candidate(graph_ok),
@@ -803,6 +860,10 @@ def sampling_function(self, denoiser_params, cond_scale, cond_composition, extra
             from backend.nn.lumina import NextDiT
             diffusion = getattr(model, "diffusion_model", None)
             native = type(diffusion) in (Anima, IntegratedFluxTransformer2DModel, SingleStreamDiT, NextDiT)
+            if not native and single_gpu_flag("remaining_experiments"):
+                from backend.nn.wan import WanModel
+                from backend.nn.qwen21 import QwenImage21Transformer2DModel
+                native = type(diffusion) in (WanModel, QwenImage21Transformer2DModel)
             packed_rope_only = False
             if (not native and single_gpu_flag("nunchaku_rope_cache")
                     and type(diffusion).__module__ == "backend.nn.svdq"):
@@ -1183,14 +1244,31 @@ def sampling_prepare(unet: "UnetPatcher", x: torch.Tensor, cfg_scale=None, cfg1_
         unet_inference_memory = unet.memory_required(mem_shape)
         from backend.krea_batch_policy import limited_krea_batch, estimate_extra, activation_reserve, batch_guard
         krea_guarded = limited_krea_batch(getattr(unet.model, "diffusion_model", None), mem_shape, unet.load_device)
+        from backend.krea_txt2img import current_text_sampling, live_reserve
+        text_state = current_text_sampling()
+        text_tokens = text_state.tokens if text_state is not None and text_state.patcher is unet else None
+        live = 0
+        if text_tokens is not None:
+            dit = unet.model.diffusion_model
+            live = live_reserve(mem_shape, dit.patch, dit.first.out_features,
+                                dit.blocks[0].mlp.gate.out_features,
+                                memory_management.dtype_size(unet.model.computation_dtype), text_tokens)
+            # Never cut the ordinary native reservation on an unmeasured GPU.
+            unet_inference_memory = max(unet_inference_memory, live)
+            memory_management.logger.debug("Krea txt2img reserve: %d text tokens, %.0f MiB working-set estimate",
+                                           text_tokens, live / 1024**2)
         if krea_guarded:
             extra = estimate_extra(unet.model.diffusion_model, mem_shape,
-                                   memory_management.dtype_size(unet.model.computation_dtype))
+                                   memory_management.dtype_size(unet.model.computation_dtype),
+                                   text_tokens=text_tokens if text_tokens is not None else 1024)
             base_reserve = max(0, memory_management.minimum_inference_memory() - memory_management.extra_reserved_memory())
             unet_inference_memory = activation_reserve(unet_inference_memory, base_reserve, extra)
             memory_management.logger.info("Krea batched native plan: batch %d, activation reserve %.0f MiB (incremental %.0f MiB); speculative staging subject to live workspace limits",
                                           mem_shape[0], unet_inference_memory / 1024**2, extra / 1024**2)
-        placement_minimum = unet_inference_memory if krea_guarded else unet_inference_memory // 2
+        # Use the exact admitted token bound for the guarded incremental
+        # reserve, but retain the measured-geometry live floor. Do not trade
+        # an unverified placement gain for a new long-prompt OOM.
+        placement_minimum = unet_inference_memory if krea_guarded else max(live, unet_inference_memory // 2)
         memory_management.logger.debug("Sampling memory plan: CFG=%s, latent batch=%s, estimated batch=%s, inference bytes=%s", cfg_scale, shape[0], mem_shape[0], unet_inference_memory)
         if single_condition and shared.batch_cond_uncond:
             memory_management.logger.info("CFG 1 memory plan uses batch %s (single conditioning branch)", shape[0])

@@ -1,0 +1,80 @@
+"""One exact-capacity byte allocation for a native transfer's typed parts.
+
+Views are never resized or individually recycled. Existing transfer events
+own the entire allocation; padding is included in the live budget.
+"""
+from functools import lru_cache
+
+ALIGNMENT = 256
+
+
+def arena_offsets(sizes):
+    sizes = tuple(sizes)
+    if any(type(size) is not int or size <= 0 for size in sizes):
+        raise ValueError("Invalid transfer part size")
+    return _compiled_offsets(sizes)
+
+
+@lru_cache(maxsize=256)
+def _compiled_offsets(sizes):
+    offsets = []
+    end = 0
+    for size in sizes:
+        end = (end + ALIGNMENT - 1) // ALIGNMENT * ALIGNMENT
+        offsets.append(end)
+        end += size
+    return tuple(offsets), end
+
+
+def part_sizes(parts):
+    return tuple(t.numel() * t.element_size() for t in parts)
+
+
+def arena_enabled(parts):
+    if len(parts) < 2 or any(not t.numel() for t in parts):
+        return False
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    from backend.krea_batch_policy import batch_guard_active
+    return single_gpu_flag("krea_comfy_memory") and not batch_guard_active()
+
+
+def transfer_size(parts):
+    sizes = part_sizes(parts)
+    return arena_offsets(sizes)[1] if arena_enabled(parts) else sum(sizes)
+
+
+def allocate_parts(parts, device):
+    import torch
+    if not arena_enabled(parts):
+        return tuple(torch.empty_like(part, device=device) for part in parts)
+    return allocate_arena(parts, device)[1]
+
+
+def allocate_arena(parts, device):
+    import torch
+    sizes = part_sizes(parts)
+    offsets, size = arena_offsets(sizes)
+    owner = torch.empty(size, dtype=torch.uint8, device=device)
+    return owner, tuple(owner[offset:offset + length].view(part.dtype).view(part.shape)
+                        for part, offset, length in zip(parts, offsets, sizes))
+
+
+def owned_storage_bytes(values):
+    storage = {}
+    for value in values:
+        item = value.untyped_storage()
+        storage[item.data_ptr()] = item.nbytes()
+    return sum(storage.values())
+
+
+def exact_arena(values):
+    """Require complete, disjoint views of the original aligned arena."""
+    if len(values) < 2:
+        return False
+    sizes = part_sizes(values)
+    offsets, length = arena_offsets(sizes)
+    storage = values[0].untyped_storage()
+    return (storage.nbytes() == length
+            and all(v.untyped_storage().data_ptr() == storage.data_ptr()
+                    and v.storage_offset() * v.element_size() == offset
+                    for v, offset in zip(values, offsets)))

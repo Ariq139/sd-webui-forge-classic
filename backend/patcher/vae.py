@@ -314,6 +314,32 @@ class VAE:
         n.is_wan = self.is_wan
         return n
 
+    def _load_for_phase(self, samples, memory_used, *, encode):
+        from backend.single_gpu_fastpaths import single_gpu_flag
+        if (self.device.type != "cuda" or self.is_wan and encode
+                or not self.is_wan and not single_gpu_flag("vae_phase_residency")):
+            memory_management.load_models_gpu([self.patcher], memory_required=memory_used)
+            return
+        from backend.placement_scope import placement_scope
+        if self.is_wan:
+            from backend.wan_decode_transfer import requested_decoder_scope
+            scope = requested_decoder_scope(self, samples)
+        else:
+            from backend.vae_phase_placement import requested_2d_phase
+            scope = requested_2d_phase(self, samples, encode=encode)
+        with placement_scope(self.patcher.model, scope):
+            memory_management.load_models_gpu([self.patcher], memory_required=memory_used)
+
+    def _load_for_decode(self, samples, memory_used):
+        self._load_for_phase(samples, memory_used, encode=False)
+
+    def _decode_model(self, samples):
+        if not self.is_wan:
+            return self.first_stage_model.decode(samples)
+        from backend.wan_decode_transfer import single_frame_decode
+        with single_frame_decode(self, samples):
+            return self.first_stage_model.decode(samples)
+
     def _tile_estimate(self, samples, output_device, *, encode, tile_t=None):
         if (self.device.type not in ("cuda", "xpu")
                 or getattr(forge_args, "disable_auto_performance", False)):
@@ -347,9 +373,21 @@ class VAE:
 
     def decode_tiled_(self, samples, tile_x=64, tile_y=64, overlap=16, output_device=None):
         output_device = self.output_device if output_device is None else output_device
-        decode_fn = lambda a: self.first_stage_model.decode(a.to(self.vae_dtype).to(self.device)).float()
-        allow_pair = None
         from backend.single_gpu_fastpaths import single_gpu_flag
+        from backend.vae_tile_transfer import float_tile, own_staged_tile, stage_decode_tiles
+        transfer_enabled = single_gpu_flag("vae_host_tile_transfer")
+        tiles = ((tile_y * 2, tile_x // 2), (tile_y // 2, tile_x * 2), (tile_y, tile_x))
+        staged = stage_decode_tiles(samples, self.device, self.vae_dtype, tiles,
+                                    self.memory_used_decode, output_device, enabled=transfer_enabled)
+        reused = staged is not samples
+        samples = staged
+
+        def decode_fn(a):
+            value = a.to(self.vae_dtype).to(self.device)
+            value = own_staged_tile(value, reused)
+            return float_tile(self.first_stage_model.decode(value), output_device, enabled=transfer_enabled)
+
+        allow_pair = None
         if single_gpu_flag("remaining_experiments") and samples.ndim == 4 and self.device.type == "cuda":
             from backend.nn.vae import IntegratedAutoencoderKL, AutoencoderKLFlux2
             from backend.sampling.invariant_cache import cache_dependencies_safe
@@ -382,12 +420,31 @@ class VAE:
 
     def decode_tiled_3d(self, samples, tile_t=999, tile_x=32, tile_y=32, overlap=(1, 8, 8), output_device=None):
         output_device = self.output_device if output_device is None else output_device
-        decode_fn = lambda a: self.first_stage_model.decode(a.to(self.vae_dtype).to(self.device)).float()
+        from backend.single_gpu_fastpaths import single_gpu_flag
+        from backend.vae_tile_transfer import float_tile, own_staged_tile, stage_decode_tiles
+        transfer_enabled = single_gpu_flag("vae_host_tile_transfer")
+        staged = stage_decode_tiles(samples, self.device, self.vae_dtype, ((tile_t, tile_y, tile_x),),
+                                    self.memory_used_decode, output_device, enabled=transfer_enabled)
+        reused = staged is not samples
+        samples = staged
+
+        def decode_fn(a):
+            value = a.to(device=self.device, dtype=self.vae_dtype)
+            value = own_staged_tile(value, reused)
+            return float_tile(self._decode_model(value), output_device, enabled=transfer_enabled)
+
         return self.process_output(tiled_scale_multidim(samples, decode_fn, tile=(tile_t, tile_x, tile_y), overlap=overlap, upscale_amount=self.upscale_ratio, out_channels=self.output_channels, index_formulas=self.upscale_index_formula, output_device=output_device))
 
     def encode_tiled_(self, pixel_samples, tile_x=512, tile_y=512, overlap=64, output_device=None):
         output_device = self.output_device if output_device is None else output_device
-        encode_fn = lambda a: self.first_stage_model.encode((self.process_input(a)).to(self.vae_dtype).to(self.device)).float()
+        from backend.single_gpu_fastpaths import single_gpu_flag
+        from backend.vae_tile_transfer import float_tile
+        transfer_enabled = single_gpu_flag("vae_host_tile_transfer")
+
+        def encode_fn(a):
+            value = self.first_stage_model.encode(self.process_input(a).to(self.vae_dtype).to(self.device))
+            return float_tile(value, output_device, enabled=transfer_enabled)
+
         scale = 1 / self.downscale_ratio
         common = dict(upscale_amount=scale, out_channels=self.latent_channels, output_device=output_device)
         samples = tiled_scale(pixel_samples, encode_fn, tile_x, tile_y, overlap, **common)
@@ -403,7 +460,14 @@ class VAE:
 
     def encode_tiled_3d(self, samples, tile_t=9999, tile_x=512, tile_y=512, overlap=(1, 64, 64), output_device=None):
         output_device = self.output_device if output_device is None else output_device
-        encode_fn = lambda a: self.first_stage_model.encode((self.process_input(a)).to(self.vae_dtype).to(self.device)).float()
+        from backend.single_gpu_fastpaths import single_gpu_flag
+        from backend.vae_tile_transfer import float_tile
+        transfer_enabled = single_gpu_flag("vae_host_tile_transfer")
+
+        def encode_fn(a):
+            value = self.first_stage_model.encode(self.process_input(a).to(self.vae_dtype).to(self.device))
+            return float_tile(value, output_device, enabled=transfer_enabled)
+
         return tiled_scale_multidim(samples, encode_fn, tile=(tile_t, tile_x, tile_y), overlap=overlap, upscale_amount=self.downscale_ratio, out_channels=self.latent_channels, downscale=True, index_formulas=self.downscale_index_formula, output_device=output_device)
 
     def decode(self, samples_in: torch.Tensor, output_device=None, *, legacy_dtype=None):
@@ -421,21 +485,97 @@ class VAE:
 
         try:
             memory_used = self.memory_used_decode(samples_in.shape, self.vae_dtype)
-            memory_management.load_models_gpu([self.patcher], memory_required=memory_used)
+            self._load_for_decode(samples_in, memory_used)
             free_memory = memory_management.get_free_memory(self.device)
             batch_number = int(free_memory / memory_used)
             batch_number = max(1, batch_number)
 
-            for x in range(0, samples_in.shape[0], batch_number):
-                samples = samples_in[x : x + batch_number].to(device=self.device, dtype=self.vae_dtype)
-                out = self.process_output(self.first_stage_model.decode(samples).to(device=output_device, dtype=torch.float32))
-                out = finish(out)
-                if pixel_samples is None:
-                    if out.shape[0] == samples_in.shape[0]:
-                        pixel_samples = out
-                        break
-                    pixel_samples = torch.empty((samples_in.shape[0],) + tuple(out.shape[1:]), device=output_device, dtype=out.dtype)
-                pixel_samples[x : x + out.shape[0]] = out
+            from backend.single_gpu_fastpaths import single_gpu_flag
+            from backend.vae_output_transfer import OutputTransfer
+            enabled = (type(self) is VAE and torch.device(self.device).type == "cuda"
+                       and torch.device(output_device).type == "cpu"
+                       and (samples_in.ndim == 4 and not self.is_wan or samples_in.ndim == 5 and self.is_wan)
+                       and batch_number < samples_in.shape[0]
+                       and single_gpu_flag("vae_host_tile_transfer")
+                       and getattr(self, "process_output", None) is VAE.process_output
+                       and getattr(self._decode_model, "__func__", None) is _NATIVE_VAE_DECODE_MODEL)
+
+            if enabled and self.is_wan:
+                # The native temporal decoder owns a fresh concatenated output
+                # and local feature maps per call. No cross-chunk temporal state.
+                # Admit only the existing exact unpatched Wan contract.
+                from backend.wan_decode_transfer import native_wan_decode
+                enabled = native_wan_decode(self, samples_in, "remaining_experiments", single_frame=False)
+            elif enabled:
+                from backend.sampling.invariant_cache import cache_dependencies_safe
+                decode_impl = getattr(self.first_stage_model.decode, "__func__", None)
+                enabled = (getattr(decode_impl, "__module__", "").startswith("backend.nn.")
+                           and cache_dependencies_safe(self.first_stage_model))
+
+            if enabled:
+                def store(index, raw):
+                    nonlocal pixel_samples
+                    out = finish(self.process_output(raw))
+                    if pixel_samples is None:
+                        if out.shape[0] == samples_in.shape[0]:
+                            pixel_samples = out
+                            return
+                        pixel_samples = torch.empty((samples_in.shape[0],) + tuple(out.shape[1:]), device=output_device, dtype=out.dtype)
+                    pixel_samples[index : index + out.shape[0]] = out
+    
+                def decode_chunk(index):
+                    # A failed decode unwinds its input and intermediate
+                    # owners before the ordinary retry below.
+                    chunk = samples_in[index : index + batch_number].to(device=self.device, dtype=self.vae_dtype)
+                    return self._decode_model(chunk)
+
+                with OutputTransfer(self.device, enabled, memory_used * batch_number) as transfer:
+                    for x in range(0, samples_in.shape[0], batch_number):
+                        if not transfer.can_overlap():
+                            transfer.enabled = False
+                            previous = transfer.take()
+                            if previous is not None:
+                                store(*previous)
+                            del previous
+                        retry = False
+                        try:
+                            raw = decode_chunk(x)
+                        except torch.cuda.OutOfMemoryError:
+                            if transfer.pending is None:
+                                raise
+                            # The preceding image already completed decoding.
+                            # Drain its output and retry only this chunk, not
+                            # every image via tiled VAE or a new denoiser run.
+                            retry = True
+                        if retry:
+                            transfer.enabled = False
+                            previous = transfer.take()
+                            if previous is not None:
+                                store(*previous)
+                            del previous
+                            memory_management.soft_empty_cache(force=True)
+                            raw = decode_chunk(x)
+                        previous = transfer.take()
+                        if previous is not None:
+                            store(*previous)
+                        if not transfer.submit(x, raw):
+                            store(x, raw.to(device=output_device, dtype=torch.float32))
+                        del raw, previous
+                    previous = transfer.take()
+                    if previous is not None:
+                        store(*previous)
+                    del previous
+            else:
+                for x in range(0, samples_in.shape[0], batch_number):
+                    samples = samples_in[x : x + batch_number].to(device=self.device, dtype=self.vae_dtype)
+                    out = self.process_output(self._decode_model(samples).to(device=output_device, dtype=torch.float32))
+                    out = finish(out)
+                    if pixel_samples is None:
+                        if out.shape[0] == samples_in.shape[0]:
+                            pixel_samples = out
+                            break
+                        pixel_samples = torch.empty((samples_in.shape[0],) + tuple(out.shape[1:]), device=output_device, dtype=out.dtype)
+                    pixel_samples[x : x + out.shape[0]] = out
         except Exception as e:
             if not memory_management.is_oom(e):
                 raise e
@@ -446,6 +586,9 @@ class VAE:
             pixel_samples = None
             samples = None
             out = None
+            # A failed optional copy may leave the current decode output in
+            # this frame even after the transfer context drains its owners.
+            raw = previous = None
             memory_management.soft_empty_cache(force=True)
             if self._adaptive_tile_retry():
                 return finish(self.decode_tiled(samples_in, output_device=output_device, _adaptive=True))
@@ -460,7 +603,7 @@ class VAE:
         available = lambda: int(memory_management.get_free_memory(self.device) * 0.85)
         def prepare(x, y, o):
             memory_used = estimate(x, y) if estimate is not None else self.memory_used_decode(samples.shape, self.vae_dtype)
-            memory_management.load_models_gpu([self.patcher], memory_required=memory_used)
+            self._load_for_decode(samples, memory_used)
             return fit_tiles(x, y, o, estimate, available()) if _adaptive and estimate is not None else (x, y, o)
 
         def run(x, y, o):
@@ -484,7 +627,7 @@ class VAE:
 
         try:
             memory_used = self.memory_used_encode(_samples.shape, self.vae_dtype)
-            memory_management.load_models_gpu([self.patcher], memory_required=memory_used)
+            self._load_for_phase(_samples, memory_used, encode=True)
             free_memory = memory_management.get_free_memory(self.device)
             batch_number = int(free_memory / max(1, memory_used))
             batch_number = max(1, batch_number)
@@ -533,7 +676,7 @@ class VAE:
                      if _adaptive and estimate is not None else 1)
         def prepare(x, y, o):
             memory_used = estimate(x, y) if estimate is not None else self.memory_used_encode(pixel_samples.shape, self.vae_dtype)
-            memory_management.load_models_gpu([self.patcher], memory_required=memory_used)
+            self._load_for_phase(pixel_samples, memory_used, encode=True)
             return (fit_tiles(x, y, o, estimate, available(), alignment=alignment, minimum=64)
                     if _adaptive and estimate is not None else (x, y, o))
 
@@ -554,3 +697,7 @@ class VAE:
     @staticmethod
     def process_output(image: torch.Tensor):
         return image.add_(1.0).div_(2.0).clamp_(0.0, 1.0)
+
+
+# Do not replay a replaced decode method after a speculative transfer OOM.
+_NATIVE_VAE_DECODE_MODEL = VAE._decode_model

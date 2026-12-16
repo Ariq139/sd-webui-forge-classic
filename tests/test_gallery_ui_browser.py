@@ -180,6 +180,57 @@ class GalleryBrowserTests(unittest.TestCase):
         self.assertGreater(wrapper.evaluate("e => e.scrollLeft"), 0)
 
 
+    def test_startup_notice_tracks_readiness_and_failure(self):
+        page = self.page(320)
+        page.set_content("""<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
+            <div id="forge_startup_notice"><div class="forge-startup-notice" data-forge-startup-stage="scripts">
+              <span class="forge-startup-spinner" aria-hidden="true"></span>
+              <span class="forge-startup-message" role="status">Initializing WebUI… Loading interface scripts.</span>
+              <button class="forge-startup-retry" hidden>Retry connection</button>
+            </div></div><div id="forge_preset_hydrated"></div>""")
+        page.add_style_tag(content=CSS)
+        page.evaluate("""() => {
+            window.gradioApp=()=>document;
+            window.get_uiCurrentTabContent=()=>({id:window.activeTab || "tab_txt2img"});
+            window.forgeWorkspaceDraftReady=()=>window.draftReady;
+            window.forgePresetStartup={failed:false};
+            window.draftReady=false;
+        }""")
+        source = (ROOT / "javascript" / "ui.js").read_text()
+        start = source.index("let recoveryOptionsReady = false;")
+        end = source.index("function restoreProgressAfterPageResume", start)
+        page.add_script_tag(content=source[start:end])
+        notice = page.locator("#forge_startup_notice")
+        message = notice.locator(".forge-startup-message")
+        retry = notice.locator(".forge-startup-retry")
+        self.assertTrue(notice.is_visible())
+        self.assertFalse(retry.is_visible())
+        page.evaluate("forgeSyncStartupIndicator(); recoveryScriptsReady=true; forgeSyncStartupIndicator()")
+        self.assertIn("Preparing preset", message.inner_text())
+        page.evaluate("forgePresetStartup.failed=true; forgeSyncStartupIndicator()")
+        self.assertIn("initialization failed", message.inner_text())
+        self.assertTrue(retry.is_visible())
+        self.assertFalse(notice.locator(".forge-startup-spinner").is_visible())
+        page.evaluate("""() => {
+            forgePresetStartup.failed=false;
+            document.querySelector("#forge_preset_hydrated").innerHTML='<span data-forge-preset-ready="1"></span>';
+            forgeSyncStartupIndicator();
+        }""")
+        self.assertIn("Loading settings", message.inner_text())
+        page.evaluate("recoveryOptionsReady=true; forgeSyncStartupIndicator()")
+        self.assertIn("Restoring saved", message.inner_text())
+        self.assertFalse(retry.is_visible())
+        self.assertFalse(page.evaluate("document.documentElement.scrollWidth > innerWidth"))
+        page.evaluate("activeTab='tab_extras'; forgeSyncStartupIndicator()")
+        self.assertFalse(notice.is_visible())
+        page.evaluate("activeTab='tab_txt2img'; forgeSyncStartupIndicator()")
+        self.assertTrue(notice.is_visible())
+        page.evaluate("draftReady=true; forgeSyncStartupIndicator()")
+        self.assertFalse(notice.is_visible())
+        page.evaluate("document.querySelector('#forge_preset_hydrated').replaceChildren(); forgeSyncStartupIndicator()")
+        self.assertTrue(notice.is_visible())
+        self.assertIn("Preparing preset", message.inner_text())
+
     def test_workspace_chooser_after_gallery_panel(self):
         page = self.page(390)
         page.set_content("""<div id="txt2img_results"><div id="txt2img_results_panel">
@@ -226,6 +277,101 @@ class GalleryBrowserTests(unittest.TestCase):
             self.assertLess(result["cardHeight"], 75)
             self.assertLess(result["paneHeight"], 52 * 16)
             self.assertFalse(result["overflow"])
+
+
+    def test_primary_and_secondary_share_image_and_parameters(self):
+        page = self.page(390)
+        page.set_content("""<div id="txt2img_results_panel">
+            <div id="txt2img_gallery_container"><div id="txt2img_gallery">Old result</div></div>
+            <div id="html_log_txt2img"></div>
+            <div id="html_info_txt2img">Old prompt</div>
+            <div class="image-buttons"><button>Old save</button></div></div>""")
+        page.add_style_tag(content=CSS)
+        page.add_script_tag(content=(ROOT / "javascript" / "completedGallery.js").read_text())
+        ui = (ROOT / "javascript" / "ui.js").read_text()
+        page.add_script_tag(content=ui[ui.index("function forgeNativeGalleryDelivered("):ui.index("function completedGallery(tab)")])
+        page.evaluate("""() => {
+            window.liveWanted=true;
+            window.secondaryWanted=true;
+            window.gradioApp=()=>document;
+            window.generationRecovery={txt2img:{record:{token:"a",serverDone:false,delivered:false},lastReceipt:null,restoring:false}};
+            window.gallery=new ForgeCompletedGallery("txt2img",{
+                primary:()=>liveWanted,nativeDelivered:forgeNativeGalleryDelivered,
+                secondary:()=>secondaryWanted,enabled:()=>true,
+                visible:()=>true,anchor:()=>document.querySelector("#txt2img_gallery_container")});
+            gallery.pump=()=>{};
+            gallery.setTask("a");
+            const entries=[{id:1,ordinal:1,available:true,infotext:"Prompt A",seed:"1",width:64,height:64},
+                {id:2,ordinal:2,available:true,infotext:"Prompt B",seed:"2",width:64,height:64}];
+            const summary={revision:2,attempt:1,completed:2,expected:3,retained:2,finished:false,page:0,pages:1,entries};
+            gallery.state.accept("a",-1,summary);
+            gallery.reconcile();
+            for (const card of gallery.cards.values()) {
+                card.url="data:image/svg+xml,"+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="'+(card.entry.id===1?'red':'blue')+'"/></svg>');
+                card.image.src=card.url;
+            }
+            gallery.updateSelection();
+        }""")
+        primary = page.locator(".forge-primary-live-gallery")
+        self.assertEqual(primary.count(), 1)
+        self.assertEqual(primary.locator("pre").inner_text(), "Prompt B")
+        self.assertFalse(page.locator("#txt2img_gallery").is_visible())
+        self.assertFalse(page.locator("#html_info_txt2img").is_visible())
+        self.assertEqual(primary.locator(".forge-primary-live-image img").get_attribute("src"),
+                         page.locator("details.forge-completed-panel .forge-completed-preview").nth(1).locator("img").get_attribute("src"))
+        primary.locator(".forge-primary-live-thumbnails button").first.click()
+        self.assertEqual(primary.locator("pre").inner_text(), "Prompt A")
+        self.assertEqual(page.locator("details.forge-completed-panel pre").inner_text(), "Prompt A")
+        page.evaluate("secondaryWanted=false; gallery.reconcile()")
+        self.assertTrue(primary.is_visible())
+        self.assertFalse(page.locator("details.forge-completed-panel").is_visible())
+        second = page.locator("details.forge-completed-panel")
+        page.evaluate("""() => {
+            secondaryWanted=true;
+            generationRecovery.txt2img.record.serverDone=true;
+            gallery.state.observe({...gallery.state.summary, revision:3, finished:true});
+            gallery.reconcile();
+        }""")
+        self.assertTrue(second.evaluate("(el) => el.open"))
+        # A partial/stale receipt must not hide retained completed images.
+        page.evaluate("""() => {
+            const c=generationRecovery.txt2img;
+            const mark=document.createElement("span");
+            mark.setAttribute("data-forge-result","partial:a:1");
+            document.querySelector("#html_log_txt2img").append(mark);
+            c.lastReceipt="partial:a:1";
+            c.record.terminal=true;
+            gallery.reconcile();
+        }""")
+        self.assertTrue(second.evaluate("(el) => el.open"))
+        # Even a normal receipt is insufficient if the gallery is empty.
+        page.evaluate("""() => {
+            const c=generationRecovery.txt2img;
+            Object.assign(c.record,{delivered:true,terminal:false,recover:false});
+            c.lastReceipt="normal:a:2";
+            document.querySelector("[data-forge-result]").setAttribute("data-forge-result",c.lastReceipt);
+            gallery.reconcile();
+        }""")
+        self.assertTrue(second.evaluate("(el) => el.open"))
+        page.evaluate("""() => {
+            document.querySelector("#txt2img_gallery").innerHTML='<img data-testid="detailed-image" alt="New result">';
+            liveWanted=false;
+            gallery.reconcile();
+        }""")
+        self.assertEqual(primary.count(), 0)
+        self.assertTrue(page.locator("#txt2img_gallery").is_visible())
+        self.assertTrue(page.locator("#html_info_txt2img").is_visible())
+        self.assertFalse(second.evaluate("(el) => el.open"))
+        second.locator(":scope > summary").click()
+        page.evaluate("gallery.reconcile(); gallery.reconcile()")
+        self.assertTrue(second.evaluate("(el) => el.open"))
+        page.evaluate("""() => {
+            generationRecovery.txt2img.record={token:"b",delivered:false,serverDone:false};
+            gallery.setTask("b");
+            gallery.state.accept("b",-1,{revision:1,attempt:1,completed:0,expected:2,retained:0,finished:false,page:0,pages:1,entries:[]});
+            gallery.reconcile();
+        }""")
+        self.assertTrue(second.evaluate("(el) => el.open"))
 
 
 if __name__ == "__main__":

@@ -28,6 +28,11 @@ class CausalConv3d(ops.Conv3d):
 
     def forward(self, x, cache_x=None):
         if cache_x is None and x.shape[2] == 1:
+            if type(self) is CausalConv3d:
+                from backend.wan_decode_transfer import try_single_frame_conv
+                output = try_single_frame_conv(self, x)
+                if output is not None:
+                    return output
             return super().forward(x, autopad="causal_zero")
 
         if self._padding > 0:

@@ -780,7 +780,7 @@ def save_image(image, path, basename, seed=None, prompt=None, extension="png", i
             stem, ext = os.path.splitext(fullfn)
             stem = stem[:os.statvfs(path).f_namemax - max(4, len(ext))]
             fullfn = stem + ext
-        if bulk.saver.pending is not None and bulk.saver.pending[2] == fullfn:
+        if bulk.saver.has_pending(fullfn):
             bulk.saver.flush()
         elif not os.path.exists(fullfn):
             if opts.enable_pnginfo:

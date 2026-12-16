@@ -41,11 +41,23 @@ def transfer_fields(raw, params, device):
 @contextmanager
 def dequantize_packed_rows(weight, start, stop, device):
     from backend.embedding_rows import select_fields
-    indices = torch.arange(start, stop, dtype=torch.long, device=weight.device)
-    subset = select_fields(weight._layout_cls, weight._qdata, weight._params, indices)
-    if subset is None:
-        raise ValueError("Unsupported packed row subset")
-    raw, params = subset
+    if weight._layout_cls == "TensorCoreMXFP8Layout":
+        # Complete 128-row blocks preserve the original blocked-scale
+        # storage order; no whole-weight unswizzle or requantization.
+        p = weight._params
+        n,k = p.orig_shape
+        if n%128 or k%128 or start%128 or stop%128:
+            raise ValueError("MXFP8 row tile is not block aligned")
+        cols = k//32
+        scale = p.scale.reshape(-1,128*cols)[start//128:stop//128].reshape(-1,cols).contiguous()
+        raw = weight._qdata[start:stop].contiguous()
+        params = replace(p,orig_shape=(stop-start,k),scale=scale)
+    else:
+        indices = torch.arange(start, stop, dtype=torch.long, device=weight.device)
+        subset = select_fields(weight._layout_cls, weight._qdata, weight._params, indices)
+        if subset is None:
+            raise ValueError("Unsupported packed row subset")
+        raw, params = subset
     if weight._layout_cls == "TensorCoreNVFP4Layout" and raw.shape[0] % 16:
         # CK NVFP4 pads qdata in 16-row geometry and scales in 128 rows.
         raw = F.pad(raw, (0, 0, 0, -raw.shape[0] % 16))
@@ -59,6 +71,7 @@ def try_bounded_mixed_linear(layer, x, *, allow_lora=False):
     from backend.quantized_storage import rowwise_storage_supported
     from backend.sampling.invariant_cache import cache_dependencies_safe
     from backend.operations_mixed_precision import is_native_mixed_linear
+    from backend.krea_batch_policy import optional_failed, try_readonly_optional
     if (not single_gpu_flag("remaining_experiments") or not is_native_mixed_linear(layer)
             or type(x) is not torch.Tensor or not x.is_cuda or x.ndim < 2 or not x.is_contiguous()
             or x.dtype not in (torch.float16, torch.bfloat16, torch.float32)
@@ -84,27 +97,50 @@ def try_bounded_mixed_linear(layer, x, *, allow_lora=False):
     # Account for packed bytes, scale conversion, dense tile and GEMM output.
     per_row = max(1, 12 * k + output_bytes // n)
     available = free - output_bytes - 128 * 1024**2
+    from backend.packed_row_policy import packed_row_plan
+    alignment = 128 if w._layout_cls == "TensorCoreMXFP8Layout" else 1
+    plan = packed_row_plan(n, per_row, int(available), dense_bytes, alignment=alignment)
+    decode = lambda start, stop: dequantize_packed_rows(w, start, stop, x.device)
+    run = lambda count: linear_row_tiles(x, n, count, decode, b)
+    cleanup = lambda: memory_management.soft_empty_cache(force=True)
+    if plan is not None and not optional_failed("packed_dense_row_tiles"):
+        rows, minimum = plan
+        result = try_readonly_optional(
+            lambda: retry_row_tiles(run, rows, cleanup, minimum=minimum, max_attempts=3),
+            feature="packed_dense_row_tiles")
+        if result is not None:
+            return result
+    # Preserve the pre-expansion emergency fallback for the previously
+    # supported formats. The new formats must not introduce an unbounded
+    # number of tiny projections; old successful low-VRAM jobs must not
+    # instead be forced into a full dense allocation.
+    legacy = (w._layout_cls in ("TensorWiseINT8Layout", "TensorCoreAWQW4A16Layout",
+                              "TensorCoreNVFP4Layout")
+              or w._layout_cls == "AsymW4A8Int8Layout" and w._qdata.shape[1]*2 == k)
+    if not legacy:
+        return None
+    available = memory_management.get_free_memory(x.device) - output_bytes - 128*1024**2
     if available < per_row:
         return None
-    rows = min(n, max(1, min(16 * 1024**2, int(available)) // per_row))
+    rows = min(n, max(1, min(16*1024**2, int(available))//per_row))
     if rows >= 128:
         rows -= rows % 128
     if rows >= n:
         return None
-    decode = lambda start, stop: dequantize_packed_rows(w, start, stop, x.device)
-    return retry_row_tiles(lambda count: linear_row_tiles(x, n, count, decode, b), rows,
-                           lambda: memory_management.soft_empty_cache(force=True))
+    return retry_row_tiles(run, rows, cleanup)
 
 
-def retry_row_tiles(run, rows, cleanup, *, minimum=1):
+def retry_row_tiles(run, rows, cleanup, *, minimum=1, max_attempts=None):
     """Retry typed allocation failures with strictly smaller positive tiles."""
-    if rows < minimum or minimum < 1:
+    if rows < minimum or minimum < 1 or max_attempts is not None and max_attempts < 1:
         raise ValueError("Invalid tile bounds")
+    attempts = 0
     while True:
+        attempts += 1
         try:
             return run(rows)
         except torch.OutOfMemoryError:
-            if rows <= minimum:
+            if rows <= minimum or max_attempts is not None and attempts >= max_attempts:
                 raise
         # Unwind the failed allocation scope before clearing caches.
         cleanup()
@@ -131,10 +167,10 @@ def convrot_row_tiles(x, qdata, scale, bias, rows):
     return out
 
 
-def try_convrot_row_tiles(x, qdata, scale, bias):
+def try_convrot_row_tiles(x, qdata, scale, bias, *, allow_safe=False, force=False):
     from backend.single_gpu_fastpaths import single_gpu_flag
     from backend import memory_management
-    if (not single_gpu_flag("remaining_experiments") or not x.is_cuda
+    if (not (single_gpu_flag("remaining_experiments") or allow_safe) or not x.is_cuda
             or type(x) is not torch.Tensor or type(qdata) is not torch.Tensor
             or x.ndim < 2 or qdata.ndim != 2 or not qdata.is_contiguous()
             or qdata.dtype != torch.int8 or qdata.device != x.device
@@ -149,9 +185,15 @@ def try_convrot_row_tiles(x, qdata, scale, bias):
     dense = n * k * x.element_size()
     out = x.numel() // k * n * x.element_size()
     free = memory_management.get_free_memory(x.device)
-    if dense < 64 * 1024**2 or free >= dense * 2 + out + 512 * 1024**2:
+    if not force and (dense < 64 * 1024**2 or free >= dense * 2 + out + 512 * 1024**2):
         return None
-    rows = min(n, max(1, 16 * 1024**2 // max(1, 2 * k * x.element_size() + out // n)))
+    available = free - out - 128 * 1024**2
+    per_row = max(1, 2 * k * x.element_size() + out // n)
+    if available < per_row:
+        return None
+    rows = min(n, max(1, min(16 * 1024**2, int(available)) // per_row))
+    if force and rows == n and n > 1:
+        rows = max(1, n // 2)
     if rows == n:
         return None
     return retry_row_tiles(lambda count: convrot_row_tiles(x, qdata, scale, bias, count), rows,

@@ -1,7 +1,7 @@
 """Scoped reuse of the pinned CUDA INT8 producer and CUTLASS epilogue.
 
 This is not a new GEMM or a packed-weight replacement. Only the ordinary
-Ampere-and-newer CUTLASS route of Comfy-Kitchen 0.2.40 is eligible,
+Ampere-and-newer CUTLASS route of audited Comfy-Kitchen releases is eligible,
 subject to the dependency's actual device/shape/backend checks.
 """
 from functools import lru_cache
@@ -18,7 +18,11 @@ MAX_ROW_BYTES = 32 * 1024**2
 @timed("kernel/native INT8 backend discovery")
 def _cuda_backend():
     try:
-        if version("comfy-kitchen") != "0.2.40":
+        from backend.kitchen_compat import native_abi_enabled
+        if not native_abi_enabled():
+            return None
+        from comfy_kitchen import registry
+        if not registry.is_available("cuda"):
             return None
         from comfy_kitchen.backends import cuda
         required = ("quantize_int8_rowwise", "_convrot_fused_shared_memory_fits",

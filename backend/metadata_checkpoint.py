@@ -71,13 +71,44 @@ class DeferredTensor:
 
 
 class _Source:
-    def __init__(self, path, reader, signature):
+    def __init__(self, path, reader, signature, direct_stack=None, gds_stack=None):
         self.path, self.reader, self.signature = path, reader, signature
+        self.direct_stack = direct_stack
+        self.gds_stack = gds_stack
+        self.destination = None
+        self.direct_declined = False
+
+    def direct_destination(self, *, cuda=False):
+        stack = self.gds_stack if cuda else self.direct_stack
+        if stack is None or self.direct_declined:
+            return None
+        if self.destination is None:
+            from backend.checkpoint_destination import CheckpointDestination
+            # Keep one read handle per source, only for the planning lifetime.
+            try:
+                handle = open(self.path, "rb", buffering=0)
+            except OSError:
+                self.direct_declined = True
+                return None
+            try:
+                self.destination = CheckpointDestination(self.path, handle, self.signature)
+            except (ValueError, UnicodeError):
+                handle.close()
+                self.direct_declined = True
+                return None
+            except BaseException:
+                handle.close()
+                raise
+            stack.callback(handle.close)
+            stack.callback(self.destination.close_gds)
+        return self.destination
 
     def read(self, key, shape, dtype):
         if _signature(self.path) != self.signature:
             raise RuntimeError(f"Checkpoint changed during load: {self.path}")
         tensor = self.reader.get_tensor(key)
+        if _signature(self.path) != self.signature:
+            raise RuntimeError(f"Checkpoint changed during load: {self.path}")
         if tensor.shape != shape or tensor.dtype != dtype:
             raise RuntimeError(f"Checkpoint tensor metadata changed: {key}")
         return tensor
@@ -88,6 +119,7 @@ class MetadataCheckpoint:
         self.stack = ExitStack()
         self.disable_mmap = disable_mmap
         self.opener = opener or safetensors.safe_open
+        self.native_opener = opener is None
         self.small_bytes = small_bytes
         self.small_total = 0
 
@@ -103,6 +135,8 @@ class MetadataCheckpoint:
         if not path.lower().endswith((".safetensors", ".sft")):
             raise MetadataPlanUnsupported("Unsupported lazy source format")
         signature = _signature(path)
+        from backend.checkpoint_gds import available as gds_available
+        gds = self.native_opener and gds_available(path)
         backend = "pread" if self.disable_mmap or sys.platform == "win32" else "mmap"
         try:
             context = self.opener(path, framework="pt", device="cpu", backend=backend)
@@ -113,8 +147,11 @@ class MetadataCheckpoint:
                 raise MetadataPlanUnsupported("pread backend unavailable") from error
             context = self.opener(path, framework="pt", device="cpu")
         reader = self.stack.enter_context(context)
-        source = _Source(path, reader, signature)
+        source = _Source(path, reader, signature,
+                         self.stack if backend == "pread" and self.native_opener else None,
+                         self.stack if gds else None)
         result = {}
+        small_keys = []
         for key in reader.keys():
             info = reader.get_slice(key)
             dtype = _DTYPES.get(info.get_dtype())
@@ -124,11 +161,17 @@ class MetadataCheckpoint:
             size = value.numel() * value.element_size()
             # Small real scalars/norm vectors are needed for native model
             # detection and quantization metadata. Bound their total memory.
+            result[key] = value
             if size <= self.small_bytes and self.small_total + size <= _SMALL_TOTAL:
-                result[key] = value.materialize()
+                small_keys.append(key)
                 self.small_total += size
-            else:
-                result[key] = value
+        # The selection and returned key order stay unchanged. Only the
+        # physical order of these bounded small reads changes on pread.
+        if backend == "pread":
+            from backend.checkpoint_read_order import storage_order
+            small_keys = storage_order(reader, small_keys)
+        for key in small_keys:
+            result[key] = result[key].materialize()
         return (result, reader.metadata()) if return_metadata else result
 
 
@@ -141,6 +184,32 @@ def component_metadata_supported(components):
 def materialize_component(state):
     if state is None:
         return None
+    # Materialize only already-selected, eager components in parallel.
+    # Streaming leaf consumption remains bounded and serial.
+    from backend.checkpoint_read_order import read_parallel, parallel_pread_admitted
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    groups = {}
+    if single_gpu_flag("remaining_experiments"):
+        for key, value in state.items():
+            if type(value) is DeferredTensor and getattr(value.source, "direct_stack", None) is not None:
+                groups.setdefault(value.source, []).append((key, value))
+    for source, entries in groups.items():
+        if len(entries) < 2 or not parallel_pread_admitted(source.path):
+            continue
+        if _signature(source.path) != source.signature:
+            raise RuntimeError(f"Checkpoint changed during load: {source.path}")
+        values = read_parallel(source.path, source.reader, lambda path: safetensors.safe_open(
+            path, framework="pt", device="cpu", backend="pread"),
+            keys=dict.fromkeys(value.key for _, value in entries),
+            expected_signature=source.signature)
+        if _signature(source.path) != source.signature:
+            raise RuntimeError(f"Checkpoint changed during load: {source.path}")
+        for key, value in entries:
+            tensor = values[value.key]
+            if tensor.shape != value.shape or tensor.dtype != value.dtype:
+                raise RuntimeError(f"Checkpoint tensor metadata changed: {value.key}")
+            state[key] = tensor
+        del values
     # Preserve dictionary identity and key order; replace descriptors only.
     for key in state:
         value = state[key]

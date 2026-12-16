@@ -61,8 +61,16 @@ def select_fields(layout, raw, params, unique):
     elif layout == "TensorCoreAWQW4A16Layout":
         fields = {"scale": params.scale.index_select(1, unique).contiguous(),
                   "zeros": params.zeros.index_select(1, unique).contiguous()}
+    elif layout == "TensorCoreConvRotW4A4Layout":
+        if params.scale.ndim not in (1,2) or params.scale.shape[0] != n:
+            return None
+        fields = {"scale": params.scale.index_select(0,unique).contiguous()}
+    elif layout.startswith("TensorCoreFP8"):
+        if tuple(raw.shape) != (n,k) or params.scale.numel() != 1:
+            return None
+        fields = {}
     elif layout == "AsymW4A8Int8Layout":
-        if params.mma_packed or raw.shape[1] * 2 != k:
+        if params.mma_packed or raw.shape[1] * 8 not in (4*k,6*k):
             return None
         # CPU index_select on float8 may be unavailable; copy bytes exactly.
         scale = params.scale
@@ -71,7 +79,9 @@ def select_fields(layout, raw, params, unique):
                   "correction": None if params.correction is None else params.correction.index_select(1, unique).contiguous()}
     else:
         return None
-    return raw.index_select(0, unique).contiguous(), replace(params, orig_shape=(unique.numel(), k), **fields)
+    selected = (raw.view(torch.uint8).index_select(0, unique).view(raw.dtype)
+                if layout.startswith("TensorCoreFP8") else raw.index_select(0, unique))
+    return selected.contiguous(), replace(params, orig_shape=(unique.numel(), k), **fields)
 
 
 def embedding_row_policy(layout, automatic, experimental, explicit):
@@ -105,6 +115,8 @@ def try_mixed_embedding_rows(layer, indices):
         return None
     weight = layer.weight
     layout = weight._layout_cls
+    if layout == "AsymW4A8Int8Layout" and weight._qdata.shape[1]*2 != weight._params.orig_shape[1]:
+        return None
     explicit = {
         "TensorCoreNVFP4Layout": memory_management.nvfp4_embedding_rowwise_enabled(),
         "TensorCoreAWQW4A16Layout": memory_management.w4a16_embedding_rowwise_enabled(),

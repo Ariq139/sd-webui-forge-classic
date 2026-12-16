@@ -209,3 +209,11 @@ def post_norm_gated_residual(residual, gate, norm, update):
                         for value in (residual, gate, update))):
             return residual + normalized.mul_(gate)
     return residual + gate * normalized
+
+
+def _sigmoid_gate(x, gate):
+    return x * torch.sigmoid(gate)
+
+
+def sigmoid_gate(x, gate):
+    return _run(_sigmoid_gate, x, gate)
