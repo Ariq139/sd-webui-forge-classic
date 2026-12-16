@@ -141,7 +141,9 @@ class WeightPrefetch:
         # that CUDA event once, without synchronizing the CPU or GPU.
         completed = {}
         for entry, event in self.retired:
-            if completed.setdefault(event, event.query()):
+            if event not in completed:
+                completed[event] = event.query()
+            if completed[event]:
                 self.bytes -= entry[-1]
                 if id(entry) in self._reusable:
                     self._reusable.discard(id(entry))

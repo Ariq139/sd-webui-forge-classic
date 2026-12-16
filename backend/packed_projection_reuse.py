@@ -93,7 +93,10 @@ def remember_projection(reuse, layers, group, operands):
     cache, key, stamp = reuse
     if group_stamp(layers, group) != stamp:
         return
-    size = sum(v.untyped_storage().nbytes() for v in operands if v is not None)
+    from backend.transfer_arena import owned_storage_bytes
+    # Grouped views may share one packed allocation. Charge the actual unique
+    # backing storage, not the same arena once per operand.
+    size = owned_storage_bytes(v for v in operands if v is not None)
     capacity = request_workspace_cap()
     # Cache reuse is subordinate to ordinary transfer overlap. Retain no
     # more than one quarter of the shared request cap, even when empty.
