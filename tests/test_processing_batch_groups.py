@@ -147,6 +147,80 @@ class ProcessingBatchGroupTests(unittest.TestCase):
         self.assertEqual(p.all_prompts, ["choice-105"])
         self.assertEqual(p.all_seeds, [105])
 
+    def test_infinite_style_reload_uses_raw_templates_and_new_csv_definitions(self):
+        processing = self.processing
+        p = processing.StableDiffusionProcessingTxt2Img(
+            prompt="raw {cat|dog}", negative_prompt="negative", styles=["art"],
+            batch_size=2, n_iter=1, seed=100, subseed=200, infinite_generation=True,
+        )
+        p._infinite_prompt_template = "raw {cat|dog}"
+        p._infinite_negative_prompt_template = "negative"
+        p._infinite_batch_size = 2
+        p._infinite_base_seeds = [100, 101]
+        p._infinite_base_subseeds = [200, 201]
+        p._infinite_next_seed_offset = 2
+
+        style = {"positive": "painted", "negative": "clean"}
+        calls = []
+        class FakeStyles:
+            def reload(self):
+                calls.append("reload")
+            def apply_styles_to_prompt(self, prompt, names):
+                self_names = list(names)
+                assert self_names == ["art"]
+                return f"{prompt}, {style['positive']}"
+            def apply_negative_styles_to_prompt(self, prompt, names):
+                return f"{prompt}, {style['negative']}"
+
+        def record_cycle(p):
+            calls.append((p.prompt, list(p.all_prompts), list(p.all_negative_prompts)))
+
+        runner = mock.MagicMock()
+        runner.process.side_effect = record_cycle
+        p.scripts_value = runner
+        with mock.patch.object(processing.shared, "prompt_styles", FakeStyles()):
+            processing._refresh_infinite_batch(p)
+            style.update(positive="sketched", negative="soft")
+            processing._refresh_infinite_batch(p)
+
+        self.assertEqual(calls, [
+            "reload", ("raw {cat|dog}", ["raw {cat|dog}, painted"], ["negative, clean"]),
+            "reload", ("raw {cat|dog}", ["raw {cat|dog}, sketched"], ["negative, soft"]),
+        ])
+        self.assertEqual(p.main_prompt, "raw {cat|dog}, sketched")
+        self.assertEqual(p.main_negative_prompt, "negative, soft")
+        self.assertEqual(p.all_prompts, ["raw {cat|dog}, sketched"] * 2)
+
+    def test_infinite_style_reload_reapplies_hires_styles_without_duplication(self):
+        processing = self.processing
+        p = processing.StableDiffusionProcessingTxt2Img(
+            prompt="base", negative_prompt="", styles=["art"], batch_size=2, n_iter=1,
+            seed=100, subseed=200, enable_hr=True, hr_prompt="hr raw",
+            hr_negative_prompt="hr negative", infinite_generation=True,
+        )
+        p._infinite_prompt_template = "base"
+        p._infinite_negative_prompt_template = ""
+        p._infinite_hr_prompts_template = ["hr raw"]
+        p._infinite_hr_negative_prompts_template = ["hr negative"]
+        p._infinite_batch_size = 2
+        p._infinite_base_seeds = [100, 101]
+        p._infinite_base_subseeds = [200, 201]
+        class FakeStyles:
+            def reload(self):
+                pass
+            def apply_styles_to_prompt(self, text, names):
+                return text + ", style"
+            def apply_negative_styles_to_prompt(self, text, names):
+                return text + ", anti-style"
+
+        with mock.patch.object(processing.shared, "prompt_styles", FakeStyles()):
+            processing._refresh_infinite_batch(p)
+            self.assertEqual(p.all_hr_prompts, ["hr raw, style"] * 2)
+            self.assertEqual(p.all_hr_negative_prompts, ["hr negative, anti-style"] * 2)
+            processing._refresh_infinite_batch(p)
+            self.assertEqual(p.all_hr_prompts, ["hr raw, style"] * 2)
+            self.assertEqual(p.all_hr_negative_prompts, ["hr negative, anti-style"] * 2)
+
     def test_infinite_static_seed_offsets_do_not_overlap(self):
         p = self.processing.StableDiffusionProcessingTxt2Img(
             prompt="static", negative_prompt="", batch_size=3, n_iter=1,
