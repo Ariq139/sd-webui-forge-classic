@@ -983,6 +983,15 @@ table.popup-table .link {
     max-width: 90%;
 }
 
+/* Gradio 5 initially renders the LoRA metadata editor as .gr-group.hide.
+   Its delayed visibility update cannot be required to reveal the dialog
+   after the live node is moved into the popup outside the Gradio root.
+   Only override visibility for the editor while it is in the popup. */
+.global-popup-inner > .edit-user-metadata {
+    display: flex !important;
+}
+
+
 /* fullpage image viewer */
 
 #lightboxModal {
