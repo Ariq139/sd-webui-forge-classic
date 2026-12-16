@@ -175,6 +175,8 @@ class TransferTicket:
                 wait_end.record(consumer)
             self.capture.accepted.append((self.name, self.start, self.end, wait_start, wait_end))
             self.end = None
+            return wait_end
+        return None
 
 
 def begin_transfer(module, device, stream=None):

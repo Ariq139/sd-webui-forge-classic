@@ -42,11 +42,18 @@ class TransferTiming:
         self.pending = deque()
         self.copy_ms = self.compute_ms = 0.0
         self.samples = 0
+        self.wait_pending = deque()
+        self.wait_ms = 0.0
+        self.wait_samples = 0
         self.deep = True
 
     def submit(self, copy, compute):
         if len(self.pending) < _MAX_PENDING:
             self.pending.append((copy, compute))
+
+    def submit_wait(self, start, end):
+        if len(self.wait_pending) < _MAX_PENDING:
+            self.wait_pending.append((start, end))
 
     def poll(self):
         remaining = deque()
@@ -62,12 +69,21 @@ class TransferTiming:
             self.compute_ms += alpha * (b - self.compute_ms)
             self.samples += 1
         self.pending = remaining
+        waiting = deque()
+        for start, end in self.wait_pending:
+            if not end.query():
+                waiting.append((start, end))
+                continue
+            elapsed = start.elapsed_time(end)
+            if math.isfinite(elapsed) and elapsed >= 0:
+                alpha = 1.0 if not self.wait_samples else 0.25
+                self.wait_ms += alpha * (elapsed - self.wait_ms)
+                self.wait_samples += 1
+        self.wait_pending = waiting
         if self.samples >= 3:
-            # Hysteresis avoids alternating look-ahead when durations are close.
-            if self.copy_ms < 0.60 * self.compute_ms:
-                self.deep = False
-            elif self.copy_ms > 0.85 * self.compute_ms:
-                self.deep = True
+            from backend.prefetch_lookahead_policy import prefer_deeper
+            self.deep = prefer_deeper(self.copy_ms, self.compute_ms,
+                                      self.wait_ms, self.wait_samples, self.deep)
         return self.deep
 
 

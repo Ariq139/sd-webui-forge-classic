@@ -87,12 +87,22 @@ class WeightPrefetch:
         self._reusable = set()
         self._completed_consumers = set()
         self._residency_samples = {}
+        # One immutable module walk per block during this forward only. Module
+        # graphs can be rebuilt between denoiser calls without stale entries.
+        self._module_snapshots = {}
         self.krea_offloaded = None
         self.krea_live_margin = 0
         self.keep_native_contents = False
         # A native model may identify weights whose invariant outputs are
         # already cached. This is a look-ahead hint, not a compute shortcut.
         self.cached_module_filter = None
+
+    def _modules(self, block):
+        cached = self._module_snapshots.get(block)
+        if cached is None:
+            cached = tuple(block.modules())
+            self._module_snapshots[block] = cached
+        return cached
 
     def _retire(self, entry, event, *, reusable=False):
         self.retired.append((entry, event))
@@ -127,8 +137,11 @@ class WeightPrefetch:
 
     def _reap(self):
         remaining = []
+        # Several allocations often share a single completion event. Query
+        # that CUDA event once, without synchronizing the CPU or GPU.
+        completed = {}
         for entry, event in self.retired:
-            if event.query():
+            if completed.setdefault(event, event.query()):
                 self.bytes -= entry[-1]
                 if id(entry) in self._reusable:
                     self._reusable.discard(id(entry))
@@ -169,7 +182,7 @@ class WeightPrefetch:
             measure = self.timing is not None and index % 4 == 0 and len(self.timing.pending) < 16
             self.stage(first, dtype, measure=measure)
             if len(targets) == 2 and should_stage_second(self.budget, self.bytes,
-                                                       any(m in self.pending for m in first.modules())):
+                                                       any(m in self.pending for m in self._modules(first))):
                 self.stage(blocks[targets[1]], dtype)
             return
         first = blocks[index + 1]
@@ -179,7 +192,7 @@ class WeightPrefetch:
         from backend.performance_profile import feature_value
         if (deep and feature_value(args, "adaptive_prefetch") and index + 2 < len(blocks)):
             from backend.performance_profile import should_stage_second
-            if should_stage_second(self.budget, self.bytes, any(m in self.pending for m in first.modules())):
+            if should_stage_second(self.budget, self.bytes, any(m in self.pending for m in self._modules(first))):
                 self.stage(blocks[index + 2], dtype)
 
     @contextmanager
@@ -232,7 +245,7 @@ class WeightPrefetch:
         from backend.anima_schedule import cached_modulation_modules
         cached_modules = cached_modulation_modules(block)
         skip = self.cached_module_filter(block) if self.cached_module_filter is not None else ()
-        for module in block.modules():
+        for module in self._modules(block):
             if module in cached_modules or module in skip:
                 continue
             source = getattr(module, "weight", None)
@@ -430,7 +443,11 @@ class WeightPrefetch:
             part.record_stream(current)
         self.in_use[module] = (entry, current)
         if ticket is not None:
-            ticket.accept(wait_start, current)
+            wait_end = ticket.accept(wait_start, current)
+            if self.timing is not None and wait_start is not None and wait_end is not None:
+                # Reuse the residency sampler's CUDA events rather than
+                # recording additional per-weight timing markers.
+                self.timing.submit_wait(wait_start, wait_end)
         if packed == "quantized":
             return version.rebuild(value)
         return source.copy_with_data(value) if packed else value
@@ -445,7 +462,7 @@ class WeightPrefetch:
         # One completion event per compute stream, after the block's kernels
         # have been submitted. Do not uncharge consumed or unused copies early.
         consumed = {}
-        for module in block.modules():
+        for module in self._modules(block):
             self._residency_samples.pop(module, None)
             entry = self.pending.pop(module, None)
             if entry is not None:
@@ -482,6 +499,7 @@ class WeightPrefetch:
         self._reusable.clear()
         self._completed_consumers.clear()
         self._residency_samples.clear()
+        self._module_snapshots.clear()
         if self.pool is not None and not preserve_pool:
             self.pool.clear()
         self.bytes = 0
