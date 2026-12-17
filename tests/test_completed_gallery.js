@@ -320,3 +320,38 @@ test("native delivery before the second gallery mounts defaults to collapsed", (
     assert.equal(gallery.panel, null);
     assert.equal(gallery.secondaryOpen, false);
 });
+
+test("only one completed-results gallery is visible per task", () => {
+    const {ForgeCompletedGallery} = require("../javascript/completedGallery.js");
+    let live = true, native = false;
+    const anchor = {};
+    const gallery = new ForgeCompletedGallery("txt2img", {
+        enabled: () => true, visible: () => true, anchor: () => anchor,
+        primary: () => live, nativeDelivered: () => native, secondary: () => true
+    });
+    gallery.state.reset("task-a");
+    gallery.state.summary = {completed: 1, expected: 2, retained: 1, attempt: 1, finished: false};
+    gallery.panel = {open: true, hidden: false, previousElementSibling: anchor};
+    const node = () => ({textContent: "", disabled: false, hidden: false});
+    gallery.nodes = {
+        title: node(), label: node(), pageLabel: node(), prev: node(), next: node(),
+        latest: {getAttribute: () => "false", setAttribute: () => {}, disabled: false},
+        empty: node()
+    };
+    gallery.updateSelection = () => {};
+
+    // Live results own the visible image area; the retained disclosure is hidden.
+    gallery.reconcile();
+    assert.equal(gallery.panel.hidden, true);
+
+    // Native Gradio results take over without exposing the same images again.
+    live = false;
+    native = true;
+    gallery.reconcile();
+    assert.equal(gallery.panel.hidden, true);
+
+    // A missing native result can still expose retained images as a fallback.
+    native = false;
+    gallery.reconcile();
+    assert.equal(gallery.panel.hidden, false);
+});
