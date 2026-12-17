@@ -83,3 +83,66 @@ def test_style_save_and_refresh_bypass_generation_queue():
     )
     refresh_queue = next((kw.value for kw in refresh.keywords if kw.arg == "queue"), None)
     assert isinstance(refresh_queue, ast.Constant) and refresh_queue.value is False
+
+
+def test_style_reload_waits_for_in_progress_save(tmp_path):
+    namespace = {
+        "Path": Path, "typing": typing, "csv": csv, "os": os,
+        "shutil": shutil, "threading": threading,
+        "errors": SimpleNamespace(report=lambda *a, **kw: None),
+    }
+    exec(_source_defs(ROOT / "modules" / "styles.py", {
+        "PromptStyle", "apply_styles_to_prompt", "StyleDatabase"
+    }), namespace)
+    db = namespace["StyleDatabase"]([str(tmp_path / "styles.csv")])
+    db.update_style("selected", "original", "")
+
+    started = threading.Event()
+    release = threading.Event()
+    reload_started = threading.Event()
+    reload_done = threading.Event()
+    original_save = db._save_styles_unlocked
+    errors = []
+
+    def paused_save():
+        started.set()
+        if not release.wait(timeout=3):
+            raise AssertionError("Timed out releasing the style save")
+        original_save()
+
+    db._save_styles_unlocked = paused_save
+
+    def save():
+        try:
+            db.update_style("selected", "updated", "new negative")
+        except Exception as exc:
+            errors.append(exc)
+
+    def reload():
+        reload_started.set()
+        try:
+            db.reload()
+        except Exception as exc:
+            errors.append(exc)
+        finally:
+            reload_done.set()
+
+    writer = threading.Thread(target=save)
+    reader = threading.Thread(target=reload)
+    writer.start()
+    try:
+        assert started.wait(timeout=3)
+        reader.start()
+        assert reload_started.wait(timeout=3)
+        # The reader cannot reload the old CSV while Save holds the lock.
+        assert not reload_done.wait(timeout=0.05)
+    finally:
+        release.set()
+        writer.join(timeout=3)
+        if reader.ident is not None:
+            reader.join(timeout=3)
+
+    assert not errors
+    assert not writer.is_alive() and not reader.is_alive()
+    assert db.apply_styles_to_prompt("subject", ["selected"]) == "subject, updated"
+    assert db.apply_negative_styles_to_prompt("background", ["selected"]) == "background, new negative"
