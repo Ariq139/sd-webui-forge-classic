@@ -59,3 +59,27 @@ def test_editing_already_selected_style_updates_next_generation_and_infinite_rel
     db.reload()
     assert db.apply_styles_to_prompt("subject", selected) == "new style, subject"
     assert db.apply_negative_styles_to_prompt("background", selected) == "background, new negative"
+
+
+def test_style_save_and_refresh_bypass_generation_queue():
+    # Infinite generation holds the GPU job queue; Save must still be able to
+    # commit its edited CSV before the next reload cycle.
+    source = ast.parse((ROOT / "modules" / "ui_prompt_styles.py").read_text(encoding="utf8"))
+    ui = next(n for n in source.body if isinstance(n, ast.ClassDef) and n.name == "UiPromptStyles")
+    init = next(n for n in ui.body if isinstance(n, ast.FunctionDef) and n.name == "__init__")
+    event = next(
+        n for n in ast.walk(init)
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "click"
+        and isinstance(n.func.value, ast.Attribute) and n.func.value.attr == "save"
+    )
+    queue = next((kw.value for kw in event.keywords if kw.arg == "queue"), None)
+    js = next((kw.value for kw in event.keywords if kw.arg == "_js"), None)
+    assert isinstance(queue, ast.Constant) and queue.value is False
+    assert isinstance(js, ast.JoinedStr) and "forgeStyleSaveInputs" in ast.unparse(js)
+    refresh = next(
+        n for n in ast.walk(init)
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "then"
+        and n.func.value is event
+    )
+    refresh_queue = next((kw.value for kw in refresh.keywords if kw.arg == "queue"), None)
+    assert isinstance(refresh_queue, ast.Constant) and refresh_queue.value is False
