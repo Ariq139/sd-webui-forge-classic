@@ -162,6 +162,14 @@ class StyleDatabase:
 
         return style_paths
 
+    def get_style(self, name: str) -> PromptStyle | None:
+        with self._lock:
+            return self.styles.get(name)
+
+    def style_names(self) -> list[str]:
+        with self._lock:
+            return list(self.styles)
+
     def get_style_prompts(self, styles):
         with self._lock:
             return [self.styles.get(x, self.no_style).prompt for x in styles]
