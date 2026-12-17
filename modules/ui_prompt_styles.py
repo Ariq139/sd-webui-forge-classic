@@ -26,8 +26,7 @@ def save_style(name, prompt, negative_prompt):
     path = existing_style.path if existing_style is not None else None
 
     style = styles.PromptStyle(name, prompt, negative_prompt, path)
-    shared.prompt_styles.styles[style.name] = style
-    shared.prompt_styles.save_styles()
+    shared.prompt_styles.update_style(style)
 
     return gr.update(visible=True)
 
@@ -36,8 +35,7 @@ def delete_style(name):
     if not name:
         return gr.skip(), gr.skip(), gr.skip()
 
-    shared.prompt_styles.styles.pop(name, None)
-    shared.prompt_styles.save_styles()
+    shared.prompt_styles.remove_style(name)
 
     return "", "", ""
 
@@ -100,16 +98,18 @@ class UiPromptStyles:
             _js=f"(name, prompt, negative) => forgeStyleSaveInputs('{tabname}', name, prompt, negative)",
             inputs=[self.selection, self.prompt, self.neg_prompt],
             outputs=[self.delete],
+            queue=False,  # save while an infinite generation holds the GPU queue
             show_progress=False,
-        ).then(refresh_styles, outputs=[self.dropdown, self.selection], show_progress=False)
+        ).then(refresh_styles, outputs=[self.dropdown, self.selection], queue=False, show_progress=False)
 
         self.delete.click(
             fn=delete_style,
             _js='function(name){ if(!name) return ""; return confirm("Delete style " + name + "?") ? name : ""; }',
             inputs=[self.selection],
             outputs=[self.selection, self.prompt, self.neg_prompt],
+            queue=False,
             show_progress=False,
-        ).then(refresh_styles, outputs=[self.dropdown, self.selection], show_progress=False)
+        ).then(refresh_styles, outputs=[self.dropdown, self.selection], queue=False, show_progress=False)
 
         self.setup_apply_button(self.materialize)
 
