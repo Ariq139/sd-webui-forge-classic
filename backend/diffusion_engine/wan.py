@@ -57,8 +57,10 @@ class Wan(ForgeDiffusionEngine):
 
     def set_shift(self, shift: float):
         global refiner_shift
-        super().set_shift(shift)
+        applied_shift = super().set_shift(shift)
         refiner_shift = shift
+        # processing.py records Shift/Hires Shift only when a value is returned.
+        return applied_shift
 
     def clear_references(self):
         # called by ImageStitch
