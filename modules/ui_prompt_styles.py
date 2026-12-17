@@ -95,6 +95,9 @@ class UiPromptStyles:
 
         self.save.click(
             fn=save_style,
+            # Read the edited DOM fields at click time. Gradio's Svelte
+            # textbox state can lag behind typing when Save is pressed.
+            _js=f"(name, prompt, negative) => forgeStyleSaveInputs('{tabname}', name, prompt, negative)",
             inputs=[self.selection, self.prompt, self.neg_prompt],
             outputs=[self.delete],
             show_progress=False,
