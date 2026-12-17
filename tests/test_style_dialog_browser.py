@@ -91,6 +91,33 @@ class StyleDialogBrowserTests(unittest.TestCase):
                     self.assertFalse(dialog.is_visible())
                     self.assertEqual(trigger.get_attribute('aria-expanded'), 'false')
 
+    def test_saving_selected_style_reads_current_textareas_not_stale_gradio_inputs(self):
+        page = self.fixture()
+        page.locator('#txt2img_styles_edit_button').click()
+        page.evaluate("""() => {
+            const dialog = document.getElementById('txt2img_styles_dialog');
+            const positive = document.createElement('div');
+            positive.id = 'txt2img_edit_style_prompt';
+            positive.innerHTML = '<textarea>old positive</textarea>';
+            const negative = document.createElement('div');
+            negative.id = 'txt2img_edit_style_neg_prompt';
+            negative.innerHTML = '<textarea>old negative</textarea>';
+            dialog.querySelector('.styler').append(positive, negative);
+        }""")
+        page.locator('#txt2img_edit_style_prompt textarea').fill('new positive, {prompt}')
+        page.locator('#txt2img_edit_style_neg_prompt textarea').fill('new negative')
+        saved = page.evaluate("""() => forgeStyleSaveInputs(
+            'txt2img', 'selected-style', 'old positive', 'old negative'
+        )""")
+        self.assertEqual(saved, ['selected-style', 'new positive, {prompt}', 'new negative'])
+        self.assertTrue(page.locator('#txt2img_styles_dialog').is_visible())
+
+        # The same helper must read from img2img and avoid cross-tab leakage.
+        fallback = page.evaluate("""() => forgeStyleSaveInputs(
+            'img2img', 'selected-style', 'cached positive', 'cached negative'
+        )""")
+        self.assertEqual(fallback, ['selected-style', 'cached positive', 'cached negative'])
+
     def test_outside_dismissal_and_remount(self):
         page = self.fixture()
         trigger = page.locator('#txt2img_styles_edit_button')
