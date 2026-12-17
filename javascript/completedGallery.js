@@ -1,5 +1,6 @@
 // One bounded completed-result store, projected into the main live gallery
-// and the optional second gallery. Never mutate Gradio's final result value.
+// or a fallback disclosure when no main result is available. Never mutate
+// Gradio's final result value.
 class ForgeCompletedPageState {
     constructor() {
         this.reset(null);
@@ -542,6 +543,15 @@ class ForgeCompletedGallery {
         this.syncPrimary();
     }
 
+    secondaryShouldShow() {
+        // Never show two completed-result galleries for the same task.
+        // Native Gradio results take over after delivery; retained results
+        // remain accessible only if neither main display is available.
+        return this.env.secondary?.() !== false &&
+            !this.env.primary?.(this.tab, this.state.token) &&
+            !this.env.nativeDelivered?.(this.tab, this.state.token);
+    }
+
     reconcile() {
         this.syncSecondaryDisclosure();
         if (!this.env.enabled()) {
@@ -560,7 +570,7 @@ class ForgeCompletedGallery {
         const created = !this.panel;
         if (created) this.makePanel();
         if (this.panel.previousElementSibling !== anchor) anchor.after(this.panel);
-        const secondaryHidden = this.env.secondary?.() === false;
+        const secondaryHidden = !this.secondaryShouldShow();
         if (this.panel.hidden !== secondaryHidden) this.panel.hidden = secondaryHidden;
         if (created && this.state.page) this.render(this.state.page.entries);
         const summary = this.state.summary, page = this.state.page;
@@ -724,7 +734,7 @@ class ForgeCompletedGallery {
                 (!(this.panel?.open && !this.panel.hidden) && !this.primaryPanel)) return;
         const selected = this.cards.get(this.selectedId);
         // Fetch the newly selected result first, then fill the rest of the
-        // page. Both galleries receive each image from this one request.
+        // page. The live panel and fallback share this one request.
         const card = selected && !selected.url && !selected.failed ? selected :
             [...this.cards.values()].find(item => !item.url && !item.failed);
         if (!card) return;
