@@ -7,6 +7,7 @@ import ast
 import csv
 import os
 import shutil
+import threading
 import typing
 from pathlib import Path
 from types import SimpleNamespace
@@ -29,6 +30,7 @@ def test_editing_already_selected_style_updates_next_generation_and_infinite_rel
         "csv": csv,
         "os": os,
         "shutil": shutil,
+        "threading": threading,
         "errors": SimpleNamespace(report=lambda *a, **kw: None),
     }
     exec(_source_defs(ROOT / "modules" / "styles.py", {
