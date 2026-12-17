@@ -102,7 +102,7 @@ def check_versions():
     else:
         expected_torch = "2.15.0"
 
-    expected_torch = "2.11.0"
+    # Retain the hardware-specific minimum above; do not overwrite it.
     expected_xformers = "0.0.35"
     expected_gradio = "5.29.0"
 
