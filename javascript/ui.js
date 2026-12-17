@@ -353,38 +353,6 @@ function renderGalleryMode(tab) {
         if (button.getAttribute("aria-pressed") !== pressed) button.setAttribute("aria-pressed", pressed);
         if (button.disabled !== !!controller?.restoring) button.disabled = !!controller?.restoring;
     }
-    let toggle = root.getElementById(tab + "_completed_gallery_toggle");
-    if (!toggle) {
-        toggle = document.createElement("label");
-        toggle.id = tab + "_completed_gallery_toggle";
-        toggle.className = "forge-gallery-mode";
-        const checkbox = document.createElement("input");
-        checkbox.type = "checkbox";
-        checkbox.checked = forgeCompletedVisible(tab);
-        checkbox.addEventListener("change", () => {
-            forgeCompletedPreferences[tab] = checkbox.checked;
-            forgeWorkspaceStore().write("completed-visible:" + tab, checkbox.checked);
-            completedGallery(tab).reconcile();
-            if (checkbox.checked) completedGallery(tab).refresh(true);
-        });
-        toggle.append(checkbox, " Completed images");
-        toggle.title = "Show or hide the second gallery. It collapses after the final images arrive in the main gallery; click its heading to reopen.";
-    }
-    const checkbox = toggle.querySelector("input");
-    const enabled = !!getUIOption("forge_show_completed_images", true) && !getUIOption("do_not_show_images", false);
-    if (checkbox.disabled !== !enabled) checkbox.disabled = !enabled;
-    const checked = enabled && forgeCompletedVisible(tab);
-    if (checkbox.checked !== checked) checkbox.checked = checked;
-    if (toggle.parentNode !== toolbar) toolbar.appendChild(toggle);
-}
-
-const forgeCompletedPreferences = Object.create(null);
-function forgeCompletedVisible(tab) {
-    if (!(tab in forgeCompletedPreferences)) {
-        const saved = forgeWorkspaceStore().read("completed-visible:" + tab);
-        forgeCompletedPreferences[tab] = typeof saved === "boolean" ? saved : true;
-    }
-    return forgeCompletedPreferences[tab];
 }
 
 const forgeCompletedActions = new Map();
@@ -455,11 +423,10 @@ function forgeReuseSeedArgs(tab, generationInfo) {
 function completedGallery(tab) {
     if (!completedGalleries[tab]) completedGalleries[tab] = new ForgeCompletedGallery(tab, {
         visible: () => document.visibilityState !== "hidden" && navigator.onLine !== false,
-        enabled: () => getUIOption("forge_show_completed_images", true) && !getUIOption("do_not_show_images", false) &&
-            (forgeCompletedVisible(tab) || forgePrimaryLiveWanted(tab, generationRecovery[tab]?.record?.token)),
+        enabled: () => getUIOption("forge_show_completed_images", true) && !getUIOption("do_not_show_images", false),
         primary: forgePrimaryLiveWanted,
         nativeDelivered: forgeNativeGalleryDelivered,
-        secondary: () => forgeCompletedVisible(tab),
+        secondary: () => true, // fallback only; never concurrent with the live or native gallery
         anchor: name => gradioApp().getElementById(name + "_gallery_container"),
         action: forgeDispatchCompletedAction,
         readPage: (name, token) => {
