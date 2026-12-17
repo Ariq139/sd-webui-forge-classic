@@ -2753,7 +2753,7 @@ div.xyz_entries button.secondary {
 }
 
 
-/* The main live results and second gallery share one bounded page of images. */
+/* Retained results are shown in the main live panel, with a fallback only if needed. */
 .forge-completed-panel[hidden], .forge-primary-live-gallery [hidden] { display: none !important; }
 .forge-primary-live-gallery { display: flex; flex-direction: column; gap: .35rem; }
 .forge-primary-live-image { display: grid; place-items: center; width: 100%; min-height: 12rem; max-height: 65vh; padding: 0; border-radius: var(--radius-sm, .35rem); background: var(--input-background-fill); overflow: hidden; }
