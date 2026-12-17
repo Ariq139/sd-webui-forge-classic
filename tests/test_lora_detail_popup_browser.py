@@ -64,12 +64,17 @@ class LoraDetailPopupBrowserTests(unittest.TestCase):
                 page.add_style_tag(content=css)
                 page.evaluate("""() => {
                     window.gradioApp = () => document;
-                    window.updateInput = el => el.dispatchEvent(new Event('input', {bubbles:true}));
+                    window.gradioCommittedName = '';
+                    window.updateInput = el => {
+                        el.dispatchEvent(new Event('input', {bubbles:true}));
+                        // Gradio/Svelte may commit the textbox binding in a microtask.
+                        queueMicrotask(() => { window.gradioCommittedName = el.value; });
+                    };
                     window.loaded = 0;
                     document.querySelector('#txt2img_lora_edit_user_metadata_button button').onclick = () => {
                         loaded++;
                         document.getElementById('loaded-settings').textContent =
-                            'Settings for ' + document.querySelector('#txt2img_lora_edit_user_metadata_name textarea').value;
+                            'Settings for ' + window.gradioCommittedName;
                     };
                 }""")
                 page.add_script_tag(content=popup_js + edit_js)
