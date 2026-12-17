@@ -395,11 +395,10 @@ function forgePrimaryLiveWanted(tab, token) {
 function forgeNativeGalleryDelivered(tab, token) {
     const controller = generationRecovery[tab];
     const record = controller?.record;
-    if (!token || record?.token !== token || !record.serverDone || !record.delivered ||
-            record.terminal || record.recover || controller.restoring) return false;
-    // Require an accepted normal/restore receipt for this exact task, and
-    // actual image content. Keep the second gallery open for partial/failed
-    // recovery or empty results so retained completed images remain visible.
+    if (!token || record?.token !== token || !record.delivered || controller.restoring) return false;
+    // Require an accepted receipt for this task and actual native image
+    // content, even after workspace recovery. If the native gallery has no
+    // usable image, the retained fallback remains available.
     const root = gradioApp();
     const raw = root.getElementById("html_log_" + tab)?.querySelector("[data-forge-result]")?.getAttribute("data-forge-result");
     if (!raw || raw !== controller.lastReceipt ||
