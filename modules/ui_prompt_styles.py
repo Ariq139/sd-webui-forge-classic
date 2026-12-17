@@ -1,6 +1,6 @@
 import gradio as gr
 
-from modules import shared, ui_common, ui_components, styles
+from modules import shared, ui_common, ui_components
 
 styles_edit_symbol = "\U0001f58c\ufe0f"  # 🖌️
 styles_materialize_symbol = "\U0001f4cb"  # 📋
@@ -22,11 +22,7 @@ def save_style(name, prompt, negative_prompt):
     if not name:
         return gr.update(visible=False)
 
-    existing_style = shared.prompt_styles.styles.get(name)
-    path = existing_style.path if existing_style is not None else None
-
-    style = styles.PromptStyle(name, prompt, negative_prompt, path)
-    shared.prompt_styles.update_style(style)
+    shared.prompt_styles.update_style(name, prompt, negative_prompt)
 
     return gr.update(visible=True)
 
