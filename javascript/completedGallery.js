@@ -1,6 +1,7 @@
-// One bounded completed-result store, projected into the main live gallery
-// or a fallback disclosure when no main result is available. Never mutate
-// Gradio's final result value.
+// One bounded completed-result store for Forge gallery mode: live results
+// in the main gallery, plus an independently visible completed-image gallery.
+// The native/Haoming gallery mode keeps Gradio's normal preview and results.
+// Neither mode mutates Gradio's final result value.
 class ForgeCompletedPageState {
     constructor() {
         this.reset(null);
@@ -61,7 +62,6 @@ class ForgeCompletedGallery {
         this.state = new ForgeCompletedPageState();
         this.panel = null;
         this.secondaryOpen = true;
-        this.secondaryAutoCollapsed = false;
         this.primaryPanel = null;
         this.primaryAnchor = null;
         this.primaryNodes = null;
@@ -180,7 +180,6 @@ class ForgeCompletedGallery {
         this.panel?.remove();
         this.panel = null;
         this.secondaryOpen = true;
-        this.secondaryAutoCollapsed = false;
         this.state.reset(token);
         this.pageError = "";
         this.retryThumbnails = false;
@@ -423,17 +422,6 @@ class ForgeCompletedGallery {
             setDisabled(el, !available || !!this.viewerNavigation || (index === 0 && !!this.downloadRequest));
     }
 
-    syncSecondaryDisclosure() {
-        // Collapse once per task only after the actual native result arrives.
-        // Server completion can precede Gradio delivery by several seconds.
-        // A manual reopen must survive subsequent polling and DOM updates.
-        if (!this.secondaryAutoCollapsed && this.env.nativeDelivered?.(this.tab, this.state.token)) {
-            this.secondaryAutoCollapsed = true;
-            this.secondaryOpen = false;
-            if (this.panel?.open) this.panel.open = false;
-        }
-    }
-
     makePanel() {
         const panel = document.createElement("details");
         panel.className = "forge-completed-gallery forge-completed-panel";
@@ -544,16 +532,13 @@ class ForgeCompletedGallery {
     }
 
     secondaryShouldShow() {
-        // Never show two completed-result galleries for the same task.
-        // Native Gradio results take over after delivery; retained results
-        // remain accessible only if neither main display is available.
-        return this.env.secondary?.() !== false &&
-            !this.env.primary?.(this.tab, this.state.token) &&
-            !this.env.nativeDelivered?.(this.tab, this.state.token);
+        // Forge two-gallery mode intentionally keeps this disclosure visible
+        // alongside live main results and after native delivery. Only the
+        // user's own disclosure toggle may close it.
+        return this.env.secondary?.() !== false;
     }
 
     reconcile() {
-        this.syncSecondaryDisclosure();
         if (!this.env.enabled()) {
             if (this.panel) {
                 this.secondaryOpen = this.panel.open;
