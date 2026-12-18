@@ -295,7 +295,7 @@ document.addEventListener("keydown", function (e) {
         const lightboxModal = document.querySelector("#lightboxModal");
 
         const isPopupActive = globalPopup && globalPopup.style.display !== "none";
-        const isLightboxFocused = document.activeElement === lightboxModal;
+        const isLightboxFocused = !!lightboxModal && document.activeElement === lightboxModal;
 
         const stop = stoppingButton();
         if (!isPopupActive && !isLightboxFocused && stop) {
