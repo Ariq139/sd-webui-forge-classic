@@ -26,6 +26,7 @@ class FakeElement {
     appendChild(node) { this.children.push(node); node.parent = this; }
     getBoundingClientRect() { return {width: 180, height: 76}; }
     focus() { this.focused = true; }
+    click() { this.handlers.click?.({stopPropagation() { this.stopped = true; }}); }
     remove() {
         this.isConnected = false;
         if (this.parent) this.parent.children = this.parent.children.filter(node => node !== this);
@@ -44,6 +45,7 @@ class FakeElement {
 
 function harness() {
     const opts = {};
+    let actionCount = 0;
     const root = new FakeElement("gradio-root");
     const theme = new FakeElement("gradio-container");
     theme.className = "gradio-container";
@@ -60,7 +62,7 @@ function harness() {
     const init = new Function("getUIOption", "gradioApp", "document", "window", "uiCurrentTab",
         initializeSource + "\nreturn contextMenuInit();");
     const [appendOption, , listen] = init(getUIOption, () => root, document, window, null);
-    appendOption("#txt2img_generate", "Generate forever", () => {});
+    appendOption("#txt2img_generate", "Generate forever", () => { actionCount++; });
     appendOption("#img2img_generate", "Generate forever", () => {});
     appendOption("#txt2img_interrupt", "Cancel generate forever", () => {});
     appendOption("#img2img_interrupting", "Cancel generate forever", () => {});
@@ -82,7 +84,7 @@ function harness() {
         return event;
     }
 
-    return {opts, root, theme, listen, fire};
+    return {opts, root, theme, listen, fire, actionCount: () => actionCount};
 }
 
 test("Generate context menu setting is a default-on checkbox", () => {
@@ -152,4 +154,14 @@ test("Menu stays inside a narrow viewport when opened at bottom right", () => {
     assert.equal(menu.style.top, "736px");
     assert.equal(menu.style.maxWidth, "300px");
     assert.equal(menu.style.maxHeight, "804px");
+});
+
+test("Semantic action button still runs Generate forever and closes the menu", () => {
+    const h = harness();
+    h.fire("contextmenu", "txt2img_generate");
+    const menu = h.root.querySelector("#context-menu");
+    const action = menu.querySelector("button");
+    action.click();
+    assert.equal(h.actionCount(), 1);
+    assert.equal(h.root.querySelector("#context-menu"), null);
 });
