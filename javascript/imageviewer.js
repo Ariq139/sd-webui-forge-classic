@@ -362,7 +362,7 @@ function saveImage() {
     if (modalGallery) {
         const container = modalGallery.closest("#txt2img_gallery_container, #img2img_gallery_container");
         if (modalGallery.isConnected && container) {
-            gradioApp().getElementById("save_" + container.id.replace("_gallery_container", ""))?.click();
+            forgeClickGradioButton("save_" + container.id.replace("_gallery_container", ""));
         }
         return;
     }
@@ -371,9 +371,9 @@ function saveImage() {
     const saveTxt2Img = "save_txt2img";
     const saveImg2Img = "save_img2img";
     if (tabTxt2Img?.getClientRects().length) {
-        gradioApp().getElementById(saveTxt2Img)?.click();
+        forgeClickGradioButton(saveTxt2Img);
     } else if (tabImg2Img?.getClientRects().length) {
-        gradioApp().getElementById(saveImg2Img)?.click();
+        forgeClickGradioButton(saveImg2Img);
     }
 }
 
