@@ -21,7 +21,7 @@ function dropReplaceImage(imgWrap, files) {
             } else {
                 fileInput.files = files;
             }
-            fileInput.dispatchEvent(new Event("change"));
+            fileInput.dispatchEvent(new Event("change", {bubbles: true}));
         }
     };
 
@@ -46,9 +46,20 @@ function isURL(url) {
 }
 
 function dragDropTargetIsPrompt(target) {
-    if (target?.placeholder && target?.placeholder.indexOf("Prompt") >= 0) return true;
+    if (target?.closest?.("#txt2img_prompt, #txt2img_neg_prompt, #img2img_prompt, #img2img_neg_prompt")) return true;
+    if (target?.placeholder && target.placeholder.indexOf("Prompt") >= 0) return true;
     if (target?.parentNode?.parentNode?.className?.indexOf("prompt") > 0) return true;
     return false;
+}
+
+function dragDropPromptTab(target) {
+    const prompt = target?.closest?.("#txt2img_prompt, #txt2img_neg_prompt, #img2img_prompt, #img2img_neg_prompt");
+    if (prompt?.id?.startsWith("img2img_")) return "img2img";
+    if (prompt?.id?.startsWith("txt2img_")) return "txt2img";
+    // Tab index 1 is not necessarily img2img when the user reorders tabs.
+    const selected = gradioApp().querySelector(
+        "#tabs > .tab-wrapper > .tab-container[role='tablist'] > button[aria-selected='true']");
+    return selected?.getAttribute("data-tab-id") === "img2img" ? "img2img" : "txt2img";
 }
 
 window.document.addEventListener("dragover", (e) => {
@@ -72,15 +83,14 @@ window.document.addEventListener("drop", async (e) => {
         e.stopPropagation();
         e.preventDefault();
 
-        const isImg2img = get_tab_index("tabs") == 1;
-        const prompt_image_target = isImg2img ? "img2img_prompt_image" : "txt2img_prompt_image";
-
+        const prompt_image_target = dragDropPromptTab(target) + "_prompt_image";
         const imgParent = gradioApp().getElementById(prompt_image_target);
         const files = e.dataTransfer.files;
-        const fileInput = imgParent.querySelector('input[type="file"]');
+        const fileInput = imgParent?.querySelector('input[type="file"]');
+        if (!fileInput) return;
         if (eventHasFiles(e) && fileInput) {
             fileInput.files = files;
-            fileInput.dispatchEvent(new Event("change"));
+            fileInput.dispatchEvent(new Event("change", {bubbles: true}));
         } else if (url) {
             try {
                 const request = await fetch(url);
