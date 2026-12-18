@@ -863,7 +863,30 @@ def _split_batches_for_extra_networks(p: StableDiffusionProcessing):
                 )
                 break
 
-    if not p.infinite_generation or len(p.all_prompts) <= p.batch_size:
+    if not p.infinite_generation:
+        # A script may expand more resolved prompts than the requested
+        # Batch Size × Count. Keep every expansion in sequential full-width
+        # batches rather than silently truncating the tail when grouping is
+        # disabled.
+        expected = p.batch_size * p.n_iter
+        if len(p.all_prompts) > expected:
+            count = len(p.all_prompts)
+            p.n_iter = math.ceil(count / p.batch_size)
+            p._extra_network_original_n_iter = p.n_iter
+            p.all_negative_prompts = inf.fit_batch(p.all_negative_prompts, count, p.negative_prompt)
+            p.all_seeds = inf.fit_batch(p.all_seeds, count, p.seed,
+                                        step=0 if p.subseed_strength else 1, cycle=isinstance(p.seed, list))
+            p.all_subseeds = inf.fit_batch(p.all_subseeds, count, p.subseed,
+                                           step=1, cycle=isinstance(p.subseed, list))
+            if getattr(p, "enable_hr", False):
+                p.all_hr_prompts = inf.fit_batch(p.all_hr_prompts, count, p.hr_prompt or p.prompt)
+                p.all_hr_negative_prompts = inf.fit_batch(
+                    p.all_hr_negative_prompts, count, p.hr_negative_prompt or p.negative_prompt)
+            logger.info("Dynamic script expanded %s prompts; keeping Batch Size %s across %s batches.",
+                        count, p.batch_size, p.n_iter)
+        return
+
+    if len(p.all_prompts) <= p.batch_size:
         return
 
     # A script can return more than one batch per infinite cycle. Queue
