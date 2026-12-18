@@ -383,7 +383,14 @@ function forgeDispatchCompletedAction(tab, action, token, imageId) {
     return true;
 }
 
+function forgeLiveResultsMode() {
+    // Keep Haoming's normal live main gallery as the default. Forge mode
+    // explicitly opts into the separate retained-results projection.
+    return getUIOption("forge_live_gallery_mode", "haoming");
+}
+
 function forgePrimaryLiveWanted(tab, token) {
+    if (forgeLiveResultsMode() !== "forge" || getUIOption("do_not_show_images", false)) return false;
     const controller = generationRecovery[tab];
     const record = controller?.record;
     // Retain completed live images until the native gallery has actually
@@ -422,10 +429,10 @@ function forgeReuseSeedArgs(tab, generationInfo) {
 function completedGallery(tab) {
     if (!completedGalleries[tab]) completedGalleries[tab] = new ForgeCompletedGallery(tab, {
         visible: () => document.visibilityState !== "hidden" && navigator.onLine !== false,
-        enabled: () => getUIOption("forge_show_completed_images", true) && !getUIOption("do_not_show_images", false),
+        enabled: () => forgeLiveResultsMode() === "forge" && !getUIOption("do_not_show_images", false),
         primary: forgePrimaryLiveWanted,
         nativeDelivered: forgeNativeGalleryDelivered,
-        secondary: () => true, // fallback only; never concurrent with the live or native gallery
+        secondary: () => forgeLiveResultsMode() === "forge", // independent completed gallery in Forge mode
         anchor: name => gradioApp().getElementById(name + "_gallery_container"),
         action: forgeDispatchCompletedAction,
         readPage: (name, token) => {
