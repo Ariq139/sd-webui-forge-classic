@@ -13,6 +13,9 @@ const params = read("javascript/generationParams.js");
 const history = read("javascript/history.js");
 const dragdrop = read("javascript/dragdrop.js");
 const images = read("javascript/imageDragAndDrop.js");
+const settingsJs = read("javascript/settings.js");
+const hires = read("javascript/hires_fix.js");
+const accordion = read("javascript/inputAccordion.js");
 
 function between(source, start, end) {
     const a = source.indexOf(start);
@@ -214,7 +217,7 @@ test("Prompt drag-and-drop targets the actual prompt instead of assuming tab ind
     assert.equal(choose({closest:()=>({id:"txt2img_neg_prompt"})}),"txt2img");
     assert.equal(choose({closest:()=>null}),"txt2img");
     assert.doesNotMatch(dragdrop, /get_tab_index\("tabs"\)\s*==\s*1/);
-    assert.equal((dragdrop.match(/new Event\("change", \{bubbles: true\}\)/g)||[]).length,2);
+    assert.equal((dragdrop.match(/new Event\("change", \{bubbles: true\}\)/g)||[]).length,3);
 });
 
 test("Undo/redo tolerates absent or remounted optional prompt textareas", () => {
@@ -263,4 +266,141 @@ test("Optional image hover handler ignores hidden tabs and binds once after moun
     assert.equal(listeners.length,1);
     opts.remove_image_on_hover=false;
     assert.doesNotThrow(()=>listeners[0]({dataTransfer:{types:["text/html"]}}));
+});
+
+test("Active tab lookup finds Gradio 5 nested tab panels and aria-selected buttons", () => {
+    const txt = {id:"tab_txt2img",isConnected:true,getClientRects:()=>[],
+        hidden:false};
+    const img = {id:"tab_img2img",isConnected:true,getClientRects:()=>[{}],
+        hidden:false};
+    const selected = {getAttribute:name=>name==="data-tab-id"?"img2img":null};
+    const tabs = {querySelectorAll:()=>[txt,img]};
+    const root = {querySelector:()=>selected,getElementById:id=>id==="tabs"?tabs:null};
+    const api = new Function("gradioApp","getComputedStyle",
+        between(script,"function get_uiCurrentTab() {","/**\n * Read a frontend option") +
+        "\nreturn {get_uiCurrentTab,get_uiCurrentTabContent};")(
+        ()=>root, elem=>({display:elem.hidden?"none":"flex"}));
+    assert.equal(api.get_uiCurrentTabContent(),img);
+    img.hidden=true; img.getClientRects=()=>[];
+    txt.hidden=false; txt.getClientRects=()=>[{}];
+    assert.equal(api.get_uiCurrentTabContent(),txt);
+});
+
+test("Ctrl+Enter, Alt+Enter and Escape reach native buttons despite Gradio wrappers", () => {
+    let listener, watcher;
+    const parent = {isConnected:true,
+        querySelector:selector=>fields[selector.replace("[id$=_","").replace("]","")]||null};
+    const fields={};
+    for (const key of ["generate","interrupt","interrupting","skip"]) {
+        const button=makeButton();
+        const wrapper=makeWrapper(button);
+        wrapper.getClientRects=()=>wrapper.visible?[{}]:[];
+        wrapper.visible=key==="generate"||key==="skip";
+        button.getClientRects=()=>[{}];
+        fields[key]=wrapper;
+    }
+    const win={};
+    const observed=[];
+    class Observer {
+        constructor(callback){this.callback=callback;watcher=this;}
+        observe(node,opts){observed.push({node,opts});}
+        disconnect(){this.disconnected=true;}
+    }
+    const doc={
+        addEventListener(name,fn){if(name==="keydown") listener=fn;},
+        querySelector:()=>null,activeElement:null,
+    };
+    new Function("document","get_uiCurrentTabContent","getComputedStyle","opts","window","MutationObserver",
+        "forgePublicTask",between(script,
+            'document.addEventListener("keydown", function (e) {',
+            "/**\n * Check whether an UI element") + "\n")(
+        doc,()=>parent,()=>({display:"block",visibility:"visible"}),
+        {ctrl_enter_interrupt:false},win,Observer,()=>true);
+    const press=(key,flags={})=>{
+        const event={key,preventDefault(){this.prevented=true;},...flags};
+        listener(event);return event;
+    };
+    assert.equal(press("Enter",{ctrlKey:true}).prevented,true);
+    assert.equal(fields.generate.querySelector("button").clicks,1);
+    assert.equal(press("Enter",{altKey:true}).prevented,true);
+    assert.equal(fields.skip.querySelector("button").clicks,1);
+    fields.interrupt.visible=true;
+    assert.equal(press("Escape").prevented,true);
+    assert.equal(fields.interrupt.querySelector("button").clicks,1);
+    press("Enter",{ctrlKey:true});
+    assert.equal(fields.interrupt.querySelector("button").clicks,2);
+    assert.equal(observed[0].node,parent, "Watch wrapper remounts and style changes");
+    fields.interrupt.visible=false;
+    watcher.callback();
+    assert.equal(fields.generate.querySelector("button").clicks,2);
+    assert.equal(watcher.disconnected,true);
+});
+
+test("Settings Show all pages button binds even if search markup uses a textarea or is absent", () => {
+    const callbacks = {};
+    const button={dataset:{},addEventListener:(name,cb)=>{callbacks[name]=cb;}};
+    const root={
+        querySelector:()=>null,
+        getElementById:id=>id==="settings_show_all_pages"?button:null,
+    };
+    let shown=0;
+    const fn=new Function("settingsSetupNavigation","gradioApp","settingsShowAllTabs",
+        "settingsPanels","clearTimeout","setTimeout",
+        between(settingsJs,"function setupSettingsSearch() {","function startSettingsLayoutObserver() {") +
+        "\nreturn setupSettingsSearch;")(()=>({}),()=>root,()=>{shown++;},()=>[],
+            ()=>{},()=>0);
+    assert.equal(fn(),true);
+    callbacks.click();
+    assert.equal(shown,1);
+});
+
+test("Accordion preset changes before hydration do not crash and can later update", () => {
+    let current=null,setup=0,applied=0;
+    const fn=new Function("gradioApp","setupAccordion",
+        between(accordion,"function inputAccordionChecked(","function setupAccordion(") +
+        "\nreturn inputAccordionChecked;")(
+        ()=>({getElementById:()=>current}),()=>{setup++;});
+    assert.equal(fn("txt2img_hr",true),false);
+    current={visibleCheckbox:null};
+    assert.equal(fn("txt2img_hr",true),false);
+    assert.equal(setup,1);
+    current.visibleCheckbox={checked:false};
+    current.onVisibleCheckboxChange=()=>{applied++;};
+    assert.equal(fn("txt2img_hr",true),true);
+    assert.equal(current.visibleCheckbox.checked,true);
+    assert.equal(applied,1);
+});
+
+test("Hires fix js returns parameters when slider controls are absent or remounting", () => {
+    const fields={};
+    const root={getElementById:id=>fields[id]||null};
+    const callback=new Function("gradioApp","getUIOption",hires+
+        "\nreturn onCalcResolutionHires;")(()=>root,(key,fallback)=>fallback);
+    const args=[true,512,768,2,0,0];
+    assert.deepEqual(callback(...args),args);
+    const row={style:{}},changes=[];
+    fields.txt2img_hires_fix_row2=row;
+    for(const id of ["txt2img_hr_scale","txt2img_hr_resize_x","txt2img_hr_resize_y"]) {
+        fields[id]={classList:{toggle:(name,value)=>changes.push({id,name,value})}};
+    }
+    callback(...args);
+    assert.equal(row.style.display,"");
+    assert.equal(changes.length,3);
+    assert.equal(changes[0].value,false);
+    assert.equal(changes[1].value,true);
+});
+
+test("Visible image control lookup handles shadow roots and detached ancestors", () => {
+    const doc={nodeType:9};
+    const shadow={nodeType:11,parentNode:null};
+    const el={nodeType:1,parentNode:shadow};
+    let styleReads=0;
+    const isVisible=new Function("document","getComputedStyle",
+        between(script,"function uiElementIsVisible(","function uiElementInSight(") +
+        "\nreturn uiElementIsVisible;")(doc,()=>{
+            styleReads++;return {display:"block",visibility:"visible"};});
+    assert.equal(isVisible(el),true);
+    assert.equal(styleReads,1,"Do not read computed style of a ShadowRoot");
+    assert.equal(isVisible({nodeType:1,parentNode:doc}),true);
+    assert.equal(isVisible(null),true);
 });
