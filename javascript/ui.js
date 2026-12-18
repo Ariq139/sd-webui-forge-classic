@@ -82,10 +82,25 @@ function extract_image_from_gallery(gallery) {
 
 window.args_to_array = Array.from; // Compatibility with e.g. extensions that may expect this to be around
 
+// Gradio hides overflowed tab buttons in an alternative menu until its
+// width measurement completes. Programmatic Send-to actions must work even
+// before Forge's scrollable tab strip has restored all native buttons.
+function forgeClickTabButton(containerId, tabId, fallbackLabel) {
+    const tabs = gradioApp().getElementById(containerId);
+    if (!tabs) return false;
+    const native = tabs.querySelector(
+        `:scope > .tab-wrapper > .tab-container[role='tablist'] > button[data-tab-id="${tabId}"]`);
+    const overflow = Array.from(tabs.querySelectorAll(
+        ":scope > .tab-wrapper > .overflow-menu > .overflow-dropdown > button")).find(button =>
+        button.textContent?.trim().toLowerCase() === fallbackLabel?.toLowerCase());
+    const button = native || overflow;
+    if (!button || button.disabled) return false;
+    button.click();
+    return true;
+}
+
 function switch_main_tab(tabId) {
-    const button = gradioApp().querySelector(`#tabs > .tab-wrapper > .tab-container[role='tablist'] > button[role='tab'][data-tab-id="${tabId}"]`);
-    button?.click();
-    return Boolean(button);
+    return forgeClickTabButton("tabs", tabId, tabId);
 }
 
 function switch_to_txt2img() {
@@ -95,11 +110,14 @@ function switch_to_txt2img() {
 }
 
 function switch_to_img2img_tab(no) {
-    if (switch_main_tab("img2img")) {
-        const id = forgeImg2imgModes[no];
-        const tabs = gradioApp().getElementById("mode_img2img");
-        tabs?.querySelector(`:scope > .tab-wrapper > .tab-container[role='tablist'] > button[data-tab-id="${id}"]`)?.click();
-    }
+    if (!switch_main_tab("img2img")) return;
+    const id = forgeImg2imgModes[no];
+    if (!id) return;
+    const labels = ["img2img", "Sketch", "Inpaint", "Inpaint sketch", "Inpaint upload", "Batch"];
+    const select = () => forgeClickTabButton("mode_img2img", id, labels[no]);
+    // Gradio can remount the nested tab strip in the frame after switching
+    // the outer tab. Try once more if the initial native target is absent.
+    if (!select()) requestAnimationFrame(select);
 }
 
 function switch_to_img2img() {
