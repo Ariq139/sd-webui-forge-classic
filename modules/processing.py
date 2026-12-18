@@ -820,7 +820,7 @@ def manage_model_and_prompt_cache(p: StableDiffusionProcessing):
 
 
 def _extra_network_signature(prompt: str):
-    """Return a stable signature for the extra networks in one resolved prompt."""
+    """Identify adapter selections for diagnostics, never to resize a batch."""
     _, extra_data = extra_networks.parse_prompt(prompt)
     return tuple(
         (name, tuple(tuple(params.items) for params in params_list))
@@ -829,76 +829,59 @@ def _extra_network_signature(prompt: str):
 
 
 def _split_batches_for_extra_networks(p: StableDiffusionProcessing):
-    """Plan homogeneous LoRA batches while preserving each image's original index."""
+    """Keep the requested batch size regardless of Dynamic Prompts expansion.
+
+    Heterogeneous text/negative prompts must remain in their original slots.
+    In particular, do not turn Batch Size 4 into multiple one/two-image
+    denoiser batches just because the resolved prompts or LoRA tags differ.
+    This legacy-named hook only queues *overflow* from infinite scripts that
+    explicitly returned more prompts than the user's batch size.
+    """
     p._extra_network_batch_plan = None
     p._current_output_index = None
     p._extra_network_original_batch_size = p.batch_size
     p._extra_network_original_n_iter = p.n_iter
     if p.infinite_generation:
         p._infinite_source_indices = None
-    if len(p.all_prompts or ()) <= 1:
-        return
-    # Krea's Qwen3VL -> text-fusion path has a separate heterogeneous-text
-    # batching contract. Until its native multi-prompt path is validated,
-    # never feed two distinct resolved prompt pairs to one denoiser batch.
-    # Other architectures retain their normal full-batch performance.
-    from backend.diffusion_engine.krea import Krea2
-    krea_text_sensitive = type(p.sd_model) is Krea2
-    if not p.infinite_generation and (p.batch_size <= 1 or (p.disable_extra_networks and not krea_text_sensitive)):
+    if not p.all_prompts:
         return
 
-    signatures = [None] * len(p.all_prompts) if p.disable_extra_networks else [_extra_network_signature(prompt) for prompt in p.all_prompts]
-    if not p.disable_extra_networks and getattr(p, "enable_hr", False) and getattr(p, "all_hr_prompts", None):
-        signatures = [
-            (signature, _extra_network_signature(p.all_hr_prompts[index]))
-            for index, signature in enumerate(signatures)
-        ]
-    if krea_text_sensitive:
-        # Use both positive and negative resolved texts, including each
-        # Dynamic Prompts expansion. Grouping must not silently substitute the
-        # first batch's conditioning when later image prompts differ.
-        signatures = [
-            (signature, prompt, negative)
-            for signature, prompt, negative in zip(signatures, p.all_prompts, p.all_negative_prompts)
-        ]
-    if p.infinite_generation:
-        # Keep consecutive selections together so no expanded prompt is lost
-        # and the image order remains the same as the original batch.
-        groups = []
-        for index, signature in enumerate(signatures):
-            if not groups or len(groups[-1]) >= p.batch_size or signature != signatures[groups[-1][-1]]:
-                groups.append([])
-            groups[-1].append(index)
-        if len(groups) == 1:
-            return
-        fields = ("all_prompts", "all_negative_prompts", "all_seeds", "all_subseeds", "all_hr_prompts", "all_hr_negative_prompts")
-        p._infinite_pending_groups = []
-        for group in groups:
-            values = {"_infinite_source_indices": list(group)}
-            for field in fields:
-                items = getattr(p, field, None)
-                if items is not None and len(items) >= len(signatures):
-                    values[field] = [items[i] for i in group]
-            p._infinite_pending_groups.append(values)
-        logger.info("Different per-image conditioning selections detected; infinite generation will process %s groups without dropping prompts.", len(groups))
-        _take_infinite_group(p)
+    # LoRAs are currently installed on the shared model, not per image.
+    # Preserve parallelism, but never silently imply that differing adapter
+    # tags can be applied independently inside one native denoiser batch.
+    if not p.disable_extra_networks and p.batch_size > 1:
+        for start in range(0, len(p.all_prompts), p.batch_size):
+            batch = p.all_prompts[start : start + p.batch_size]
+            if len({_extra_network_signature(prompt) for prompt in batch}) > 1:
+                logger.warning(
+                    "Batch Size %s is preserved despite different extra-network "
+                    "tags in its prompts. Per-image LoRA weights are not "
+                    "supported in one denoiser batch; the first prompt's "
+                    "extra-network selection is used for that batch.",
+                    p.batch_size,
+                )
+                break
+
+    if not p.infinite_generation or len(p.all_prompts) <= p.batch_size:
         return
 
-    if len(set(signatures)) <= 1:
-        return
-
-    batch_plan = batch_planning.group_extra_network_batches(signatures, p.batch_size)
-    if batch_plan is None:
-        logger.info("Different per-image conditioning selections are batch-aligned; keeping the requested batch size.")
-        return
-
-    p._extra_network_batch_plan = batch_plan
-    p.n_iter = len(batch_plan)
-    logger.info(
-        "Different per-image conditioning selections detected; regrouped %s images into %s homogeneous batches.",
-        len(signatures),
-        len(batch_plan),
-    )
+    # A script can return more than one batch per infinite cycle. Queue
+    # those extra slots in the original sequence, independent of text/LoRA.
+    # A final partial batch occurs only if the script returns a count that
+    # is not a multiple of the requested batch size.
+    count = len(p.all_prompts)
+    fields = ("all_prompts", "all_negative_prompts", "all_seeds", "all_subseeds",
+              "all_hr_prompts", "all_hr_negative_prompts")
+    p._infinite_pending_groups = []
+    for start in range(0, count, p.batch_size):
+        indices = list(range(start, min(start + p.batch_size, count)))
+        values = {"_infinite_source_indices": indices}
+        for field in fields:
+            items = getattr(p, field, None)
+            if items is not None and len(items) >= count:
+                values[field] = [items[i] for i in indices]
+        p._infinite_pending_groups.append(values)
+    _take_infinite_group(p)
 
 
 def _take_infinite_group(p: StableDiffusionProcessing):
