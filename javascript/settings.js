@@ -283,13 +283,14 @@ function addSettingsCategories() {
 
 function setupSettingsSearch() {
     let settingsSidebarElement = settingsSetupNavigation();
-    let edit = gradioApp().querySelector("#settings_search");
-    let editTextarea = gradioApp().querySelector("#settings_search input[data-testid='textbox']");
-    let buttonShowAllPages = gradioApp().getElementById("settings_show_all_pages");
+    const root = gradioApp();
+    const edit = root.querySelector("#settings_search");
+    const editTextarea = edit?.querySelector("input[data-testid='textbox'], textarea[data-testid='textbox'], textarea, input");
+    const buttonShowAllPages = root.getElementById("settings_show_all_pages");
 
-    if (!edit || !editTextarea || !buttonShowAllPages || !settingsSidebarElement) return false;
+    if (!settingsSidebarElement) return false;
 
-    if (editTextarea.dataset.sdWebuiSettingsSearchBound !== "1") {
+    if (editTextarea && editTextarea.dataset.sdWebuiSettingsSearchBound !== "1") {
         editTextarea.addEventListener("input", function () {
             clearTimeout(settingsSearchTimer);
             settingsSearchTimer = setTimeout(function () {
@@ -311,12 +312,14 @@ function setupSettingsSearch() {
         editTextarea.dataset.sdWebuiSettingsSearchBound = "1";
     }
 
-    if (buttonShowAllPages.dataset.sdWebuiSettingsShowAllBound !== "1") {
+    // Show all pages is independent of the Search input; on some Gradio
+    // versions the textbox renders a textarea rather than an input.
+    if (buttonShowAllPages && buttonShowAllPages.dataset.sdWebuiSettingsShowAllBound !== "1") {
         buttonShowAllPages.addEventListener("click", settingsShowAllTabs);
         buttonShowAllPages.dataset.sdWebuiSettingsShowAllBound = "1";
     }
 
-    return true;
+    return Boolean(editTextarea || buttonShowAllPages);
 }
 
 function startSettingsLayoutObserver() {
