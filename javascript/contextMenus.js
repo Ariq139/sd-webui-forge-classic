@@ -7,6 +7,15 @@ let contextMenuInit = function () {
     };
 
     let trigger = null;
+    const generateContextMenuTargets = new Set([
+        "txt2img_generate", "txt2img_interrupt", "txt2img_interrupting",
+        "img2img_generate", "img2img_interrupt", "img2img_interrupting",
+    ]);
+
+    function generateContextMenuDisabled(element) {
+        return generateContextMenuTargets.has(element?.id) &&
+            getUIOption("forge_show_generate_context_menu", true) === false;
+    }
 
     function closeContextMenu(restoreFocus = false) {
         const menu = gradioApp().querySelector("#context-menu");
@@ -107,6 +116,8 @@ let contextMenuInit = function () {
     }
 
     function addContextMenuEventListener() {
+        // Applying Settings may disable the menu while it is already visible.
+        if (generateContextMenuDisabled(trigger)) closeContextMenu();
         if (eventListenerApplied) return;
         const root = gradioApp();
         root.addEventListener("click", function (e) {
@@ -124,6 +135,12 @@ let contextMenuInit = function () {
                 }
             });
             if (target) {
+                // Do not consume the event when hidden; native Generate and
+                // Interrupt clicks and other extensions' menus still work.
+                if (generateContextMenuDisabled(target)) {
+                    closeContextMenu();
+                    return;
+                }
                 e.preventDefault();
                 showContextMenu(e.type === "touchstart" ? e.touches[0] : e, target, entries);
             } else {
