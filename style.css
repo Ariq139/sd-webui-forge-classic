@@ -2753,7 +2753,7 @@ div.xyz_entries button.secondary {
 }
 
 
-/* Retained results are shown in the main live panel, with a fallback only if needed. */
+/* Forge gallery mode: live completed results in the main gallery and an independently open completed-results gallery. Haoming mode uses the native live preview. */
 .forge-completed-panel[hidden], .forge-primary-live-gallery [hidden] { display: none !important; }
 .forge-primary-live-gallery { display: flex; flex-direction: column; gap: .35rem; }
 .forge-primary-live-image { display: grid; place-items: center; width: 100%; min-height: 12rem; max-height: 65vh; padding: 0; border-radius: var(--radius-sm, .35rem); background: var(--input-background-fill); overflow: hidden; }
