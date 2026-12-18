@@ -843,6 +843,7 @@ def _split_batches_for_extra_networks(p: StableDiffusionProcessing):
     p._extra_network_original_n_iter = p.n_iter
     if p.infinite_generation:
         p._infinite_source_indices = None
+        p._infinite_pending_groups = []
     if not p.all_prompts:
         return
 
