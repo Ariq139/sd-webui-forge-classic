@@ -5,25 +5,24 @@ let img2img_gallery = undefined;
 let modal = undefined;
 
 onUiLoaded(setupListeners);
+onAfterUiUpdate(setupListeners);
 
 function setupListeners() {
-    if (!txt2img_gallery) {
-        txt2img_gallery = attachGalleryListeners("txt2img");
-    }
-    if (!img2img_gallery) {
-        img2img_gallery = attachGalleryListeners("img2img");
-    }
-    if (!modal) {
-        modal = gradioApp().getElementById("lightboxModal");
-        if (modal) {
-            modalObserver.observe(modal, {
-                attributes: true,
-                attributeFilter: ["style"],
-            });
-        }
-    }
+    const root = gradioApp();
+    txt2img_gallery = root.getElementById("txt2img_gallery");
+    img2img_gallery = root.getElementById("img2img_gallery");
 
-    if (!txt2img_gallery || !img2img_gallery || !modal) setTimeout(setupListeners, 50);
+    // When either gallery is hidden, or the lightbox is not mounted yet,
+    // the old 50ms polling loop ran forever on mobile and after tab hiding.
+    // Bind only when a modal actually exists and rebind on a Gradio remount.
+    const current = root.getElementById("lightboxModal");
+    if (current === modal) return;
+    modalObserver.disconnect();
+    modal = current;
+    if (modal) modalObserver.observe(modal, {
+        attributes: true,
+        attributeFilter: ["style"],
+    });
 }
 
 let modalObserver = new MutationObserver(function (mutations) {
