@@ -31,7 +31,7 @@ function dropReplaceImage(imgWrap, files) {
 function eventHasFiles(e) {
     if (!e.dataTransfer || !e.dataTransfer.files) return false;
     if (e.dataTransfer.files.length > 0) return true;
-    if (e.dataTransfer.items.length > 0 && e.dataTransfer.items[0].kind == "file") return true;
+    if (e.dataTransfer.items?.length > 0 && e.dataTransfer.items[0].kind == "file") return true;
 
     return false;
 }
@@ -63,8 +63,8 @@ function dragDropPromptTab(target) {
 }
 
 window.document.addEventListener("dragover", (e) => {
-    const target = e.composedPath()[0];
-    if (!eventHasFiles(e)) return;
+    const target = e.composedPath().find(node => node?.nodeType === 1);
+    if (!target || !eventHasFiles(e)) return;
 
     const targetImage = target.closest('[data-testid="image"]');
     if (!dragDropTargetIsPrompt(target) && !targetImage) return;
@@ -75,7 +75,8 @@ window.document.addEventListener("dragover", (e) => {
 });
 
 window.document.addEventListener("drop", async (e) => {
-    const target = e.composedPath()[0];
+    const target = e.composedPath().find(node => node?.nodeType === 1);
+    if (!target || !e.dataTransfer) return;
     const url = e.dataTransfer.getData("text/uri-list") || e.dataTransfer.getData("text/plain");
     if (!eventHasFiles(e) && !isURL(url)) return;
 
@@ -101,7 +102,7 @@ window.document.addEventListener("drop", async (e) => {
                 const data = new DataTransfer();
                 data.items.add(new File([await request.blob()], "image.png"));
                 fileInput.files = data.files;
-                fileInput.dispatchEvent(new Event("change"));
+                fileInput.dispatchEvent(new Event("change", {bubbles: true}));
             } catch (error) {
                 console.error("Error fetching URL:", url, error);
                 return;
@@ -120,7 +121,7 @@ window.document.addEventListener("drop", async (e) => {
 });
 
 window.addEventListener("paste", (e) => {
-    const files = e.clipboardData.files;
+    const files = e.clipboardData?.files;
     if (!isValidImageList(files)) return;
 
     const visibleImageFields = [...gradioApp().querySelectorAll('[data-testid="image"]')]
