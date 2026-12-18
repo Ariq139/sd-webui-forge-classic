@@ -404,3 +404,33 @@ test("Visible image control lookup handles shadow roots and detached ancestors",
     assert.equal(isVisible({nodeType:1,parentNode:doc}),true);
     assert.equal(isVisible(null),true);
 });
+
+test("Lightbox metadata listener does not poll forever when galleries or tabs are hidden", () => {
+    let loaded, updated, observer;
+    const fields={};
+    class Observer {
+        constructor(callback) { this.callback=callback;this.observed=[];this.disconnects=0;observer=this; }
+        observe(node,opts){this.observed.push({node,opts});}
+        disconnect(){this.disconnects++;}
+    }
+    const src=between(params,"let txt2img_gallery = undefined;","function attachGalleryListeners(");
+    new Function("onUiLoaded","onAfterUiUpdate","gradioApp","MutationObserver",
+        "setTimeout",src+"\nreturn true;")(
+        fn=>{loaded=fn;},fn=>{updated=fn;},
+        ()=>({getElementById:id=>fields[id]||null,querySelector:()=>null}),
+        Observer,()=>{throw Error("Must not poll hidden tabs");});
+    assert.doesNotThrow(()=>loaded());
+    assert.doesNotThrow(()=>updated());
+    assert.equal(observer.observed.length,0);
+    fields.lightboxModal={style:{display:"none"}};
+    updated();
+    updated();
+    assert.equal(observer.observed.length,1);
+    assert.equal(observer.observed[0].node,fields.lightboxModal);
+    const newer={style:{display:"none"}};
+    fields.lightboxModal=newer;
+    updated();
+    assert.equal(observer.observed.length,2);
+    assert.equal(observer.observed[1].node,newer);
+    assert.equal(observer.disconnects>=2,true);
+});
