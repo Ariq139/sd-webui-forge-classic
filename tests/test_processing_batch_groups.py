@@ -139,6 +139,31 @@ class ProcessingBatchGroupTests(unittest.TestCase):
         self.assertIsNone(p._extra_network_batch_plan)
         self.assertEqual(p.batch_size, 4)
 
+    def test_infinite_dynamic_lora_and_hr_variants_keep_all_four_slots(self):
+        p = self.processing.StableDiffusionProcessingTxt2Img(
+            prompt="template", batch_size=4, n_iter=1,
+            seed=100, subseed=200, enable_hr=True, infinite_generation=True,
+        )
+        p.all_prompts = [
+            "<lora:alpha:1> cat", "<lora:beta:1> dog",
+            "<lora:gamma:1> bird", "<lora:alpha:0.5> fox",
+        ]
+        p.all_negative_prompts = ["n1", "n2", "n3", "n4"]
+        p.all_seeds = [100, 101, 102, 103]
+        p.all_subseeds = [200, 201, 202, 203]
+        p.all_hr_prompts = ["hr1", "hr2", "hr3", "hr4"]
+        p.all_hr_negative_prompts = ["h1", "h2", "h3", "h4"]
+
+        with self.assertLogs(self.processing.logger, level="WARNING"):
+            self.processing._split_batches_for_extra_networks(p)
+
+        self.assertIsNone(p._extra_network_batch_plan)
+        self.assertEqual(p.batch_size, 4)
+        self.assertEqual(p._infinite_pending_groups, [])
+        self.assertEqual(len(p.all_prompts), 4)
+        self.assertEqual(p.all_seeds, [100, 101, 102, 103])
+        self.assertEqual(p.all_hr_prompts, ["hr1", "hr2", "hr3", "hr4"])
+
     def test_infinite_refresh_reruns_prompt_processing_with_full_batch(self):
         processing = self.processing
         p = processing.StableDiffusionProcessingTxt2Img(
