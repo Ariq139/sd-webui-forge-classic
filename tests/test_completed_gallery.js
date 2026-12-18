@@ -284,44 +284,7 @@ test("live selection keeps stable result identity and per-image metadata", () =>
 });
 
 
-test("secondary disclosure collapses once per delivered task, not on server completion", () => {
-    const {ForgeCompletedGallery} = require("../javascript/completedGallery.js");
-    let delivered = false;
-    const gallery = new ForgeCompletedGallery("txt2img", {
-        nativeDelivered: (tab, token) => tab === "txt2img" && token === "a" && delivered
-    });
-    gallery.setTask("a");
-    gallery.panel = {open:true, remove() {}};
-    gallery.state.observe(page(25, 2, 25));
-    gallery.state.observe({...page(26, 2, 25), finished:true});
-    gallery.syncSecondaryDisclosure();
-    assert.equal(gallery.panel.open, true);
-    delivered = true;
-    gallery.syncSecondaryDisclosure();
-    assert.equal(gallery.panel.open, false);
-    assert.equal(gallery.secondaryOpen, false);
-    // A manually reopened disclosure stays open.
-    gallery.panel.open = true;
-    gallery.secondaryOpen = true;
-    gallery.syncSecondaryDisclosure();
-    assert.equal(gallery.panel.open, true);
-    gallery.setTask("b");
-    assert.equal(gallery.secondaryOpen, true);
-    assert.equal(gallery.secondaryAutoCollapsed, false);
-    gallery.syncSecondaryDisclosure();
-    assert.equal(gallery.secondaryOpen, true);
-});
-
-test("native delivery before the second gallery mounts defaults to collapsed", () => {
-    const {ForgeCompletedGallery} = require("../javascript/completedGallery.js");
-    const gallery = new ForgeCompletedGallery("img2img", {nativeDelivered: () => true});
-    gallery.setTask("a");
-    gallery.syncSecondaryDisclosure();
-    assert.equal(gallery.panel, null);
-    assert.equal(gallery.secondaryOpen, false);
-});
-
-test("only one completed-results gallery is visible per task", () => {
+test("Forge completed gallery stays open after generation and native delivery", () => {
     const {ForgeCompletedGallery} = require("../javascript/completedGallery.js");
     let live = true, native = false;
     const anchor = {};
@@ -329,29 +292,67 @@ test("only one completed-results gallery is visible per task", () => {
         enabled: () => true, visible: () => true, anchor: () => anchor,
         primary: () => live, nativeDelivered: () => native, secondary: () => true
     });
-    gallery.state.reset("task-a");
-    gallery.state.summary = {completed: 1, expected: 2, retained: 1, attempt: 1, finished: false};
-    gallery.panel = {open: true, hidden: false, previousElementSibling: anchor};
-    const node = () => ({textContent: "", disabled: false, hidden: false});
+    gallery.setTask("a");
+    gallery.state.summary = {...page(25, 2, 25), finished:false};
+    gallery.panel = {open:true, hidden:false, previousElementSibling:anchor, remove() {}};
+    const node = () => ({textContent:"", disabled:false, hidden:false});
     gallery.nodes = {
-        title: node(), label: node(), pageLabel: node(), prev: node(), next: node(),
-        latest: {getAttribute: () => "false", setAttribute: () => {}, disabled: false},
-        empty: node()
+        title:node(), label:node(), pageLabel:node(), prev:node(), next:node(),
+        latest:{getAttribute:() => "false", setAttribute() {}, disabled:false},
+        empty:node()
     };
     gallery.updateSelection = () => {};
 
-    // Live results own the visible image area; the retained disclosure is hidden.
     gallery.reconcile();
-    assert.equal(gallery.panel.hidden, true);
+    assert.equal(gallery.panel.open, true);
+    assert.equal(gallery.panel.hidden, false); // visible with live Forge main gallery
 
-    // Native Gradio results take over without exposing the same images again.
+    gallery.state.summary = {...page(26, 2, 25), finished:true};
     live = false;
     native = true;
     gallery.reconcile();
-    assert.equal(gallery.panel.hidden, true);
+    assert.equal(gallery.panel.open, true); // must not auto-collapse on completed generation
+    assert.equal(gallery.panel.hidden, false); // must not disappear when native gallery arrives
 
-    // A missing native result can still expose retained images as a fallback.
-    native = false;
+    gallery.panel.open = false; // a deliberate user close is still respected
+    gallery.secondaryOpen = false;
     gallery.reconcile();
-    assert.equal(gallery.panel.hidden, false);
+    assert.equal(gallery.panel.open, false);
+    assert.equal(gallery.panel.hidden, false); // summary remains available to reopen
+
+    gallery.setTask("b");
+    assert.equal(gallery.secondaryOpen, true); // each new task starts expanded
+});
+
+test("Haoming gallery mode removes Forge live and completed panels", () => {
+    const {ForgeCompletedGallery} = require("../javascript/completedGallery.js");
+    let forge = true;
+    let removedPrimary = 0, removedSecondary = 0;
+    const gallery = new ForgeCompletedGallery("img2img", {
+        enabled:() => forge, secondary:() => forge,
+        visible:() => true, anchor:() => ({})
+    });
+    gallery.state.reset("task-a");
+    gallery.state.summary = page(25, 2, 25);
+    gallery.panel = {open:true, remove() {removedSecondary++;}};
+    gallery.primaryPanel = {remove() {removedPrimary++;}};
+    gallery.primaryAnchor = {classList:{remove() {}}};
+    forge = false;
+    gallery.reconcile();
+    assert.equal(gallery.panel, null);
+    assert.equal(gallery.primaryPanel, null);
+    assert.equal(removedSecondary, 1);
+    assert.equal(removedPrimary, 1);
+});
+
+test("Forge's secondary gallery remains enabled alongside primary and native views", () => {
+    const {ForgeCompletedGallery} = require("../javascript/completedGallery.js");
+    let enabled = true;
+    const gallery = new ForgeCompletedGallery("txt2img", {
+        secondary:() => enabled,
+        primary:() => true, nativeDelivered:() => true
+    });
+    assert.equal(gallery.secondaryShouldShow(), true);
+    enabled = false;
+    assert.equal(gallery.secondaryShouldShow(), false);
 });
