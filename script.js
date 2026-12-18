@@ -309,14 +309,13 @@ document.addEventListener("keydown", function (e) {
  * Check whether an UI element is not in another hidden element or tab content
  */
 function uiElementIsVisible(el) {
-    if (el === document) {
-        return true;
-    }
-
+    if (!el || el === document) return true;
+    // A Gradio 5 image input may live in a shadow root or in a document
+    // fragment. getComputedStyle() throws for those non-Element ancestors,
+    // which used to break image pasting into otherwise visible controls.
+    if (el.nodeType !== 1) return uiElementIsVisible(el.parentNode);
     const computedStyle = getComputedStyle(el);
-    const isVisible = computedStyle.display !== "none";
-
-    if (!isVisible) return false;
+    if (computedStyle.display === "none" || computedStyle.visibility === "hidden") return false;
     return uiElementIsVisible(el.parentNode);
 }
 
