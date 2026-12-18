@@ -48,6 +48,22 @@ function getUIOption(name, fallback) {
     return fallback;
 }
 
+/**
+ * Gradio 5 may put elem_id on a component wrapper rather than the native
+ * button. Calling .click() on that wrapper silently misses Gradio handlers.
+ * Use this for programmatic actions such as Save, checkpoint changes and
+ * invisible event targets; it does not alter ordinary user clicks.
+ */
+function forgeClickGradioButton(idOrElement) {
+    const element = typeof idOrElement === "string"
+        ? (gradioApp().getElementById(idOrElement) || document.getElementById(idOrElement))
+        : idOrElement;
+    const button = element?.matches?.("button") ? element : element?.querySelector?.("button");
+    if (!button?.isConnected || button.disabled) return false;
+    button.click();
+    return true;
+}
+
 const uiUpdateCallbacks = [];
 const uiAfterUpdateCallbacks = [];
 const uiLoadedCallbacks = [];
@@ -294,6 +310,7 @@ Object.assign(window, {
     onOptionsChanged,
     onOptionsAvailable,
     getUIOption,
+    forgeClickGradioButton,
     uiElementIsVisible,
     uiElementInSight,
 });
