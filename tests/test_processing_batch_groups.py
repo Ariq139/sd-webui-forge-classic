@@ -29,52 +29,41 @@ class ProcessingBatchGroupTests(unittest.TestCase):
 
         cls.processing = processing
 
-    def test_krea_dynamic_prompts_keep_distinct_pairs_in_separate_batches(self):
+    def test_krea_dynamic_prompts_keep_full_batch_and_original_per_image_text(self):
         from backend.diffusion_engine.krea import Krea2
 
         p = self.processing.StableDiffusionProcessingTxt2Img(
-            prompt="template", negative_prompt="", batch_size=2, n_iter=2,
+            prompt="template", negative_prompt="", batch_size=4, n_iter=1,
             seed=100, subseed=200,
         )
-        p.all_prompts = ["cat", "dog", "cat", "dog"]
-        p.all_negative_prompts = ["clean", "noisy", "clean", "noisy"]
+        p.all_prompts = ["cat", "dog", "car", "tree"]
+        p.all_negative_prompts = ["clean", "noisy", "sharp", "blurry"]
         p.all_seeds = [100, 101, 102, 103]
         p.all_subseeds = [200, 201, 202, 203]
         p.disable_extra_networks = True
-        krea = object.__new__(Krea2)
+        original_pairs = list(zip(p.all_prompts, p.all_negative_prompts, p.all_seeds))
 
-        with mock.patch.object(self.processing.shared, "sd_model", krea):
+        with mock.patch.object(self.processing.shared, "sd_model", object.__new__(Krea2)):
             self.processing._split_batches_for_extra_networks(p)
 
-        # Group by resolved positive AND negative prompt. Sampling may
-        # reorder homogeneous groups; the output ledger restores image order.
-        self.assertEqual(p._extra_network_batch_plan, [[0, 2], [1, 3]])
-        self.assertEqual(p.n_iter, 2)
-        batches = [
-            [(p.all_prompts[index], p.all_negative_prompts[index], p.all_seeds[index])
-             for index in indices]
-            for indices in p._extra_network_batch_plan
-        ]
-        self.assertEqual(batches, [
-            [("cat", "clean", 100), ("cat", "clean", 102)],
-            [("dog", "noisy", 101), ("dog", "noisy", 103)],
-        ])
-        output = ["cat0", "cat2", "dog1", "dog3"]
-        records = [(0, 0, 0, 1), (2, 1, 1, 2), (1, 2, 2, 3), (3, 3, 3, 4)]
-        ordered, _ = restore_grouped_output_order(output, records, [])
-        self.assertEqual(ordered, ["cat0", "dog1", "cat2", "dog3"])
+        self.assertIsNone(p._extra_network_batch_plan)
+        self.assertEqual(p.batch_size, 4)
+        self.assertEqual(p.n_iter, 1)
+        self.assertEqual(list(zip(p.all_prompts, p.all_negative_prompts, p.all_seeds)), original_pairs)
 
-    def test_krea_negative_prompts_alone_split_a_batch(self):
+    def test_krea_different_negative_prompts_do_not_split_batch(self):
         from backend.diffusion_engine.krea import Krea2
 
         p = self.processing.StableDiffusionProcessingTxt2Img(
-            prompt="fixed", batch_size=3, n_iter=1,
+            prompt="fixed", batch_size=4, n_iter=1,
         )
-        p.all_prompts = ["same", "same", "same"]
-        p.all_negative_prompts = ["x", "y", "x"]
+        p.all_prompts = ["same"] * 4
+        p.all_negative_prompts = ["x", "y", "x", "z"]
         with mock.patch.object(self.processing.shared, "sd_model", object.__new__(Krea2)):
             self.processing._split_batches_for_extra_networks(p)
-        self.assertEqual(p._extra_network_batch_plan, [[0, 2], [1]])
+        self.assertIsNone(p._extra_network_batch_plan)
+        self.assertEqual(p.batch_size, 4)
+        self.assertEqual(p.all_negative_prompts, ["x", "y", "x", "z"])
 
     def test_other_models_do_not_split_on_dynamic_prompt_text_alone(self):
         p = self.processing.StableDiffusionProcessingTxt2Img(
@@ -87,6 +76,30 @@ class ProcessingBatchGroupTests(unittest.TestCase):
         self.assertIsNone(p._extra_network_batch_plan)
         self.assertEqual(p.batch_size, 3)
         self.assertEqual(p.n_iter, 1)
+
+    def test_mixed_dynamic_lora_tags_cannot_reduce_requested_batch(self):
+        p = self.processing.StableDiffusionProcessingTxt2Img(
+            prompt="template", batch_size=4, n_iter=2, seed=100, subseed=200,
+        )
+        p.all_prompts = [
+            "<lora:red:0.8> cat", "<lora:blue:1.0> dog",
+            "a car", "<lora:red:0.3> tree",
+            "<lora:blue:1.0> lake", "a bird",
+            "<lora:green:0.6> path", "<lora:blue:1.0> flower",
+        ]
+        p.all_negative_prompts = [f"negative {i}" for i in range(8)]
+        p.all_seeds = list(range(100, 108))
+        p.all_subseeds = list(range(200, 208))
+        original = list(zip(p.all_prompts, p.all_negative_prompts, p.all_seeds))
+
+        with self.assertLogs(self.processing.logger, level="WARNING") as logs:
+            self.processing._split_batches_for_extra_networks(p)
+
+        self.assertIsNone(p._extra_network_batch_plan)
+        self.assertEqual(p.batch_size, 4)
+        self.assertEqual(p.n_iter, 2)
+        self.assertEqual(list(zip(p.all_prompts, p.all_negative_prompts, p.all_seeds)), original)
+        self.assertIn("first prompt's extra-network selection", logs.output[0])
 
     def test_krea_reuses_full_batch_for_identical_expanded_prompts(self):
         from backend.diffusion_engine.krea import Krea2
@@ -101,12 +114,12 @@ class ProcessingBatchGroupTests(unittest.TestCase):
         self.assertIsNone(p._extra_network_batch_plan)
         self.assertEqual(p.batch_size, 4)
 
-    def test_infinite_refresh_reruns_prompt_processing_after_lora_grouping(self):
+    def test_infinite_refresh_reruns_prompt_processing_with_full_batch(self):
         processing = self.processing
         p = processing.StableDiffusionProcessingTxt2Img(
             prompt="template {one|two}",
             negative_prompt="negative",
-            batch_size=1,
+            batch_size=2,
             n_iter=1,
             seed=100,
             subseed=200,
@@ -129,23 +142,20 @@ class ProcessingBatchGroupTests(unittest.TestCase):
         runner.process.side_effect = process
         p.scripts_value = runner
 
-        with mock.patch.object(processing, "_extra_network_signature", side_effect=lambda prompt: prompt):
-            p.iteration = 1
-            processing._refresh_infinite_batch(p)
-            first = list(p.all_prompts)
-            processing._take_infinite_group(p)
-            remaining = list(p.all_prompts)
-            p.iteration = 2
-            processing._refresh_infinite_batch(p)
-            second = list(p.all_prompts)
+        p.iteration = 1
+        processing._refresh_infinite_batch(p)
+        first = list(p.all_prompts)
+        self.assertEqual(p.batch_size, 2)
+        self.assertEqual(p._infinite_pending_groups, [])
+
+        p.iteration = 2
+        processing._refresh_infinite_batch(p)
+        second = list(p.all_prompts)
 
         self.assertEqual(seen, [("template {one|two}", 2, 102), ("template {one|two}", 2, 104)])
-        self.assertEqual(first, ["choice-102"])
-        self.assertEqual(remaining, ["choice-103"])
-        self.assertEqual(second, ["choice-104"])
-        processing._take_infinite_group(p)
-        self.assertEqual(p.all_prompts, ["choice-105"])
-        self.assertEqual(p.all_seeds, [105])
+        self.assertEqual(first, ["choice-102", "choice-103"])
+        self.assertEqual(second, ["choice-104", "choice-105"])
+        self.assertEqual(p.all_seeds, [104, 105])
 
     def test_infinite_style_reload_uses_raw_templates_and_new_csv_definitions(self):
         processing = self.processing
@@ -240,7 +250,7 @@ class ProcessingBatchGroupTests(unittest.TestCase):
                 self.assertEqual(len(p.all_prompts), 3)
                 self.assertEqual(p._infinite_next_seed_offset, offset + 3)
 
-    def test_infinite_hr_refresh_rebuilds_arrays_before_grouping(self):
+    def test_infinite_hr_refresh_preserves_all_distinct_prompts_in_one_batch(self):
         p = self.processing.StableDiffusionProcessingTxt2Img(
             prompt="template", negative_prompt="", batch_size=3, n_iter=1, enable_hr=True,
             hr_prompt="hr", hr_negative_prompt="hr neg", seed=100, subseed=200, infinite_generation=True,
@@ -253,26 +263,27 @@ class ProcessingBatchGroupTests(unittest.TestCase):
         p.all_hr_prompts = ["previous group"]
         p.all_hr_negative_prompts = ["previous group"]
         runner = mock.MagicMock()
+
         def expand(processing):
             processing.all_prompts = ["lora A", "lora B", "lora C"]
+
         runner.process.side_effect = expand
         p.scripts_value = runner
-        with mock.patch.object(self.processing, "_extra_network_signature", side_effect=lambda prompt: prompt):
-            self.processing._refresh_infinite_batch(p)
-            self.assertEqual(p.all_hr_prompts, ["hr A"])
-            self.processing._take_infinite_group(p)
-            self.assertEqual(p.all_hr_prompts, ["hr B"])
-            self.processing._take_infinite_group(p)
-            self.assertEqual(p.all_hr_prompts, ["hr C"])
-            self.processing._refresh_infinite_batch(p)
-            self.assertEqual(p.all_hr_prompts, ["hr A"])
+
+        self.processing._refresh_infinite_batch(p)
+        self.assertEqual(p.batch_size, 3)
+        self.assertEqual(p.all_prompts, ["lora A", "lora B", "lora C"])
+        self.assertEqual(p.all_hr_prompts, ["hr A", "hr B", "hr C"])
+        self.assertEqual(p._infinite_pending_groups, [])
+        self.processing._refresh_infinite_batch(p)
+        self.assertEqual(p.all_hr_prompts, ["hr A", "hr B", "hr C"])
 
     def test_aligned_signatures_keep_requested_batches(self):
         signatures = ["a", "a", "b", "b"]
 
         self.assertIsNone(group_extra_network_batches(signatures, batch_size=2))
 
-    def test_infinite_groups_preserve_order_and_cap_batch_size(self):
+    def test_infinite_overflow_uses_full_width_contiguous_batches_not_prompt_groups(self):
         p = self.processing.StableDiffusionProcessingTxt2Img(
             prompt="test", batch_size=2, n_iter=1, seed=10, subseed=20, infinite_generation=True,
         )
@@ -280,8 +291,7 @@ class ProcessingBatchGroupTests(unittest.TestCase):
         p.all_negative_prompts = [f"n{i}" for i in range(5)]
         p.all_seeds = list(range(10, 15))
         p.all_subseeds = list(range(20, 25))
-        with mock.patch.object(self.processing, "_extra_network_signature", side_effect=lambda s: s[0]):
-            self.processing._split_batches_for_extra_networks(p)
+        self.processing._split_batches_for_extra_networks(p)
         groups = []
         while True:
             groups.append((list(p.all_prompts), list(p.all_seeds), list(p.all_negative_prompts)))
@@ -290,8 +300,7 @@ class ProcessingBatchGroupTests(unittest.TestCase):
             self.processing._take_infinite_group(p)
         self.assertEqual(groups, [
             (["a0", "a1"], [10, 11], ["n0", "n1"]),
-            (["a2"], [12], ["n2"]),
-            (["b3"], [13], ["n3"]),
+            (["a2", "b3"], [12, 13], ["n2", "n3"]),
             (["a4"], [14], ["n4"]),
         ])
 
