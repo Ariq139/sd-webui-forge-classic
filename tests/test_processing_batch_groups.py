@@ -101,6 +101,31 @@ class ProcessingBatchGroupTests(unittest.TestCase):
         self.assertEqual(list(zip(p.all_prompts, p.all_negative_prompts, p.all_seeds)), original)
         self.assertIn("first prompt's extra-network selection", logs.output[0])
 
+    def test_dynamic_script_overflow_retains_all_prompts_in_four_image_batches(self):
+        p = self.processing.StableDiffusionProcessingTxt2Img(
+            prompt="template", batch_size=4, n_iter=1, seed=100, subseed=200,
+        )
+        p.all_prompts = [f"dynamic variant {i}" for i in range(8)]
+        p.all_negative_prompts = [f"avoid {i}" for i in range(8)]
+        p.all_seeds = [100, 101, 102, 103]
+        p.all_subseeds = [200, 201, 202, 203]
+
+        self.processing._split_batches_for_extra_networks(p)
+
+        self.assertIsNone(p._extra_network_batch_plan)
+        self.assertEqual(p.batch_size, 4)
+        self.assertEqual(p.n_iter, 2)
+        self.assertEqual(p._extra_network_original_n_iter, 2)
+        self.assertEqual(p.all_seeds, list(range(100, 108)))
+        self.assertEqual(p.all_subseeds, list(range(200, 208)))
+        for iteration in (0, 1):
+            first = iteration * p.batch_size
+            last = first + p.batch_size
+            self.assertEqual(p.all_prompts[first:last],
+                             [f"dynamic variant {i}" for i in range(first, last)])
+            self.assertEqual(p.all_negative_prompts[first:last],
+                             [f"avoid {i}" for i in range(first, last)])
+
     def test_krea_reuses_full_batch_for_identical_expanded_prompts(self):
         from backend.diffusion_engine.krea import Krea2
 
