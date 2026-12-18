@@ -985,14 +985,17 @@ function restoreStyleDeselection(tabname) {
     if (!dropdown || dropdown.dataset.forgeStyleDeselect === "1") return;
     dropdown.dataset.forgeStyleDeselect = "1";
     dropdown.addEventListener("click", (e) => {
-        const remove = e.target.closest("div.token-remove");
-        if (remove) return;
-        const style = e.target.closest("div.token");
-        if (style) {
-            style.querySelector("div.token-remove")?.click();
-            e.preventDefault();
-            e.stopPropagation();
-        }
+        const target = e.target;
+        // Gradio can render the remove control as a <button> or a <div>.
+        // Never swallow its native click, or consume a token click when
+        // the remove control is absent.
+        if (target?.closest?.(".token-remove")) return;
+        const style = target?.closest?.(".token");
+        const remove = style?.querySelector(".token-remove");
+        if (!remove || typeof remove.click !== "function") return;
+        remove.click();
+        e.preventDefault();
+        e.stopPropagation();
     });
 }
 
@@ -1138,17 +1141,27 @@ function updateInput(target) {
 }
 
 function selectCheckpoint(name, vaeTE) {
-    const input = gradioApp().getElementById("change_checkpoint_text").querySelector("textarea");
+    const root = gradioApp();
+    const checkpointField = root.getElementById("change_checkpoint_text");
+    const input = checkpointField?.matches?.("input, textarea")
+        ? checkpointField : checkpointField?.querySelector("input, textarea");
+    const modulesField = vaeTE ? root.getElementById("change_modules_text") : null;
+    const modules = modulesField?.matches?.("input, textarea")
+        ? modulesField : modulesField?.querySelector("input, textarea");
+    // Do not submit a stale checkpoint/VAEs when Gradio remounts the fields.
+    if (!input || (vaeTE && !modules)) {
+        console.warn("Checkpoint selection unavailable: model inputs are not ready.");
+        return false;
+    }
     input.value = name;
     updateInput(input);
 
     if (vaeTE) {
-        const modules = gradioApp().getElementById("change_modules_text").querySelector("textarea");
         modules.value = JSON.stringify(vaeTE);
         updateInput(modules);
     }
 
-    gradioApp().getElementById("change_checkpoint").click();
+    return forgeClickGradioButton("change_checkpoint");
 }
 
 function currentImg2imgSourceResolution(w, h, r) {
@@ -1177,7 +1190,7 @@ function updateImg2imgResizeToTextAfterChangingImage() {
     // There may be a better solution, but this is simple and straightforward so I'm going with it.
 
     setTimeout(function () {
-        gradioApp().getElementById("img2img_update_resize_to").click();
+        forgeClickGradioButton("img2img_update_resize_to");
     }, 500);
 
     return [];
