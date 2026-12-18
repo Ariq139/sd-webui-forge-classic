@@ -14,14 +14,25 @@ function gradioApp() {
  * Get the currently selected top-level UI tab button (e.g. the button that says "Extras").
  */
 function get_uiCurrentTab() {
-    return gradioApp().querySelector("#tabs > .tab-wrapper > .tab-container[role='tablist'] > button[role='tab'].selected");
+    return gradioApp().querySelector(
+        "#tabs > .tab-wrapper > .tab-container[role='tablist'] > button[role='tab'][aria-selected='true'], " +
+        "#tabs > .tab-wrapper > .tab-container[role='tablist'] > button[role='tab'].selected");
 }
 
 /**
- * Get the first currently visible top-level UI tab content (e.g. the div hosting the "txt2img" UI).
+ * Get the visible top-level tab panel. Gradio 5 nests these inside
+ * .tab-wrapper; older Gradio versions put them directly below #tabs.
  */
 function get_uiCurrentTabContent() {
-    return gradioApp().querySelector('#tabs > .tabitem[id^=tab_]:not([style*="display: none"])');
+    const tabs = gradioApp().getElementById("tabs");
+    const panels = Array.from(tabs?.querySelectorAll(
+        ":scope > .tab-wrapper > .tabitem[id^='tab_'], :scope > .tabitem[id^='tab_']") || []);
+    const tabId = get_uiCurrentTab()?.getAttribute("data-tab-id");
+    const shown = panel => panel?.isConnected && getComputedStyle(panel).display !== "none" &&
+        !!panel.getClientRects().length;
+    const selected = tabId && panels.find(panel => panel.id === "tab_" + tabId);
+    if (shown(selected)) return selected;
+    return panels.find(shown) || null;
 }
 
 /**
