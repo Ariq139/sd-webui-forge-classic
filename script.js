@@ -216,14 +216,27 @@ document.addEventListener("keydown", function (e) {
 
     const tabContent = get_uiCurrentTabContent();
     if (!tabContent) return;
-    const generateButton = tabContent.querySelector("button[id$=_generate]");
-    const interruptButton = tabContent.querySelector("button[id$=_interrupt]");
-    const interruptingButton = tabContent.querySelector("button[id$=_interrupting]");
-    const skipButton = tabContent.querySelector("button[id$=_skip]");
+    // Gradio 5 frequently puts elem_id on the component wrapper, not the
+    // underlying button. Match the component and click its native child.
+    const component = suffix => tabContent.querySelector("[id$=_" + suffix + "]");
+    const native = element => element?.matches?.("button") ? element : element?.querySelector?.("button");
+    const generate = component("generate");
+    const interrupt = component("interrupt");
+    const interrupting = component("interrupting");
+    const skip = component("skip");
+    const generateButton = native(generate);
+    const interruptButton = native(interrupt);
+    const interruptingButton = native(interrupting);
+    const skipButton = native(skip);
     if (!generateButton) return;
-    const shown = button => button?.isConnected && getComputedStyle(button).display !== "none";
-    const stoppingButton = () => shown(interruptingButton) ? interruptingButton :
-        shown(interruptButton) ? interruptButton : null;
+    // Visibility is controlled on the wrapper in Forge and can also be
+    // toggled by a Gradio remount. Checking only the child's display
+    // accidentally clicks a hidden Interrupt or Skip button.
+    const shown = (element, button) => button?.isConnected && !button.disabled &&
+        element?.isConnected && !!element.getClientRects().length &&
+        !!button.getClientRects().length && getComputedStyle(element).visibility !== "hidden";
+    const stoppingButton = () => shown(interrupting, interruptingButton) ? interruptingButton :
+        shown(interrupt, interruptButton) ? interruptButton : null;
 
     if (isCtrlKey && isEnter) {
         e.preventDefault();
@@ -238,12 +251,19 @@ document.addEventListener("keydown", function (e) {
                     if (!generateButton.isConnected || !stoppingButton()) {
                         observer.disconnect();
                         if (window._interruptObserver === observer) window._interruptObserver = null;
-                        if (generateButton.isConnected) generateButton.click();
+                        // Gradio may have replaced the native Generate button.
+                        const current = native(component("generate"));
+                        if (current?.isConnected && !current.disabled) current.click();
                     }
                 });
                 window._interruptObserver = observer;
-                for (const button of [interruptButton, interruptingButton])
-                    if (button) observer.observe(button, {attributes:true, attributeFilter:["style", "class", "hidden"]});
+                // Stop controls have their style toggled on component wrappers
+                // and may be remounted; observing only native buttons misses
+                // both transitions and makes Ctrl+Enter restart unresponsive.
+                observer.observe(tabContent, {
+                    attributes:true, attributeFilter:["style", "class", "hidden"],
+                    childList:true, subtree:true,
+                });
             }
             stop.click();
         } else {
@@ -255,7 +275,7 @@ document.addEventListener("keydown", function (e) {
 
     if (isAltKey && isEnter) {
         e.preventDefault();
-        if (shown(skipButton)) skipButton.click();
+        if (shown(skip, skipButton)) skipButton.click();
         return;
     }
 
