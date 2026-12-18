@@ -5,6 +5,7 @@ const path = require("node:path");
 
 const source = fs.readFileSync(path.join(__dirname, "../javascript/contextMenus.js"), "utf8");
 const settings = fs.readFileSync(path.join(__dirname, "../modules/shared_options.py"), "utf8");
+const css = fs.readFileSync(path.join(__dirname, "../style.css"), "utf8");
 const initializeSource = source.slice(0, source.indexOf("let initResponse = contextMenuInit();"));
 assert.ok(initializeSource.includes("let contextMenuInit"), "Expected the context menu initializer");
 
@@ -30,11 +31,10 @@ class FakeElement {
         if (this.parent) this.parent.children = this.parent.children.filter(node => node !== this);
     }
     querySelector(selector) {
-        if (selector === "#context-menu") {
-            return this.children.find(node => node.id === "context-menu") || null;
-        }
+        if (selector.startsWith("#") && this.id === selector.slice(1)) return this;
+        if (selector === ".gradio-container" && this.className === "gradio-container") return this;
+        if (selector === "button" && this.tagName === "button") return this;
         for (const child of this.children) {
-            if (selector === "a" && child.tagName === "a") return child;
             const found = child.querySelector(selector);
             if (found) return found;
         }
@@ -45,6 +45,9 @@ class FakeElement {
 function harness() {
     const opts = {};
     const root = new FakeElement("gradio-root");
+    const theme = new FakeElement("gradio-container");
+    theme.className = "gradio-container";
+    root.appendChild(theme);
     const document = {
         documentElement: {clientWidth: 390, clientHeight: 820},
         createElement: tag => new FakeElement("", tag),
@@ -64,14 +67,14 @@ function harness() {
     appendOption("#extension_button", "Other extension action", () => {});
     listen();
 
-    function fire(type, id, touchCount = 0) {
+    function fire(type, id, touchCount = 0, point = {clientX: 25, clientY: 40}) {
         const target = new FakeElement(id);
         const event = {
             type,
             composedPath: () => [target],
-            touches: Array.from({length:touchCount}, () => ({clientX: 25, clientY: 40})),
-            clientX: 25,
-            clientY: 40,
+            touches: Array.from({length:touchCount}, () => point),
+            clientX: point.clientX,
+            clientY: point.clientY,
             prevented: false,
             preventDefault() { this.prevented = true; },
         };
@@ -79,7 +82,7 @@ function harness() {
         return event;
     }
 
-    return {opts, root, listen, fire};
+    return {opts, root, theme, listen, fire};
 }
 
 test("Generate context menu setting is a default-on checkbox", () => {
@@ -120,4 +123,33 @@ test("Disabling Generate menu does not suppress other registered context menus",
     h.opts.forge_show_generate_context_menu = false;
     assert.equal(h.fire("contextmenu", "extension_button").prevented, true);
     assert.ok(h.root.querySelector("#context-menu"));
+});
+
+test("Menu renders as a themed opaque popover with semantic, touch-sized actions", () => {
+    const h = harness();
+    h.fire("contextmenu", "txt2img_generate");
+    const menu = h.root.querySelector("#context-menu");
+    assert.equal(menu.parent, h.theme, "Theme variables must be inherited from the Gradio container");
+    assert.equal(menu.style.background, undefined, "Do not copy a transparent tab background");
+    assert.equal(menu.children[0].tagName, "ul");
+    const item = menu.children[0].children[0];
+    assert.equal(item.tagName, "li");
+    const action = item.children[0];
+    assert.equal(action.tagName, "button");
+    assert.equal(action.type, "button");
+    assert.equal(action.focused, true, "Menu must focus its first keyboard action");
+    assert.match(css, /#context-menu\s*\{[^}]*background:\s*var\(--background-fill-primary,/s);
+    assert.match(css, /#context-menu\s+\.context-menu-items\s*>\s*li\s*>\s*button\s*\{[^}]*min-height:\s*44px/s);
+    assert.match(css, /button:focus-visible\s*\{[^}]*outline:\s*2px/s);
+});
+
+test("Menu stays inside a narrow viewport when opened at bottom right", () => {
+    const h = harness();
+    const ev = h.fire("contextmenu", "txt2img_generate", 0, {clientX: 380, clientY: 814});
+    assert.equal(ev.prevented, true);
+    const menu = h.root.querySelector("#context-menu");
+    assert.equal(menu.style.left, "202px");
+    assert.equal(menu.style.top, "736px");
+    assert.equal(menu.style.maxWidth, "300px");
+    assert.equal(menu.style.maxHeight, "804px");
 });
