@@ -27,13 +27,26 @@ def editor_ui(*args, **kwargs):
     BUILTINS: set[str] = {}
     BUILTIN_DEFAULTS: set[str] = {}
 
-    def _refresh():
+    def _read_user_presets() -> list[dict]:
+        path = os.path.join(presets_dir, "user.json")
+        if not os.path.isfile(path):
+            return []
+        with open(path, "r", encoding="utf8") as f:
+            user = json.load(f)
+        # load_presets() also accepts the older single-object format.
+        if isinstance(user, dict):
+            user = [user]
+        if not isinstance(user, list) or not all(isinstance(p, dict) for p in user):
+            raise gr.Error("Invalid user.json: expected a preset or a list of presets.")
+        return user
+
+    def _refresh(preferred=None):
         nonlocal DEFAULTS, ALL_PRESETS, BUILTINS, BUILTIN_DEFAULTS
         DEFAULTS, ALL_PRESETS = load_presets(set(cmd_opts.disable_preset), log=False, legacy_options=opts.data)
         BUILTINS = {p.name for p in DEFAULTS.values()}
         BUILTIN_DEFAULTS = {p.name for p in DEFAULTS.values() if p.arch in PresetArch.builtin_choices()}
         CHOICES = sorted(ALL_PRESETS) if cmd_opts.sort_preset else list(ALL_PRESETS)
-        return gr.update(value=CHOICES[0], choices=CHOICES)
+        return gr.update(value=preferred if preferred in ALL_PRESETS else CHOICES[0], choices=CHOICES)
 
     def on_preset(preset: str):
         CURRENT: Preset = ALL_PRESETS[preset]
@@ -117,8 +130,8 @@ def editor_ui(*args, **kwargs):
             save_button = gr.Button("Save Preset", variant="primary")
             del_button = gr.Button("Delete Preset", variant="stop")
 
-    refresh_button.click(fn=_refresh, outputs=choice)
-    Context.root_block.load(fn=_refresh, outputs=choice)
+    refresh_button.click(fn=_refresh, inputs=[choice], outputs=choice)
+    Context.root_block.load(fn=lambda: _refresh(), outputs=choice)
 
     def _save(selected: str, arch: str, show_shift: bool, *values):
         name: str = selected.strip()
@@ -154,11 +167,7 @@ def editor_ui(*args, **kwargs):
             data = overrides
         else:
             path = os.path.join(presets_dir, "user.json")
-            user: list[dict] = []
-
-            if os.path.isfile(path):
-                with open(path, "r", encoding="utf8") as f:
-                    user = json.load(f)
+            user = _read_user_presets()
 
             if (i := next((i for i, p in enumerate(user) if p["name"] == name), None)) is not None:
                 user[i] = preset
@@ -195,13 +204,8 @@ def editor_ui(*args, **kwargs):
 
         preset["name"] = name
 
-        user: list[dict] = []
         path = os.path.join(presets_dir, "user.json")
-
-        if os.path.isfile(path):
-            with open(path, "r", encoding="utf8") as f:
-                user = json.load(f)
-
+        user = _read_user_presets()
         user.append(preset)
 
         with open(path, "w", encoding="utf8") as f:
@@ -215,11 +219,7 @@ def editor_ui(*args, **kwargs):
 
         if selected not in BUILTIN_DEFAULTS:
             path = os.path.join(presets_dir, "user.json")
-            user: list[dict] = []
-
-            if os.path.isfile(path):
-                with open(path, "r", encoding="utf8") as f:
-                    user = json.load(f)
+            user = _read_user_presets()
 
             if (i := next((i for i, p in enumerate(user) if p["name"] == selected), None)) is not None:
                 user[i]["name"] = name
@@ -252,45 +252,49 @@ def editor_ui(*args, **kwargs):
             with open(path, "w", encoding="utf8") as f:
                 json.dump(overrides, f)
 
-        if opts.forge_preset == selected:
-            opts.set("forge_preset", name)
+        # forge_preset is the architecture ("xl"), not the selected name
+        # ("My SDXL"). Rename the active named preset without changing arch.
+        if opts.forge_preset_name == selected:
+            opts.set("forge_preset_name", name)
 
         models: dict = opts.data.get("forge_preset_models", {})
         if selected in models:
-            models[name] = models.pop(selected)
-            opts.set("forge_preset_models", models)
+            renamed = {key: value for key, value in models.items() if key != selected}
+            renamed[name] = models[selected]
+            opts.set("forge_preset_models", renamed)
 
         opts.save(config_filename)
 
     def _del(selected: str):
         path = os.path.join(presets_dir, "user.json")
-
-        with open(path, "r", encoding="utf8") as f:
-            data = json.load(f)
-
-        data = [p for p in data if p["name"] != selected]
+        data = [p for p in _read_user_presets() if p["name"] != selected]
 
         with open(path, "w", encoding="utf8") as f:
             json.dump(data, f)
 
-        if opts.forge_preset == selected:
-            opts.set("forge_preset", next(iter(BUILTINS)))
-            opts.save(config_filename)
+        if opts.forge_preset_name == selected:
+            # The architecture remains valid; selected_preset_name() falls
+            # back to that architecture's built-in/registered default.
+            opts.set("forge_preset_name", "")
+        models = opts.data.get("forge_preset_models", {})
+        if selected in models:
+            opts.set("forge_preset_models", {k: v for k, v in models.items() if k != selected})
+        opts.save(config_filename)
 
     new_button.click(
         fn=_new,
         inputs=[name, new_arch],
-    ).success(fn=_refresh, outputs=choice)
+    ).success(fn=_refresh, inputs=[name], outputs=choice)
 
     ren_button.click(
         fn=_ren,
         inputs=[choice, name],
-    ).success(fn=_refresh, outputs=choice)
+    ).success(fn=_refresh, inputs=[name], outputs=choice)
 
     del_button.click(
         fn=_del,
         inputs=[choice],
-    ).success(fn=_refresh, outputs=choice)
+    ).success(fn=lambda: _refresh(), outputs=choice)
 
     save_button.click(
         fn=_save,

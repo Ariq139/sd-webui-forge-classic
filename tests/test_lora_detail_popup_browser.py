@@ -1,4 +1,4 @@
-"""Browser-only regression: LoRA metadata editor must appear above its overlay."""
+"""Browser-only regression: LoRA metadata editor must display and load its data."""
 import os
 import shutil
 import unittest
@@ -51,19 +51,31 @@ class LoraDetailPopupBrowserTests(unittest.TestCase):
                     <div id="txt2img_lora_edit_user_metadata" class="gr-group edit-user-metadata hide">
                         <div class="styler"><h2>LoRA metadata editor</h2>
                             <div id="txt2img_lora_edit_user_metadata_name"><textarea></textarea></div>
-                            <button id="txt2img_lora_edit_user_metadata_button" hidden>Edit</button>
+                            <div id="txt2img_lora_edit_user_metadata_button" class="gr-button hide">
+                                <button type="button">Edit</button>
+                            </div>
+                            <p id="loaded-settings">Waiting for LoRA settings</p>
                             <input value="notes">
                         </div>
                     </div>
                 </main>""")
                 # Gradio 5's Group.svelte class:hide rule hides the root.
-                page.add_style_tag(content="div.gr-group.hide { display:none; } :root {--body-background-fill:#fff;}")
+                page.add_style_tag(content="div.gr-group.hide, div.gr-button.hide { display:none; } :root {--body-background-fill:#fff;}")
                 page.add_style_tag(content=css)
                 page.evaluate("""() => {
                     window.gradioApp = () => document;
-                    window.updateInput = el => el.dispatchEvent(new Event('input', {bubbles:true}));
+                    window.gradioCommittedName = '';
+                    window.updateInput = el => {
+                        el.dispatchEvent(new Event('input', {bubbles:true}));
+                        // Gradio/Svelte may commit the textbox binding in a microtask.
+                        queueMicrotask(() => { window.gradioCommittedName = el.value; });
+                    };
                     window.loaded = 0;
-                    document.getElementById('txt2img_lora_edit_user_metadata_button').onclick = () => loaded++;
+                    document.querySelector('#txt2img_lora_edit_user_metadata_button button').onclick = () => {
+                        loaded++;
+                        document.getElementById('loaded-settings').textContent =
+                            'Settings for ' + window.gradioCommittedName;
+                    };
                 }""")
                 page.add_script_tag(content=popup_js + edit_js)
                 self.assertFalse(page.locator("#txt2img_lora_edit_user_metadata").is_visible())
@@ -78,7 +90,8 @@ class LoraDetailPopupBrowserTests(unittest.TestCase):
                 rect = editor.bounding_box()
                 self.assertGreaterEqual(rect["x"], 0)
                 self.assertLessEqual(rect["x"] + rect["width"], width + 1)
-                self.assertEqual(page.evaluate("loaded"), 1)
+                page.wait_for_function("window.loaded === 1")
+                self.assertEqual(page.locator("#loaded-settings").inner_text(), "Settings for sample")
                 self.assertEqual(page.locator("#txt2img_lora_edit_user_metadata_name textarea").input_value(), "sample")
                 self.assertEqual(editor.evaluate("el => el.parentElement.className"), "global-popup-inner")
                 page.evaluate("closePopup()")
@@ -88,7 +101,8 @@ class LoraDetailPopupBrowserTests(unittest.TestCase):
                     stopPropagation() {}
                 }, 'txt2img', 'lora')""")
                 self.assertTrue(editor.is_visible())
-                self.assertEqual(page.evaluate("loaded"), 2)
+                page.wait_for_function("window.loaded === 2")
+                self.assertEqual(page.locator("#loaded-settings").inner_text(), "Settings for sample")
 
 
 if __name__ == "__main__":

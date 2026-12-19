@@ -1,5 +1,7 @@
-// One bounded completed-result store, projected into the main live gallery
-// and the optional second gallery. Never mutate Gradio's final result value.
+// One bounded completed-result store for Forge gallery mode: live results
+// in the main gallery, plus an independently visible completed-image gallery.
+// The native/Haoming gallery mode keeps Gradio's normal preview and results.
+// Neither mode mutates Gradio's final result value.
 class ForgeCompletedPageState {
     constructor() {
         this.reset(null);
@@ -60,7 +62,6 @@ class ForgeCompletedGallery {
         this.state = new ForgeCompletedPageState();
         this.panel = null;
         this.secondaryOpen = true;
-        this.secondaryAutoCollapsed = false;
         this.primaryPanel = null;
         this.primaryAnchor = null;
         this.primaryNodes = null;
@@ -179,7 +180,6 @@ class ForgeCompletedGallery {
         this.panel?.remove();
         this.panel = null;
         this.secondaryOpen = true;
-        this.secondaryAutoCollapsed = false;
         this.state.reset(token);
         this.pageError = "";
         this.retryThumbnails = false;
@@ -422,17 +422,6 @@ class ForgeCompletedGallery {
             setDisabled(el, !available || !!this.viewerNavigation || (index === 0 && !!this.downloadRequest));
     }
 
-    syncSecondaryDisclosure() {
-        // Collapse once per task only after the actual native result arrives.
-        // Server completion can precede Gradio delivery by several seconds.
-        // A manual reopen must survive subsequent polling and DOM updates.
-        if (!this.secondaryAutoCollapsed && this.env.nativeDelivered?.(this.tab, this.state.token)) {
-            this.secondaryAutoCollapsed = true;
-            this.secondaryOpen = false;
-            if (this.panel?.open) this.panel.open = false;
-        }
-    }
-
     makePanel() {
         const panel = document.createElement("details");
         panel.className = "forge-completed-gallery forge-completed-panel";
@@ -542,8 +531,14 @@ class ForgeCompletedGallery {
         this.syncPrimary();
     }
 
+    secondaryShouldShow() {
+        // Forge two-gallery mode intentionally keeps this disclosure visible
+        // alongside live main results and after native delivery. Only the
+        // user's own disclosure toggle may close it.
+        return this.env.secondary?.() !== false;
+    }
+
     reconcile() {
-        this.syncSecondaryDisclosure();
         if (!this.env.enabled()) {
             if (this.panel) {
                 this.secondaryOpen = this.panel.open;
@@ -560,7 +555,7 @@ class ForgeCompletedGallery {
         const created = !this.panel;
         if (created) this.makePanel();
         if (this.panel.previousElementSibling !== anchor) anchor.after(this.panel);
-        const secondaryHidden = this.env.secondary?.() === false;
+        const secondaryHidden = !this.secondaryShouldShow();
         if (this.panel.hidden !== secondaryHidden) this.panel.hidden = secondaryHidden;
         if (created && this.state.page) this.render(this.state.page.entries);
         const summary = this.state.summary, page = this.state.page;
@@ -724,7 +719,7 @@ class ForgeCompletedGallery {
                 (!(this.panel?.open && !this.panel.hidden) && !this.primaryPanel)) return;
         const selected = this.cards.get(this.selectedId);
         // Fetch the newly selected result first, then fill the rest of the
-        // page. Both galleries receive each image from this one request.
+        // page. The live panel and fallback share this one request.
         const card = selected && !selected.url && !selected.failed ? selected :
             [...this.cards.values()].find(item => !item.url && !item.failed);
         if (!card) return;

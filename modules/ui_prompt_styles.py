@@ -1,6 +1,6 @@
 import gradio as gr
 
-from modules import shared, ui_common, ui_components, styles
+from modules import shared, ui_common, ui_components
 
 styles_edit_symbol = "\U0001f58c\ufe0f"  # 🖌️
 styles_materialize_symbol = "\U0001f4cb"  # 📋
@@ -8,7 +8,7 @@ styles_copy_symbol = "\U0001f4dd"  # 📝
 
 
 def select_style(name):
-    style = shared.prompt_styles.styles.get(name)
+    style = shared.prompt_styles.get_style(name)
     existing = style is not None
     empty = not name
 
@@ -22,12 +22,7 @@ def save_style(name, prompt, negative_prompt):
     if not name:
         return gr.update(visible=False)
 
-    existing_style = shared.prompt_styles.styles.get(name)
-    path = existing_style.path if existing_style is not None else None
-
-    style = styles.PromptStyle(name, prompt, negative_prompt, path)
-    shared.prompt_styles.styles[style.name] = style
-    shared.prompt_styles.save_styles()
+    shared.prompt_styles.update_style(name, prompt, negative_prompt)
 
     return gr.update(visible=True)
 
@@ -36,8 +31,7 @@ def delete_style(name):
     if not name:
         return gr.skip(), gr.skip(), gr.skip()
 
-    shared.prompt_styles.styles.pop(name, None)
-    shared.prompt_styles.save_styles()
+    shared.prompt_styles.remove_style(name)
 
     return "", "", ""
 
@@ -50,7 +44,7 @@ def materialize_styles(prompt, negative_prompt, styles):
 
 
 def refresh_styles():
-    return gr.update(choices=list(shared.prompt_styles.styles)), gr.update(choices=list(shared.prompt_styles.styles))
+    return gr.update(choices=shared.prompt_styles.style_names()), gr.update(choices=shared.prompt_styles.style_names())
 
 
 class UiPromptStyles:
@@ -60,7 +54,7 @@ class UiPromptStyles:
         self.main_ui_negative_prompt = main_ui_negative_prompt
 
         with gr.Row(elem_id=f"{tabname}_styles_row"):
-            self.dropdown = gr.Dropdown(label="Styles", show_label=False, elem_id=f"{tabname}_styles", choices=list(shared.prompt_styles.styles), value=[], multiselect=True, tooltip="Styles")
+            self.dropdown = gr.Dropdown(label="Styles", show_label=False, elem_id=f"{tabname}_styles", choices=shared.prompt_styles.style_names(), value=[], multiselect=True, tooltip="Styles")
             ui_components.ToolButton(value=styles_edit_symbol, elem_id=f"{tabname}_styles_edit_button", tooltip="Edit styles",
                                      interactive=True, elem_classes=["forge-style-dialog-trigger"])
 
@@ -68,8 +62,8 @@ class UiPromptStyles:
         # opening must not depend on a queued server visibility event.
         with gr.Group(elem_id=f"{tabname}_styles_dialog", elem_classes=["popup-dialog", "forge-style-dialog"]):
             with gr.Row():
-                self.selection = gr.Dropdown(label="Styles", elem_id=f"{tabname}_styles_edit_select", choices=list(shared.prompt_styles.styles), value=None, allow_custom_value=True, info="Styles allow you to add custom text to prompt. Use the {prompt} token in style text, and it will be replaced with user's prompt when applying style. Otherwise, style's text will be added to the end of the prompt.")
-                ui_common.create_refresh_button([self.dropdown, self.selection], shared.prompt_styles.reload, lambda: {"choices": list(shared.prompt_styles.styles)}, f"refresh_{tabname}_styles")
+                self.selection = gr.Dropdown(label="Styles", elem_id=f"{tabname}_styles_edit_select", choices=shared.prompt_styles.style_names(), value=None, allow_custom_value=True, info="Styles allow you to add custom text to prompt. Use the {prompt} token in style text, and it will be replaced with user's prompt when applying style. Otherwise, style's text will be added to the end of the prompt.")
+                ui_common.create_refresh_button([self.dropdown, self.selection], shared.prompt_styles.reload, lambda: {"choices": shared.prompt_styles.style_names()}, f"refresh_{tabname}_styles")
                 self.materialize = ui_components.ToolButton(value=styles_materialize_symbol, elem_id=f"{tabname}_style_apply_dialog", tooltip="Apply all selected styles from the style selection dropdown in main UI to the prompt. Strips comments, if enabled.")
                 self.copy = ui_components.ToolButton(value=styles_copy_symbol, elem_id=f"{tabname}_style_copy", tooltip="Copy main UI prompt to style.")
 
@@ -95,18 +89,23 @@ class UiPromptStyles:
 
         self.save.click(
             fn=save_style,
+            # Read the edited DOM fields at click time. Gradio's Svelte
+            # textbox state can lag behind typing when Save is pressed.
+            _js=f"(name, prompt, negative) => forgeStyleSaveInputs('{tabname}', name, prompt, negative)",
             inputs=[self.selection, self.prompt, self.neg_prompt],
             outputs=[self.delete],
+            queue=False,  # save while an infinite generation holds the GPU queue
             show_progress=False,
-        ).then(refresh_styles, outputs=[self.dropdown, self.selection], show_progress=False)
+        ).then(refresh_styles, outputs=[self.dropdown, self.selection], queue=False, show_progress=False)
 
         self.delete.click(
             fn=delete_style,
             _js='function(name){ if(!name) return ""; return confirm("Delete style " + name + "?") ? name : ""; }',
             inputs=[self.selection],
             outputs=[self.selection, self.prompt, self.neg_prompt],
+            queue=False,
             show_progress=False,
-        ).then(refresh_styles, outputs=[self.dropdown, self.selection], show_progress=False)
+        ).then(refresh_styles, outputs=[self.dropdown, self.selection], queue=False, show_progress=False)
 
         self.setup_apply_button(self.materialize)
 

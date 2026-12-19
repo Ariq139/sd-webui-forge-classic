@@ -1,7 +1,13 @@
 function inputAccordionChecked(id, checked) {
-    let accordion = gradioApp().getElementById(id);
-    accordion.visibleCheckbox.checked = checked;
+    const accordion = gradioApp().getElementById(id);
+    if (!accordion) return false;
+    // A Gradio .change event can fire before the injected checkbox has
+    // mounted, particularly when a preset restores values on startup.
+    if (!accordion.visibleCheckbox) setupAccordion(accordion);
+    if (!accordion.visibleCheckbox || !accordion.onVisibleCheckboxChange) return false;
+    accordion.visibleCheckbox.checked = !!checked;
     accordion.onVisibleCheckboxChange();
+    return true;
 }
 
 function setupAccordion(accordion) {
@@ -54,8 +60,13 @@ function setupAccordion(accordion) {
             labelWrap.click();
         }
 
-        gradioCheckbox.checked = visibleCheckbox.checked;
-        updateInput(gradioCheckbox);
+        // The hidden Gradio checkbox may be replaced during a tab remount
+        // while the surrounding accordion survives. Always update the
+        // current native input rather than a detached Svelte component.
+        const checkbox = gradioApp().querySelector("#" + accordion.id + "-checkbox input");
+        if (!checkbox?.isConnected || checkbox.checked === visibleCheckbox.checked) return;
+        checkbox.checked = visibleCheckbox.checked;
+        updateInput(checkbox);
     };
 
     visibleCheckbox.addEventListener("click", function (event) {

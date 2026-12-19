@@ -808,6 +808,13 @@ function extraNetworksFindElement(selector) {
     return document.querySelector(selector) || gradioApp().querySelector(selector);
 }
 
+function extraNetworksEditorButton(id) {
+    // Gradio 5 puts elem_id on the component wrapper, not always the native
+    // <button>. A click on the wrapper never runs the Gradio .click callback.
+    const element = extraNetworksFindElementById(id);
+    return element?.matches("button") ? element : element?.querySelector("button");
+}
+
 function closePopup() {
     if (!globalPopup) return;
     globalPopup.style.display = "none";
@@ -1026,7 +1033,7 @@ function extraNetworksEditUserMetadata(event, tabname, extraPage) {
     // Re-resolve after Gradio replaces the editor, but retain detached nodes.
     editor.page = extraNetworksFindElementById(id) || editor.page;
     editor.nameTextarea = extraNetworksFindElement("#" + id + "_name textarea") || editor.nameTextarea;
-    editor.button = extraNetworksFindElement("#" + id + "_button") || editor.button;
+    editor.button = extraNetworksEditorButton(id + "_button") || editor.button;
     extraPageUserMetadataEditors[id] = editor;
 
     if (!editor.page || !editor.nameTextarea || !editor.button) {
@@ -1043,9 +1050,17 @@ function extraNetworksEditUserMetadata(event, tabname, extraPage) {
     editor.nameTextarea.value = cardName;
     updateInput(editor.nameTextarea);
 
-    // Attach the live editor before raising its hidden Gradio event.
+    // Attach the live editor first; then let Gradio commit the new textbox
+    // value before triggering the data-loading callback for this card.
     popup(editor.page);
-    editor.button.click();
+    const request = editor.loadRequest = (editor.loadRequest || 0) + 1;
+    requestAnimationFrame(() => {
+        if (extraPageUserMetadataEditors[id] !== editor || editor.loadRequest !== request) return;
+        const button = extraNetworksEditorButton(id + "_button");
+        if (!button?.isConnected || editor.nameTextarea.value !== cardName) return;
+        editor.button = button;
+        button.click();
+    });
 
     event.stopPropagation();
 }

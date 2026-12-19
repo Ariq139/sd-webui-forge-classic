@@ -1,14 +1,15 @@
 (function () {
     const editTimers = {};
+    const attached = new WeakSet();
 
     const delay = 600;
     const limit = 16;
 
     class TextboxHistory {
         /** @param {string} id */
-        constructor(id) {
+        constructor(id, textarea) {
             /** @type {HTMLTextAreaElement} */
-            this.textarea = document.querySelector(`#${id} textarea`);
+            this.textarea = textarea;
             /** @type {string[]} */
             this.undoStack = [];
             /** @type {string[]} */
@@ -19,16 +20,12 @@
             this.textarea.addEventListener("keydown", (e) => {
                 const prev = editTimers[id];
 
-                if ((e.ctrlKey || e.metaKey) && e.key === "z") {
+                const key = e.key.toLowerCase();
+                if ((e.ctrlKey || e.metaKey) && (key === "z" || key === "y")) {
                     e.preventDefault();
                     if (prev) clearTimeout(prev);
-                    this.#undo();
-                    return false;
-                }
-                if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key === "Z") {
-                    e.preventDefault();
-                    if (prev) clearTimeout(prev);
-                    this.#redo();
+                    if (key === "y" || e.shiftKey) this.#redo();
+                    else this.#undo();
                     return false;
                 }
 
@@ -83,8 +80,15 @@
             "hires_neg_prompt",
         ];
 
-        for (const id of IDs) new TextboxHistory(id);
+        for (const id of IDs) {
+            const selector = `#${id} textarea`;
+            const textarea = gradioApp().querySelector(selector) || document.querySelector(selector);
+            if (!textarea || attached.has(textarea)) continue;
+            attached.add(textarea);
+            new TextboxHistory(id, textarea);
+        }
     }
 
     onOptionsAvailable(() => { if (opts.undo_redo) setup(); });
+    onAfterUiUpdate(() => { if (getUIOption("undo_redo", false)) setup(); });
 })();

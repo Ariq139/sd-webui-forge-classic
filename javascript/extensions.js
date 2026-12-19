@@ -44,14 +44,25 @@ function extensions_check() {
 }
 
 function install_extension_from_index(button, url) {
-    button.disabled = "disabled";
-    button.value = "Installing...";
+    const field = gradioApp().getElementById("extension_to_install");
+    const input = field?.matches?.("input, textarea") ? field : field?.querySelector("input, textarea");
+    // Do not leave the index button disabled if the hidden Gradio inputs
+    // were remounted or have not hydrated yet.
+    if (!input) return false;
+    input.value = url;
+    updateInput(input);
 
-    let textarea = gradioApp().querySelector("#extension_to_install textarea");
-    textarea.value = url;
-    updateInput(textarea);
-
-    gradioApp().querySelector("#install_extension_button").click();
+    const originalText = button.textContent;
+    button.disabled = true;
+    button.textContent = "Installing...";
+    // Allow Svelte's binding to capture the URL before submitting the hidden
+    // action. Its elem_id may live on a wrapper rather than on the <button>.
+    queueMicrotask(() => {
+        if (forgeClickGradioButton("install_extension_button")) return;
+        button.disabled = false;
+        button.textContent = originalText;
+    });
+    return false;
 }
 
 function config_state_confirm_restore(_, config_state_name, config_restore_type) {

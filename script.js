@@ -14,14 +14,25 @@ function gradioApp() {
  * Get the currently selected top-level UI tab button (e.g. the button that says "Extras").
  */
 function get_uiCurrentTab() {
-    return gradioApp().querySelector("#tabs > .tab-wrapper > .tab-container[role='tablist'] > button[role='tab'].selected");
+    return gradioApp().querySelector(
+        "#tabs > .tab-wrapper > .tab-container[role='tablist'] > button[role='tab'][aria-selected='true'], " +
+        "#tabs > .tab-wrapper > .tab-container[role='tablist'] > button[role='tab'].selected");
 }
 
 /**
- * Get the first currently visible top-level UI tab content (e.g. the div hosting the "txt2img" UI).
+ * Get the visible top-level tab panel. Gradio 5 nests these inside
+ * .tab-wrapper; older Gradio versions put them directly below #tabs.
  */
 function get_uiCurrentTabContent() {
-    return gradioApp().querySelector('#tabs > .tabitem[id^=tab_]:not([style*="display: none"])');
+    const tabs = gradioApp().getElementById("tabs");
+    const panels = Array.from(tabs?.querySelectorAll(
+        ":scope > .tab-wrapper > .tabitem[id^='tab_'], :scope > .tabitem[id^='tab_']") || []);
+    const tabId = get_uiCurrentTab()?.getAttribute("data-tab-id");
+    const shown = panel => panel?.isConnected && getComputedStyle(panel).display !== "none" &&
+        !!panel.getClientRects().length;
+    const selected = tabId && panels.find(panel => panel.id === "tab_" + tabId);
+    if (shown(selected)) return selected;
+    return panels.find(shown) || null;
 }
 
 /**
@@ -46,6 +57,22 @@ function getUIOption(name, fallback) {
     }
 
     return fallback;
+}
+
+/**
+ * Gradio 5 may put elem_id on a component wrapper rather than the native
+ * button. Calling .click() on that wrapper silently misses Gradio handlers.
+ * Use this for programmatic actions such as Save, checkpoint changes and
+ * invisible event targets; it does not alter ordinary user clicks.
+ */
+function forgeClickGradioButton(idOrElement) {
+    const element = typeof idOrElement === "string"
+        ? (gradioApp().getElementById(idOrElement) || document.getElementById(idOrElement))
+        : idOrElement;
+    const button = element?.matches?.("button") ? element : element?.querySelector?.("button");
+    if (!button?.isConnected || button.disabled) return false;
+    button.click();
+    return true;
 }
 
 const uiUpdateCallbacks = [];
@@ -200,14 +227,27 @@ document.addEventListener("keydown", function (e) {
 
     const tabContent = get_uiCurrentTabContent();
     if (!tabContent) return;
-    const generateButton = tabContent.querySelector("button[id$=_generate]");
-    const interruptButton = tabContent.querySelector("button[id$=_interrupt]");
-    const interruptingButton = tabContent.querySelector("button[id$=_interrupting]");
-    const skipButton = tabContent.querySelector("button[id$=_skip]");
+    // Gradio 5 frequently puts elem_id on the component wrapper, not the
+    // underlying button. Match the component and click its native child.
+    const component = suffix => tabContent.querySelector("[id$=_" + suffix + "]");
+    const native = element => element?.matches?.("button") ? element : element?.querySelector?.("button");
+    const generate = component("generate");
+    const interrupt = component("interrupt");
+    const interrupting = component("interrupting");
+    const skip = component("skip");
+    const generateButton = native(generate);
+    const interruptButton = native(interrupt);
+    const interruptingButton = native(interrupting);
+    const skipButton = native(skip);
     if (!generateButton) return;
-    const shown = button => button?.isConnected && getComputedStyle(button).display !== "none";
-    const stoppingButton = () => shown(interruptingButton) ? interruptingButton :
-        shown(interruptButton) ? interruptButton : null;
+    // Visibility is controlled on the wrapper in Forge and can also be
+    // toggled by a Gradio remount. Checking only the child's display
+    // accidentally clicks a hidden Interrupt or Skip button.
+    const shown = (element, button) => button?.isConnected && !button.disabled &&
+        element?.isConnected && !!element.getClientRects().length &&
+        !!button.getClientRects().length && getComputedStyle(element).visibility !== "hidden";
+    const stoppingButton = () => shown(interrupting, interruptingButton) ? interruptingButton :
+        shown(interrupt, interruptButton) ? interruptButton : null;
 
     if (isCtrlKey && isEnter) {
         e.preventDefault();
@@ -222,12 +262,19 @@ document.addEventListener("keydown", function (e) {
                     if (!generateButton.isConnected || !stoppingButton()) {
                         observer.disconnect();
                         if (window._interruptObserver === observer) window._interruptObserver = null;
-                        if (generateButton.isConnected) generateButton.click();
+                        // Gradio may have replaced the native Generate button.
+                        const current = native(component("generate"));
+                        if (current?.isConnected && !current.disabled) current.click();
                     }
                 });
                 window._interruptObserver = observer;
-                for (const button of [interruptButton, interruptingButton])
-                    if (button) observer.observe(button, {attributes:true, attributeFilter:["style", "class", "hidden"]});
+                // Stop controls have their style toggled on component wrappers
+                // and may be remounted; observing only native buttons misses
+                // both transitions and makes Ctrl+Enter restart unresponsive.
+                observer.observe(tabContent, {
+                    attributes:true, attributeFilter:["style", "class", "hidden"],
+                    childList:true, subtree:true,
+                });
             }
             stop.click();
         } else {
@@ -239,7 +286,7 @@ document.addEventListener("keydown", function (e) {
 
     if (isAltKey && isEnter) {
         e.preventDefault();
-        if (shown(skipButton)) skipButton.click();
+        if (shown(skip, skipButton)) skipButton.click();
         return;
     }
 
@@ -248,7 +295,7 @@ document.addEventListener("keydown", function (e) {
         const lightboxModal = document.querySelector("#lightboxModal");
 
         const isPopupActive = globalPopup && globalPopup.style.display !== "none";
-        const isLightboxFocused = document.activeElement === lightboxModal;
+        const isLightboxFocused = !!lightboxModal && document.activeElement === lightboxModal;
 
         const stop = stoppingButton();
         if (!isPopupActive && !isLightboxFocused && stop) {
@@ -262,14 +309,13 @@ document.addEventListener("keydown", function (e) {
  * Check whether an UI element is not in another hidden element or tab content
  */
 function uiElementIsVisible(el) {
-    if (el === document) {
-        return true;
-    }
-
+    if (!el || el === document) return true;
+    // A Gradio 5 image input may live in a shadow root or in a document
+    // fragment. getComputedStyle() throws for those non-Element ancestors,
+    // which used to break image pasting into otherwise visible controls.
+    if (el.nodeType !== 1) return uiElementIsVisible(el.parentNode);
     const computedStyle = getComputedStyle(el);
-    const isVisible = computedStyle.display !== "none";
-
-    if (!isVisible) return false;
+    if (computedStyle.display === "none" || computedStyle.visibility === "hidden") return false;
     return uiElementIsVisible(el.parentNode);
 }
 
@@ -294,6 +340,7 @@ Object.assign(window, {
     onOptionsChanged,
     onOptionsAvailable,
     getUIOption,
+    forgeClickGradioButton,
     uiElementIsVisible,
     uiElementInSight,
 });

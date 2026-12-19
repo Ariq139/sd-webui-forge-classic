@@ -73,6 +73,23 @@ function forgeOpenStyleDialog(trigger, id) {
     return true;
 }
 
+// A Gradio 5 textbox's reactive component value may lag the textarea when a
+// user edits a selected style and immediately clicks Save. Always serialize
+// the live editor text, not the potentially stale input arguments. The
+// selected style name still comes from Gradio's dropdown input.
+function forgeStyleSaveInputs(tab, name, prompt, negativePrompt) {
+    const root = gradioApp();
+    const read = (suffix, fallback) => {
+        const field = root.getElementById(tab + suffix) || document.getElementById(tab + suffix);
+        return field?.querySelector("textarea")?.value ?? fallback;
+    };
+    return [
+        name,
+        read("_edit_style_prompt", prompt),
+        read("_edit_style_neg_prompt", negativePrompt),
+    ];
+}
+
 function forgeStyleDialogClick(event) {
     const pointerStartedInside = forgeStylePointerStartedInside;
     forgeStylePointerStartedInside = false;

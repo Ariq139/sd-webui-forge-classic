@@ -4,6 +4,7 @@ import csv
 import os
 import typing
 import shutil
+import threading
 
 
 class PromptStyle(typing.NamedTuple):
@@ -76,6 +77,7 @@ def extract_original_prompts(style: PromptStyle, prompt, negative_prompt):
 class StyleDatabase:
     def __init__(self, paths: list[str | Path]):
         self.no_style = PromptStyle("None", "", "", None)
+        self._lock = threading.RLock()
         self.styles = {}
         self.paths = paths
         self.all_styles_files: list[Path] = []
@@ -93,6 +95,13 @@ class StyleDatabase:
         self.reload()
 
     def reload(self):
+        # An infinite generation may reload styles while the user saves a
+        # selected style. Never read a partially written CSV or expose a
+        # half-reloaded style map to a generation.
+        with self._lock:
+            self._reload_unlocked()
+
+    def _reload_unlocked(self):
         """
         Clears the style database and reloads the styles from the CSV file(s)
         matching the path used to initialize the database.
@@ -153,19 +162,45 @@ class StyleDatabase:
 
         return style_paths
 
+    def get_style(self, name: str) -> PromptStyle | None:
+        with self._lock:
+            return self.styles.get(name)
+
+    def style_names(self) -> list[str]:
+        with self._lock:
+            return list(self.styles)
+
     def get_style_prompts(self, styles):
-        return [self.styles.get(x, self.no_style).prompt for x in styles]
+        with self._lock:
+            return [self.styles.get(x, self.no_style).prompt for x in styles]
 
     def get_negative_style_prompts(self, styles):
-        return [self.styles.get(x, self.no_style).negative_prompt for x in styles]
+        with self._lock:
+            return [self.styles.get(x, self.no_style).negative_prompt for x in styles]
 
     def apply_styles_to_prompt(self, prompt, styles):
-        return apply_styles_to_prompt(prompt, [self.styles.get(x, self.no_style).prompt for x in styles])
+        return apply_styles_to_prompt(prompt, self.get_style_prompts(styles))
 
     def apply_negative_styles_to_prompt(self, prompt, styles):
-        return apply_styles_to_prompt(prompt, [self.styles.get(x, self.no_style).negative_prompt for x in styles])
+        return apply_styles_to_prompt(prompt, self.get_negative_style_prompts(styles))
+
+    def update_style(self, name: str, prompt: str, negative_prompt: str) -> None:
+        """Atomically update the selected style and persist it for future cycles."""
+        with self._lock:
+            previous = self.styles.get(name)
+            self.styles[name] = PromptStyle(name, prompt or "", negative_prompt or "", previous.path if previous else None)
+            self._save_styles_unlocked()
+
+    def remove_style(self, name: str) -> None:
+        with self._lock:
+            self.styles.pop(name, None)
+            self._save_styles_unlocked()
 
     def save_styles(self, path: str = None) -> None:
+        with self._lock:
+            self._save_styles_unlocked()
+
+    def _save_styles_unlocked(self) -> None:
         # The path argument is deprecated, but kept for backwards compatibility
 
         style_paths = self.get_style_paths()

@@ -82,10 +82,25 @@ function extract_image_from_gallery(gallery) {
 
 window.args_to_array = Array.from; // Compatibility with e.g. extensions that may expect this to be around
 
+// Gradio hides overflowed tab buttons in an alternative menu until its
+// width measurement completes. Programmatic Send-to actions must work even
+// before Forge's scrollable tab strip has restored all native buttons.
+function forgeClickTabButton(containerId, tabId, fallbackLabel) {
+    const tabs = gradioApp().getElementById(containerId);
+    if (!tabs) return false;
+    const native = tabs.querySelector(
+        `:scope > .tab-wrapper > .tab-container[role='tablist'] > button[data-tab-id="${tabId}"]`);
+    const overflow = Array.from(tabs.querySelectorAll(
+        ":scope > .tab-wrapper > .overflow-menu > .overflow-dropdown > button")).find(button =>
+        button.textContent?.trim().toLowerCase() === fallbackLabel?.toLowerCase());
+    const button = native || overflow;
+    if (!button || button.disabled) return false;
+    button.click();
+    return true;
+}
+
 function switch_main_tab(tabId) {
-    const button = gradioApp().querySelector(`#tabs > .tab-wrapper > .tab-container[role='tablist'] > button[role='tab'][data-tab-id="${tabId}"]`);
-    button?.click();
-    return Boolean(button);
+    return forgeClickTabButton("tabs", tabId, tabId);
 }
 
 function switch_to_txt2img() {
@@ -95,11 +110,14 @@ function switch_to_txt2img() {
 }
 
 function switch_to_img2img_tab(no) {
-    if (switch_main_tab("img2img")) {
-        const id = forgeImg2imgModes[no];
-        const tabs = gradioApp().getElementById("mode_img2img");
-        tabs?.querySelector(`:scope > .tab-wrapper > .tab-container[role='tablist'] > button[data-tab-id="${id}"]`)?.click();
-    }
+    if (!switch_main_tab("img2img")) return;
+    const id = forgeImg2imgModes[no];
+    if (!id) return;
+    const labels = ["img2img", "Sketch", "Inpaint", "Inpaint sketch", "Inpaint upload", "Batch"];
+    const select = () => forgeClickTabButton("mode_img2img", id, labels[no]);
+    // Gradio can remount the nested tab strip in the frame after switching
+    // the outer tab. Try once more if the initial native target is absent.
+    if (!select()) requestAnimationFrame(select);
 }
 
 function switch_to_img2img() {
@@ -353,38 +371,6 @@ function renderGalleryMode(tab) {
         if (button.getAttribute("aria-pressed") !== pressed) button.setAttribute("aria-pressed", pressed);
         if (button.disabled !== !!controller?.restoring) button.disabled = !!controller?.restoring;
     }
-    let toggle = root.getElementById(tab + "_completed_gallery_toggle");
-    if (!toggle) {
-        toggle = document.createElement("label");
-        toggle.id = tab + "_completed_gallery_toggle";
-        toggle.className = "forge-gallery-mode";
-        const checkbox = document.createElement("input");
-        checkbox.type = "checkbox";
-        checkbox.checked = forgeCompletedVisible(tab);
-        checkbox.addEventListener("change", () => {
-            forgeCompletedPreferences[tab] = checkbox.checked;
-            forgeWorkspaceStore().write("completed-visible:" + tab, checkbox.checked);
-            completedGallery(tab).reconcile();
-            if (checkbox.checked) completedGallery(tab).refresh(true);
-        });
-        toggle.append(checkbox, " Completed images");
-        toggle.title = "Show or hide the second gallery. It collapses after the final images arrive in the main gallery; click its heading to reopen.";
-    }
-    const checkbox = toggle.querySelector("input");
-    const enabled = !!getUIOption("forge_show_completed_images", true) && !getUIOption("do_not_show_images", false);
-    if (checkbox.disabled !== !enabled) checkbox.disabled = !enabled;
-    const checked = enabled && forgeCompletedVisible(tab);
-    if (checkbox.checked !== checked) checkbox.checked = checked;
-    if (toggle.parentNode !== toolbar) toolbar.appendChild(toggle);
-}
-
-const forgeCompletedPreferences = Object.create(null);
-function forgeCompletedVisible(tab) {
-    if (!(tab in forgeCompletedPreferences)) {
-        const saved = forgeWorkspaceStore().read("completed-visible:" + tab);
-        forgeCompletedPreferences[tab] = typeof saved === "boolean" ? saved : true;
-    }
-    return forgeCompletedPreferences[tab];
 }
 
 const forgeCompletedActions = new Map();
@@ -415,7 +401,14 @@ function forgeDispatchCompletedAction(tab, action, token, imageId) {
     return true;
 }
 
+function forgeLiveResultsMode() {
+    // Keep Haoming's normal live main gallery as the default. Forge mode
+    // explicitly opts into the separate retained-results projection.
+    return getUIOption("forge_live_gallery_mode", "haoming");
+}
+
 function forgePrimaryLiveWanted(tab, token) {
+    if (forgeLiveResultsMode() !== "forge" || getUIOption("do_not_show_images", false)) return false;
     const controller = generationRecovery[tab];
     const record = controller?.record;
     // Retain completed live images until the native gallery has actually
@@ -427,11 +420,10 @@ function forgePrimaryLiveWanted(tab, token) {
 function forgeNativeGalleryDelivered(tab, token) {
     const controller = generationRecovery[tab];
     const record = controller?.record;
-    if (!token || record?.token !== token || !record.serverDone || !record.delivered ||
-            record.terminal || record.recover || controller.restoring) return false;
-    // Require an accepted normal/restore receipt for this exact task, and
-    // actual image content. Keep the second gallery open for partial/failed
-    // recovery or empty results so retained completed images remain visible.
+    if (!token || record?.token !== token || !record.delivered || controller.restoring) return false;
+    // Require an accepted receipt for this task and actual native image
+    // content, even after workspace recovery. If the native gallery has no
+    // usable image, the retained fallback remains available.
     const root = gradioApp();
     const raw = root.getElementById("html_log_" + tab)?.querySelector("[data-forge-result]")?.getAttribute("data-forge-result");
     if (!raw || raw !== controller.lastReceipt ||
@@ -455,11 +447,10 @@ function forgeReuseSeedArgs(tab, generationInfo) {
 function completedGallery(tab) {
     if (!completedGalleries[tab]) completedGalleries[tab] = new ForgeCompletedGallery(tab, {
         visible: () => document.visibilityState !== "hidden" && navigator.onLine !== false,
-        enabled: () => getUIOption("forge_show_completed_images", true) && !getUIOption("do_not_show_images", false) &&
-            (forgeCompletedVisible(tab) || forgePrimaryLiveWanted(tab, generationRecovery[tab]?.record?.token)),
+        enabled: () => forgeLiveResultsMode() === "forge" && !getUIOption("do_not_show_images", false),
         primary: forgePrimaryLiveWanted,
         nativeDelivered: forgeNativeGalleryDelivered,
-        secondary: () => forgeCompletedVisible(tab),
+        secondary: () => forgeLiveResultsMode() === "forge", // independent completed gallery in Forge mode
         anchor: name => gradioApp().getElementById(name + "_gallery_container"),
         action: forgeDispatchCompletedAction,
         readPage: (name, token) => {
@@ -1012,14 +1003,17 @@ function restoreStyleDeselection(tabname) {
     if (!dropdown || dropdown.dataset.forgeStyleDeselect === "1") return;
     dropdown.dataset.forgeStyleDeselect = "1";
     dropdown.addEventListener("click", (e) => {
-        const remove = e.target.closest("div.token-remove");
-        if (remove) return;
-        const style = e.target.closest("div.token");
-        if (style) {
-            style.querySelector("div.token-remove")?.click();
-            e.preventDefault();
-            e.stopPropagation();
-        }
+        const target = e.target;
+        // Gradio can render the remove control as a <button> or a <div>.
+        // Never swallow its native click, or consume a token click when
+        // the remove control is absent.
+        if (target?.closest?.(".token-remove")) return;
+        const style = target?.closest?.(".token");
+        const remove = style?.querySelector(".token-remove");
+        if (!remove || typeof remove.click !== "function") return;
+        remove.click();
+        e.preventDefault();
+        e.stopPropagation();
     });
 }
 
@@ -1165,17 +1159,27 @@ function updateInput(target) {
 }
 
 function selectCheckpoint(name, vaeTE) {
-    const input = gradioApp().getElementById("change_checkpoint_text").querySelector("textarea");
+    const root = gradioApp();
+    const checkpointField = root.getElementById("change_checkpoint_text");
+    const input = checkpointField?.matches?.("input, textarea")
+        ? checkpointField : checkpointField?.querySelector("input, textarea");
+    const modulesField = vaeTE ? root.getElementById("change_modules_text") : null;
+    const modules = modulesField?.matches?.("input, textarea")
+        ? modulesField : modulesField?.querySelector("input, textarea");
+    // Do not submit a stale checkpoint/VAEs when Gradio remounts the fields.
+    if (!input || (vaeTE && !modules)) {
+        console.warn("Checkpoint selection unavailable: model inputs are not ready.");
+        return false;
+    }
     input.value = name;
     updateInput(input);
 
     if (vaeTE) {
-        const modules = gradioApp().getElementById("change_modules_text").querySelector("textarea");
         modules.value = JSON.stringify(vaeTE);
         updateInput(modules);
     }
 
-    gradioApp().getElementById("change_checkpoint").click();
+    return forgeClickGradioButton("change_checkpoint");
 }
 
 function currentImg2imgSourceResolution(w, h, r) {
@@ -1204,7 +1208,7 @@ function updateImg2imgResizeToTextAfterChangingImage() {
     // There may be a better solution, but this is simple and straightforward so I'm going with it.
 
     setTimeout(function () {
-        gradioApp().getElementById("img2img_update_resize_to").click();
+        forgeClickGradioButton("img2img_update_resize_to");
     }, 500);
 
     return [];

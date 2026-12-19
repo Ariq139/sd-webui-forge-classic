@@ -7,6 +7,15 @@ let contextMenuInit = function () {
     };
 
     let trigger = null;
+    const generateContextMenuTargets = new Set([
+        "txt2img_generate", "txt2img_interrupt", "txt2img_interrupting",
+        "img2img_generate", "img2img_interrupt", "img2img_interrupting",
+    ]);
+
+    function generateContextMenuDisabled(element) {
+        return generateContextMenuTargets.has(element?.id) &&
+            getUIOption("forge_show_generate_context_menu", true) === false;
+    }
 
     function closeContextMenu(restoreFocus = false) {
         const menu = gradioApp().querySelector("#context-menu");
@@ -21,46 +30,39 @@ let contextMenuInit = function () {
     function showContextMenu(event, element, menuEntries) {
         closeContextMenu();
         if (!menuEntries.length) return;
-        const baseStyle = window.getComputedStyle(uiCurrentTab || element);
+        // Render inside the themed Gradio container. A tab button often has
+        // a transparent background; copying its computed shorthand into the
+        // popup leaves menu text painted over the gallery on mobile.
+        const root = gradioApp();
+        const surface = root.querySelector(".gradio-container") || root;
         const contextMenu = document.createElement("nav");
         contextMenu.id = "context-menu";
         contextMenu.setAttribute("aria-label", "Generation actions");
-        contextMenu.style.background = baseStyle.background;
-        contextMenu.style.position = "fixed";
-        contextMenu.style.boxSizing = "border-box";
-        contextMenu.style.overflow = "auto";
-        contextMenu.style.color = baseStyle.color;
-        contextMenu.style.fontFamily = baseStyle.fontFamily;
         const viewport = window.visualViewport;
         const left = viewport?.offsetLeft ?? 0;
         const top = viewport?.offsetTop ?? 0;
         const width = viewport?.width ?? document.documentElement.clientWidth;
         const height = viewport?.height ?? document.documentElement.clientHeight;
-        contextMenu.style.maxWidth = Math.max(1, width - 16) + "px";
+        contextMenu.style.maxWidth = Math.max(1, Math.min(300, width - 16)) + "px";
         contextMenu.style.maxHeight = Math.max(1, height - 16) + "px";
 
         const contextMenuList = document.createElement("ul");
         contextMenuList.className = "context-menu-items";
         contextMenu.append(contextMenuList);
         for (const entry of menuEntries) {
-            const action = document.createElement("a");
-            action.tabIndex = 0;
-            action.setAttribute("role", "button");
+            const item = document.createElement("li");
+            const action = document.createElement("button");
+            action.type = "button";
             action.innerHTML = entry.name;
             action.addEventListener("click", function (e) {
                 e.stopPropagation();
                 closeContextMenu(true);
                 entry.func();
             });
-            action.addEventListener("keydown", e => {
-                if (e.key !== "Enter" && e.key !== " ") return;
-                e.preventDefault();
-                e.stopPropagation();
-                action.click();
-            });
-            contextMenuList.append(action);
+            item.append(action);
+            contextMenuList.append(item);
         }
-        gradioApp().appendChild(contextMenu);
+        surface.appendChild(contextMenu);
 
         const x = event.clientX ?? left;
         const y = event.clientY ?? top;
@@ -71,7 +73,7 @@ let contextMenuInit = function () {
         contextMenu.style.top = Math.max(top + 8, Math.min(y, maxY)) + "px";
         trigger = element;
         if (trigger) trigger.setAttribute("aria-expanded", "true");
-        contextMenu.querySelector("a")?.focus({preventScroll: true});
+        contextMenu.querySelector("button")?.focus({preventScroll: true});
     }
 
     function appendContextMenuOption(targetElementSelector, entryName, entryFunction) {
@@ -107,6 +109,8 @@ let contextMenuInit = function () {
     }
 
     function addContextMenuEventListener() {
+        // Applying Settings may disable the menu while it is already visible.
+        if (generateContextMenuDisabled(trigger)) closeContextMenu();
         if (eventListenerApplied) return;
         const root = gradioApp();
         root.addEventListener("click", function (e) {
@@ -124,6 +128,12 @@ let contextMenuInit = function () {
                 }
             });
             if (target) {
+                // Do not consume the event when hidden; native Generate and
+                // Interrupt clicks and other extensions' menus still work.
+                if (generateContextMenuDisabled(target)) {
+                    closeContextMenu();
+                    return;
+                }
                 e.preventDefault();
                 showContextMenu(e.type === "touchstart" ? e.touches[0] : e, target, entries);
             } else {
