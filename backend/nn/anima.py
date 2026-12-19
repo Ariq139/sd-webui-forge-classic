@@ -16,7 +16,7 @@ from einops.layers.torch import Rearrange
 from torch import nn
 from torchvision.transforms import InterpolationMode, functional
 
-from backend.args import dynamic_args
+from backend.args import args, dynamic_args
 from backend.attention import attention_function
 from backend import memory_management
 from backend.memory_management import is_device_mps
@@ -48,6 +48,12 @@ BLOCK_MAPPINGS: Final[dict[tuple[int, int], list[int]]] = {
 
 def _fn(x: torch.Tensor, _norm: nn.Module, y: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
     return norm_affine(_norm, x, y, z)
+
+
+if args.ck_anima:
+
+    def _fn(x: torch.Tensor, _norm: nn.LayerNorm, y: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
+        return ck.adaln(x, y.to(x.dtype), z.to(x.dtype), _norm.eps)
 
 
 # region DiT
