@@ -146,9 +146,14 @@ class Extension:
 
         try:
             d = cache.cached_data_for_file("extensions-git", self.name, os.path.join(self.path, ".git"), read_from_repo)
-            self.from_dict(d)
+            if d is not None:
+                self.from_dict(d)
         except FileNotFoundError:
             pass
+        except OSError:
+            # Git can update its metadata while it is being read. Use the
+            # information already collected without caching an unstable result.
+            read_from_repo()
 
         self.status = "unknown" if self.status == "" else self.status
 

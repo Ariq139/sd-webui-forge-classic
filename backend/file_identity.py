@@ -1,6 +1,7 @@
 """Exact file hashes and identity-bound cache records (no model dependencies)."""
 import hashlib
 import os
+import stat
 from threading import Lock
 
 
@@ -18,11 +19,14 @@ def stat_identity(stat):
 
 def file_identity(filename):
     path = canonical_path(filename)
+    path_stat = os.stat(path)
+    if stat.S_ISDIR(path_stat.st_mode):
+        return (path, *stat_identity(path_stat))
     if os.name == "nt":
         # Windows path stat and handle stat can report different ctimes.
         with open(path, "rb", buffering=0) as handle:
             return (path, *stat_identity(os.fstat(handle.fileno())))
-    return (path, *stat_identity(os.stat(path)))
+    return (path, *stat_identity(path_stat))
 
 
 def stable_sha256(filename):
