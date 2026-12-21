@@ -196,11 +196,14 @@ class WeightPrefetch:
             return
         from backend.performance_profile import feature_value, should_stage_second
         adaptive = deep and feature_value(args, "adaptive_prefetch")
-        # More distant overlap only follows repeated *exposed* transfer stalls.
-        # Until then preserve the existing bounded three-stage Krea window.
-        measured_wait = (self.timing is not None and self.timing.wait_samples >= 3
-                         and self.timing.wait_ms >= 0.25)
-        distance = 6 if adaptive and measured_wait else 3
+        distance = 3
+        if (adaptive and self.timing is not None and self.timing.wait_samples >= 3
+                and self.timing.wait_ms >= 0.25):
+            distance = 6
+            if getattr(args, "experimental_performance", False):
+                from backend.prefetch_lookahead_policy import adaptive_distance
+                distance = adaptive_distance(self.timing.copy_ms, self.timing.compute_ms,
+                                             self.timing.wait_ms, self.timing.wait_samples)
         if self.krea_offloaded is not None:
             from backend.krea_txt2img import prefetch_targets
             targets = prefetch_targets(self.krea_offloaded, index, adaptive, distance=distance)

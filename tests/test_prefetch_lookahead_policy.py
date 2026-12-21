@@ -1,10 +1,23 @@
 """Timing policy tests require only the Python standard library."""
 import unittest
 
-from backend.prefetch_lookahead_policy import prefer_deeper, eligible_targets
+from backend.prefetch_lookahead_policy import (
+    adaptive_distance,
+    eligible_targets,
+    prefer_deeper,
+)
 
 
 class LookaheadPolicyTests(unittest.TestCase):
+    def test_adaptive_distance_uses_measured_transfer_to_compute_ratio(self):
+        self.assertEqual(adaptive_distance(4.0, 1.0, 0.3, 3), 4)
+        self.assertEqual(adaptive_distance(4.2, 1.0, 0.3, 3), 5)
+        self.assertEqual(adaptive_distance(20.0, 1.0, 0.3, 3), 6)
+        self.assertEqual(adaptive_distance(4.0, 1.0, 0.2, 8), 3)
+        self.assertEqual(adaptive_distance(4.0, 1.0, 0.3, 2), 3)
+        self.assertEqual(adaptive_distance(float("nan"), 1.0, 1.0, 3), 3)
+        self.assertEqual(adaptive_distance(4.0, 1.0, float("nan"), 3), 3)
+
     def test_exposed_stall_overrides_service_ratio(self):
         self.assertTrue(prefer_deeper(0.3, 1.0, 0.5, 3, False))
 

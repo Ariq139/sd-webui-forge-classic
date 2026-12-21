@@ -29,6 +29,8 @@ logger = logging.getLogger("ltx2_video")
 _pipeline = None
 _pipeline_key = None
 _pipeline_lock = threading.RLock()
+_upsampler = None
+_upsampler_key = None
 _ltx_components = []
 _preset_bound = False
 _DECODER_ROOTS = (
@@ -246,6 +248,57 @@ def _load_prunavaed(path: str, dtype: torch.dtype):
     raise ValueError("Select a local Diffusers VAE directory containing config.json and weights.")
 
 
+def _upsampler_identity(path: str, dtype: torch.dtype):
+    """Use local artifact metadata to invalidate the one-entry CPU cache."""
+    root = os.path.realpath(path)
+    artifacts = []
+
+    def raise_walk_error(error):
+        raise error
+
+    try:
+        for directory, subdirs, filenames in os.walk(root, onerror=raise_walk_error):
+            subdirs.sort()
+            for filename in sorted(filenames):
+                if os.path.splitext(filename)[1].lower() not in (".bin", ".ckpt", ".json", ".pt", ".safetensors", ".sft"):
+                    continue
+                full_path = os.path.join(directory, filename)
+                stat = os.stat(full_path)
+                artifacts.append((os.path.relpath(full_path, root), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino))
+    except OSError:
+        return None
+    if not artifacts:
+        return None
+    return root, str(dtype), tuple(artifacts)
+
+
+def _release_cached_upsampler(expected=None):
+    global _upsampler, _upsampler_key
+
+    if expected is not None and _upsampler is not expected:
+        return
+    _upsampler = None
+    _upsampler_key = None
+
+
+def _get_upsampler(path: str, dtype: torch.dtype):
+    global _upsampler, _upsampler_key
+
+    from diffusers.pipelines.ltx2.latent_upsampler import LTX2LatentUpsamplerModel
+
+    key = None if memory_management.host_pressure_level() else _upsampler_identity(path, dtype)
+    if key is not None and _upsampler is not None and _upsampler_key == key:
+        return _upsampler, True
+    _release_cached_upsampler()
+    upsampler = LTX2LatentUpsamplerModel.from_pretrained(
+        path, torch_dtype=dtype, local_files_only=True)
+    if key is not None:
+        upsampler.to("cpu")
+        _upsampler, _upsampler_key = upsampler, key
+        return upsampler, True
+    return upsampler, False
+
+
 def _get_pipeline(model_path: str, prunavaed_path: str, precision: str, offload: str, attention_backend: str, compile_enabled: bool, prompt_cache: bool, image_mode: bool, quantization: str = "Checkpoint"):
     global _pipeline, _pipeline_key
 
@@ -258,6 +311,8 @@ def _get_pipeline(model_path: str, prunavaed_path: str, precision: str, offload:
     key = (model_path, prunavaed_path, str(dtype), str(device), offload, attention_backend, bool(compile_enabled), bool(prompt_cache), bool(image_mode), quantization)
 
     with _pipeline_lock:
+        if _upsampler is not None and memory_management.host_pressure_level():
+            _release_cached_upsampler()
         if _pipeline is not None and _pipeline_key == key:
             return _pipeline
 
@@ -291,15 +346,15 @@ def unload():
     global _pipeline, _pipeline_key
 
     with _pipeline_lock:
-        if _pipeline is None:
-            _pipeline_key = None
-            return
-
         pipe, _pipeline = _pipeline, None
         _pipeline_key = None
+        if pipe is None and _upsampler is None:
+            return
         try:
-            native_runtime.release_runtime(pipe)
+            if pipe is not None:
+                native_runtime.release_runtime(pipe)
         finally:
+            _release_cached_upsampler()
             del pipe
             gc.collect()
             memory_management.soft_empty_cache(force=True)
@@ -504,10 +559,9 @@ def generate(
                 if refine is not None:
                     if shared.state.interrupted or shared.state.stopping_generation or shared.state.skipped:
                         raise _LTXInterrupted()
-                    from diffusers.pipelines.ltx2.latent_upsampler import LTX2LatentUpsamplerModel
                     shared.state.textinfo = "LTX-2.3: latent upsampling"
-                    upsampler = LTX2LatentUpsamplerModel.from_pretrained(
-                        upsampler_path, torch_dtype=_default_dtype(precision), local_files_only=True)
+                    upsampler, retained_upsampler = _get_upsampler(upsampler_path, _default_dtype(precision))
+                    upsampled = False
                     try:
                         from types import SimpleNamespace
                         before = SimpleNamespace(shape=tuple(video.shape))
@@ -516,7 +570,17 @@ def generate(
                             video = upsampler(video.to(device=_device(), dtype=_default_dtype(precision)))
                         native_runtime.refinement_geometry(before, video, audio, width=width, height=height, frames=frames,
                                                            spatial_ratio=spatial_ratio, temporal_ratio=temporal_ratio)
+                        upsampled = True
                     finally:
+                        if retained_upsampler:
+                            if not upsampled or memory_management.host_pressure_level():
+                                _release_cached_upsampler(upsampler)
+                            else:
+                                try:
+                                    upsampler.to("cpu")
+                                except Exception:
+                                    _release_cached_upsampler(upsampler)
+                                    logger.exception("Failed to return the LTX latent upsampler to CPU")
                         del upsampler
                         memory_management.soft_empty_cache(force=True)
                     if shared.state.interrupted or shared.state.stopping_generation or shared.state.skipped:

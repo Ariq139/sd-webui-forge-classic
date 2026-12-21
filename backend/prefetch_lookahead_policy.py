@@ -1,8 +1,9 @@
 """Conservative nonblocking CUDA prefetch lookahead hysteresis.
 
-Only completed timing events can affect this hint. It does not change memory
-budgets or prefetch admission, and unknown timings retain prior behavior.
+Only completed timing events can widen the search window. Memory budgets and
+per-buffer admission stay authoritative; unknown timings retain prior behavior.
 """
+from math import ceil, isfinite
 
 
 def prefer_deeper(copy_ms, compute_ms, wait_ms, wait_samples, previous):
@@ -15,6 +16,23 @@ def prefer_deeper(copy_ms, compute_ms, wait_ms, wait_samples, previous):
     if copy_ms > 0.85 * compute_ms:
         return True
     return previous
+
+
+def adaptive_distance(copy_ms, compute_ms, wait_ms, wait_samples, *, base=3, maximum=6):
+    """Estimate how many blocks of lead time a measured transfer needs.
+
+    The caller still applies the existing staging budget and candidate-count
+    limits. Incomplete or invalid measurements keep the conservative window.
+    """
+    base = max(1, int(base))
+    maximum = max(base, int(maximum))
+    if (wait_samples < 3 or not isfinite(wait_ms) or wait_ms < 0.25
+            or not isfinite(copy_ms) or not isfinite(compute_ms)
+            or copy_ms <= 0 or compute_ms <= 0):
+        return base
+    if copy_ms >= maximum * compute_ms:
+        return maximum
+    return min(maximum, max(base, ceil(copy_ms / compute_ms)))
 
 
 def eligible_targets(offloaded, index, deep, *, distance=3):
