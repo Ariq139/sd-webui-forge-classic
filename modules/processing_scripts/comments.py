@@ -37,6 +37,12 @@ class ScriptComments(scripts.Script):
         p.all_prompts = [strip_comments(x) for x in p.all_prompts]
         p.all_negative_prompts = [strip_comments(x) for x in p.all_negative_prompts]
 
+        if shared.opts.save_prompt_comments:
+            # Pair raw comments with the actual text they belonged to.
+            # Another processing callback may expand or replace the lists.
+            p._all_prompts_stripped_c = p.all_prompts.copy()
+            p._all_negative_prompts_stripped_c = p.all_negative_prompts.copy()
+
         p.main_prompt = strip_comments(p.main_prompt)
         p.main_negative_prompt = strip_comments(p.main_negative_prompt)
 

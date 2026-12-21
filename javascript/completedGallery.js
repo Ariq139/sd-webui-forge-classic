@@ -81,6 +81,7 @@ class ForgeCompletedGallery {
         this.retryThumbnails = false;
         this.pageError = "";
         this.pageRetryTimer = null;
+        this.pageFailures = 0;
     }
 
     hasCard(card) {
@@ -182,6 +183,7 @@ class ForgeCompletedGallery {
         this.secondaryOpen = true;
         this.state.reset(token);
         this.pageError = "";
+        this.pageFailures = 0;
         this.retryThumbnails = false;
         if (token) this.state.wanted = this.env.readPage?.(this.tab, token) ?? -1;
         this.selectNewest = this.state.wanted === -1;
@@ -232,8 +234,10 @@ class ForgeCompletedGallery {
         if (!this.state.token || !this.env.visible()) return;
         const wasPaused = this.paused;
         this.paused = false;
+        if (wasPaused) this.pageFailures = 0;
         this.reconcile();
-        if (wasPaused || !this.state.page || !this.cards.size) this.refresh();
+        if (wasPaused || !this.state.page || !this.cards.size ||
+                this.state.revision !== this.state.summary?.revision || this.pageError) this.refresh();
         else {
             for (const card of this.cards.values()) if (card.entry.available) card.failed = false;
             this.pump();
@@ -593,6 +597,7 @@ class ForgeCompletedGallery {
     async refresh(force = false) {
         if (this.paused || !this.state.token || !this.env.visible() || !this.env.enabled()) return;
         if (this.pageRequest && !force) return;
+        if (force) this.pageFailures = 0;
         this.pageRequest?.abort();
         if (this.pageRetryTimer !== null) clearTimeout(this.pageRetryTimer);
         this.pageRetryTimer = null;
@@ -602,12 +607,13 @@ class ForgeCompletedGallery {
         const token = this.state.token, wanted = this.state.wanted;
         this.reconcile();
         const timeout = setTimeout(() => controller.abort(), 15000);
-        let again = false;
+        let again = false, retryDelay = 500;
         try {
             const response = await this.post("./internal/completed-gallery", {page: wanted}, controller.signal);
             if (!response.ok) throw new Error("Page request failed");
             const page = await response.json();
             if (controller.signal.aborted || this.pageRequest !== controller || this.state.token !== token) return;
+            this.pageFailures = 0;
             const previousAttempt = this.state.summary?.attempt;
             const accepted = this.state.accept(token, wanted, page);
             const attemptChanged = previousAttempt !== undefined && this.state.summary?.attempt !== previousAttempt;
@@ -635,15 +641,20 @@ class ForgeCompletedGallery {
                 this.pageError = "Completed results are no longer available. Check saved output files.";
             }
         } catch (_) {
-            if (this.pageRequest === controller && this.state.token === token)
+            if (this.pageRequest === controller && this.state.token === token) {
                 this.pageError = "Could not refresh completed images. Tap Latest to retry.";
+                // A final status may be followed by no further progress
+                // polls. Retry transient page errors independently, bounded.
+                again = ++this.pageFailures <= 4;
+                retryDelay = Math.min(8000, 500 * 2 ** this.pageFailures);
+            }
         } finally {
             clearTimeout(timeout);
             if (this.pageRequest === controller) {
                 this.pageRequest = null;
                 this.reconcile();
                 if (again && !this.paused && this.pageRetryTimer === null) {
-                    this.pageRetryTimer = setTimeout(() => { this.pageRetryTimer = null; this.refresh(); }, 500);
+                    this.pageRetryTimer = setTimeout(() => { this.pageRetryTimer = null; this.refresh(); }, retryDelay);
                 }
             }
         }

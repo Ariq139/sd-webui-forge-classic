@@ -227,6 +227,13 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
         divProgress = null;
         clearTimeout(progressTimer);
         clearTimeout(previewTimer);
+        if (mobile) {
+            document.removeEventListener("visibilitychange", resumeMobilePreview);
+            window.removeEventListener("pageshow", resumeMobilePreview);
+            window.removeEventListener("focus", resumeMobilePreview);
+            window.removeEventListener("online", resumeMobilePreview);
+            window.removeEventListener("offline", resumeMobilePreview);
+        }
         if (progressRequest && progressRequest.readyState !== 4) progressRequest.abort();
         if (previewRequest && previewRequest.readyState !== 4) previewRequest.abort();
         if (notify) atEnd(response);
@@ -304,11 +311,28 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
         );
     };
 
+    function resumeMobilePreview() {
+        if (!divProgress || !mobile || !gallery) return;
+        clearTimeout(previewTimer);
+        previewTimer = null;
+        if (document.hidden || navigator.onLine === false) {
+            previewRequest?.abort();
+            return;
+        }
+        // A suspended browser may never run the old timer. Restart only
+        // if no preview request is in flight; its finally block reschedules.
+        previewFailures = 0;
+        if (!previewRequest) pollMobilePreview();
+    }
+
     async function pollMobilePreview() {
-        if (!divProgress || document.hidden) return;
+        if (!divProgress || document.hidden || navigator.onLine === false || previewRequest) return;
         const policy = mobilePolicy();
         const schedule = delay => {
-            if (divProgress && !document.hidden) previewTimer = setTimeout(pollMobilePreview, delay);
+            if (divProgress && !document.hidden && navigator.onLine !== false) {
+                clearTimeout(previewTimer);
+                previewTimer = setTimeout(pollMobilePreview, delay);
+            }
         };
         if (!mobileActive || !getUIOption("live_previews_enable", true)) {
             schedule(2000);
@@ -355,7 +379,8 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
             mobileFrame = frame;
             previewFailures = 0;
         } catch (_) {
-            previewFailures = Math.min(previewFailures + 1, 4);
+            if (!controller.signal.aborted || (!document.hidden && navigator.onLine !== false))
+                previewFailures = Math.min(previewFailures + 1, 4);
         } finally {
             clearTimeout(timeout);
             if (url) URL.revokeObjectURL(url);
@@ -417,8 +442,14 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
     funProgress(id_task, 0);
 
     if (gallery) {
-        if (mobile) pollMobilePreview();
-        else funLivePreview(id_task, 0);
+        if (mobile) {
+            document.addEventListener("visibilitychange", resumeMobilePreview);
+            window.addEventListener("pageshow", resumeMobilePreview);
+            window.addEventListener("focus", resumeMobilePreview);
+            window.addEventListener("online", resumeMobilePreview);
+            window.addEventListener("offline", resumeMobilePreview);
+            pollMobilePreview();
+        } else funLivePreview(id_task, 0);
     }
     return () => removeProgressBar(false);
 }

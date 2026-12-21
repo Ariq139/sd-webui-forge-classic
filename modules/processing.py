@@ -32,6 +32,7 @@ from backend.image_postprocessing import can_decode_direct_pixels, chw_to_uint8
 from backend.modules.k_prediction import rescale_zero_terminal_snr_sigmas
 from backend.utils import hash_tensor
 from modules.latent_retention import retain_latents, scripts_require_latents
+from modules import forge_prompt_metadata
 from modules.grid_policy import DEFAULT_THRESHOLD, requested_images, completed_images, skip_automatic_grid
 from modules import infinite_generation as inf
 from modules import batch_planning, grouped_inputs, devices, errors, extra_networks, images, infotext_utils, masking, profiling, prompt_parser, rng, scripts, script_callbacks, sd_samplers, sd_samplers_common, sd_unet, sd_vae_approx
@@ -425,7 +426,7 @@ class StableDiffusionProcessing:
         """Returns parameters that invalidate the cond cache if changed"""
 
         return (
-            required_prompts,
+            forge_prompt_metadata.conditioning_signature(required_prompts),
             steps,
             hires_steps,
             extra_network_data,
@@ -1309,7 +1310,11 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
         and not _is_video and not opts.do_not_show_images
         and opts.live_previews_enable
     )
-    preview_completed = preview_fallback and not stream_completed
+    # Haoming normally shows native sampling/completed previews, even
+    # when the retained ledger publishes the same completed image. The
+    # ledger is needed independently to recover missed mobile batches.
+    preview_completed = preview_fallback and (not stream_completed or
+        getattr(opts, "forge_live_gallery_mode", "haoming") == "haoming")
     grouped_img2img = isinstance(p, StableDiffusionProcessingImg2Img) and (batch_plan is not None or p.infinite_generation)
     if grouped_img2img:
         if _is_video or args.dynamic_args.pid or getattr(p, "init_latent", None) is not None:
@@ -1470,8 +1475,8 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
                 break
 
             batch_prompts = list(p.prompts)
-            batch_negative_prompts = list(p.negative_prompts)
             p.parse_extra_network_prompts()
+            parsed_batch_prompts = list(p.prompts)
 
             if not p.disable_extra_networks:
                 with phase("request/extra networks and LoRA"):
@@ -1481,6 +1486,20 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
 
             if p.scripts is not None:
                 p.scripts.process_batch(p, batch_number=n, prompts=p.prompts, seeds=p.seeds, subseeds=p.subseeds)
+
+            # Freeze the per-image text actually going into conditioning.
+            # Preserve extra-network tags when the callback did not change
+            # the parsed prompt; never substitute the original template.
+            batch_prompts = forge_prompt_metadata.effective_batch(
+                batch_prompts, parsed_batch_prompts, p.prompts)
+            batch_negative_prompts = list(p.negative_prompts)
+            forge_prompt_metadata.record_batch(p, batch_indices, batch_prompts, batch_negative_prompts)
+            info_prompts, info_negative_prompts = batch_prompts, batch_negative_prompts
+            if not p.infinite_generation and opts.save_prompt_comments:
+                info_prompts = forge_prompt_metadata.matching_comments(
+                    p, "prompts", batch_indices, batch_prompts)
+                info_negative_prompts = forge_prompt_metadata.matching_comments(
+                    p, "negative_prompts", batch_indices, batch_negative_prompts)
 
             with phase("request/conditioning"):
                 p.setup_conds()
@@ -1588,34 +1607,19 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
             if p.scripts is not None:
                 p.scripts.postprocess_batch(p, x_samples_ddim, batch_number=n)
 
-                if p.infinite_generation:
-                    p.prompts = batch_prompts
-                    p.negative_prompts = batch_negative_prompts
-                elif batch_plan is not None:
-                    p.prompts = [p.all_prompts[index] for index in batch_indices]
-                    p.negative_prompts = [p.all_negative_prompts[index] for index in batch_indices]
-                else:
-                    p.prompts = p.all_prompts[n * p.batch_size : (n + 1) * p.batch_size]
-                    p.negative_prompts = p.all_negative_prompts[n * p.batch_size : (n + 1) * p.batch_size]
-
+            # Do not reconstruct the batch from an earlier global template.
+            # Keep the sampled prompt snapshot separate from mutable hooks.
+            p.prompts = list(batch_prompts)
+            p.negative_prompts = list(batch_negative_prompts)
+            if p.scripts is not None:
                 batch_params = scripts.PostprocessBatchListArgs(list(x_samples_ddim))
                 p.scripts.postprocess_batch_list(p, batch_params, batch_number=n)
                 x_samples_ddim = batch_params.images
 
             def infotext(index=0, use_main_prompt=False):
-                if p.infinite_generation:
-                    return create_infotext(p, batch_prompts, p.seeds, p.subseeds, use_main_prompt=use_main_prompt, index=index, all_negative_prompts=batch_negative_prompts)
-
-                if not p.infinite_generation and opts.save_prompt_comments and hasattr(p, "_all_prompts_c") and hasattr(p, "_all_negative_prompts_c"):
-                    if batch_plan is not None:
-                        _prompts = [p._all_prompts_c[batch_index] for batch_index in batch_indices]
-                        _negative_prompts = [p._all_negative_prompts_c[batch_index] for batch_index in batch_indices]
-                    else:
-                        _prompts = p._all_prompts_c[n * p.batch_size : (n + 1) * p.batch_size]
-                        _negative_prompts = p._all_negative_prompts_c[n * p.batch_size : (n + 1) * p.batch_size]
-                    return create_infotext(p, _prompts, p.seeds, p.subseeds, use_main_prompt=False, index=index, all_negative_prompts=_negative_prompts)
-
-                return create_infotext(p, p.prompts, p.seeds, p.subseeds, use_main_prompt=use_main_prompt, index=index, all_negative_prompts=p.negative_prompts)
+                return create_infotext(p, info_prompts, p.seeds, p.subseeds,
+                    use_main_prompt=use_main_prompt, index=index,
+                    all_negative_prompts=info_negative_prompts)
 
             save_samples = p.save_samples(is_video=_is_video)
             completed_batch = [] if stream_completed else None
@@ -1629,9 +1633,8 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
                 original_index = batch_indices[min(sample_index, len(batch_indices) - 1)]
                 script_image_index = original_index if batch_plan is not None else i + p.iteration * p.batch_size
                 p._current_output_index = original_index if batch_plan is not None else None
-                image_prompts = batch_prompts if p.infinite_generation else p.prompts
-                prompt_index = min(sample_index, len(image_prompts) - 1)
-                image_prompt = image_prompts[prompt_index]
+                prompt_index = min(sample_index, len(batch_prompts) - 1)
+                image_prompt = batch_prompts[prompt_index]
                 output_start = len(output_images)
                 x_sample = x_sample.cpu().numpy()
                 if x_sample.ndim != 3 or x_sample.shape[0] not in (1, 3, 4):
@@ -1765,8 +1768,8 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
                         last_completed_image = completed_batch[-1][0]
                 completed_batch.clear()
 
-            # Do not duplicate a successful ledger image. If the latest
-            # publication failed, expose a bounded real-image native preview.
+            # Expose a bounded completed preview for Haoming, or when
+            # ledger publication failed. Forge mode uses the ledger itself.
             if last_completed_image is not None and not state.interrupted and not state.skipped:
                 try:
                     preview = last_completed_image.copy()
@@ -1895,7 +1898,9 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
                     grids.append(grid)
                     returned_bytes += image_bytes(grid)
                 if opts.grid_save:
-                    grid_info = text if p.infinite_generation else infotext(use_main_prompt=True)
+                    # The saved grid and returned grid share the first image's
+                    # resolved metadata, rather than the final batch's template.
+                    grid_info = text
                     images.save_image(grid, p.outpath_grids, "grid", p.all_seeds[0], p.all_prompts[0], opts.grid_format, info=grid_info, short_filename=not opts.grid_extended_filename, p=p, grid=True, suffix=f"-page-{page_index + 1:04d}" if grid_budget and len(page) < len(output_images) else "")
             if grids:
                 output_images[:0] = grids
