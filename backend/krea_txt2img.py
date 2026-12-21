@@ -157,9 +157,8 @@ def live_reserve(shape, patch, width, mlp_width, element, text_tokens):
 
 def prefetch_targets(offloaded, index, deep, *, distance=3):
     """Skip resident stages while preserving execution order and bounded lookahead."""
-    end = min(len(offloaded), index + 1 + distance)
-    targets = [i for i in range(index + 1, end) if offloaded[i]]
-    return targets[:2 if deep else 1]
+    from backend.prefetch_lookahead_policy import eligible_targets
+    return list(eligible_targets(offloaded, index, deep, distance=distance))
 
 
 from backend.activation_workspace import ActivationScratch

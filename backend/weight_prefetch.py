@@ -167,35 +167,60 @@ class WeightPrefetch:
                 remaining.append((entry, event))
         self.retired = remaining
 
+    def _potential_cpu_stage(self, block, dtype):
+        """Advisory only: stage() remains authoritative for every transfer."""
+        from backend.anima_schedule import cached_modulation_modules
+        cached = cached_modulation_modules(block)
+        skip = self.cached_module_filter(block) if self.cached_module_filter is not None else ()
+        for module in self._modules(block):
+            if module in cached or module in skip or module in self.pending or module in self.in_use:
+                continue
+            source = getattr(module, "weight", None)
+            if (not isinstance(source, torch.Tensor) or source.device.type != "cpu"
+                    or getattr(module, "bias_function", None)
+                    or getattr(module, "weight_scale", None) is not None
+                    or getattr(module, "_forward_hooks", None)
+                    or getattr(module, "_forward_pre_hooks", None)
+                    or any(key in vars(module) for key in ("forward", "_forward", "_call_impl"))):
+                continue
+            if (source.dtype == dtype or getattr(args, "pin_quantized_weights", False)
+                    or getattr(source, "gguf_cls", None) is not None and not getattr(source, "baked", False)):
+                return True
+        return False
+
     def stage_ahead(self, blocks, index, dtype):
-        """One-block overlap by default; admit a second only with spare budget."""
+        """Stage the next offloaded block, not a resident gap, under the same cap."""
         self._timing_copy = None
         deep = self.timing.poll() if self.timing is not None else True
         if index + 1 >= len(blocks):
             return
+        from backend.performance_profile import feature_value, should_stage_second
+        adaptive = deep and feature_value(args, "adaptive_prefetch")
+        # More distant overlap only follows repeated *exposed* transfer stalls.
+        # Until then preserve the existing bounded three-stage Krea window.
+        measured_wait = (self.timing is not None and self.timing.wait_samples >= 3
+                         and self.timing.wait_ms >= 0.25)
+        distance = 6 if adaptive and measured_wait else 3
         if self.krea_offloaded is not None:
             from backend.krea_txt2img import prefetch_targets
-            from backend.performance_profile import feature_value, should_stage_second
-            targets = prefetch_targets(self.krea_offloaded, index,
-                                       deep and feature_value(args, "adaptive_prefetch"))
-            if not targets:
-                return
-            first = blocks[targets[0]]
-            measure = self.timing is not None and index % 4 == 0 and len(self.timing.pending) < 16
-            self.stage(first, dtype, measure=measure)
-            if len(targets) == 2 and should_stage_second(self.budget, self.bytes,
-                                                       any(m in self.pending for m in self._modules(first))):
-                self.stage(blocks[targets[1]], dtype)
+            targets = prefetch_targets(self.krea_offloaded, index, adaptive, distance=distance)
+        elif feature_value(args, "adaptive_prefetch"):
+            from backend.prefetch_lookahead_policy import eligible_targets
+            bitmap = [False] * len(blocks)
+            for target in range(index + 1, min(len(blocks), index + 1 + distance)):
+                bitmap[target] = self._potential_cpu_stage(blocks[target], dtype)
+            targets = eligible_targets(bitmap, index, adaptive, distance=distance)
+        else:
+            # Preserve the original i+1 policy when adaptive prefetch is off.
+            targets = (index + 1,)
+        if not targets:
             return
-        first = blocks[index + 1]
-        # Sample one block in four; do not synchronize to obtain measurements.
+        first = blocks[targets[0]]
         measure = self.timing is not None and index % 4 == 0 and len(self.timing.pending) < 16
         self.stage(first, dtype, measure=measure)
-        from backend.performance_profile import feature_value
-        if (deep and feature_value(args, "adaptive_prefetch") and index + 2 < len(blocks)):
-            from backend.performance_profile import should_stage_second
-            if should_stage_second(self.budget, self.bytes, any(m in self.pending for m in self._modules(first))):
-                self.stage(blocks[index + 2], dtype)
+        if (len(targets) > 1 and should_stage_second(self.budget, self.bytes,
+                    any(module in self.pending for module in self._modules(first)))):
+            self.stage(blocks[targets[1]], dtype)
 
     @contextmanager
     def compute_scope(self):

@@ -81,7 +81,18 @@ def _should_use_pytorch_for_ck_int8_attention(q, k, v, heads, mask, skip_reshape
 
     score_elements = batch * query_heads * query_length * key_length
     estimated_macs = score_elements * head_dim
-    return score_elements <= _CK_INT8_SDPA_MAX_SCORE_ELEMENTS and estimated_macs <= _CK_INT8_SDPA_MAX_MACS
+    safe = (score_elements <= _CK_INT8_SDPA_MAX_SCORE_ELEMENTS
+            and estimated_macs <= _CK_INT8_SDPA_MAX_MACS)
+    if safe and not getattr(args, "use_ck_attention", False):
+        from backend.attention_calibration import calibrated_sdpa
+        selected = calibrated_sdpa(
+            torch.__version__, _cuda_compute_capability(q.device), batch,
+            query_heads, query_length, key_length, head_dim,
+            str(q.dtype).removeprefix("torch."), skip_reshape,
+            baseline_safe=safe)
+        if selected is not None:
+            return selected
+    return safe
 
 
 # region Wrap

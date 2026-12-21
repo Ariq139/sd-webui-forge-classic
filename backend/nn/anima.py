@@ -56,6 +56,17 @@ if args.ck_anima:
         return ck.adaln(x, y.to(x.dtype), z.to(x.dtype), _norm.eps)
 
 
+_NATIVE_ANIMA_NORMALIZE = _fn
+
+
+def _fn_compute(x, norm, scale, shift, dtype):
+    """Preserve CK and patched fallbacks; fuse only the original non-CK path."""
+    if not args.ck_anima and _fn is _NATIVE_ANIMA_NORMALIZE:
+        from backend.fused_pointwise import norm_affine_to_compute
+        return norm_affine_to_compute(norm, x, scale, shift, dtype)
+    return _fn(x, norm, scale, shift).to(dtype)
+
+
 # region DiT
 
 
@@ -395,15 +406,15 @@ class Block(nn.Module):
 
         B, T, H, W, D = x_B_T_H_W_D.shape
 
-        normalized_x_B_T_H_W_D = _fn(
+        normalized_x_B_T_H_W_D = _fn_compute(
             x_B_T_H_W_D,
             self.layer_norm_self_attn,
             scale_self_attn_B_T_1_1_D,
-            shift_self_attn_B_T_1_1_D,
+            shift_self_attn_B_T_1_1_D, compute_dtype,
         )
         result_B_T_H_W_D = rearrange(
             self.self_attn(
-                rearrange(normalized_x_B_T_H_W_D.to(compute_dtype), "b t h w d -> b (t h w) d"),
+                rearrange(normalized_x_B_T_H_W_D, "b t h w d -> b (t h w) d"),
                 None,
                 rope_emb=rope_emb_L_1_1_D,
                 transformer_options=transformer_options,
@@ -417,13 +428,13 @@ class Block(nn.Module):
 
         # Avoid rebuilding a Python closure per block/step. Keep the native
         # norm -> cast -> attention -> reshape order (including dtype behavior).
-        normalized_cross = _fn(
+        normalized_cross = _fn_compute(
             x_B_T_H_W_D, self.layer_norm_cross_attn,
-            scale_cross_attn_B_T_1_1_D, shift_cross_attn_B_T_1_1_D,
+            scale_cross_attn_B_T_1_1_D, shift_cross_attn_B_T_1_1_D, compute_dtype,
         )
         result_B_T_H_W_D = rearrange(
             self.cross_attn(
-                rearrange(normalized_cross.to(compute_dtype), "b t h w d -> b (t h w) d"),
+                rearrange(normalized_cross, "b t h w d -> b (t h w) d"),
                 crossattn_emb,
                 rope_emb=rope_emb_L_1_1_D,
                 transformer_options=transformer_options,
@@ -433,13 +444,13 @@ class Block(nn.Module):
         )
         x_B_T_H_W_D = cast_gated_residual(x_B_T_H_W_D, gate_cross_attn_B_T_1_1_D, result_B_T_H_W_D, residual_dtype)
 
-        normalized_x_B_T_H_W_D = _fn(
+        normalized_x_B_T_H_W_D = _fn_compute(
             x_B_T_H_W_D,
             self.layer_norm_mlp,
             scale_mlp_B_T_1_1_D,
-            shift_mlp_B_T_1_1_D,
+            shift_mlp_B_T_1_1_D, compute_dtype,
         )
-        result_B_T_H_W_D = self.mlp(normalized_x_B_T_H_W_D.to(compute_dtype))
+        result_B_T_H_W_D = self.mlp(normalized_x_B_T_H_W_D)
         x_B_T_H_W_D = cast_gated_residual(x_B_T_H_W_D, gate_mlp_B_T_1_1_D, result_B_T_H_W_D, residual_dtype)
         return x_B_T_H_W_D
 

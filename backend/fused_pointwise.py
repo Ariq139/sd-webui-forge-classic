@@ -167,6 +167,23 @@ def norm_affine(norm, x, scale, shift):
     return affine_modulation(norm(x), scale, shift)
 
 
+
+def _layer_norm_affine_cast(x, scale, shift, shape, weight, bias, eps, dtype):
+    # Compile the final conversion with the FP32 LayerNorm+AdaLN expression.
+    # A result is still rounded once, after the ordinary affine expression.
+    return _layer_norm_affine(x, scale, shift, shape, weight, bias, eps).to(dtype)
+
+
+def norm_affine_to_compute(norm, x, scale, shift, dtype):
+    """Optional Anima-style FP32 residual -> half compute output fusion."""
+    if (x.dtype == torch.float32 and dtype in (torch.float16, torch.bfloat16)
+            and type(x) is torch.Tensor and x.is_cuda
+            and not torch.is_grad_enabled() and not norm.training
+            and _resident_native_norm(norm, x, rms=False)):
+        return _run(_layer_norm_affine_cast, x, scale, shift,
+                    norm.normalized_shape, norm.weight, norm.bias, norm.eps, dtype)
+    return norm_affine(norm, x, scale, shift).to(dtype)
+
 def norm_scale(norm, x, scale):
     if _resident_native_norm(norm, x, rms=True):
         return _run(_rms_norm_scale, x, scale, norm.normalized_shape, norm.weight, norm.eps)

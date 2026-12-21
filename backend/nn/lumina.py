@@ -119,10 +119,25 @@ class JointAttention(nn.Module):
         n_rep = self.n_local_heads // self.n_local_kv_heads
         output = None
         flash_gqa = device_flag("native_lumina_gqa", xq.device)
+        # CK may be the global automatic kernel while native Flash GQA can
+        # avoid K/V replication for Z-Image. Keep explicitly requested CK and
+        # every non-Flash fallback authoritative until GPU benchmarks exist.
+        from backend import attention as attention_backend
+        automatic_ck = (
+            attention_function is getattr(attention_backend, "attention_comfy_kitchen_int8", None)
+            and not args.use_ck_attention
+            and single_gpu_flag("remaining_experiments")
+            and flash_gqa
+        )
         if (n_rep > 1 and (flash_gqa or single_gpu_flag("memory_safeguards"))
-                and type(self) is JointAttention and attention_function is attention_pytorch):
-            output = try_compact_gqa(xq.movedim(1, 2), xk.movedim(1, 2), xv.movedim(1, 2),
-                                     x_mask, transformer_options, flash=flash_gqa)
+                and type(self) is JointAttention
+                and (attention_function is attention_pytorch or automatic_ck)):
+            q, k, v = xq.movedim(1, 2), xk.movedim(1, 2), xv.movedim(1, 2)
+            if automatic_ck:
+                from backend.native_gqa import try_flash_gqa
+                output = try_flash_gqa(q, k, v, x_mask, transformer_options)
+            else:
+                output = try_compact_gqa(q, k, v, x_mask, transformer_options, flash=flash_gqa)
         if output is None:
             if n_rep > 1:
                 xk = xk.unsqueeze(3).repeat(1, 1, 1, n_rep, 1).flatten(2, 3)
