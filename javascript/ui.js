@@ -408,13 +408,15 @@ function forgeLiveResultsMode() {
 }
 
 function forgePrimaryLiveWanted(tab, token) {
-    if (forgeLiveResultsMode() !== "forge" || getUIOption("do_not_show_images", false)) return false;
+    if (getUIOption("do_not_show_images", false)) return false;
     const controller = generationRecovery[tab];
     const record = controller?.record;
-    // Retain completed live images until the native gallery has actually
-    // arrived, not merely until the sampler or server reports completion.
-    return !!record && record.token === token && (!record.delivered ||
-        (record.recover && !controller.env.hasReceipt(tab, token)));
+    if (!record || (token !== undefined && record.token !== token)) return false;
+    // Keep Haoming's ordinary sampling gallery. Use the retained main-only
+    // projection after background/reconnection or failed native delivery.
+    // Never enable a second visible gallery in Haoming mode.
+    if (forgeLiveResultsMode() !== "forge" && !record.recover && !record.terminal) return false;
+    return !record.delivered || (record.recover && !controller.env.hasReceipt(tab, record.token));
 }
 
 function forgeNativeGalleryDelivered(tab, token) {
@@ -447,7 +449,8 @@ function forgeReuseSeedArgs(tab, generationInfo) {
 function completedGallery(tab) {
     if (!completedGalleries[tab]) completedGalleries[tab] = new ForgeCompletedGallery(tab, {
         visible: () => document.visibilityState !== "hidden" && navigator.onLine !== false,
-        enabled: () => forgeLiveResultsMode() === "forge" && !getUIOption("do_not_show_images", false),
+        enabled: () => !getUIOption("do_not_show_images", false) &&
+            (forgeLiveResultsMode() === "forge" || forgePrimaryLiveWanted(tab)),
         primary: forgePrimaryLiveWanted,
         nativeDelivered: forgeNativeGalleryDelivered,
         secondary: () => forgeLiveResultsMode() === "forge", // independent completed gallery in Forge mode

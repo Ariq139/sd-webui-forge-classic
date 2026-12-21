@@ -57,6 +57,16 @@ test("Haoming mode leaves the native main gallery alone; Forge mode enables both
     assert.equal(galleries[0].env.secondary(), true);
     options.forge_live_gallery_mode = "haoming";
     for (const gallery of galleries) assert.equal(gallery.env.enabled(), false);
+    // A backgrounded Haoming job recovers retained results in the main
+    // gallery only; the second disclosure remains hidden.
+    controllers.img2img.record.recover = true;
+    assert.equal(galleries[1].env.enabled(), true);
+    assert.equal(galleries[1].env.primary("img2img", "task"), true);
+    assert.equal(galleries[1].env.primary("img2img", "old-task"), false);
+    assert.equal(galleries[1].env.secondary(), false);
+    controllers.img2img.record.delivered = true;
+    controllers.img2img.record.recover = false;
+    assert.equal(galleries[1].env.enabled(), false);
 });
 
 test("Do not show images setting still suppresses Forge completed panels", () => {
