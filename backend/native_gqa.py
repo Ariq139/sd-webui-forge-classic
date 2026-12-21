@@ -21,8 +21,8 @@ def ck_gqa_eligible(attention_fn, q, k, v, mask, options, *, rectangular=False):
     """Keep K/V compact for the *selected* native Comfy-Kitchen INT8 kernel.
 
     Pinned CK releases support grouped/rectangular Q/K and V directly.
-    Do not bypass extension overrides, masked semantics, custom modules or
-    other attention backends, and never opt into approximate INT8 implicitly.
+    Do not bypass extension overrides, patched/custom modules, or other
+    backends; preserve mask broadcasting and never select INT8 implicitly.
     """
     from backend import attention as attention_backend
     ck_attention = getattr(attention_backend, "attention_comfy_kitchen_int8", None)
@@ -33,9 +33,16 @@ def ck_gqa_eligible(attention_fn, q, k, v, mask, options, *, rectangular=False):
         return False
     if (not q.is_cuda or q.shape[-1] > 256 or torch.is_grad_enabled()
             or torch.compiler.is_compiling()
-            or torch.is_autocast_enabled(q.device.type)):
+            or torch.is_autocast_enabled(q.device.type)
+            or not compatible_gqa(q, k, v, None, options, rectangular=rectangular)):
         return False
-    return compatible_gqa(q, k, v, mask, options, rectangular=rectangular)
+    if mask is None:
+        return True
+    # CK's pinned native attention supports broadcastable bool/additive masks
+    # for grouped Q/K heads. Preserve mask semantics without expanding K/V.
+    from backend.ck_attention_policy import ck_int8_layout_supported
+    return (type(mask) is torch.Tensor and
+            ck_int8_layout_supported(q, k, v, q.shape[1], mask, True, True))
 
 
 def try_flash_gqa(q, k, v, mask, options, *, rectangular=False):

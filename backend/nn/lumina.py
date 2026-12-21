@@ -105,8 +105,19 @@ class JointAttention(nn.Module):
             k_scale, _, k_offload_stream = weights_manual_cast(self.k_norm, xk)
             epsilon = self.q_norm.eps if self.q_norm.eps is not None else torch.finfo(torch.float32).eps
             with main_stream_worker(q_scale, None, q_offload_stream), main_stream_worker(k_scale, None, k_offload_stream):
+                from backend.ck_rope_policy import can_inplace_ck_rope
+                inplace = type(self) is JointAttention and can_inplace_ck_rope(
+                    self, xq, xk, self.qkv, self.q_norm, self.k_norm)
                 if self.n_local_heads == self.n_local_kv_heads:
-                    xq, xk = ck.rms_rope(xq, xk, freqs_cis, q_scale, k_scale, epsilon)
+                    if inplace:
+                        xq, xk = ck.rms_rope_(
+                            xq, xk, freqs_cis, q_scale, k_scale, epsilon)
+                    else:
+                        xq, xk = ck.rms_rope(
+                            xq, xk, freqs_cis, q_scale, k_scale, epsilon)
+                elif inplace:
+                    xq = ck.rms_rope1_(xq, freqs_cis, q_scale, epsilon)
+                    xk = ck.rms_rope1_(xk, freqs_cis, k_scale, epsilon)
                 else:
                     xq = ck.rms_rope1(xq, freqs_cis, q_scale, epsilon)
                     xk = ck.rms_rope1(xk, freqs_cis, k_scale, epsilon)

@@ -2,7 +2,7 @@
 import pytest
 import torch
 
-from backend.ck_attention_policy import ck_int8_layout_supported
+from backend.ck_attention_policy import ck_int8_layout_supported, ck_causal_fallback_options
 from backend.native_gqa import compatible_gqa, ck_gqa_eligible
 
 
@@ -82,3 +82,40 @@ def test_native_ck_gqa_matches_repeated_ck(q_len, k_len):
             v.repeat_interleave(4, dim=1))
     assert compact.shape == expanded.shape
     torch.testing.assert_close(compact, expanded, atol=6e-2, rtol=6e-2)
+
+
+def test_qwen_masked_causal_hint_does_not_request_square_sdpa():
+    # Qwen-Image 2.1 supplies the per-segment causal mask explicitly.
+    options = {"causal": True, "preferred_attention": "auto"}
+    mask = torch.ones(1, 1, 16, 32, dtype=torch.bool)
+    requested, adapted = ck_causal_fallback_options(options, mask)
+    assert not requested
+    assert adapted == {"preferred_attention": "auto"}
+    assert options == {"causal": True, "preferred_attention": "auto"}
+
+
+def test_unmasked_causal_request_keeps_explicit_native_sdpa():
+    requested, adapted = ck_causal_fallback_options({"causal": True}, None)
+    assert requested and adapted == {"_forge_causal": True}
+    requested, adapted = ck_causal_fallback_options({"_forge_causal": True}, None)
+    assert requested and adapted == {"_forge_causal": True}
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("q_len,k_len", [(128, 128), (64, 160)])
+def test_ck_masked_gqa_matches_expanded_ck(q_len, k_len):
+    from backend.quant_ops import ck
+    if not ck.int8_attention_is_available():
+        pytest.skip("native CK attention unavailable on device")
+    device = torch.device("cuda:0")
+    torch.manual_seed(101)
+    q = torch.randn(1, 8, q_len, 64, device=device, dtype=torch.float16)
+    k = torch.randn(1, 2, k_len, 64, device=device, dtype=torch.float16)
+    v = torch.randn_like(k)
+    mask = torch.ones(1, 1, q_len, k_len, device=device, dtype=torch.bool)
+    mask[..., ::8] = False
+    with torch.inference_mode():
+        result = ck.int8_attention(q, k, v, attn_mask=mask)
+        expanded = ck.int8_attention(q, k.repeat_interleave(4, dim=1),
+                                     v.repeat_interleave(4, dim=1), attn_mask=mask)
+    torch.testing.assert_close(result, expanded, rtol=6e-2, atol=6e-2)

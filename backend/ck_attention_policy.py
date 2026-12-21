@@ -60,3 +60,20 @@ def ck_int8_layout_supported(q, k, v, heads, mask, skip_reshape, enable_gqa=Fals
         except RuntimeError:
             return False
     return True
+
+
+def ck_causal_fallback_options(kwargs, mask):
+    """Keep masked Qwen segment hints separate from strict Forge causal SDPA."""
+    hint = bool(kwargs.get("causal", False))
+    explicit = bool(kwargs.get("_forge_causal", False))
+    if not hint:
+        return explicit, kwargs
+    options = dict(kwargs)
+    options.pop("causal", None)
+    if mask is None:
+        options["_forge_causal"] = True
+        return True, options
+    # Qwen-Image 2.1's segment mask already includes the causal restriction.
+    # Keep the selected native CK masked kernel rather than silently sending
+    # a potentially huge rectangular segment to the SDPA math fallback.
+    return explicit, options

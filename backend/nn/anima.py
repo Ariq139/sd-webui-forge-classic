@@ -195,7 +195,17 @@ class SelfCrossAttention(nn.Module):
             q_scale, _, q_offload_stream = weights_manual_cast(self.q_norm, q)
             k_scale, _, k_offload_stream = weights_manual_cast(self.k_norm, k)
             with main_stream_worker(q_scale, None, q_offload_stream), main_stream_worker(k_scale, None, k_offload_stream):
-                q, k = ck.rms_rope_split_half(q, k, rope_emb, q_scale, k_scale, self.q_norm.eps)
+                from backend.ck_rope_policy import can_inplace_ck_rope
+                inplace = type(self) is SelfCrossAttention and can_inplace_ck_rope(
+                    self, q, k, self.q_proj, self.k_proj, self.v_proj,
+                    self.q_norm, self.k_norm)
+                if inplace:
+                    # The projection views are no longer needed unrotated.
+                    q, k = ck.rms_rope_split_half_(
+                        q, k, rope_emb, q_scale, k_scale, self.q_norm.eps)
+                else:
+                    q, k = ck.rms_rope_split_half(
+                        q, k, rope_emb, q_scale, k_scale, self.q_norm.eps)
         else:
             q = self.q_norm(q)
             k = self.k_norm(k)

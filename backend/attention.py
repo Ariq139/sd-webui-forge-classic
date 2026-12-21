@@ -223,14 +223,15 @@ if memory_management.ck_enabled():
     @wrap_attn
     @torch.compiler.disable
     def attention_comfy_kitchen_int8(q, k, v, heads, mask=None, attn_precision=None, skip_reshape=False, skip_output_reshape=False, **kwargs):
-        from backend.ck_attention_policy import ck_int8_layout_supported
+        from backend.ck_attention_policy import ck_int8_layout_supported, ck_causal_fallback_options
         from backend.performance import record_region
-        # Comfy-Kitchen is noncausal, quantized inference. Preserve an explicit
-        # FP32/high-precision or causal request using the original SDPA path.
-        causal = bool(kwargs.get("_forge_causal", False) or kwargs.get("causal", False))
-        if causal:
-            kwargs = dict(kwargs, _forge_causal=True)
-        if (causal or (q.dtype == torch.float32 and kwargs.get("low_precision_attention", True) is False)
+        # CK is approximate noncausal attention. Qwen-Image 2.1 passes a
+        # separate causal *hint* together with an explicit segment mask; that
+        # mask already encodes causality. Do not re-label it as Forge's strict
+        # square/unmasked SDPA causal flag (which would raise on this input).
+        causal, kwargs = ck_causal_fallback_options(kwargs, mask)
+        if (causal or attn_precision is torch.float32
+                or (q.dtype == torch.float32 and kwargs.get("low_precision_attention", True) is False)
                 or not ck_int8_layout_supported(
                     q, k, v, heads, mask, skip_reshape, kwargs.get("enable_gqa", False))):
             with record_region("forge::ck_attention_semantic_fallback"):
