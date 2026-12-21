@@ -112,5 +112,36 @@ class TestCKAttentionDispatch(unittest.TestCase):
         self.assertFalse(_should_use_pytorch_for_ck_int8_attention(cpu_q, cpu_k, cpu_v, 16, None, False, {}))
 
 
+    @mock.patch.object(torch.version, "cuda", "13.0")
+    @mock.patch("torch.backends.cuda.flash_sdp_enabled", return_value=True)
+    @mock.patch("torch.cuda.get_device_capability", return_value=(8, 6))
+    @mock.patch("backend.attention_calibration.calibrated_sdpa", return_value=False)
+    def test_explicit_ck_selection_can_use_offline_shape_calibration(
+            self, calibration, _capability, _flash_enabled):
+        from backend.attention import args
+        q = FakeCudaTensor((1, 512, 1024))
+        k = FakeCudaTensor((1, 77, 1024))
+        v = FakeCudaTensor((1, 77, 1024))
+        with mock.patch.object(args, "use_ck_attention", True):
+            self.assertFalse(_should_use_pytorch_for_ck_int8_attention(
+                q, k, v, 16, None, False, {}))
+        calibration.assert_called_once()
+
+    @mock.patch.object(torch.version, "cuda", "13.0")
+    @mock.patch("torch.backends.cuda.flash_sdp_enabled", return_value=True)
+    @mock.patch("torch.cuda.get_device_capability", return_value=(8, 6))
+    @mock.patch("backend.attention_calibration.calibrated_sdpa", return_value=None)
+    def test_uncalibrated_small_ck_request_retains_existing_sdpa_shortcut(
+            self, calibration, _capability, _flash_enabled):
+        from backend.attention import args
+        q = FakeCudaTensor((1, 512, 1024))
+        k = FakeCudaTensor((1, 77, 1024))
+        v = FakeCudaTensor((1, 77, 1024))
+        with mock.patch.object(args, "use_ck_attention", True):
+            self.assertTrue(_should_use_pytorch_for_ck_int8_attention(
+                q, k, v, 16, None, False, {}))
+        calibration.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()

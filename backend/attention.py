@@ -83,7 +83,10 @@ def _should_use_pytorch_for_ck_int8_attention(q, k, v, heads, mask, skip_reshape
     estimated_macs = score_elements * head_dim
     safe = (score_elements <= _CK_INT8_SDPA_MAX_SCORE_ELEMENTS
             and estimated_macs <= _CK_INT8_SDPA_MAX_MACS)
-    if safe and not getattr(args, "use_ck_attention", False):
+    if safe:
+        # This decision is reached only from the selected CK attention
+        # wrapper. The previous --use-ck-attention check made every offline
+        # calibration rule unreachable.
         from backend.attention_calibration import calibrated_sdpa
         selected = calibrated_sdpa(
             torch.__version__, _cuda_compute_capability(q.device), batch,
@@ -220,10 +223,30 @@ if memory_management.ck_enabled():
     @wrap_attn
     @torch.compiler.disable
     def attention_comfy_kitchen_int8(q, k, v, heads, mask=None, attn_precision=None, skip_reshape=False, skip_output_reshape=False, **kwargs):
+        from backend.ck_attention_policy import ck_int8_layout_supported
+        from backend.performance import record_region
+        # Comfy-Kitchen is noncausal, quantized inference. Preserve an explicit
+        # FP32/high-precision or causal request using the original SDPA path.
+        causal = bool(kwargs.get("_forge_causal", False) or kwargs.get("causal", False))
+        if causal:
+            kwargs = dict(kwargs, _forge_causal=True)
+        if (causal or (q.dtype == torch.float32 and kwargs.get("low_precision_attention", True) is False)
+                or not ck_int8_layout_supported(
+                    q, k, v, heads, mask, skip_reshape, kwargs.get("enable_gqa", False))):
+            with record_region("forge::ck_attention_semantic_fallback"):
+                return attention_pytorch(
+                    q, k, v, heads, mask=mask, attn_precision=attn_precision,
+                    skip_reshape=skip_reshape, skip_output_reshape=skip_output_reshape, **kwargs)
         if _should_use_pytorch_for_ck_int8_attention(q, k, v, heads, mask, skip_reshape, kwargs):
-            return attention_pytorch(q, k, v, heads, mask=mask, attn_precision=attn_precision, skip_reshape=skip_reshape, skip_output_reshape=skip_output_reshape, **kwargs)
-        q, k, v, mask, b, dim_head = _comfy_kitchen_int8_inputs(q, k, v, heads, mask, skip_reshape, kwargs.get("enable_gqa", False))
-        out = ck.int8_attention(q, k, v, scale=kwargs.get("scale", None), attn_mask=mask)
+            with record_region("forge::ck_attention_short_sdpa"):
+                return attention_pytorch(
+                    q, k, v, heads, mask=mask, attn_precision=attn_precision,
+                    skip_reshape=skip_reshape, skip_output_reshape=skip_output_reshape, **kwargs)
+        q, k, v, mask, b, dim_head = _comfy_kitchen_int8_inputs(
+            q, k, v, heads, mask, skip_reshape, kwargs.get("enable_gqa", False))
+        region = "forge::ck_attention_native_gqa" if q.shape[1] != k.shape[1] else "forge::ck_attention_int8"
+        with record_region(region):
+            out = ck.int8_attention(q, k, v, scale=kwargs.get("scale", None), attn_mask=mask)
         if not skip_output_reshape:
             out = out.transpose(1, 2).reshape(b, -1, heads * dim_head)
         return out

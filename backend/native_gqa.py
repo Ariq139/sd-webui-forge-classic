@@ -17,6 +17,27 @@ def compatible_gqa(q, k, v, mask, options, *, rectangular=False):
             and all(t.stride(-1) == 1 for t in (q, k, v)))
 
 
+def ck_gqa_eligible(attention_fn, q, k, v, mask, options, *, rectangular=False):
+    """Keep K/V compact for the *selected* native Comfy-Kitchen INT8 kernel.
+
+    Pinned CK releases support grouped/rectangular Q/K and V directly.
+    Do not bypass extension overrides, masked semantics, custom modules or
+    other attention backends, and never opt into approximate INT8 implicitly.
+    """
+    from backend import attention as attention_backend
+    ck_attention = getattr(attention_backend, "attention_comfy_kitchen_int8", None)
+    if ck_attention is None or attention_fn is not ck_attention:
+        return False
+    from backend.kitchen_compat import installed_release, AUDITED_RELEASES
+    if installed_release() not in AUDITED_RELEASES:
+        return False
+    if (not q.is_cuda or q.shape[-1] > 256 or torch.is_grad_enabled()
+            or torch.compiler.is_compiling()
+            or torch.is_autocast_enabled(q.device.type)):
+        return False
+    return compatible_gqa(q, k, v, mask, options, rectangular=rectangular)
+
+
 def try_flash_gqa(q, k, v, mask, options, *, rectangular=False):
     if (not compatible_gqa(q, k, v, mask, options, rectangular=rectangular) or not q.is_cuda
             or torch.is_grad_enabled() or torch.is_autocast_enabled(q.device.type)):
