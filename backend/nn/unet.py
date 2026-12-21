@@ -144,13 +144,43 @@ class CrossAttention(nn.Module):
 
     def forward(self, x, context=None, value=None, mask=None, transformer_options={}):
         q = self.to_q(x)
+        # SD1/SDXL conditional K/V are constant across denoising steps, but
+        # self-attention, overrides, hooks, dynamic contexts and ControlNet
+        # must use the authoritative original projection path.
+        cond_context = context is not None
         context = default(context, x)
-        k = self.to_k(context)
-        if value is not None:
-            v = self.to_v(value)
-            del value
+        from backend.single_gpu_fastpaths import single_gpu_flag
+        candidate = (cond_context and value is None and mask is None
+                     and type(self) is CrossAttention
+                     and single_gpu_flag("remaining_experiments")
+                     and isinstance(transformer_options, dict)
+                     and transformer_options.keys() <= {
+                         "block", "block_index", "n_heads", "dim_head",
+                         "cond_or_uncond", "cond_indices", "uncond_indices",
+                         "sigmas", "sampling_sigmas", "cond_mark",
+                         "total_blocks", "block_type"})
+        if candidate:
+            from backend.sampling.invariant_cache import (
+                cache_dependencies_safe, cached_invariant, invariants_enabled)
+            cache_options = {}  # Cache scope keys own revision and condition.
+            candidate = (invariants_enabled(self, context, cache_options)
+                         and cache_dependencies_safe(self.to_k, self.to_v)
+                         and not any(getattr(module, "weight_function", None)
+                                     or getattr(module, "bias_function", None)
+                                     for module in (self.to_k, self.to_v)))
+        if candidate:
+            k, v = cached_invariant(
+                self, "unet_cross_kv", context, cache_options,
+                lambda: (self.to_k(context), self.to_v(context)),
+                geometry=(self.heads, self.dim_head, context.data_ptr()), bounded=True,
+                dependencies=(self.to_k, self.to_v))
         else:
-            v = self.to_v(context)
+            k = self.to_k(context)
+            if value is not None:
+                v = self.to_v(value)
+                del value
+            else:
+                v = self.to_v(context)
         out = attention_function(q, k, v, self.heads, mask)
         return self.to_out(out)
 

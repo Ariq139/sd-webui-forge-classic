@@ -863,7 +863,9 @@ def sampling_function(self, denoiser_params, cond_scale, cond_composition, extra
             if not native and single_gpu_flag("remaining_experiments"):
                 from backend.nn.wan import WanModel
                 from backend.nn.qwen21 import QwenImage21Transformer2DModel
-                native = type(diffusion) in (WanModel, QwenImage21Transformer2DModel)
+                from backend.nn.unet import IntegratedUNet2DConditionModel
+                native = type(diffusion) in (WanModel, QwenImage21Transformer2DModel,
+                                            IntegratedUNet2DConditionModel)
             packed_rope_only = False
             if (not native and single_gpu_flag("nunchaku_rope_cache")
                     and type(diffusion).__module__ == "backend.nn.svdq"):

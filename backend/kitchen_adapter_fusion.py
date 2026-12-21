@@ -5,11 +5,14 @@ import math
 MIB = 1024**2
 
 
-def bypass_geometry(rows, width, output_width, rank, element):
-    # Keep the fused path in latency-sensitive, low-rank shapes. Large image
-    # batches and repeated shared down projections benefit from two GEMMs.
-    return (0 < rows <= 512 and 0 < rank <= 32 and width > 0 and output_width > 0
-            and rows * output_width * element <= 4 * MIB)
+def bypass_geometry(rows, width, output_width, rank, element, *, extended=False):
+    # Extend only the experimental probe. Rank 64 and larger short-token
+    # layouts need real paired benchmarks before becoming the default.
+    maximum_rows, maximum_rank, maximum_bytes = (
+        (1024, 64, 8 * MIB) if extended else (512, 32, 4 * MIB))
+    return (0 < rows <= maximum_rows and 0 < rank <= maximum_rank
+            and width > 0 and output_width > 0
+            and rows * output_width * element <= maximum_bytes)
 
 
 def try_lora_bypass(output, inputs, up, down, scale):
@@ -34,7 +37,8 @@ def try_lora_bypass(output, inputs, up, down, scale):
             or torch.cuda.is_current_stream_capturing()):
         return None
     if not bypass_geometry(inputs.numel() // inputs.shape[-1], inputs.shape[-1],
-                           output.shape[-1], down.shape[0], output.element_size()):
+                           output.shape[-1], down.shape[0], output.element_size(),
+                           extended=single_gpu_flag("remaining_experiments")):
         return None
     session = current_prefetch_session()
     if session is None or getattr(session, "kitchen_bypass_failed", False):

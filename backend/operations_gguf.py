@@ -610,7 +610,19 @@ def try_packed_linear_with_recovery(weight, x, bias, *, allow_chunked=True):
     recover = ((single_gpu_flag("memory_safeguards") or single_gpu_flag("remaining_experiments")) and _linear_packed_rows(weight) is not None
                and x.is_cuda and not torch.cuda.is_current_stream_capturing())
     oom = False
-    for route in (try_llamacpp_cuda_linear, try_fused_gguf_linear):
+    routes = (try_llamacpp_cuda_linear, try_fused_gguf_linear)
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    if (single_gpu_flag("remaining_experiments") and x.is_cuda and
+            getattr(weight, "gguf_cls", None) is not None):
+        from backend.gguf_dispatch_calibration import should_skip_llamacpp
+        qtype = getattr(getattr(weight, "tensor_type", None), "name", None)
+        if qtype is not None and should_skip_llamacpp(
+                torch.__version__, torch.cuda.get_device_capability(x.device),
+                qtype, x, weight.shape, bool(getattr(weight, "baked", False))):
+            # The calibrated route is only considered if the alternative is
+            # already admitted. If it declines, preserve the llama.cpp route.
+            routes = (try_fused_gguf_linear, try_llamacpp_cuda_linear)
+    for route in routes:
         try:
             value = route(weight, x, bias)
         except RuntimeError as error:

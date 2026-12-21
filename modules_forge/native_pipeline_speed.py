@@ -140,11 +140,12 @@ def configure_attention(pipe, requested: str, device: torch.device, logger: logg
 
 
 def _enable_group_offload(pipe, device: torch.device):
+    # Diffusers 0.39.0 requires a single block when transfer streams are enabled.
     pipe.enable_group_offload(
         onload_device=device,
         offload_device=torch.device("cpu"),
         offload_type="block_level",
-        num_blocks_per_group=2,
+        num_blocks_per_group=1,
         non_blocking=True,
         use_stream=True,
     )

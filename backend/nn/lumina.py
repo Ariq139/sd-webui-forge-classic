@@ -11,7 +11,6 @@ import torch.nn.functional as F
 from einops import repeat
 
 from backend.attention import attention_function, attention_pytorch
-from backend.args import args
 from backend.nn.flux import EmbedND
 from backend.operations import main_stream_worker, weights_manual_cast
 from backend.quant_ops import ck
@@ -106,8 +105,19 @@ class JointAttention(nn.Module):
             k_scale, _, k_offload_stream = weights_manual_cast(self.k_norm, xk)
             epsilon = self.q_norm.eps if self.q_norm.eps is not None else torch.finfo(torch.float32).eps
             with main_stream_worker(q_scale, None, q_offload_stream), main_stream_worker(k_scale, None, k_offload_stream):
+                from backend.ck_rope_policy import can_inplace_ck_rope
+                inplace = type(self) is JointAttention and can_inplace_ck_rope(
+                    self, xq, xk, self.qkv, self.q_norm, self.k_norm)
                 if self.n_local_heads == self.n_local_kv_heads:
-                    xq, xk = ck.rms_rope(xq, xk, freqs_cis, q_scale, k_scale, epsilon)
+                    if inplace:
+                        xq, xk = ck.rms_rope_(
+                            xq, xk, freqs_cis, q_scale, k_scale, epsilon)
+                    else:
+                        xq, xk = ck.rms_rope(
+                            xq, xk, freqs_cis, q_scale, k_scale, epsilon)
+                elif inplace:
+                    xq = ck.rms_rope1_(xq, freqs_cis, q_scale, epsilon)
+                    xk = ck.rms_rope1_(xk, freqs_cis, k_scale, epsilon)
                 else:
                     xq = ck.rms_rope1(xq, freqs_cis, q_scale, epsilon)
                     xk = ck.rms_rope1(xk, freqs_cis, k_scale, epsilon)
@@ -118,17 +128,32 @@ class JointAttention(nn.Module):
 
         n_rep = self.n_local_heads // self.n_local_kv_heads
         output = None
-        flash_gqa = device_flag("native_lumina_gqa", xq.device)
-        if (n_rep > 1 and (flash_gqa or single_gpu_flag("memory_safeguards"))
-                and type(self) is JointAttention and attention_function is attention_pytorch):
-            output = try_compact_gqa(xq.movedim(1, 2), xk.movedim(1, 2), xv.movedim(1, 2),
-                                     x_mask, transformer_options, flash=flash_gqa)
+        if n_rep > 1 and type(self) is JointAttention:
+            q, k, v = xq.movedim(1, 2), xk.movedim(1, 2), xv.movedim(1, 2)
+            from backend.native_gqa import ck_gqa_eligible
+            if ck_gqa_eligible(attention_function, q, k, v, x_mask, transformer_options):
+                # The selected CK kernel consumes compact grouped K/V.
+                from backend.performance import record_region
+                with record_region("forge::lumina_ck_compact_gqa"):
+                    output = attention_function(
+                        q, k, v, self.n_local_heads, x_mask, skip_reshape=True,
+                        transformer_options=transformer_options, enable_gqa=True)
+            if output is None and attention_function is attention_pytorch:
+                flash_gqa = device_flag("native_lumina_gqa", xq.device)
+                if flash_gqa or single_gpu_flag("memory_safeguards"):
+                    output = try_compact_gqa(q, k, v, x_mask, transformer_options,
+                                             flash=flash_gqa)
+            # Release the original compact views *before* allocating expanded
+            # K/V on a declined optional route, not after the attention call.
+            del q, k, v
         if output is None:
             if n_rep > 1:
                 xk = xk.unsqueeze(3).repeat(1, 1, 1, n_rep, 1).flatten(2, 3)
                 xv = xv.unsqueeze(3).repeat(1, 1, 1, n_rep, 1).flatten(2, 3)
-            output = attention_function(xq.movedim(1, 2), xk.movedim(1, 2), xv.movedim(1, 2), self.n_local_heads, x_mask,
-                                        skip_reshape=True, transformer_options=transformer_options)
+            output = attention_function(
+                xq.movedim(1, 2), xk.movedim(1, 2), xv.movedim(1, 2),
+                self.n_local_heads, x_mask, skip_reshape=True,
+                transformer_options=transformer_options)
 
         del xq, xk, xv
         return self.out(output)

@@ -281,8 +281,21 @@ class Attention(nn.Module):
                 out = try_compact_gqa(q, k, v, mask, transformer_options, flash=flash_gqa,
                                       rectangular=bool(query_start))
             if out is None:
-                keys, values = repeat_kv_for_gqa(k, v, self.heads, 1)
-                out = attention_function(q, keys, values, self.heads, mask=mask, skip_reshape=True, transformer_options=transformer_options)
+                from backend.native_gqa import ck_gqa_eligible
+                if (type(self) is Attention and ck_gqa_eligible(
+                        attention_function, q, k, v, mask, transformer_options,
+                        rectangular=bool(query_start))):
+                    # CK 0.2.40+ quantizes grouped K/V natively. Repeating
+                    # 16-bit K/V before quantization wastes VRAM and bandwidth.
+                    with record_region("forge::krea_ck_compact_gqa"):
+                        out = attention_function(
+                            q, k, v, self.heads, mask=mask, skip_reshape=True,
+                            transformer_options=transformer_options, enable_gqa=True)
+                else:
+                    keys, values = repeat_kv_for_gqa(k, v, self.heads, 1)
+                    out = attention_function(
+                        q, keys, values, self.heads, mask=mask, skip_reshape=True,
+                        transformer_options=transformer_options)
             return out
 
         from backend.krea_batch_policy import batch_guard_active, native_first

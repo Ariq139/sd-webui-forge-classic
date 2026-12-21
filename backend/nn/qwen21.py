@@ -87,7 +87,14 @@ class Attention(nn.Module):
         q_scale, _, q_stream = weights_manual_cast(self.norm_q, q)
         k_scale, _, k_stream = weights_manual_cast(self.norm_k, k)
         with main_stream_worker(q_scale, None, q_stream), main_stream_worker(k_scale, None, k_stream):
-            q, k = ck.rms_rope(q, k, pe, q_scale, k_scale, self.norm_q.eps)
+            from backend.ck_rope_policy import can_inplace_ck_rope
+            inplace = type(self) is Attention and can_inplace_ck_rope(
+                self, q, k, self.to_q, self.to_k, self.to_v,
+                self.norm_q, self.norm_k)
+            if inplace:
+                q, k = ck.rms_rope_(q, k, pe, q_scale, k_scale, self.norm_q.eps)
+            else:
+                q, k = ck.rms_rope(q, k, pe, q_scale, k_scale, self.norm_q.eps)
 
         attended = attn_fn(q, k, v, self.heads)
         del q, k, v
