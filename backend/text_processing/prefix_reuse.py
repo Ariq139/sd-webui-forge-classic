@@ -249,3 +249,19 @@ class PrefixStateAssembly:
         if self.written != self.count:
             return self.buffer[:, :self.written].contiguous()
         return self.buffer
+
+
+def complete_prefix_sources(rows, *, special_tokens=()):
+    """Map a complete unpadded token prefix to its longest available extension.
+
+    This intentionally does not infer shared KV state for divergent suffixes.
+    """
+    valid = {name: row for name, row in rows.items()
+             if row and not any(token in special_tokens for token in row)}
+    sources = {}
+    for name, row in valid.items():
+        longer = [other for other, candidate in valid.items()
+                  if len(candidate) > len(row) and candidate[:len(row)] == row]
+        if longer:
+            sources[name] = max(longer, key=lambda key: len(valid[key]))
+    return sources

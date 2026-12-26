@@ -57,8 +57,8 @@ not equivalents of the full AIMDO mechanism.
 
 ## Validation status
 
-Regression cases were added to the manual workflow. CPU tests were not run,
-per request. No CUDA benchmark, numerical parity run or end-to-end LTX video
+Regression files and the manual workflow have since been removed at the user's
+request. Local tests are excluded from source control. CPU tests were not run. No CUDA benchmark, numerical parity run or end-to-end LTX video
 test was performed. Validate with the experimental settings both on and off,
 including 8 GiB workloads, host pressure, repeated model/LoRA switches, changing
 conditioning, reference images, and graph capture/replay. Compare peak allocated

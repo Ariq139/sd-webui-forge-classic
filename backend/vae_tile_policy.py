@@ -76,3 +76,34 @@ def retry_tiles(run, x, y, overlap, estimate, available, is_oom, cleanup, *, ali
         cleanup()
         x, y, overlap = fit_tiles(nx, ny, no, estimate, available(),
                                    alignment=alignment, minimum=minimum)
+
+
+def feather_mask(shape, feathers, *, dtype, device):
+    """Use original scalar operation order, including overlapping feathers."""
+    import torch
+
+    mask = torch.ones((1, 1, *shape), dtype=dtype, device=device)
+    for dim, feather in enumerate(feathers, 2):
+        if feather >= mask.shape[dim]:
+            continue
+        for t in range(feather):
+            a = (t + 1) / feather
+            mask.narrow(dim, t, 1).mul_(a)
+            mask.narrow(dim, mask.shape[dim] - 1 - t, 1).mul_(a)
+    return mask
+
+
+def consecutive_tile_groups(tiles, allow_pair):
+    """Yield pairs only for adjacent, equal-shaped tiles, preserving stitch order."""
+    pending = None
+    for tile in tiles:
+        if pending is None:
+            pending = tile
+        elif pending[0].shape == tile[0].shape and allow_pair(pending[0]):
+            yield (pending, tile)
+            pending = None
+        else:
+            yield (pending,)
+            pending = tile
+    if pending is not None:
+        yield (pending,)

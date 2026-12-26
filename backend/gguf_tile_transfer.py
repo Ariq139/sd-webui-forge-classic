@@ -87,3 +87,23 @@ def retry_packed_tiles(run, rows, is_allocation_oom, cleanup, *, overlap=False):
         cleanup()
         overlap = False
         rows = max(1, rows // 2)
+
+
+def packed_row_view(data, nrows, width, block_size, block_bytes):
+    if (data.dtype != torch.uint8 or not data.is_contiguous()
+            or nrows <= 0 or width <= 0 or block_size <= 0 or width % block_size):
+        return None
+    row_bytes = width // block_size * block_bytes
+    if data.numel() != nrows * row_bytes:
+        return None
+    return data.reshape(nrows, row_bytes)
+
+
+def gather_packed_rows(rows, indices):
+    if indices.dtype not in (torch.int32, torch.int64) or indices.numel() == 0:
+        return None
+    ids = indices.detach().to(device="cpu", dtype=torch.long).flatten()
+    if ids.min().item() < 0 or ids.max().item() >= rows.shape[0]:
+        return None
+    unique, inverse = torch.unique(ids, sorted=True, return_inverse=True)
+    return rows.index_select(0, unique), inverse.reshape(indices.shape)

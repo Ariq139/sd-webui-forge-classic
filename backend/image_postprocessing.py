@@ -30,3 +30,8 @@ def chw_to_uint8(image):
 def legacy_pixel_storage(pixels, dtype):
     """Keep exactly the native decode_first_stage signed-output rounding."""
     return pixels.mul_(2.0).sub_(1.0).to(dtype=dtype)
+
+
+def preview_uint8(image):
+    """Preserve legacy preview multiply, round, clamp, and conversion order."""
+    return (image * 255.0).round_().clamp_(0.0, 255.0).to(torch.uint8)
