@@ -174,7 +174,17 @@ class IntegratedChromaTransformer2DModel(nn.Module):
 
         mod_vectors = self.distilled_guidance_layer(input_vec)
 
-        txt = self.txt_in(txt)
+        from backend.cross_model_invariants import native_text_cache
+        from backend.single_gpu_fastpaths import single_gpu_flag
+        if (single_gpu_flag("krea_comfy_memory") and type(self) is IntegratedChromaTransformer2DModel
+                and getattr(self.forward_orig, "__func__", None) is _NATIVE_CHROMA_FORWARD_ORIG
+                and attn_mask is None and native_text_cache(self, img, txt, transformer_options, {"control": control})):
+            from backend.sampling.invariant_cache import cached_invariant
+            txt = cached_invariant(self, "chroma_text_projection", txt, transformer_options,
+                                   lambda: self.txt_in(txt), clone=True, bounded=True,
+                                   geometry=(img.dtype, img.device), dependencies=(self.txt_in,))
+        else:
+            txt = self.txt_in(txt)
 
         ids = torch.cat((txt_ids, img_ids), dim=1)
         pe = self.pe_embedder(ids)
@@ -272,3 +282,6 @@ class IntegratedChromaTransformer2DModel(nn.Module):
         txt_ids = torch.zeros((bs, context.shape[1], 3), device=x.device, dtype=x.dtype)
         out = self.forward_orig(img, img_ids, context, txt_ids, timestep, guidance or torch.zeros_like(timestep), control, transformer_options, attn_mask=kwargs.get("attention_mask", None))
         return rearrange(out, "b (h w) (c ph pw) -> b c (h ph) (w pw)", h=h_len, w=w_len, ph=self.patch_size, pw=self.patch_size)[:, :, :h, :w]
+
+
+_NATIVE_CHROMA_FORWARD_ORIG = IntegratedChromaTransformer2DModel.forward_orig

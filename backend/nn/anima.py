@@ -29,7 +29,7 @@ from backend.operations import (
 from backend.quant_ops import ck
 from backend.sampling.invariant_cache import (
     cached_invariant, cached_invariant_available, cached_invariant_kind_available,
-    invariants_enabled, call_native_with_options,
+    invariants_enabled, call_native_with_options, cache_dependencies_safe,
 )
 from backend.activation_quantization import shared_activation_scope
 from backend.gate_up_packing import try_packed_projection_group
@@ -240,6 +240,11 @@ class SelfCrossAttention(nn.Module):
                     k, v = project(k), project(v)
                 return self.k_norm(k), self.v_norm(v)
 
+            if (type(self) is SelfCrossAttention and getattr(self.forward, "__func__", None) is _NATIVE_ANIMA_CROSS_FORWARD
+                    and cache_dependencies_safe(self.q_proj, self.q_norm)):
+                from backend.sampling.invariant_cache import stage_cached_invariant
+                stage_cached_invariant(self, "anima_cross_kv", context, transformer_options,
+                    geometry=(x.dtype, x.device), dependencies=(self.k_proj, self.v_proj, self.k_norm, self.v_norm))
             q = self.q_norm(project(self.q_proj(x)))
             k, v = cached_invariant(self, "anima_cross_kv", context, transformer_options,
                                     compute_kv, geometry=(x.dtype, x.device),

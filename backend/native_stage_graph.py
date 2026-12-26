@@ -126,6 +126,8 @@ def _run(model, block, index, x, options, prepare, invoke, geometry, prefetch=No
             # Only a viable selected candidate waits for H2D before warmup
             # or capture. Pending allocations stay charged to their owner.
             prefetch.drain_copies_for_capture()
+        from backend.sampling.invariant_cache import drain_host_invariant_copy
+        drain_host_invariant_copy()
         if not _copies_idle(x.device):
             return decline()
     elif cuda_free_bytes(x.device) < slot.capture_margin:

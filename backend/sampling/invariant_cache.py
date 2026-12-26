@@ -35,14 +35,18 @@ class InvariantCache:
         self.peak_adapter_bytes = 0
         self.adapter_limit = None
         self.adapter_reclaims = 0
+        self.host_tier = None
+        self.invariant_limit = None
 
     def put(self, key, value, *, adapter=False):
         size = _bytes(value)
         # Admission rather than LRU eviction avoids thrashing when all layers
         # are visited in the same order on each denoising evaluation.
-        if key in self.entries or not size:
+        if key in self.entries or not size or (not adapter and self.host_tier is not None and key in self.host_tier.entries):
             return False
-        if not adapter and self.bytes_used - self.adapter_bytes + size > self.max_bytes - self.adapter_reserve:
+        if not adapter and self.bytes_used - self.adapter_bytes + size > min(
+                self.max_bytes - self.adapter_reserve,
+                self.invariant_limit if self.invariant_limit is not None else self.max_bytes):
             return False
         sample = value[0] if isinstance(value, tuple) and value else value
         limit = self.max_bytes
@@ -54,14 +58,14 @@ class InvariantCache:
                 from backend.activation_quantization import retained_activation_bytes
                 from backend.krea_batch_policy import batch_guard_active, batch_optional_allowance
                 capacity = request_workspace_cap()
-                available = max(0, capacity - retained_transfer_bytes() - retained_activation_bytes())
+                available = max(0, capacity - retained_transfer_bytes() - retained_activation_bytes() - self.staged_bytes)
                 limit = min(available, capacity if adapter else self.adapter_bytes + self.max_bytes - self.adapter_reserve)
                 if batch_guard_active() and batch_optional_allowance(sample.device, size) < size:
                     return False
             free, _ = torch.cuda.mem_get_info(sample.device)
             if free < (384 if adapter else 256) * 1024 * 1024 + size:
                 return False
-        if (self.bytes_used + size > limit
+        if (self.bytes_used + self.staged_bytes + size > limit
                 or adapter and self.adapter_limit is not None and self.adapter_bytes + size > self.adapter_limit):
             return False
         self.entries[key] = value
@@ -70,6 +74,71 @@ class InvariantCache:
             self.adapter_bytes += size
             self.peak_adapter_bytes = max(self.peak_adapter_bytes, self.adapter_bytes)
         return True
+
+    @property
+    def staged_bytes(self):
+        return self.host_tier.staged_bytes if self.host_tier is not None else 0
+
+    def store_host(self, key, value, device):
+        from backend.sampling.host_invariants import enabled, payload, HostInvariantTier, KINDS, SINGLE
+        if (type(key) is not tuple or len(key) != 10 or type(key[3]) is not str
+                or key[3] not in KINDS and key[3] not in SINGLE
+                or not enabled(device) or payload(key, value, device) is None):
+            return False
+        if self.host_tier is None:
+            self.host_tier = HostInvariantTier(self.max_bytes - self.adapter_reserve)
+        return self.host_tier.store(key, value, device)
+
+    def host_margin(self):
+        from backend.weight_prefetch import active_weight_prefetch
+        active = active_weight_prefetch()
+        return active.krea_live_margin if active is not None else 0
+
+    def get_tiered(self, key, device):
+        value = self.entries.get(key)
+        if value is not None or self.host_tier is None:
+            return value
+        if key not in self.host_tier.entries:
+            return None
+        with record_region("forge::invariant_host_restore"):
+            return self.host_tier.take(key, device, self.bytes_used, self.host_margin())
+
+    def reclaim_invariants(self, required, device):
+        """Yield request-local optional GPU outputs, not canonical weights."""
+        from backend.sampling.host_invariants import enabled
+        if required <= 0 or not enabled(device):
+            return 0
+
+        def tensors(value):
+            if isinstance(value, torch.Tensor):
+                yield value
+            elif isinstance(value, tuple):
+                for item in value:
+                    yield from tensors(item)
+
+        released = 0
+        for key in reversed(tuple(self.entries)):
+            if type(key) is not tuple or len(key) != 10 or key[0] != self.revision or type(key[3]) is not str:
+                continue
+            value = self.entries[key]
+            parts = tuple(tensors(value))
+            if (not parts or key[3] == "assembled_conditioning"
+                    or any(t.device != device or t.storage_offset()
+                           or t.numel() * t.element_size() != t.untyped_storage().nbytes() for t in parts)
+                    or len({t.untyped_storage().data_ptr() for t in parts}) != len(parts)):
+                continue
+            self.store_host(key, value, device)
+            del parts
+            self.entries.pop(key)
+            size = _bytes(value)
+            self.bytes_used -= size
+            released += size
+            del value
+            if released >= required:
+                break
+        if released:
+            self.invariant_limit = self.bytes_used - self.adapter_bytes
+        return released
 
     def reclaim_adapters(self, required):
         """Yield cache storage to an eligible base transfer; do not thrash."""
@@ -97,6 +166,9 @@ class InvariantCache:
         return released
 
     def clear(self):
+        if self.host_tier is not None:
+            self.host_tier.clear()
+        self.invariant_limit = None
         self.entries.clear()
         self.sources.clear()
         self.complex_declined.clear()
@@ -146,7 +218,33 @@ def invariant_condition(key):
 
 def retained_invariant_bytes():
     cache = _CACHE.get()
-    return cache.bytes_used if cache is not None else 0
+    return cache.bytes_used + cache.staged_bytes if cache is not None else 0
+
+
+def reclaim_invariants_for_transfer(required, device):
+    cache = _CACHE.get()
+    return cache.reclaim_invariants(required, device) if cache is not None else 0
+
+
+def reclaimable_invariant_bytes(device):
+    from backend.sampling.host_invariants import enabled
+    cache = _CACHE.get()
+    return max(0, cache.bytes_used - cache.adapter_bytes) if cache is not None and enabled(device) else 0
+
+
+def trim_host_invariants():
+    cache = _CACHE.get()
+    if cache is not None and cache.host_tier is not None:
+        before = cache.staged_bytes
+        cache.host_tier.trim_pressure()
+        return before != cache.staged_bytes
+    return False
+
+
+def drain_host_invariant_copy():
+    cache = _CACHE.get()
+    if cache is not None and cache.host_tier is not None:
+        cache.host_tier.drop_pending()
 
 
 def reclaim_adapters_for_transfer(required):
@@ -161,7 +259,7 @@ def reclaimable_adapter_bytes():
 
 def retained_adaptive_invariant_bytes():
     cache = _CACHE.get()
-    return cache.bytes_used if cache is not None and cache.adaptive_adapters else 0
+    return cache.bytes_used + cache.staged_bytes if cache is not None and cache.adaptive_adapters else 0
 
 
 def invariant_scope_active():
@@ -245,9 +343,11 @@ def cached_invariant_kind_available(kind):
     revision, condition = _REVISION.get(), _CONDITION.get()
     if cache is None or revision is None or condition is None:
         return False
+    from itertools import chain
+    keys = chain(cache.entries, cache.host_tier.entries) if cache.host_tier is not None else cache.entries
     return any(type(key) is tuple and len(key) == 10 and type(key[3]) is str
                and key[3] == kind and key[0] == revision and key[1] == condition
-               for key in cache.entries)
+               for key in keys)
 
 
 def cached_invariant_available(module, kind, tensor, options, *, geometry=(),
@@ -260,9 +360,27 @@ def cached_invariant_available(module, kind, tensor, options, *, geometry=(),
     if not invariants_enabled(module, tensor, options):
         return False
     key = _invariant_key(module, kind, tensor, geometry, geometry_only)
-    if key is None or _CACHE.get().entries.get(key) is None:
+    cache = _CACHE.get()
+    if key is None:
         return False
+    if cache.entries.get(key) is None:
+        if cache.host_tier is None or not cache.host_tier.available(
+                key, tensor.device, cache.bytes_used, cache.host_margin()):
+            return False
     return not dependencies or cache_dependencies_safe(*dependencies)
+
+
+def stage_cached_invariant(module, kind, tensor, options, *, geometry=(), dependencies=()):
+    """One bounded H2D restore ahead of the query projection, never a compute shortcut."""
+    cache = _CACHE.get()
+    if (cache is None or cache.host_tier is None
+            or not invariants_enabled(module, tensor, options)
+            or dependencies and not cache_dependencies_safe(*dependencies)):
+        return False
+    key = _invariant_key(module, kind, tensor, geometry, False)
+    if key is None or key not in cache.host_tier.entries:
+        return False
+    return cache.host_tier.stage(key, tensor.device, cache.bytes_used, cache.host_margin())
 
 
 def optional_invariant_slot(module, kind, tensor, options, geometry, size):
@@ -277,7 +395,7 @@ def optional_invariant_slot(module, kind, tensor, options, geometry, size):
     key = _invariant_key(module, kind, tensor, geometry, False)
     if key is None:
         return None
-    if key in cache.entries:
+    if key in cache.entries or (cache.host_tier is not None and key in cache.host_tier.entries):
         return cache, key
     if not optional_invariant_room(cache, tensor.device, size):
         return None
@@ -288,19 +406,24 @@ def optional_invariant_room(cache, device, size):
     from backend.prefetch_runtime import request_workspace_cap, retained_transfer_bytes
     from backend.activation_quantization import retained_activation_bytes
     from backend.physical_vram import cuda_free_bytes
-    if size > cache.max_bytes - cache.bytes_used or size > cache.max_bytes - cache.adapter_reserve - (cache.bytes_used - cache.adapter_bytes):
+    if (size > cache.max_bytes - cache.bytes_used - cache.staged_bytes
+            or size > min(cache.max_bytes - cache.adapter_reserve,
+                          cache.invariant_limit if cache.invariant_limit is not None else cache.max_bytes)
+                      - (cache.bytes_used - cache.adapter_bytes)):
         return False
     capacity = request_workspace_cap()
     # Keep most of the shared workspace available to weight transfers.
     if size <= 0 or cache.bytes_used + size > capacity // 4:
         return False
-    free_workspace = capacity - retained_transfer_bytes() - retained_activation_bytes() - cache.bytes_used
+    free_workspace = capacity - retained_transfer_bytes() - retained_activation_bytes() - cache.bytes_used - cache.staged_bytes
     return size <= free_workspace and cuda_free_bytes(device) >= size + 512 * 1024**2
 
 
 def drop_optional_invariant(cache, key):
     # Only non-adapter entries are passed here. Adapter eviction has its own
     # accounting and source-retirement rules.
+    if cache.host_tier is not None:
+        cache.host_tier.drop(key)
     value = cache.entries.pop(key, None)
     if value is not None:
         cache.bytes_used -= _bytes(value)
@@ -318,16 +441,17 @@ def cached_invariant(module, kind, tensor, options, compute, *, geometry=(), clo
     key = _invariant_key(module, kind, tensor, geometry, geometry_only)
     if key is None:
         return compute()
-    value = cache.entries.get(key)
+    value = cache.get_tiered(key, tensor.device)
     if value is not None:
         with record_region("forge::invariant_cache_hit::" + kind):
             return value.clone() if clone else value
     with record_region("forge::invariant_cache_miss::" + kind):
         value = compute()
-    if bounded and (not tensor.is_cuda or not optional_invariant_room(cache, tensor.device, _bytes(value))):
-        return value
-    if cache.put(key, value) and clone:
-        return value.clone()
+    admitted = not bounded or (tensor.is_cuda and optional_invariant_room(cache, tensor.device, _bytes(value)))
+    if admitted and cache.put(key, value):
+        return value.clone() if clone else value
+    if tensor.is_cuda:
+        cache.store_host(key, value, tensor.device)
     return value
 
 

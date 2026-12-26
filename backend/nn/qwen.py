@@ -467,8 +467,20 @@ class QwenImageTransformer2DModel(nn.Module):
         del ids, txt_ids, img_ids
 
         hidden_states = self.img_in(hidden_states)
-        encoder_hidden_states = self.txt_norm(encoder_hidden_states)
-        encoder_hidden_states = self.txt_in(encoder_hidden_states)
+        from backend.cross_model_invariants import native_text_cache
+        from backend.single_gpu_fastpaths import single_gpu_flag
+        if (single_gpu_flag("krea_comfy_memory") and type(self) is QwenImageTransformer2DModel
+                and getattr(self.forward, "__func__", None) is _NATIVE_QWEN_FORWARD
+                and not ref_latents and attention_mask is None and control is None
+                and native_text_cache(self, x, encoder_hidden_states, transformer_options, kwargs)):
+            from backend.sampling.invariant_cache import cached_invariant
+            encoder_hidden_states = cached_invariant(self, "qwen_text_projection", encoder_hidden_states,
+                transformer_options, lambda: self.txt_in(self.txt_norm(encoder_hidden_states)),
+                clone=True, bounded=True, geometry=(hidden_states.dtype, hidden_states.device),
+                dependencies=(self.txt_norm, self.txt_in))
+        else:
+            encoder_hidden_states = self.txt_norm(encoder_hidden_states)
+            encoder_hidden_states = self.txt_in(encoder_hidden_states)
 
         if guidance is not None:
             guidance = guidance * 1000
@@ -526,3 +538,6 @@ class QwenImageTransformer2DModel(nn.Module):
         hidden_states = hidden_states[:, :num_embeds].view(orig_shape[0], orig_shape[-2] // 2, orig_shape[-1] // 2, orig_shape[1], 2, 2)
         hidden_states = hidden_states.permute(0, 3, 1, 4, 2, 5)
         return hidden_states.reshape(orig_shape)[:, :, :, : x.shape[-2], : x.shape[-1]]
+
+
+_NATIVE_QWEN_FORWARD = QwenImageTransformer2DModel.forward

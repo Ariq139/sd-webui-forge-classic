@@ -45,6 +45,8 @@ jobs:
           tests/test_vae_tile_policy.py
           tests/test_prefetch_runtime.py
           tests/test_native_memory_adaptation.py
+          tests/test_host_invariants.py
+          tests/test_invariant_cache.py
           tests/test_comfy_memory_policy.py
           tests/test_staging_contents.py
           tests/test_host_tile_ring.py

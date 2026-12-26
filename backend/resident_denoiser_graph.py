@@ -105,6 +105,8 @@ class ReplaySlot:
         from backend.physical_vram import cuda_free_bytes
         bound_warmup = self.partial_native_stage or self.conservative_warmup
         if self.graph is None:
+            from backend.sampling.invariant_cache import drain_host_invariant_copy
+            drain_host_invariant_copy()
             static_bytes = sum(v.numel() * v.element_size() for v in values.values() if type(v) is torch.Tensor)
             if (static_bytes + self.external_bytes >= self.budget
                     or bound_warmup and self.stream is not None

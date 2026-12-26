@@ -156,6 +156,18 @@ def cached_krea_text_features(module, context, transformer_options, compute, *, 
     except TypeError:
         return compute()
 
+    # Only an already admitted immutable native Krea request may use the
+    # shared tier. Other callers keep the separate existing text cache.
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    if single_gpu_flag("krea_comfy_memory") and context.is_cuda:
+        from backend.krea_txt2img import current_text_sampling
+        from backend.sampling.invariant_cache import cached_invariant, invariants_enabled
+        state = current_text_sampling()
+        if (state is not None and state.model is module and state.immutable()
+                and invariants_enabled(module, context, transformer_options)):
+            return cached_invariant(module, "krea_text_features", context, transformer_options, compute,
+                                    bounded=True, geometry=(cache.namespace, _MODEL_REVISION.get()),
+                                    dependencies=dependencies)
     cached = cache.get(key)
     if cached is not None:
         with record_region("forge::krea_text_fusion_cache_hit"):

@@ -50,7 +50,11 @@ def run_prefix_block(block, x, pe, attn_fn, prefix, options, context_info, compu
     # Kernel-affecting modes are not covered by parameter versions alone.
     stamp = (stamp, tuple((getattr(layer, "quant_format", None),
                            getattr(layer, "_full_precision_mm", None)) for layer in block.modules()))
-    entry = cache.entries.get(key)
+    entry = cache.get_tiered(key, x.device)
+    if entry is None and cache.host_tier is not None and key in cache.host_tier.entries:
+        # The exact CPU owner is valid but restoration did not fit today.
+        # Do not recapture a second copy on every temporary admission failure.
+        return ordinary()
     if entry is not None:
         old_stamp, old_owners, prefix_k, prefix_v, prefix_out = entry
         if old_stamp != stamp or any(owner() is None for owner in old_owners):

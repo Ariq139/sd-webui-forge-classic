@@ -273,8 +273,14 @@ class WeightPrefetch:
                     and packed_cache.reclaim_for_transfer(self.pool.bytes - max(0, allowance))):
                 allowance = transfer_budget_with_activations(self.budget) - self.bytes
             self.pool.trim(max(0, allowance))
-        from backend.sampling.invariant_cache import reclaim_adapters_for_transfer, reclaimable_adapter_bytes
-        if allowance <= 0 and not reclaimable_adapter_bytes() and not (not guarded and packed_cache is not None and packed_cache.bytes):
+        from backend.sampling.invariant_cache import (reclaim_adapters_for_transfer, reclaimable_adapter_bytes,
+            reclaim_invariants_for_transfer, reclaimable_invariant_bytes, trim_host_invariants)
+        if trim_host_invariants():
+            allowance = transfer_budget_with_activations(self.budget) - self.bytes
+            if self.pool is not None:
+                self.pool.trim(max(0, allowance))
+        reclaimable = reclaimable_invariant_bytes(self.device) if not guarded else 0
+        if allowance <= 0 and not reclaimable and not reclaimable_adapter_bytes() and not (not guarded and packed_cache is not None and packed_cache.bytes):
             return
         from backend.operations_gguf import ParameterGGUF
 
@@ -356,6 +362,16 @@ class WeightPrefetch:
                 deficit = size - allowance
                 if not guarded and 0 < deficit <= reclaimable_adapter_bytes():
                     allowance += reclaim_adapters_for_transfer(deficit)
+                deficit = size - allowance
+                if (not guarded and 0 < deficit <= reclaimable
+                        and size + self.bytes <= memory_management.runtime_prefetch_budget(self.budget)):
+                    if reclaim_invariants_for_transfer(deficit, self.device):
+                        allowance = transfer_budget_with_activations(self.budget) - self.bytes
+                        reclaimable = reclaimable_invariant_bytes(self.device)
+                        if checked_memory:
+                            from backend.physical_vram import cuda_free_bytes
+                            margin = self.headroom.margin if self.headroom is not None else _MIN_HEADROOM
+                            allowance = min(allowance, max(0, cuda_free_bytes(self.device) - max(margin, self.krea_live_margin)))
                 if size > allowance:
                     continue
             # Fully resident blocks should not create a stream or query VRAM.

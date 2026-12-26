@@ -866,6 +866,12 @@ def sampling_function(self, denoiser_params, cond_scale, cond_composition, extra
                 from backend.nn.unet import IntegratedUNet2DConditionModel
                 native = type(diffusion) in (WanModel, QwenImage21Transformer2DModel,
                                             IntegratedUNet2DConditionModel)
+                if not native and single_gpu_flag("krea_comfy_memory"):
+                    from backend.nn.chroma import IntegratedChromaTransformer2DModel
+                    from backend.nn.qwen import QwenImageTransformer2DModel
+                    from backend.nn.moss_image import MOSSImage
+                    native = type(diffusion) in (IntegratedChromaTransformer2DModel,
+                                                QwenImageTransformer2DModel, MOSSImage)
             packed_rope_only = False
             if (not native and single_gpu_flag("nunchaku_rope_cache")
                     and type(diffusion).__module__ == "backend.nn.svdq"):

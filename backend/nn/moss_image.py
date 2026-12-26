@@ -208,7 +208,19 @@ class MOSSImage(nn.Module):
             ref_vec = self.time_embedding(timestep_embedding(torch.zeros_like(timestep), 256).to(dtype))
             ref = (H * W + text_len, self.shared_block_modulation(ref_vec).unflatten(-1, (6, -1)).unsqueeze(2).unbind(1))
 
-        txt = self.text_embedder(context, pe[:, H * W : H * W + text_len], transformer_options)
+        from backend.cross_model_invariants import native_text_cache
+        from backend.single_gpu_fastpaths import single_gpu_flag
+        if (single_gpu_flag("krea_comfy_memory") and type(self) is MOSSImage
+                and getattr(self.forward, "__func__", None) is _NATIVE_MOSS_FORWARD
+                and getattr(self.rope, "__func__", None) is _NATIVE_MOSS_ROPE
+                and not ref_latents and native_text_cache(self, x, context, transformer_options, kwargs)):
+            from backend.sampling.invariant_cache import cached_invariant
+            txt = cached_invariant(self, "moss_text_features", context, transformer_options,
+                lambda: self.text_embedder(context, pe[:, H * W : H * W + text_len], transformer_options),
+                bounded=True, geometry=(H, W, text_len, f_offset, tuple(self.pe_embedder.axes_dim), self.pe_embedder.theta),
+                dependencies=(self.text_embedder, self.pe_embedder))
+        else:
+            txt = self.text_embedder(context, pe[:, H * W : H * W + text_len], transformer_options)
         x = torch.cat([self.video_embedder(x.flatten(2).transpose(1, 2)), txt] + [self.video_embedder(r.flatten(2).transpose(1, 2)) for r in refs], dim=1)
         del txt, refs
 
@@ -235,3 +247,7 @@ class MOSSImage(nn.Module):
             x = x.to(shard[0])
         out = self.final_linear_video(modulated_rms_norm(x[:, : H * W], self.final_norm_video, head_scale, head_shift))
         return out.transpose(1, 2).reshape(B, self.latent_channels, H, W)
+
+
+_NATIVE_MOSS_FORWARD = MOSSImage.forward
+_NATIVE_MOSS_ROPE = MOSSImage.rope

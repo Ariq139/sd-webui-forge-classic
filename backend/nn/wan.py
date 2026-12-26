@@ -94,11 +94,16 @@ class WanT2VCrossAttention(WanSelfAttention):
             x(Tensor): Shape [B, L1, C]
             context(Tensor): Shape [B, L2, C]
         """
-        # compute query, key, value
-        q = self.norm_q(self.q(x))
+        # Restore an immutable context while the ordinary query projects.
         from backend.cross_model_invariants import wan_context_options
         options = wan_context_options(context) if type(self) is WanT2VCrossAttention else None
-        if options is not None and getattr(self.forward, "__func__", None) is _NATIVE_WAN_T2V_FORWARD:
+        candidate = options is not None and getattr(self.forward, "__func__", None) is _NATIVE_WAN_T2V_FORWARD
+        if candidate:
+            from backend.sampling.invariant_cache import stage_cached_invariant
+            stage_cached_invariant(self, "wan_text_kv", context, options,
+                                   geometry=(x.device, x.dtype), dependencies=(self.k, self.v, self.norm_k))
+        q = self.norm_q(self.q(x))
+        if candidate:
             from backend.sampling.invariant_cache import cached_invariant
             k, v = cached_invariant(self, "wan_text_kv", context, options,
                                     lambda: (self.norm_k(self.k(context)), self.v(context)),
