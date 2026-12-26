@@ -8,9 +8,9 @@ from triton.compiler.errors import CompilationError
 @triton.jit
 def _copy_plane(T, I, O, p, valid, b, h, t, d, TS: tl.constexpr, IS: tl.constexpr, LT: tl.constexpr):
     vt = tl.load(T + b * TS[0] + h * TS[1] + t * TS[2] + d * TS[3],
-                 mask=valid & (t < LT), other=0)
+                 mask = valid & (t < LT), other=0)
     vi = tl.load(I + b * IS[0] + h * IS[1] + (t - LT) * IS[2] + d * IS[3],
-                 mask=valid & (t >= LT), other=0)
+                 mask = valid & (t >= LT), other=0)
     tl.store(O + p, tl.where(t < LT, vt, vi), mask=valid)
 
 

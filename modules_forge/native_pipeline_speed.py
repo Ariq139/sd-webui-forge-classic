@@ -151,12 +151,12 @@ def _enable_group_offload(pipe, device: torch.device):
         if diffusers.__version__ == "0.39.0" and mm.host_pressure_level(force=True):
             extra["low_cpu_mem_usage"] = True
     pipe.enable_group_offload(
-        onload_device=device,
+        onload_device = device,
         offload_device=torch.device("cpu"),
         offload_type="block_level",
-        num_blocks_per_group=1,
-        non_blocking=True,
-        use_stream=True,
+        num_blocks_per_group = 1,
+        non_blocking = True,
+        use_stream = True,
         **extra,
     )
 

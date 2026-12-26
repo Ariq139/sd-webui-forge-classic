@@ -8,9 +8,9 @@ from triton.compiler.errors import CompilationError
 @triton.jit
 def _load_pair(T, I, b, h, t, d, valid, LT: tl.constexpr, TS: tl.constexpr, IS: tl.constexpr):
     a = tl.load(T + b * TS[0] + h * TS[1] + t * TS[2] + d * TS[3],
-                mask=valid & (t < LT), other=0)
+                mask = valid & (t < LT), other=0)
     z = tl.load(I + b * IS[0] + h * IS[1] + (t - LT) * IS[2] + d * IS[3],
-                mask=valid & (t >= LT), other=0)
+                mask = valid & (t >= LT), other=0)
     return tl.where(t < LT, a, z)
 
 
@@ -83,7 +83,7 @@ def launch(text, image, pe, scales, eps, geometry):
         with torch.cuda.device(x.device):
             _assemble[(triton.cdiv(b * h * (lt + li), rows), 3)](
                 *text, *image, *scales, pe, out, *geometry, *strides, ps, *eps, rows,
-                num_warps=4, enable_fp_fusion=False)
+                num_warps = 4, enable_fp_fusion=False)
     except CompilationError:
         if len(_FAILED) >= 32:
             _FAILED.clear()

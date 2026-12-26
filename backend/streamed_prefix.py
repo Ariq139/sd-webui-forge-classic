@@ -15,9 +15,9 @@ def prefix_bytes(width, k, scale_count):
     return width * k + 4 * scale_count
 
 
-def can_keep_prefix(size, budget, retained, working, free, required, *, limit=16*MIB):
+def can_keep_prefix(size, budget, retained, working, free, required, *, limit=16 * MIB):
     return (0 < size <= limit and retained + working + size <= budget
-            and free >= required + size + 512*MIB)
+            and free >= required + size + 512 * MIB)
 
 
 class StreamedPrefix:

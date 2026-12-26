@@ -22,15 +22,15 @@ def stage_plan(block, x, budget):
     from backend.tokenwise_workspace import resident_plain
     from backend.multi_gpu.krea_stage_pipeline import native_child_safe
     from backend.transfer_arena import arena_offsets
-    if (not resident_plain(block,x,allow_cpu=True)
+    if (not resident_plain(block, x, allow_cpu=True)
             or not all(native_child_safe(child) for child in block.modules())):
         return None
     seen, names, sources = set(), [], []
-    for name,p in block.named_parameters(remove_duplicate=False):
+    for name, p in block.named_parameters(remove_duplicate=False):
         if (not p.is_contiguous() or p.storage_offset() != 0 or p.numel() <= 0
-                or p.untyped_storage().nbytes() != p.numel()*p.element_size()):
+                or p.untyped_storage().nbytes() != p.numel() * p.element_size()):
             return None
-        stamp = (p.device,p.untyped_storage().data_ptr())
+        stamp = (p.device, p.untyped_storage().data_ptr())
         if stamp in seen:
             return None
         seen.add(stamp)
@@ -43,21 +43,21 @@ def stage_plan(block, x, budget):
             sources.append(p)
     if not sources:
         return None
-    offsets,size = arena_offsets(tuple(p.numel()*p.element_size() for p in sources))
-    if size > min(budget//4,128*MIB):
+    offsets, size = arena_offsets(tuple(p.numel() * p.element_size() for p in sources))
+    if size > min(budget // 4, 128 * MIB):
         return None
-    return tuple(names),tuple(sources),offsets,size
+    return tuple(names), tuple(sources), offsets, size
 
 
-def allocate_mirror(plan,device):
-    names,sources,offsets,size = plan
-    owner = torch.empty(size,dtype=torch.uint8,device=device)
+def allocate_mirror(plan, device):
+    names, sources, offsets, size = plan
+    owner = torch.empty(size, dtype=torch.uint8, device=device)
     values = {}
-    for name,source,offset in zip(names,sources,offsets):
-        count = source.numel()*source.element_size()
-        target = owner[offset:offset+count].view(source.dtype).view(source.shape)
-        target.copy_(source,non_blocking=False)
+    for name, source, offset in zip(names, sources, offsets):
+        count = source.numel() * source.element_size()
+        target = owner[offset:offset + count].view(source.dtype).view(source.shape)
+        target.copy_(source, non_blocking=False)
         values[name] = target
-    return owner,values
+    return owner, values
 
 

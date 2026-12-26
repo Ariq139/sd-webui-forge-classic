@@ -23,7 +23,7 @@ def finalize_images(images, metadata, seeds):
             path, _ = image_io.save_image(
                 image, shared.opts.outdir_samples or shared.opts.outdir_txt2img_samples, "ideogram",
                 seed=seed, prompt=metadata["prompt"], extension=shared.opts.samples_format,
-                info=text, existing_info=dict(image.info),
+                info = text, existing_info=dict(image.info),
                 forced_filename=f"ideogram-{seed}-{uuid.uuid4().hex}", save_to_dirs=False)
             if path:
                 saved.append(path)

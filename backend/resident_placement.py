@@ -159,7 +159,7 @@ class PlacementTransfer:
             return
         # Submit ordinary copies on the caller's stream. Keep every source
         # alive until a bounded byte/count batch completes, even on error.
-        if self.pending and (self.pending_bytes + size > 256*MIB or len(self.pending) >= 16):
+        if self.pending and (self.pending_bytes + size > 256 * MIB or len(self.pending) >= 16):
             self.drain()
         self.pending.append(weight)
         self.pending_bytes += size
@@ -169,7 +169,7 @@ class PlacementTransfer:
                 # An independent native parameter owner preserves the source
                 # storage and its version without cloning a CPU matrix.
                 module.weight = torch.nn.Parameter(weight.to(self.device, non_blocking=True),
-                                                   requires_grad=False)
+                                                   requires_grad = False)
             else:
                 module.to(self.device, non_blocking=True)
         self.queued_bytes += size

@@ -47,22 +47,22 @@ def eligible(vae, samples, output_device):
         # entire independent video, and only complete videos are retried.
         originals = (_NATIVE_WAN_ENCODE, _NATIVE_WAN_DECODE)
     elif type(m) is IntegratedAutoencoderKL:
-        originals = (_NATIVE_INTEGRATED_ENCODE,_NATIVE_INTEGRATED_DECODE)
+        originals = (_NATIVE_INTEGRATED_ENCODE, _NATIVE_INTEGRATED_DECODE)
     elif type(m) is AutoencoderKLFlux2:
-        originals = (_NATIVE_FLUX2_ENCODE,_NATIVE_FLUX2_DECODE)
+        originals = (_NATIVE_FLUX2_ENCODE, _NATIVE_FLUX2_DECODE)
         if (IntegratedAutoencoderKL.encode is not _NATIVE_INTEGRATED_ENCODE
                 or IntegratedAutoencoderKL.decode is not _NATIVE_INTEGRATED_DECODE
-                or not native_bound_method(m.preprocess_decode,_NATIVE_FLUX2_PREPROCESS)
-                or not native_bound_method(m.postprocess_encode,_NATIVE_FLUX2_POSTPROCESS)):
+                or not native_bound_method(m.preprocess_decode, _NATIVE_FLUX2_PREPROCESS)
+                or not native_bound_method(m.postprocess_encode, _NATIVE_FLUX2_POSTPROCESS)):
             return False
     elif type(m) is Qwen2DVAE:
-        originals = (_NATIVE_QWEN2D_ENCODE,_NATIVE_QWEN2D_DECODE)
-        if (not native_bound_method(m._flatten_frames,_NATIVE_QWEN2D_FLATTEN)
-                or not native_bound_method(m._restore_frames,_NATIVE_QWEN2D_RESTORE)):
+        originals = (_NATIVE_QWEN2D_ENCODE, _NATIVE_QWEN2D_DECODE)
+        if (not native_bound_method(m._flatten_frames, _NATIVE_QWEN2D_FLATTEN)
+                or not native_bound_method(m._restore_frames, _NATIVE_QWEN2D_RESTORE)):
             return False
     else:
         return False
-    return native_bound_method(m.encode,originals[0]) and native_bound_method(m.decode,originals[1])
+    return native_bound_method(m.encode, originals[0]) and native_bound_method(m.decode, originals[1])
 
 
 def can_resume(output, completed, total):
@@ -72,10 +72,10 @@ def can_resume(output, completed, total):
 
 def finish_remaining(output, completed, source, run, batch):
     """Only publish complete native/tiled chunks; never redo committed rows."""
-    if not can_resume(output,completed,source.shape[0]) or batch < 1:
+    if not can_resume(output, completed, source.shape[0]) or batch < 1:
         raise ValueError("Invalid VAE recovery boundary")
-    for start in range(completed,source.shape[0],batch):
-        stop = min(start+batch,source.shape[0])
+    for start in range(completed, source.shape[0], batch):
+        stop = min(start + batch, source.shape[0])
         part = run(source[start:stop])
         if part.shape != output[start:stop].shape or part.dtype != output.dtype or part.device != output.device:
             return None  # the caller can still take the ordinary full tiled fallback

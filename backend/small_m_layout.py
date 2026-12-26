@@ -2,7 +2,7 @@
 from weakref import WeakKeyDictionary, ref
 
 MIB = 1024**2
-MAX_BYTES = 32*MIB
+MAX_BYTES = 32 * MIB
 
 
 def layout_candidate(rows, n, k, bits, group, rotation, levels):
@@ -34,11 +34,11 @@ def _dispatch(weight, x):
     from comfy_kitchen.tensor.w4a8_int8 import w4a8_int8_linear
     p = weight._params
     kwargs = dict(x=x, qdata=weight._qdata, s_rel=p.scale, s_channel=p.s_channel,
-                  codebook=p.codebook, correction=p.correction, bias=None,
-                  group_size=p.group_size, convrot_groupsize=p.convrot_groupsize,
-                  out_dtype=x.dtype, input_act=None, input_act_weight=None,
-                  input_act_eps=0.0, residual=None, residual_scale=None,
-                  decode_lut=p.decode_lut)
+                  codebook = p.codebook, correction=p.correction, bias=None,
+                  group_size = p.group_size, convrot_groupsize=p.convrot_groupsize,
+                  out_dtype = x.dtype, input_act=None, input_act_weight=None,
+                  input_act_eps = 0.0, residual=None, residual_scale=None,
+                  decode_lut = p.decode_lut)
     try:
         if registry.get_capable_backend("w4a8_packed_linear", kwargs) != "cuda":
             return None
@@ -110,7 +110,7 @@ def try_small_m_linear(layer, x):
     p, q = source._params, source._qdata
     n, k = p.orig_shape
     if (k != x.shape[-1] or p.correction is not None or p.scale.dtype != torch.float8_e4m3fn
-            or not layout_candidate(x.numel() // k, n, k, q.shape[1]*8//k, p.group_size,
+            or not layout_candidate(x.numel() // k, n, k, q.shape[1] * 8 // k, p.group_size,
                                     p.convrot_groupsize, None if p.codebook is None else p.codebook.numel())
             or torch.version.hip is not None or torch.cuda.get_device_capability(x.device) < (8, 0)):
         return None
@@ -124,7 +124,7 @@ def try_small_m_linear(layer, x):
     if size + MIB > min(MAX_BYTES, allowance // 2):
         return None
     from backend.physical_vram import cuda_free_bytes
-    if cuda_free_bytes(x.device) < 512*MIB + 2*size + MIB:
+    if cuda_free_bytes(x.device) < 512 * MIB + 2 * size + MIB:
         return None
     if session.small_m_candidates is None:
         session.small_m_candidates = ReuseCandidates()

@@ -176,27 +176,27 @@ def bind_preset(preset_component, checkpoint_component=None, decoder_component=N
         return
 
     preset_component.change(
-        fn=_sync_preset_controls,
-        inputs=[preset_component],
-        outputs=_ltx_components,
-        queue=False,
-        show_progress=False,
+        fn = _sync_preset_controls,
+        inputs = [preset_component],
+        outputs = _ltx_components,
+        queue = False,
+        show_progress = False,
     )
     if checkpoint_component is not None:
         checkpoint_component.change(
-            fn=_sync_model_to_page,
-            inputs=[preset_component, checkpoint_component],
-            outputs=[_ltx_components[0]],
-            queue=False,
-            show_progress=False,
+            fn = _sync_model_to_page,
+            inputs = [preset_component, checkpoint_component],
+            outputs = [_ltx_components[0]],
+            queue = False,
+            show_progress = False,
         )
     if decoder_component is not None:
         decoder_component.change(
-            fn=_sync_decoder_to_page,
-            inputs=[preset_component, decoder_component],
-            outputs=[_ltx_components[1]],
-            queue=False,
-            show_progress=False,
+            fn = _sync_decoder_to_page,
+            inputs = [preset_component, decoder_component],
+            outputs = [_ltx_components[1]],
+            queue = False,
+            show_progress = False,
         )
     _preset_bound = True
 
@@ -240,7 +240,7 @@ def _load_prunavaed(path: str, dtype: torch.dtype):
             config = json.load(file)
         with pruna_decoder.pruna_construction(ltx_vae, diffusers.__version__, config):
             vae, loading = AutoencoderKLLTX2Video.from_pretrained(
-                folder, torch_dtype=dtype, local_files_only=True, output_loading_info=True)
+                folder, torch_dtype = dtype, local_files_only=True, output_loading_info=True)
         problems = {key: loading.get(key) for key in ("missing_keys", "unexpected_keys", "mismatched_keys", "error_msgs") if loading.get(key)}
         if problems:
             raise RuntimeError(f"VAE checkpoint does not match its architecture: {problems}")
@@ -291,7 +291,7 @@ def _get_upsampler(path: str, dtype: torch.dtype):
         return _upsampler, True
     _release_cached_upsampler()
     upsampler = LTX2LatentUpsamplerModel.from_pretrained(
-        path, torch_dtype=dtype, local_files_only=True)
+        path, torch_dtype = dtype, local_files_only=True)
     from modules_forge.native_host_memory import retain_upsampler
     if key is not None and retain_upsampler(upsampler):
         upsampler.to("cpu")
@@ -419,7 +419,7 @@ def generate(
     quantization: str = "Checkpoint",
     upsampler_path: str = "",
     refine_lora: str = "",
-    progress=gr.Progress(track_tqdm=True),
+    progress = gr.Progress(track_tqdm=True),
 ):
     if not model_path or not model_path.strip():
         return None, "Select a compatible LTX-2.3 Diffusers model from the global checkpoint dropdown."
@@ -522,26 +522,26 @@ def generate(
             return callback_kwargs
 
         kwargs = dict(
-            prompt=prompt,
-            negative_prompt=negative_prompt or None,
-            width=width,
-            height=height,
-            num_frames=frames,
-            frame_rate=float(fps),
-            num_inference_steps=steps,
-            guidance_scale=float(guidance),
-            stg_scale=float(stg),
-            modality_scale=float(modality),
-            audio_guidance_scale=audio_guidance,
-            audio_stg_scale=audio_stg,
-            audio_modality_scale=audio_modality,
-            guidance_rescale=float(guidance_rescale),
-            spatio_temporal_guidance_blocks=blocks,
-            use_cross_timestep=cross_timestep,
-            generator=generator,
+            prompt = prompt,
+            negative_prompt = negative_prompt or None,
+            width = width,
+            height = height,
+            num_frames = frames,
+            frame_rate = float(fps),
+            num_inference_steps = steps,
+            guidance_scale = float(guidance),
+            stg_scale = float(stg),
+            modality_scale = float(modality),
+            audio_guidance_scale = audio_guidance,
+            audio_stg_scale = audio_stg,
+            audio_modality_scale = audio_modality,
+            guidance_rescale = float(guidance_rescale),
+            spatio_temporal_guidance_blocks = blocks,
+            use_cross_timestep = cross_timestep,
+            generator = generator,
             output_type="np",
-            return_dict=False,
-            callback_on_step_end=on_step_end,
+            return_dict = False,
+            callback_on_step_end = on_step_end,
         )
 
         if image is not None:
@@ -574,7 +574,7 @@ def generate(
                         with torch.inference_mode():
                             video = upsampler(video.to(device=_device(), dtype=_default_dtype(precision)))
                         native_runtime.refinement_geometry(before, video, audio, width=width, height=height, frames=frames,
-                                                           spatial_ratio=spatial_ratio, temporal_ratio=temporal_ratio)
+                                                           spatial_ratio = spatial_ratio, temporal_ratio=temporal_ratio)
                         upsampled = True
                     finally:
                         if retained_upsampler:
@@ -638,12 +638,12 @@ def generate(
         sampling = {key: value for key, value in first.items() if key not in ("generator", "callback_on_step_end", "image")}
         metadata = dict(native_model="ltx2", prompt=prompt, negative_prompt=negative_prompt, seed=seed, request_seed=seed,
                         sd_model_name=model_path, sampler_name="LTX-2.3", workflow=workflow,
-                        width=width * (2 if two_stage else 1), height=height * (2 if two_stage else 1),
-                        base_width=width, base_height=height, frames=len(video[0]), fps=fps, steps=total_steps,
+                        width = width * (2 if two_stage else 1), height=height * (2 if two_stage else 1),
+                        base_width = width, base_height=height, frames=len(video[0]), fps=fps, steps=total_steps,
                         cfg_scale=first["guidance_scale"], sampling=sampling, include_audio=audio_tensor is not None,
-                        quantization=quantization, precision=precision, decoder=prunavaed_path,
+                        quantization = quantization, precision=precision, decoder=prunavaed_path,
                         upsampler=upsampler_path if two_stage else "", refinement_lora=refine_lora if two_stage and not distilled else "",
-                        cross_timestep=cross_timestep, image_conditioned=image is not None,
+                        cross_timestep = cross_timestep, image_conditioned=image is not None,
                         runtime=getattr(pipe, "_forge_runtime", {}))
         if refine is not None:
             metadata["refinement_sampling"] = {key: value for key, value in refine.items() if key not in ("generator", "callback_on_step_end", "image", "latents", "audio_latents")}
@@ -915,11 +915,11 @@ def create_ui():
         generate_button.click(generate_ltx, inputs=[session, *inputs], outputs=[video_output, status])
         prompt.submit(generate_ltx, inputs=[session, *inputs], outputs=[video_output, status])
         auto_vae_tiling.change(
-            fn=lambda enabled: gr.update(interactive=not enabled),
-            inputs=[auto_vae_tiling],
-            outputs=[tile_vae],
-            queue=False,
-            show_progress=False,
+            fn = lambda enabled: gr.update(interactive=not enabled),
+            inputs = [auto_vae_tiling],
+            outputs = [tile_vae],
+            queue = False,
+            show_progress = False,
         )
         interrupt_button.click(lambda session_id: owner.interrupt(session_id, interrupt_generation), inputs=[session], outputs=[], queue=False, show_progress=False)
         unload_button.click(wrap_queued_call(unload), outputs=[])

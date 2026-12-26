@@ -147,7 +147,7 @@ def shared_activation_scope(source, modules=(), *, allow_lora=False):
                 and source.ndim >= 2 and source.shape[-1] and source.is_contiguous()):
             from backend.projection_packing import ProjectionDestinations
             cache[_DESTINATIONS] = ProjectionDestinations(source, [(m, m.out_features) for m in modules],
-                                                          budget=_activation_budget(source))
+                                                          budget = _activation_budget(source))
     if enabled and modules and feature_value(args, "remaining_experiments"):
         from backend.operations_mixed_precision import is_native_mixed_linear
         if all(is_native_mixed_linear(m) and getattr(m, "layout_type", None) in _FP8_LAYOUTS
@@ -377,9 +377,9 @@ def try_shared_int8_linear(source, weight, weight_scale, bias, *, convrot=False,
     from comfy_kitchen.exceptions import NoCapableBackendError
 
     kwargs = dict(x=source, weight=weight, weight_scale=weight_scale, bias=bias,
-                  out_dtype=source.dtype, convrot=convrot, convrot_groupsize=256,
-                  input_act=None, input_act_weight=None, input_act_eps=0.0,
-                  residual=None, residual_scale=None)
+                  out_dtype = source.dtype, convrot=convrot, convrot_groupsize=256,
+                  input_act = None, input_act_weight=None, input_act_eps=0.0,
+                  residual = None, residual_scale=None)
     try:
         selected = registry.get_capable_backend("int8_linear", kwargs)
         if selected != "eager" and (selected != "cuda" or native_cache is None):
@@ -418,8 +418,8 @@ def try_shared_int8_linear(source, weight, weight_scale, bias, *, convrot=False,
                     return None
             output = try_batch_optional(
                 lambda: try_native_cutlass(source, weight, weight_scale, bias, convrot, native_cache, cuda,
-                                           destination_factory=None if destinations is None else destination, budget=budget),
-                cleanup=native_cache.clear)
+                                           destination_factory = None if destinations is None else destination, budget=budget),
+                cleanup = native_cache.clear)
             if output is not None and getattr(args, "reuse_prefetch_buffers", False):
                 from backend.weight_prefetch import mark_native_int8_prefetch_consumed
                 mark_native_int8_prefetch_consumed(module, weight, weight_scale, torch.cuda.current_stream(source.device))
@@ -429,4 +429,4 @@ def try_shared_int8_linear(source, weight, weight_scale, bias, *, convrot=False,
     with record_region("forge::shared_int8_eager_linear"):
         return _eager_linear_from_shared_rows(source, weight, weight_scale, bias, active[1],
                                               eager.quantize_int8_rowwise, eager.mm_int8,
-                                              stream_key=torch.cuda.current_stream(source.device).cuda_stream)
+                                              stream_key = torch.cuda.current_stream(source.device).cuda_stream)

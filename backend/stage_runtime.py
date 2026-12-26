@@ -43,7 +43,7 @@ class StageDispatch:
             from backend.resident_denoiser_graph import native_graph_block_ready
             ready = native_graph_block_ready(block)
             if ready:
-                self.prefetch.stage_ahead(self.blocks, index+count-1, activation.dtype)
+                self.prefetch.stage_ahead(self.blocks, index + count - 1, activation.dtype)
         if ready:
             with self.prefetch.compute_scope():
                 result = attempt(self.prefetch)
@@ -53,10 +53,10 @@ class StageDispatch:
             return None
         self.next_index += count
         if self.prefetch is not None:
-            for consumed in self.blocks[index:index+count]:
+            for consumed in self.blocks[index:index + count]:
                 self.prefetch.discard(consumed)
             if not ready:
-                self.prefetch.stage_ahead(self.blocks, index+count-1, activation.dtype)
+                self.prefetch.stage_ahead(self.blocks, index + count - 1, activation.dtype)
         return result
 
     def run(self, block, activation, *args, **kwargs):

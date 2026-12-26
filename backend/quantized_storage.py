@@ -62,8 +62,8 @@ class Int8Storage:
         cls, _ = _layout_types()
         dtype, shape, is_weight, convrot, group_size, transposed = self.metadata
         params = _layout_types()[1](scale=parts[1], orig_dtype=dtype, orig_shape=shape,
-                                    is_weight=is_weight, convrot=convrot,
-                                    convrot_groupsize=group_size, transposed=transposed)
+                                    is_weight = is_weight, convrot=convrot,
+                                    convrot_groupsize = group_size, transposed=transposed)
         return cls(parts[0], "TensorWiseINT8Layout", params)
 
 

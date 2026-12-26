@@ -427,7 +427,7 @@ def try_resident_graph(model, x, t, context, options, extra):
         # is local to this invocation, not a mutation of process-wide flags.
         with suppress_features(_INCOMPATIBLE_FLAGS), sampling_invariant_scope(0):
             return model(inputs["x"], inputs["t"], context=inputs["context"], control=None,
-                         transformer_options=transformer_options, **kwargs)
+                         transformer_options = transformer_options, **kwargs)
 
     with record_region("forge::resident_denoiser_graph"):
         return slot.run(key, x.device, values, invoke, owners=owners)
@@ -475,8 +475,8 @@ def krea_graph_plan(model, x, options):
     else:
         offloaded = any(p.device != x.device for p in model.parameters())
         admitted = graph_worth_trying(offloaded=offloaded, prefetch_budget=budget,
-                                     staging_active=retained_transfer_bytes() > 0,
-                                     enough_headroom=slot.graph is not None or free >= slot.budget + _HEADROOM)
+                                     staging_active = retained_transfer_bytes() > 0,
+                                     enough_headroom = slot.graph is not None or free >= slot.budget + _HEADROOM)
     if not admitted:
         if slot.partial_krea and slot.key is not None:
             slot.disable()
@@ -549,7 +549,7 @@ def try_krea_span_graph(model, span, x, tvec, freqs, options):
             output = inputs["x"].clone()
             for block in blocks:
                 output = block(output, inputs["tvec"], inputs["freqs"], None,
-                               transformer_options=transformer_options)
+                               transformer_options = transformer_options)
             return output
 
     with record_region("forge::krea_txt2img_partial_graph"):

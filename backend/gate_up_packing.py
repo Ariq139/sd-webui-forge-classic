@@ -162,7 +162,7 @@ def pack_offloaded_gate_up(patcher, offloaded):
                 continue
         group = _group(layers, equal_width=not is_anima_attention
                        and type(parent) not in (KreaAttention, TextAttention, T5Attention),
-                       allow_lora=allow_lora)
+                       allow_lora = allow_lora)
         if group is None:
             continue
         raw_parts = tuple(item[1] for item in group)
@@ -247,7 +247,7 @@ def _try_packed(source, layers, flag, *, equal_width=False, contiguous_outputs=F
                 and getattr(layers[0], "layout_type", None) == "AsymW4A8Int8Layout"):
             from backend.grouped_projection_packing import try_grouped_projections
             return try_grouped_projections(source, layers, equal_width=equal_width,
-                                           contiguous_outputs=contiguous_outputs)
+                                           contiguous_outputs = contiguous_outputs)
         return None
     from backend.krea_batch_policy import batch_guard_active, batch_optional_allowance
     guarded = batch_guard_active()
@@ -393,8 +393,8 @@ def _try_packed(source, layers, flag, *, equal_width=False, contiguous_outputs=F
     try:
         for w, s, z in checks:
             kw = dict(x=source, weight=w, weight_scale=s, bias=z, out_dtype=source.dtype,
-                      convrot=convrot, convrot_groupsize=256, input_act=None, input_act_weight=None,
-                      input_act_eps=0.0, residual=None, residual_scale=None)
+                      convrot = convrot, convrot_groupsize=256, input_act=None, input_act_weight=None,
+                      input_act_eps = 0.0, residual=None, residual_scale=None)
             if registry.get_capable_backend("int8_linear", kw) != "cuda":
                 return None
             kw["x"] = source.reshape(m, k)
@@ -407,8 +407,8 @@ def _try_packed(source, layers, flag, *, equal_width=False, contiguous_outputs=F
         from backend.quant_ops import ck
         kw = dict(x=source, weight=weight, weight_scale=scale, bias=bias, out_dtype=source.dtype,
                   convrot=True, convrot_groupsize=256, input_act="rms_norm",
-                  input_act_weight=norm_weight, input_act_eps=rms_norm.eps,
-                  residual=None, residual_scale=None)
+                  input_act_weight = norm_weight, input_act_eps=rms_norm.eps,
+                  residual = None, residual_scale=None)
         try:
             if registry.get_capable_backend("int8_linear", kw) != "cuda":
                 return None

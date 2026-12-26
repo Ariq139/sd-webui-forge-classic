@@ -21,7 +21,7 @@ def strip_ranges(height, rows):
 def native_norm_conv(x, norm, conv, rows, ck):
     stats = ck.group_norm_stats3d(x.unsqueeze(2), norm.num_groups, norm.eps)
     out = torch.empty((x.shape[0], conv.out_channels, *x.shape[2:]), device=x.device,
-                      dtype=x.dtype, memory_format=torch.channels_last)
+                      dtype = x.dtype, memory_format=torch.channels_last)
     for a, b, lo, hi, top, bottom in strip_ranges(x.shape[2], rows):
         # Normalize into the original compute dtype before SiLU. Fusing
         # SiLU into the normalization kernel skips this FP16/BF16 rounding

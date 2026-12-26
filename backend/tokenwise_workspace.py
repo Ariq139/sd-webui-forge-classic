@@ -49,7 +49,7 @@ def run_chunks(x, width, rows, operation, *, split_widths=None):
             part = operation(x[:, start:start + rows])
             offset = 0
             for out, w in zip(outputs, split_widths):
-                out[:, start:start + rows].copy_(part[..., offset:offset+w])
+                out[:, start:start + rows].copy_(part[..., offset:offset + w])
                 offset += w
             del part
         return outputs
@@ -121,7 +121,7 @@ def try_modulated_projection(x, norm, scale, shift, linear, options, operation, 
         return None
     if type(linear) in (torch.nn.Linear, ForgeOperations.Linear):
         return try_tokenwise(x, linear.out_features, 3 * x.shape[-1], (norm, linear), operation,
-                             split_widths=split_widths)
+                             split_widths = split_widths)
     if split_widths is not None:
         from backend.bounded_native_mlp import try_packed_modulated_projection
         return try_packed_modulated_projection(x, norm, scale, shift, linear, split_widths)

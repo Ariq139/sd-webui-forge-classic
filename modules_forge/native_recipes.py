@@ -43,15 +43,15 @@ def ltx_recipe(mode, kwargs, distilled_sigmas, refine_sigmas):
     first = dict(kwargs)
     refine = None
     neutral = dict(guidance_scale=1.0, stg_scale=0.0, modality_scale=1.0, guidance_rescale=0.0,
-                   audio_guidance_scale=1.0, audio_stg_scale=0.0, audio_modality_scale=1.0,
-                   audio_guidance_rescale=0.0, spatio_temporal_guidance_blocks=None)
+                   audio_guidance_scale = 1.0, audio_stg_scale=0.0, audio_modality_scale=1.0,
+                   audio_guidance_rescale = 0.0, spatio_temporal_guidance_blocks=None)
     if mode.startswith("Distilled"):
         first.update(neutral, sigmas=list(distilled_sigmas), num_inference_steps=len(distilled_sigmas))
     if mode.endswith("2x"):
         first["output_type"] = "latent"
         refine = dict(first)
         refine.update(neutral, width=first["width"] * 2, height=first["height"] * 2,
-                      sigmas=list(refine_sigmas), num_inference_steps=len(refine_sigmas),
+                      sigmas = list(refine_sigmas), num_inference_steps=len(refine_sigmas),
                       noise_scale=refine_sigmas[0], output_type="np")
     return first, refine
 
@@ -69,7 +69,7 @@ def native_gallery(metadata, seeds, texts):
     count = len(seeds)
     return dict(metadata, all_seeds=list(seeds), seed=seeds[0] if seeds else metadata.get("request_seed"),
                 all_prompts=[metadata["prompt"]] * count, all_negative_prompts=[metadata.get("negative_prompt", "")] * count,
-                all_subseeds=[None] * count, infotexts=list(texts), index_of_first_image=0,
+                all_subseeds = [None] * count, infotexts=list(texts), index_of_first_image=0,
                 gallery_kinds=["image"] * count, batch_size=count, styles=[])
 
 

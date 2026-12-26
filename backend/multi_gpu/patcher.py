@@ -181,7 +181,7 @@ class ShardedModelPatcher(UnetPatcher):
              for module in self.model.modules()
              if self.force_cast_weights or getattr(module, "parameters_manual_cast", False) or getattr(module, "_full_precision_mm", False)
              for param in module.parameters(recurse=False)),
-            default=0,
+            default = 0,
         )
         return max(wrapper_reserve, cast_reserve)
 

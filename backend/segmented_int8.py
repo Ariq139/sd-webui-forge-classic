@@ -62,9 +62,9 @@ def try_segmented_int8_linear(linear, a, b):
     from comfy_kitchen.exceptions import NoCapableBackendError
     proxy = a[..., :1].expand(*a.shape[:-1], k)
     kwargs = dict(x=proxy, weight=raw, weight_scale=scale, bias=linear.bias,
-                  out_dtype=a.dtype, convrot=False, convrot_groupsize=256,
-                  input_act=None, input_act_weight=None, input_act_eps=0.0,
-                  residual=None, residual_scale=None)
+                  out_dtype = a.dtype, convrot=False, convrot_groupsize=256,
+                  input_act = None, input_act_weight=None, input_act_eps=0.0,
+                  residual = None, residual_scale=None)
     try:
         if registry.get_capable_backend("int8_linear", kwargs) != "cuda":
             return None

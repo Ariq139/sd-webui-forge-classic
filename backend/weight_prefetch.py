@@ -170,7 +170,7 @@ class WeightPrefetch:
                             content = (tag, ready)
                     from backend.transfer_arena import arena_enabled
                     self.pool.offer(values, transfer_budget_with_activations(self.budget) - self.bytes,
-                                    content=content, allow_arena=arena_enabled(values))
+                                    content = content, allow_arena=arena_enabled(values))
             else:
                 remaining.append((entry, event))
         self.retired = remaining

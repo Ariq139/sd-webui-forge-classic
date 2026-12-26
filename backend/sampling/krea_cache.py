@@ -166,8 +166,8 @@ def cached_krea_text_features(module, context, transformer_options, compute, *, 
         if (state is not None and state.model is module and state.immutable()
                 and invariants_enabled(module, context, transformer_options)):
             return cached_invariant(module, "krea_text_features", context, transformer_options, compute,
-                                    bounded=True, geometry=(cache.namespace, _MODEL_REVISION.get()),
-                                    dependencies=dependencies)
+                                    bounded = True, geometry=(cache.namespace, _MODEL_REVISION.get()),
+                                    dependencies = dependencies)
     cached = cache.get(key)
     if cached is not None:
         with record_region("forge::krea_text_fusion_cache_hit"):

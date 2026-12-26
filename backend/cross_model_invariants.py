@@ -49,4 +49,4 @@ def wan_context_options(context):
 
 def wan_vision_options(context):
     state = _WAN_CONTEXT.get()
-    return (state[1],state[2]) if state is not None and state[0] is context and state[2] is not None else (None,None)
+    return (state[1], state[2]) if state is not None and state[0] is context and state[2] is not None else (None, None)

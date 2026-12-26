@@ -75,7 +75,7 @@ def retry_tiles(run, x, y, overlap, estimate, available, is_oom, cleanup, *, ali
                 raise
         cleanup()
         x, y, overlap = fit_tiles(nx, ny, no, estimate, available(),
-                                   alignment=alignment, minimum=minimum)
+                                   alignment = alignment, minimum=minimum)
 
 
 def feather_mask(shape, feathers, *, dtype, device):

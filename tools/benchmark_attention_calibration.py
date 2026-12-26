@@ -52,7 +52,7 @@ def run(shapes, warmup, repeats):
                     continue
                 def sdpa():
                     return torch.nn.functional.scaled_dot_product_attention(
-                        q, k, v, dropout_p=0.0)
+                        q, k, v, dropout_p = 0.0)
                 def kitchen():
                     return ck.int8_attention(q, k, v, scale=None, attn_mask=None)
                 p = sdpa()
@@ -68,8 +68,8 @@ def run(shapes, warmup, repeats):
                     key = shape_key(batch, heads, queries, keys, dim, precision, True)
                     policy["rules"][key] = False
                 observations.append(dict(shape=shape, sdpa_ms=sdpa_ms, ck_ms=ck_ms,
-                                         max_abs=max_abs, mean_abs=mean_abs,
-                                         prefer_ck=prefer_ck))
+                                         max_abs = max_abs, mean_abs=mean_abs,
+                                         prefer_ck = prefer_ck))
             except torch.OutOfMemoryError:
                 torch.cuda.empty_cache()
                 observations.append({"shape": shape, "skip": "OOM"})

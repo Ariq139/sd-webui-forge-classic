@@ -87,8 +87,8 @@ def try_chunked_int8(layer, x, weight, bias, *, input_act=None):
 
     def arguments(value):
         return dict(x=value, weight=raw, weight_scale=scale, bias=bias, out_dtype=x.dtype,
-                    convrot=p.convrot, convrot_groupsize=256, input_act=input_act,
-                    input_act_weight=None, input_act_eps=0.0, residual=None, residual_scale=None)
+                    convrot = p.convrot, convrot_groupsize=256, input_act=input_act,
+                    input_act_weight = None, input_act_eps=0.0, residual=None, residual_scale=None)
     try:
         if registry.get_capable_backend("int8_linear", arguments(flat)) != "cuda":
             return None

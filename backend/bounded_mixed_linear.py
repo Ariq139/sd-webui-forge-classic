@@ -45,13 +45,13 @@ def dequantize_packed_rows(weight, start, stop, device):
         # Complete 128-row blocks preserve the original blocked-scale
         # storage order; no whole-weight unswizzle or requantization.
         p = weight._params
-        n,k = p.orig_shape
-        if n%128 or k%128 or start%128 or stop%128:
+        n, k = p.orig_shape
+        if n % 128 or k % 128 or start % 128 or stop % 128:
             raise ValueError("MXFP8 row tile is not block aligned")
-        cols = k//32
-        scale = p.scale.reshape(-1,128*cols)[start//128:stop//128].reshape(-1,cols).contiguous()
+        cols = k // 32
+        scale = p.scale.reshape(-1, 128 * cols)[start // 128:stop // 128].reshape(-1, cols).contiguous()
         raw = weight._qdata[start:stop].contiguous()
-        params = replace(p,orig_shape=(stop-start,k),scale=scale)
+        params = replace(p, orig_shape=(stop - start, k), scale=scale)
     else:
         indices = torch.arange(start, stop, dtype=torch.long, device=weight.device)
         subset = select_fields(weight._layout_cls, weight._qdata, weight._params, indices)
@@ -119,10 +119,10 @@ def try_bounded_mixed_linear(layer, x, *, allow_lora=False):
               or w._layout_cls == "AsymW4A8Int8Layout" and w._qdata.shape[1]*2 == k)
     if not legacy:
         return None
-    available = memory_management.get_free_memory(x.device) - output_bytes - 128*1024**2
+    available = memory_management.get_free_memory(x.device) - output_bytes - 128 * 1024**2
     if available < per_row:
         return None
-    rows = min(n, max(1, min(16*1024**2, int(available))//per_row))
+    rows = min(n, max(1, min(16 * 1024**2, int(available)) // per_row))
     if rows >= 128:
         rows -= rows % 128
     if rows >= n:

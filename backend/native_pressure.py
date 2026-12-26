@@ -9,7 +9,7 @@ from contextvars import ContextVar
 import torch
 
 MIB = 1024**2
-MIN_ALLOCATION = 16*MIB
+MIN_ALLOCATION = 16 * MIB
 _BUSY = ContextVar("forge_native_pressure_busy", default=False)
 
 
@@ -20,14 +20,14 @@ def required_bytes(source, dtype=None):
     storage = packed_storage(source)
     if storage is None:
         return 0
-    return sum(part.numel()*part.element_size() for part in storage.transfer_parts)
+    return sum(part.numel() * part.element_size() for part in storage.transfer_parts)
 
 
 def deficit(free, required, margin):
     return max(0, int(required) + int(margin) - max(0, int(free)))
 
 
-def relieve(device, required, *, margin=256*MIB):
+def relieve(device, required, *, margin=256 * MIB):
     from backend.single_gpu_fastpaths import single_gpu_flag
     if (required < MIN_ALLOCATION or device.type != "cuda"
             or not single_gpu_flag("krea_comfy_memory")
@@ -76,7 +76,7 @@ def relieve(device, required, *, margin=256*MIB):
                 needed = deficit(mm.get_free_memory(device), required, margin)
                 if not needed:
                     break
-                pool.trim(max(0, pool.bytes-needed))
+                pool.trim(max(0, pool.bytes - needed))
             needed = deficit(mm.get_free_memory(device), required, margin)
             if needed:
                 # Do not allocate another host cache at an emergency
@@ -87,15 +87,15 @@ def relieve(device, required, *, margin=256*MIB):
                 reclaim_adapters_for_transfer(min(needed, reclaimable_adapter_bytes()))
             after = mm.get_free_memory(device)
             observe_pressure(session, revision, device, deficit(after, required, margin))
-            return max(0, after-before)
+            return max(0, after - before)
     finally:
         _BUSY.reset(token)
 
 
 # Strictly bounded per-sampler relocation. Names refer to the patcher's
 # canonical module tree; only existing, versioned CPU originals are eligible.
-MIN_EVICTION = 64*MIB
-MAX_EVICTION = 256*MIB
+MIN_EVICTION = 64 * MIB
+MAX_EVICTION = 256 * MIB
 MAX_ATTEMPTS = 2
 
 
@@ -103,45 +103,45 @@ def observe_pressure(session, revision, device, amount):
     if revision is None or amount < MIN_EVICTION or session.native_pressure_attempts >= MAX_ATTEMPTS:
         return
     previous = session.native_pressure_observation
-    if previous is None or previous[:2] != (revision,device) or amount > previous[2]:
-        session.native_pressure_observation = (revision,device,min(amount,MAX_EVICTION))
+    if previous is None or previous[:2] != (revision, device) or amount > previous[2]:
+        session.native_pressure_observation = (revision, device, min(amount, MAX_EVICTION))
 
 
 def select_shadows(candidates, needed, limit=MAX_EVICTION):
     """Bound total physical storage, favor small, cheap-to-transfer leaves."""
-    target = min(max(0,int(needed)),limit)
-    selected, size = [],0
-    for name, bytes_, cost in sorted(candidates,key=lambda row:(row[2],row[1],row[0])):
+    target = min(max(0, int(needed)), limit)
+    selected, size = [], 0
+    for name, bytes_, cost in sorted(candidates, key=lambda row:(row[2], row[1], row[0])):
         if size >= target:
             break
-        if 0 < bytes_ <= limit-size:
+        if 0 < bytes_ <= limit - size:
             selected.append(name)
             size += bytes_
     return frozenset(selected)
 
 
 def evict_at_boundary(patcher, device, revision):
-    from backend.prefetch_runtime import current_prefetch_session,release_idle_prefetch
+    from backend.prefetch_runtime import current_prefetch_session, release_idle_prefetch
     session = current_prefetch_session()
     if session is None or session.native_pressure_observation is None:
         return 0
     from backend.single_gpu_fastpaths import single_gpu_flag
-    from backend.args import args,dynamic_args
+    from backend.args import args, dynamic_args
     from backend import memory_management as mm
     from backend.weight_prefetch import active_weight_prefetch
     from backend.krea_batch_policy import batch_guard_active
     from backend.patcher.base import ModelPatcher
     from backend.patcher.unet import UnetPatcher
-    from backend.resident_placement import _contract,_leaf,native_transfer_request,_generalized_request
+    from backend.resident_placement import _contract, _leaf, native_transfer_request, _generalized_request
     from backend.resident_shadows import existing_pool
     from backend.stage_architectures import residency_prefixes
     from backend.runtime_residency import runtime_evidence
-    observed,session.native_pressure_observation = session.native_pressure_observation,None
-    if (observed[:2] != (revision,device) or session.native_pressure_attempts >= MAX_ATTEMPTS
+    observed, session.native_pressure_observation = session.native_pressure_observation, None
+    if (observed[:2] != (revision, device) or session.native_pressure_attempts >= MAX_ATTEMPTS
             or not single_gpu_flag("krea_comfy_memory") or device.type != "cuda"
-            or type(patcher) not in (ModelPatcher,UnetPatcher)
+            or type(patcher) not in (ModelPatcher, UnetPatcher)
             or patcher.load_device != device or patcher.offload_device.type != "cpu"
-            or mm.vram_state not in (mm.VRAMState.NORMAL_VRAM,mm.VRAMState.LOW_VRAM)
+            or mm.vram_state not in (mm.VRAMState.NORMAL_VRAM, mm.VRAMState.LOW_VRAM)
             or getattr(args,"gpu_only",False) or getattr(args,"deterministic",False)
             or dynamic_args.ref_latents or dynamic_args.is_referencing or dynamic_args.context_handler is not None
             or active_weight_prefetch() is not None or batch_guard_active()
@@ -160,7 +160,7 @@ def evict_at_boundary(patcher, device, revision):
             or root.current_weight_patches_uuid != patcher.patches_uuid):
         return 0
     prefixes = residency_prefixes(root.diffusion_model)
-    evidence = runtime_evidence(root.diffusion_model,device,patcher.patches_uuid)
+    evidence = runtime_evidence(root.diffusion_model, device, patcher.patches_uuid)
     candidates = []
     for name, entry in pool.entries.items():
         if not name.startswith("diffusion_model."):
@@ -173,10 +173,10 @@ def evict_at_boundary(patcher, device, revision):
         except AttributeError:
             continue
         if (not getattr(module,"forge_patched_weights",False) or not _leaf(module)
-                or module.weight.device != device or not pool.matches(name,module.weight)):
+                or module.weight.device != device or not pool.matches(name, module.weight)):
             continue
         size = entry[-1]
-        candidates.append((name,size,evidence.get(relative,0.0)))
+        candidates.append((name, size, evidence.get(relative, 0.0)))
     names = select_shadows(candidates, observed[2])
     if not names:
         return 0
@@ -184,12 +184,12 @@ def evict_at_boundary(patcher, device, revision):
     torch.cuda.synchronize(device)
     session.close_ordinary()
     release_idle_prefetch()
-    from backend.sampling.invariant_cache import clear_invariants,drain_host_invariant_copy
+    from backend.sampling.invariant_cache import clear_invariants, drain_host_invariant_copy
     drain_host_invariant_copy()
     clear_invariants()
     before = mm.get_free_memory(device)
-    freed = patcher.partially_unload(patcher.offload_device,observed[2],shadow_names=names)
+    freed = patcher.partially_unload(patcher.offload_device, observed[2], shadow_names=names)
     if freed:
         mm.logger.info("Deferred allocation-pressure eviction: %.0f MiB weights, %.0f MiB free-memory change",
-                       freed/MIB,(mm.get_free_memory(device)-before)/MIB)
+                       freed / MIB, (mm.get_free_memory(device) - before) / MIB)
     return freed

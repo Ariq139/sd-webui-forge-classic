@@ -77,9 +77,9 @@ def detect_hardware(torch, ck, device, *, vram_bytes, ram_bytes):
     triton = backend in ("cuda", "rocm") and bool(_probe(lambda: find_spec("triton") is not None, False))
     graph = backend == "cuda" and callable(getattr(api, "CUDAGraph", None)) and callable(getattr(api, "graph", None))
     return dict(backend=backend, capability=cap, vram_bytes=vram_bytes, ram_bytes=ram_bytes,
-                gpu_count=count, stream_supported=streams, pin_supported=pin,
-                flash_supported=flash, cuda_kernels=native_cuda, triton_supported=triton,
-                graph_supported=graph)
+                gpu_count = count, stream_supported=streams, pin_supported=pin,
+                flash_supported = flash, cuda_kernels=native_cuda, triton_supported=triton,
+                graph_supported = graph)
 
 
 def prefetch_budget_mib(vram_bytes):
@@ -157,9 +157,9 @@ def _local_policy(args, hw):
 
 
 def configure_performance(args, *, backend, capability, vram_bytes, ram_bytes, gpu_count,
-                          stream_supported=False, pin_supported=False, flash_supported=False,
-                          cuda_kernels=False, triton_supported=False, graph_supported=False,
-                          device_key=None, additional_devices=None):
+                          stream_supported = False, pin_supported=False, flash_supported=False,
+                          cuda_kernels = False, triton_supported=False, graph_supported=False,
+                          device_key = None, additional_devices=None):
     """Select one automatic or experimental policy, with local device capabilities."""
     initialize_performance_fields(args)
     if (args.disable_auto_performance or backend not in ("cuda", "rocm", "xpu", "mps")
@@ -170,7 +170,7 @@ def configure_performance(args, *, backend, capability, vram_bytes, ram_bytes, g
     ampere_plus = backend == "cuda" and capability is not None and capability >= (8, 0)
     tensor_int8 = backend == "cuda" and capability is not None and capability >= (7, 5)
     hw = dict(backend=backend, capability=capability, vram_bytes=vram_bytes, ram_bytes=ram_bytes,
-              gpu_count=gpu_count, stream_supported=stream_supported, flash_supported=flash_supported)
+              gpu_count = gpu_count, stream_supported=stream_supported, flash_supported=flash_supported)
     local = _local_policy(args, hw)
     if device_key is not None:
         args.performance_devices[device_key] = local

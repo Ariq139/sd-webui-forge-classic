@@ -38,7 +38,7 @@ def packed_tiles(rows, device, tile_rows, *, overlap=False):
         with torch.cuda.stream(stream):
             if consumed[slot] is not None:
                 stream.wait_event(consumed[slot])
-            buffers[slot][:end-start].copy_(rows[start:end], non_blocking=True)
+            buffers[slot][:end - start].copy_(rows[start:end], non_blocking=True)
             event = torch.cuda.Event()
             event.record(stream)
             ready[slot] = event
@@ -51,7 +51,7 @@ def packed_tiles(rows, device, tile_rows, *, overlap=False):
             if index + 1 < count:
                 stage(index + 1)
             # The caller consumes this buffer on the original compute stream.
-            yield start, end, buffers[slot][:end-start]
+            yield start, end, buffers[slot][:end - start]
             event = torch.cuda.Event()
             event.record(current)
             consumed[slot] = event

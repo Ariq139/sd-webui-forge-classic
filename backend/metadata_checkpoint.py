@@ -200,8 +200,8 @@ def materialize_component(state):
             raise RuntimeError(f"Checkpoint changed during load: {source.path}")
         values = read_parallel(source.path, source.reader, lambda path: safetensors.safe_open(
             path, framework="pt", device="cpu", backend="pread"),
-            keys=dict.fromkeys(value.key for _, value in entries),
-            expected_signature=source.signature)
+            keys = dict.fromkeys(value.key for _, value in entries),
+            expected_signature = source.signature)
         if _signature(source.path) != source.signature:
             raise RuntimeError(f"Checkpoint changed during load: {source.path}")
         for key, value in entries:

@@ -13,18 +13,18 @@ _NATIVE_LINEAR = torch.nn.Linear.forward
 _FEATURE = "bounded_native_mlp"
 
 
-def tile_plan(tokens, result_width, temporary_width, element, offload, native_transfer, free, margin=512*MIB):
+def tile_plan(tokens, result_width, temporary_width, element, offload, native_transfer, free, margin=512 * MIB):
     if min(tokens, result_width, temporary_width, element) <= 0:
         return 0
     result = tokens * result_width * element
     native = result + tokens * temporary_width * element + native_transfer
     available = free - margin - result - offload
     per_row = (temporary_width + result_width) * element
-    rows = min(tokens - 1, min(32*MIB, available) // per_row) // 128 * 128
+    rows = min(tokens - 1, min(32 * MIB, available) // per_row) // 128 * 128
     if rows < 128 or (tokens + rows - 1) // rows > 16 or tokens % rows and tokens % rows < 128:
         return 0
     bounded = result + offload + rows * per_row
-    return rows if bounded + margin <= free < native + margin and native - bounded >= 16*MIB else 0
+    return rows if bounded + margin <= free < native + margin and native - bounded >= 16 * MIB else 0
 
 
 def safe_input(x):
@@ -115,7 +115,7 @@ def prepare(plan, x, count, rows, stack):
     layer, packed, manual, loras, _, _ = plan
     if manual:
         weight, bias, signal = weights_manual_cast(layer, x=None, dtype=layer.weight.dtype,
-            device=x.device, bias_dtype=x.dtype, skip_weight_functions=loras is not None)
+            device = x.device, bias_dtype=x.dtype, skip_weight_functions=loras is not None)
         stack.enter_context(main_stream_worker(weight, bias, signal))
     else:
         weight, bias = layer.weight, layer.bias
@@ -141,8 +141,8 @@ def prepare(plan, x, count, rows, stack):
     raw, scale = TensorWiseINT8Layout.get_plain_tensors(weight)
     n, k = layer.out_features, layer.in_features
     cuda = _cuda_backend()
-    if (cuda is None or raw.shape != (n,k) or raw.device != x.device or scale.device != x.device
-            or raw.dtype != torch.int8 or scale.dtype != torch.float32 or scale.numel() not in (1,n)
+    if (cuda is None or raw.shape != (n, k) or raw.device != x.device or scale.device != x.device
+            or raw.dtype != torch.int8 or scale.dtype != torch.float32 or scale.numel() not in (1, n)
             or (bias is not None and (bias.dtype != x.dtype or bias.device != x.device))
             or raw.data_ptr() % 16 or scale.data_ptr() % 16
             or not raw.is_contiguous() or not scale.is_contiguous()):
@@ -152,8 +152,8 @@ def prepare(plan, x, count, rows, stack):
 
     def arguments(value):
         return dict(x=value, weight=raw, weight_scale=scale, bias=bias, out_dtype=x.dtype,
-                    convrot=p.convrot, convrot_groupsize=256, input_act=None,
-                    input_act_weight=None, input_act_eps=0.0, residual=None, residual_scale=None)
+                    convrot = p.convrot, convrot_groupsize=256, input_act=None,
+                    input_act_weight = None, input_act_eps=0.0, residual=None, residual_scale=None)
     # Shape-only probes avoid allocating the full intermediate just to
     # establish that both original and tiled GEMMs choose the native backend.
     probe = x.reshape(-1, x.shape[-1])[:1, :1]
@@ -161,10 +161,10 @@ def prepare(plan, x, count, rows, stack):
         if registry.get_capable_backend("int8_linear", arguments(probe.expand(*x.shape[:-1], k))) != "cuda":
             return None
         for m in {count, rows, count % rows or rows}:
-            value = probe.expand(m,k)
-            if (not cutlass_eligible(value,m,n,k,cuda)
+            value = probe.expand(m, k)
+            if (not cutlass_eligible(value, m, n, k, cuda)
                     or p.convrot and (k < 256 or k % 256 or k > cuda._CONVROT_FUSED_MAX_K
-                                      or not cuda._convrot_fused_shared_memory_fits(value,k,256))
+                                      or not cuda._convrot_fused_shared_memory_fits(value, k, 256))
                     or registry.get_capable_backend("int8_linear", arguments(value)) != "cuda"):
                 return None
     except NoCapableBackendError:
@@ -197,7 +197,7 @@ def _rows(x, plans, result_width, temporary_width):
     native_transfer = max(p[4] for p in plans)
     temporary_width += max(p[5] for p in plans)
     native = count * (result_width + temporary_width) * x.element_size() + native_transfer
-    if cuda_free_bytes(x.device) >= native + 512*MIB:
+    if cuda_free_bytes(x.device) >= native + 512 * MIB:
         return 0
     return tile_plan(count, result_width, temporary_width, x.element_size(),
                      transfer, native_transfer, mm.get_free_memory(x.device))
@@ -233,7 +233,7 @@ def try_mlp(module, x, first, last, activation, temporary_width, *, allow_last_c
             projections = tuple(prepare(plan, x, count, rows, stack) for plan in plans)
             if any(project is None for project in projections):
                 return None
-            result = run_chain(x.reshape(count,-1), rows, last.out_features,
+            result = run_chain(x.reshape(count, -1), rows, last.out_features,
                                projections[:-1], projections[-1], activation)
             return result.reshape(*x.shape[:-1], last.out_features)
     return try_readonly_optional(run, feature=_FEATURE, cleanup=lambda: mm.soft_empty_cache(force=True))
@@ -248,14 +248,14 @@ def try_packed_modulated_projection(x, norm, scale, shift, linear, widths):
         return None
     from backend.tokenwise_workspace import resident_plain, run_chunks
     from backend.nn.flux import apply_norm_scale_shift
-    if not resident_plain(norm,x):
+    if not resident_plain(norm, x):
         return None
-    plan = linear_plan(linear,x,allow_convrot=True)
+    plan = linear_plan(linear, x, allow_convrot=True)
     if plan is None or not plan[1]:
         return None
     count = x.shape[1]
     # One output tile, normalized activations and quantization scratch.
-    rows = _rows(x,(plan,),linear.out_features,3*x.shape[-1]+linear.out_features)
+    rows = _rows(x, (plan,), linear.out_features, 3 * x.shape[-1] + linear.out_features)
     if not rows:
         return None
     from backend.krea_batch_policy import try_readonly_optional
@@ -264,14 +264,14 @@ def try_packed_modulated_projection(x, norm, scale, shift, linear, widths):
 
     def run():
         with ExitStack() as stack, record_region("forge::packed_split_modulated_projection"):
-            project = prepare(plan,x,count,rows,stack)
+            project = prepare(plan, x, count, rows, stack)
             if project is None:
                 return None
-            return run_chunks(x,linear.out_features,rows,
-                lambda piece: project(apply_norm_scale_shift(norm,piece,scale,shift)),
-                split_widths=widths)
+            return run_chunks(x, linear.out_features, rows,
+                lambda piece: project(apply_norm_scale_shift(norm, piece, scale, shift)),
+                split_widths = widths)
     return try_readonly_optional(run,feature="packed_split_modulated_projection",
-                                 cleanup=lambda: mm.soft_empty_cache(force=True))
+                                 cleanup = lambda: mm.soft_empty_cache(force=True))
 
 
 def try_segmented_projection(layer, a, b):
@@ -296,13 +296,13 @@ def try_segmented_projection(layer, a, b):
             project = prepare(plan, a, count, rows, stack)
             if project is None:
                 return None
-            left, right = a.reshape(count,-1), b.reshape(count,-1)
-            output = a.new_empty((count,layer.out_features))
-            for start in range(0,count,rows):
-                stop = min(start+rows,count)
-                value = project(torch.cat((left[start:stop],right[start:stop]), dim=-1))
+            left, right = a.reshape(count, -1), b.reshape(count, -1)
+            output = a.new_empty((count, layer.out_features))
+            for start in range(0, count, rows):
+                stop = min(start + rows, count)
+                value = project(torch.cat((left[start:stop], right[start:stop]), dim=-1))
                 output[start:stop].copy_(value)
                 del value
-            return output.reshape(*a.shape[:-1],layer.out_features)
+            return output.reshape(*a.shape[:-1], layer.out_features)
     return try_readonly_optional(run, feature="bounded_segmented_projection",
-                                 cleanup=lambda: mm.soft_empty_cache(force=True))
+                                 cleanup = lambda: mm.soft_empty_cache(force=True))

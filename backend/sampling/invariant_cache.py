@@ -182,7 +182,7 @@ class InvariantCache:
 @contextmanager
 def sampling_invariant_scope(max_bytes, *, adapter_reserve=0, adaptive_adapters=False):
     cache = InvariantCache(max_bytes, adapter_reserve=adapter_reserve,
-                           adaptive_adapters=adaptive_adapters) if max_bytes > 0 else None
+                           adaptive_adapters = adaptive_adapters) if max_bytes > 0 else None
     token = _CACHE.set(cache)
     try:
         yield cache
@@ -279,7 +279,7 @@ def stable_vision_source(module, source):
     from backend.single_gpu_fastpaths import reference_signature
     cache = _CACHE.get()
     if (cache is None or _REVISION.get() is None or type(source) is not torch.Tensor
-            or source.numel()*source.element_size() > 16*1024**2):
+            or source.numel() * source.element_size() > 16 * 1024**2):
         return None
     stamp = reference_signature((source,))
     if stamp is None:
@@ -287,7 +287,7 @@ def stable_vision_source(module, source):
     key = ("vision_source",module)
     previous = cache.sources.get(key)
     if previous is None:
-        cache.sources[key] = (ref(source),stamp)
+        cache.sources[key] = (ref(source), stamp)
     elif previous[0]() is not source or previous[1] != stamp:
         return None
     return stamp
@@ -374,7 +374,7 @@ def cached_invariant_kind_available(kind):
 
 
 def cached_invariant_available(module, kind, tensor, options, *, geometry=(),
-                               geometry_only=False, dependencies=()):
+                               geometry_only = False, dependencies=()):
     """Read-only scheduling hint: exactly the key the consumer would look up.
 
     Never compute, clone, admit, evict or return the cached tensor here.
@@ -453,7 +453,7 @@ def drop_optional_invariant(cache, key):
 
 
 def cached_invariant(module, kind, tensor, options, compute, *, geometry=(), clone=False,
-                     geometry_only=False, dependencies=(), bounded=False):
+                     geometry_only = False, dependencies=(), bounded=False):
     """Cache only an explicitly proved invariant, never a denoiser output."""
     if not invariants_enabled(module, tensor, options):
         return compute()
@@ -471,7 +471,7 @@ def cached_invariant(module, kind, tensor, options, compute, *, geometry=(), clo
     with record_region("forge::invariant_cache_miss::" + kind):
         if not geometry_only:
             from backend.sampling.persistent_invariants import maybe_persistent_projection
-            value = maybe_persistent_projection(cache,key,module,kind,tensor,dependencies,geometry,compute)
+            value = maybe_persistent_projection(cache, key, module, kind, tensor, dependencies, geometry, compute)
         else:
             value = compute()
     admitted = not bounded or (tensor.is_cuda and optional_invariant_room(cache, tensor.device, _bytes(value)))
@@ -510,7 +510,7 @@ def cached_krea_norm_weight(module, inputs, compute):
             return compute()
         return reuse_norm_weight(cache, module.scale, inputs.device,
                                  torch.cuda.current_stream(inputs.device).cuda_stream,
-                                 compute, on_hit=on_hit)
+                                 compute, on_hit = on_hit)
 
 
 def _drop_complex_group(cache, owner_key):
@@ -538,14 +538,14 @@ def cached_complex_adapter_group(layer, inputs, plans, size, prepare):
     cache = _CACHE.get()
     if (cache is None or _REVISION.get() is None or cache.revision != _REVISION.get()
             or not inputs.is_cuda or torch.is_grad_enabled() or torch.compiler.is_compiling()
-            or torch.cuda.is_current_stream_capturing() or not 0 < size <= 16*1024**2):
+            or torch.cuda.is_current_stream_capturing() or not 0 < size <= 16 * 1024**2):
         return None
     owner_key = ("complex_factors", id(layer))
     if owner_key in cache.complex_declined:
         return None
     from backend.resident_denoiser_graph import tensor_stamp
     sources = tuple(t for plan in plans for t in plan[1] if t is not None)
-    stamps = tuple(tensor_stamp(t,storage=True) for t in sources)
+    stamps = tuple(tensor_stamp(t, storage=True) for t in sources)
     if any(stamp is None for stamp in stamps):
         _drop_complex_group(cache, owner_key)
         cache.complex_declined.add(owner_key)
@@ -558,11 +558,11 @@ def cached_complex_adapter_group(layer, inputs, plans, size, prepare):
     if previous is not None:
         if (previous[0] == key and previous[1] is layer
                 and len(previous[2]) == len(sources)
-                and all(a is b for a,b in zip(previous[2], sources))):
+                and all(a is b for a, b in zip(previous[2], sources))):
             value = cache.entries.get(key)
             if value is not None:
                 from backend.prefetch_runtime import request_workspace_cap
-                if cache.bytes_used <= request_workspace_cap()//4:
+                if cache.bytes_used <= request_workspace_cap() // 4:
                     cache.adapter_hits += 1
                     return value
                 _drop_complex_group(cache, owner_key)
@@ -573,15 +573,15 @@ def cached_complex_adapter_group(layer, inputs, plans, size, prepare):
     from backend.activation_quantization import retained_activation_bytes
     from backend.physical_vram import cuda_free_bytes
     cap = request_workspace_cap()
-    if (cache.bytes_used + size > min(cache.max_bytes, cap//4)
+    if (cache.bytes_used + size > min(cache.max_bytes, cap // 4)
             or size + cache.bytes_used + retained_transfer_bytes() + retained_activation_bytes() > cap
             or cache.adapter_limit is not None and cache.adapter_bytes + size > cache.adapter_limit
-            or cuda_free_bytes(inputs.device) < size + 512*1024**2):
+            or cuda_free_bytes(inputs.device) < size + 512 * 1024**2):
         return None
     cache.adapter_misses += 1
     value = prepare()
-    if (tuple(tensor_stamp(t,storage=True) for t in sources) != stamps
-            or _bytes(value) > size or not cache.put(key,value,adapter=True)):
+    if (tuple(tensor_stamp(t, storage=True) for t in sources) != stamps
+            or _bytes(value) > size or not cache.put(key, value, adapter=True)):
         # Avoid preparing the same unadmittable group every denoising step.
         cache.complex_declined.add(owner_key)
         return None

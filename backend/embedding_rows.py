@@ -62,15 +62,15 @@ def select_fields(layout, raw, params, unique):
         fields = {"scale": params.scale.index_select(1, unique).contiguous(),
                   "zeros": params.zeros.index_select(1, unique).contiguous()}
     elif layout == "TensorCoreConvRotW4A4Layout":
-        if params.scale.ndim not in (1,2) or params.scale.shape[0] != n:
+        if params.scale.ndim not in (1, 2) or params.scale.shape[0] != n:
             return None
         fields = {"scale": params.scale.index_select(0,unique).contiguous()}
     elif layout.startswith("TensorCoreFP8"):
-        if tuple(raw.shape) != (n,k) or params.scale.numel() != 1:
+        if tuple(raw.shape) != (n, k) or params.scale.numel() != 1:
             return None
         fields = {}
     elif layout == "AsymW4A8Int8Layout":
-        if params.mma_packed or raw.shape[1] * 8 not in (4*k,6*k):
+        if params.mma_packed or raw.shape[1] * 8 not in (4 * k, 6 * k):
             return None
         # CPU index_select on float8 may be unavailable; copy bytes exactly.
         scale = params.scale

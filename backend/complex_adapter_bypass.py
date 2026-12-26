@@ -108,9 +108,9 @@ def factorized_delta(x, plan):
 def prepared_bytes(plan, n, k):
     kind, factors, _, shapes = plan
     if kind == "loha":
-        return 4 * (n+k) * factors[0].shape[1] * factors[2].shape[1]
+        return 4 * (n + k) * factors[0].shape[1] * factors[2].shape[1]
     if kind == "lora":
-        return 4 * (n+k) * factors[1].shape[0]
+        return 4 * (n + k) * factors[1].shape[0]
     return 4 * sum(math.prod(shape) for shape in shapes)
 
 
@@ -120,16 +120,16 @@ def workspace_bytes(plan, rows, n, k):
         return None
     factor_bytes = 4 * sum(t.numel() for t in factors if t is not None)
     if kind == "loha":
-        a,b,c,d,t1,t2 = factors
+        a, b, c, d, t1, t2 = factors
         rank = a.shape[1] * c.shape[1]
-        if rank > 128 or rank >= min(n,k):
+        if rank > 128 or rank >= min(n, k):
             return None
-        return factor_bytes + 4 * rank * (n+k+rows)
+        return factor_bytes + 4 * rank * (n + k + rows)
     if kind == "lora":
         rank = factors[1].shape[0]
         return factor_bytes + 4 * rows * rank
-    (an,ak),(bn,bk) = shapes
-    return factor_bytes + 4 * (an*ak + bn*bk + rows*ak*bn)
+    (an, ak), (bn, bk) = shapes
+    return factor_bytes + 4 * (an * ak + bn * bk + rows * ak * bn)
 
 
 def try_complex_linear(layer, x):
@@ -139,7 +139,7 @@ def try_complex_linear(layer, x):
     if (not getattr(args, "experimental_complex_adapter_bypass", False)
             or not single_gpu_flag("remaining_experiments") or batch_guard_active()
             or optional_failed(_FEATURE) or type(x) is not torch.Tensor
-            or not x.is_cuda or x.ndim not in (2,3) or not x.is_contiguous()
+            or not x.is_cuda or x.ndim not in (2, 3) or not x.is_contiguous()
             or x.dtype not in (torch.float16, torch.bfloat16)
             or not layer.weight_function or layer.bias_function
             or x.requires_grad or torch.is_grad_enabled() or torch.compiler.is_compiling()
@@ -175,54 +175,54 @@ def try_complex_linear(layer, x):
     if (type(w) not in (torch.Tensor, torch.nn.Parameter) or w.dtype != x.dtype
             or w.requires_grad or not w.is_contiguous()):
         return None
-    n,k = tuple(w.shape)
+    n, k = tuple(w.shape)
     rows = x.numel() // k
-    if not rows or n*k*4 < 16*MIB:
+    if not rows or n * k * 4 < 16 * MIB:
         return None
     plans = _plans(layer)
     if plans is None or any(plan[2] == 0 for plan in plans):
         # The legacy callback remains authoritative, even for zero-strength
         # or non-finite adapter tensors.
         return None
-    scratch = [workspace_bytes(plan,rows,n,k) for plan in plans]
+    scratch = [workspace_bytes(plan, rows, n, k) for plan in plans]
     if any(size is None for size in scratch):
         return None
     # Bound FP32 input, delta and factor temporaries; leave the native base
     # output and possible weight transfer enough headroom as well.
-    need = 4*rows*(k+2*n) + rows*n*x.element_size() + max(scratch)
-    if need > min(64*MIB, n*k*4):
+    need = 4 * rows * (k + 2 * n) + rows * n * x.element_size() + max(scratch)
+    if need > min(64 * MIB, n * k * 4):
         return None
     from backend.physical_vram import cuda_free_bytes
-    if cuda_free_bytes(x.device) < need + w.numel()*x.element_size() + 512*MIB:
+    if cuda_free_bytes(x.device) < need + w.numel() * x.element_size() + 512 * MIB:
         drop_complex_adapter_group(layer)
         return None
     from backend.performance import record_region
 
     def run():
         prepared = cached_complex_adapter_group(
-            layer, x, plans, sum(prepared_bytes(plan,n,k) for plan in plans),
-            lambda: tuple(prepare_factors(plan,x.device) for plan in plans))
+            layer, x, plans, sum(prepared_bytes(plan, n, k) for plan in plans),
+            lambda: tuple(prepare_factors(plan, x.device) for plan in plans))
         if prepared is None:
             # No cache owner/room: do not rebuild all factors on every step.
             return None
         if layer.parameters_manual_cast:
-            base,bias,signal = weights_manual_cast(layer,x,skip_weight_functions=True)
+            base, bias, signal = weights_manual_cast(layer, x, skip_weight_functions=True)
         else:
-            base,bias,signal = layer.weight,layer.bias,None
+            base, bias, signal = layer.weight, layer.bias, None
         with main_stream_worker(base,bias,signal), record_region("forge::complex_adapter_bypass"):
-            result = F.linear(x,base,bias)
+            result = F.linear(x, base, bias)
         if layer.parameters_manual_cast:
             # The exact native dense GEMM has completed submission. A
             # staged base can be recycled only after its consumer event.
             from backend.weight_prefetch import mark_native_prefetch_consumed
             mark_native_prefetch_consumed(layer)
-        del base,bias,signal
+        del base, bias, signal
         source = x.float()
         for plan, factors in zip(plans, prepared):
-            delta = apply_prepared_delta(source,plan[0],factors).mul_(plan[2]).to(result.dtype)
+            delta = apply_prepared_delta(source, plan[0], factors).mul_(plan[2]).to(result.dtype)
             result.add_(delta)
             del delta
         return result
 
-    return try_readonly_optional(run,feature=_FEATURE,
-                                 cleanup=lambda: drop_complex_adapter_group(layer))
+    return try_readonly_optional(run, feature=_FEATURE,
+                                 cleanup = lambda: drop_complex_adapter_group(layer))

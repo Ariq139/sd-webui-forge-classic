@@ -48,9 +48,9 @@ def requested_decoder_scope(vae, samples):
     from backend.nn.wan_vae import (Decoder3d, Resample, _NATIVE_WAN_DECODER_FORWARD,
                                     _NATIVE_WAN_RUN_UP, _NATIVE_WAN_RESAMPLE_FORWARD)
     extra = single_frame_temporal_prefixes(
-        model.decoder, decoder_type=Decoder3d, resample_type=Resample,
-        decoder_forward=_NATIVE_WAN_DECODER_FORWARD, run_up=_NATIVE_WAN_RUN_UP,
-        resample_forward=_NATIVE_WAN_RESAMPLE_FORWARD)
+        model.decoder, decoder_type = Decoder3d, resample_type=Resample,
+        decoder_forward = _NATIVE_WAN_DECODER_FORWARD, run_up=_NATIVE_WAN_RUN_UP,
+        resample_forward = _NATIVE_WAN_RESAMPLE_FORWARD)
     scope = decoder_scope(model, mm.module_size, extra)
     # A model placed externally, outside Forge's accounting, must not have
     # GPU weights silently subtracted from the placement estimate.

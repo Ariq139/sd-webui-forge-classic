@@ -28,7 +28,7 @@ def common_prefix_pairs(rows, *, forbidden=(), minimum=64):
 def offset_causal_mask(length, prefix_length, *, dtype, device):
     """Suffix query i can see keys through prefix_length+i, never future keys."""
     return torch.full((length, prefix_length + length), torch.finfo(dtype).min / 4,
-                      dtype=dtype, device=device).triu_(prefix_length + 1)
+                      dtype = dtype, device=device).triu_(prefix_length + 1)
 
 
 def run_shared_prefix(layers, prefix, suffixes, prefix_rope, suffix_ropes,
@@ -61,7 +61,7 @@ def run_shared_prefix(layers, prefix, suffixes, prefix_rope, suffix_ropes,
                 return tuple(parts.finish() if isinstance(parts, PrefixStateAssembly)
                              else torch.stack(parts, dim=1) for parts in snapshots)
         prefix, kv = layer(x=prefix, attention_mask=pmask, freqs_cis=prefix_rope,
-                           optimized_attention=attention, past_key_value=())
+                           optimized_attention = attention, past_key_value=())
         if (kv is None or kv[2] != prefix_length or kv[0].shape[2] != prefix_length
                 or kv[1].shape[2] != prefix_length):
             raise RuntimeError("Shared prefix requires exact-length immutable KV")
@@ -77,8 +77,8 @@ def run_shared_prefix(layers, prefix, suffixes, prefix_rope, suffix_ropes,
             kv = (*buffers, prefix_length)
         for j, suffix in enumerate(suffixes):
             suffixes[j], suffix_kv = layer(
-                x=suffix, attention_mask=masks[j], freqs_cis=suffix_ropes[j],
-                optimized_attention=attention, past_key_value=kv)
+                x = suffix, attention_mask=masks[j], freqs_cis=suffix_ropes[j],
+                optimized_attention = attention, past_key_value=kv)
             del suffix_kv
         del kv
         if reuse_workspace:
@@ -193,7 +193,7 @@ def try_shared_prefix_pair(encoder, left, right, prefix_length, device):
     def rope(start, end):
         pos = torch.arange(start, end, device=device).unsqueeze(0)
         return precompute_freqs_cis(cfg.head_dim, pos, cfg.rope_theta, cfg.rope_scale,
-                                   cfg.rope_dims, device=device)
+                                   cfg.rope_dims, device = device)
 
     from backend.performance import record_region
 

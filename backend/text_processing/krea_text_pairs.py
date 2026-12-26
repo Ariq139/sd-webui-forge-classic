@@ -96,14 +96,14 @@ def try_krea_pairs(encoder, chunks):
         def rope(start, end):
             return precompute_freqs_cis(cfg.head_dim, torch.arange(start, end, device=device).unsqueeze(0),
                                         cfg.rope_theta, cfg.rope_scale, cfg.rope_dims, device=device,
-                                        interleaved_mrope=cfg.interleaved_mrope)
+                                        interleaved_mrope = cfg.interleaved_mrope)
 
         left, right = tokens[a], tokens[b]
         with record_region("forge::krea_text_shared_prefix"):
             return run_shared_prefix(model.layers, embed(left[:count]), [embed(left[count:]), embed(right[count:])],
                                      rope(0, count), [rope(count, len(left)), rope(count, len(right))],
                                      attention_pytorch, tuple(encoder.layer), model.norm,
-                                     reuse_workspace=True, direct_snapshots=True)
+                                     reuse_workspace = True, direct_snapshots=True)
 
     # Shared-prefix execution makes several calls per block. Only use it
     # when all *executed* language weights are resident; vision and the
@@ -132,7 +132,7 @@ def try_krea_pairs(encoder, chunks):
             groups.setdefault(len(row), []).append(name)
     for length, names in groups.items():
         for i in range(0, len(names) - 1, 2):
-            a, b = names[i:i+2]
+            a, b = names[i:i + 2]
             if not fits(length):
                 continue
             try:

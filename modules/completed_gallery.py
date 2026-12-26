@@ -86,8 +86,8 @@ class Entry:
 
     def metadata(self):
         return dict(id=self.id, ordinal=self.ordinal, seed=self.seed, infotext=self.infotext,
-                    width=self.width, height=self.height, available=self.saved is not None or self.png is not None,
-                    saved=self.saved is not None)
+                    width = self.width, height=self.height, available=self.saved is not None or self.png is not None,
+                    saved = self.saved is not None)
 
     def open(self):
         if self.saved is not None:
@@ -118,7 +118,7 @@ class Job:
 
     def summary(self):
         return dict(completed=self.total, expected=self.expected, retained=len(self.entries),
-                    attempt=self.attempt, revision=self.revision, finished=self.expiry is not None)
+                    attempt = self.attempt, revision=self.revision, finished=self.expiry is not None)
 
 
 class CompletedGallery:

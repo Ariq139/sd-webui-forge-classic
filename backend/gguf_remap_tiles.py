@@ -67,7 +67,7 @@ def decode_checkpoint_rows(n, k, decode, *, budget=TILE_BYTES):
     for start in range(0, n, step):
         stop = min(start + step, n)
         part = decode(start, stop)
-        if (type(part) is not torch.Tensor or tuple(part.shape) != (stop-start, k)
+        if (type(part) is not torch.Tensor or tuple(part.shape) != (stop - start, k)
                 or part.device.type != "cpu" or not part.is_floating_point()):
             raise ValueError("Invalid decoded checkpoint row geometry")
         if result is None:

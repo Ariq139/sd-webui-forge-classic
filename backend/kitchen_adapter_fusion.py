@@ -48,7 +48,7 @@ def try_lora_bypass(output, inputs, up, down, scale):
         return None
     from backend.physical_vram import cuda_free_bytes
     need = (output.numel() + up.numel() + down.numel()) * output.element_size()
-    if cuda_free_bytes(output.device) < need + 512*MIB:
+    if cuda_free_bytes(output.device) < need + 512 * MIB:
         return None
     from backend import memory_management as mm
     from backend.sampling.invariant_cache import cached_adapter_cast
@@ -131,10 +131,10 @@ def try_adapter_merge(weight, adapter, strength, computation_dtype):
         return None
     from backend.physical_vram import cuda_free_bytes
     size = weight.numel() * weight.element_size()
-    if not 4*MIB <= size <= 64*MIB:
+    if not 4 * MIB <= size <= 64 * MIB:
         return None
     need = 3 * size + 4 * sum(t.numel() for t in factors)
-    if cuda_free_bytes(weight.device) < need + 512*MIB:
+    if cuda_free_bytes(weight.device) < need + 512 * MIB:
         return None
     try:
         from comfy_kitchen import adapters, registry

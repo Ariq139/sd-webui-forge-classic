@@ -112,7 +112,7 @@ def try_streamed_int8(layer, x):
     # optional cached rows of a different projection.
     def choose_width(charged):
         return segment_width(n, k, m, x.element_size(), budget, charged,
-                             row_scale=scale.numel() != 1)
+                             row_scale = scale.numel() != 1)
     if prefix is not None:
         without = retained - prefix.bytes
         if (q.numel() <= max(0, budget - without) and q.numel() > max(0, budget - retained)
@@ -151,7 +151,7 @@ def try_streamed_int8(layer, x):
         if session is not None:
             session.streamed_scratch = None
         return None
-    required = 2 * width * (k+4) + m * (k+4) + m * (n+width) * x.element_size()
+    required = 2 * width * (k + 4) + m * (k + 4) + m * (n + width) * x.element_size()
     from backend.physical_vram import cuda_free_bytes
     free = cuda_free_bytes(x.device)
     if free < required + 512 * MIB:
@@ -196,8 +196,8 @@ def try_streamed_int8(layer, x):
         def supported(raw, s):
             for inp in (x, flat):
                 kw = dict(x=inp, weight=raw, weight_scale=s, bias=None, out_dtype=x.dtype,
-                          convrot=convrot, convrot_groupsize=256, input_act=None,
-                          input_act_weight=None, input_act_eps=0.0, residual=None, residual_scale=None)
+                          convrot = convrot, convrot_groupsize=256, input_act=None,
+                          input_act_weight = None, input_act_eps=0.0, residual=None, residual_scale=None)
                 if registry.get_capable_backend("int8_linear", kw) != "cuda":
                     return False
             return True
@@ -205,7 +205,7 @@ def try_streamed_int8(layer, x):
             try:
                 if not supported(buffers[0][:1].expand(n, k), scales[0][:1].expand(n) if scale.numel() != 1 else scales[0]):
                     return None
-                if not all(supported(buffers[0][:count], scales[0][:count] if scale.numel()!=1 else scales[0])
+                if not all(supported(buffers[0][:count], scales[0][:count] if scale.numel() != 1 else scales[0])
                            for count in tile_widths):
                     return None
             except NoCapableBackendError:
@@ -217,10 +217,10 @@ def try_streamed_int8(layer, x):
 
             def stage(i):
                 start = i * width
-                count = min(width, n-start)
+                count = min(width, n - start)
                 slot = i % 2
-                raw = q[start:start+count]
-                src = scale.reshape(-1) if scale.numel() == 1 else scale.reshape(-1)[start:start+count]
+                raw = q[start:start + count]
+                src = scale.reshape(-1) if scale.numel() == 1 else scale.reshape(-1)[start:start + count]
                 if ring is not None:
                     raw, src = ring.fill(slot, raw, src)
                 with torch.cuda.stream(copies):
@@ -232,19 +232,19 @@ def try_streamed_int8(layer, x):
                 if ring is not None:
                     ring.submitted(slot, ready[slot])
 
-            tiles = (n+width-1)//width
+            tiles = (n + width - 1) // width
             new_prefix = None
             if cached is None:
                 stage(0)
             charged = session is not None and session.streamed_scratch is scratch
             rows = streamed_native_rows(x, convrot, cuda, compute.cuda_stream,
-                                        reserved=(0 if charged else scratch.bytes) + m * width * x.element_size()
+                                        reserved = (0 if charged else scratch.bytes) + m * width * x.element_size()
                                         + (size if may_keep else 0))
             for i in range(tiles):
-                if i+1 < tiles:
-                    stage(i+1)
-                slot, start = i%2, i*width
-                count = min(width,n-start)
+                if i + 1 < tiles:
+                    stage(i + 1)
+                slot, start = i % 2, i * width
+                count = min(width, n - start)
                 if i == 0 and cached is not None:
                     raw, s = cached.raw, cached.scales
                     with record_region("forge::krea_streamed_prefix_hit"):
@@ -256,7 +256,7 @@ def try_streamed_int8(layer, x):
                 part = cutlass_rows(x, raw, s, None, rows, cuda)
                 if part is None:
                     return None
-                result[:,start:start+count].copy_(part.reshape(m,count))
+                result[:, start:start + count].copy_(part.reshape(m, count))
                 del part
                 if i == 0 and may_keep:
                     try:

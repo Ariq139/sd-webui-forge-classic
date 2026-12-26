@@ -91,14 +91,14 @@ class StripeAccumulator:
         self._ensure_capacity(height)
         self.live = max(self.live, height)
         for physical, logical in self._spans(0, height):
-            target = self.total[..., physical, x:x+width]
+            target = self.total[..., physical, x:x + width]
             part = pixels[..., logical, :]
             feather = mask[..., logical, :]
             if fused and part.dtype == feather.dtype == target.dtype:
                 target.addcmul_(part, feather)
             else:
                 target.add_(part * feather)
-            self.divisor[..., physical, x:x+width].add_(feather)
+            self.divisor[..., physical, x:x + width].add_(feather)
 
     def finish(self):
         self._flush(self.destination.shape[-2])
