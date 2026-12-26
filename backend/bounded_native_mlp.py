@@ -239,6 +239,41 @@ def try_mlp(module, x, first, last, activation, temporary_width, *, allow_last_c
     return try_readonly_optional(run, feature=_FEATURE, cleanup=lambda: mm.soft_empty_cache(force=True))
 
 
+def try_packed_modulated_projection(x, norm, scale, shift, linear, widths):
+    """Split FLUX QKV/MLP ownership while preparing the packed matrix once."""
+    if (not safe_input(x) or x.ndim != 3 or x.shape[0] != 1
+            or type(widths) is not tuple or len(widths) != 2 or min(widths) <= 0
+            or sum(widths) != getattr(linear,"out_features",None)
+            or linear.in_features != x.shape[-1]):
+        return None
+    from backend.tokenwise_workspace import resident_plain, run_chunks
+    from backend.nn.flux import apply_norm_scale_shift
+    if not resident_plain(norm,x):
+        return None
+    plan = linear_plan(linear,x,allow_convrot=True)
+    if plan is None or not plan[1]:
+        return None
+    count = x.shape[1]
+    # One output tile, normalized activations and quantization scratch.
+    rows = _rows(x,(plan,),linear.out_features,3*x.shape[-1]+linear.out_features)
+    if not rows:
+        return None
+    from backend.krea_batch_policy import try_readonly_optional
+    from backend.performance import record_region
+    from backend import memory_management as mm
+
+    def run():
+        with ExitStack() as stack, record_region("forge::packed_split_modulated_projection"):
+            project = prepare(plan,x,count,rows,stack)
+            if project is None:
+                return None
+            return run_chunks(x,linear.out_features,rows,
+                lambda piece: project(apply_norm_scale_shift(norm,piece,scale,shift)),
+                split_widths=widths)
+    return try_readonly_optional(run,feature="packed_split_modulated_projection",
+                                 cleanup=lambda: mm.soft_empty_cache(force=True))
+
+
 def try_segmented_projection(layer, a, b):
     """Bound a concatenation without changing the weight's K dimension."""
     if (not safe_input(a) or type(b) is not torch.Tensor or b.device != a.device or b.dtype != a.dtype

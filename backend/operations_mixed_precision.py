@@ -749,6 +749,8 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                 return super().forward(input)
 
     MixedPrecisionOps.Linear._forge_native_apply = MixedPrecisionOps.Linear._apply
+    MixedPrecisionOps.Linear._forge_native_set_weight = MixedPrecisionOps.Linear.set_weight
+    MixedPrecisionOps.Linear._forge_native_convert_weight = MixedPrecisionOps.Linear.convert_weight
     MixedPrecisionOps.Linear._forge_native_linear_methods = (MixedPrecisionOps.Linear.forward, MixedPrecisionOps.Linear._forward)
     return MixedPrecisionOps
 

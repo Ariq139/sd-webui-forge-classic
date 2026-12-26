@@ -503,6 +503,16 @@ class ModelPatcher:
                 else:
                     utils.set_attr(self.model, key, tiled)
                 return None
+        if (key in self.patches and set_func is not None and convert_func is not None
+                and not inplace_update and key.endswith(".weight")):
+            from backend.packed_weight_merge import try_packed_merge
+            merged = try_packed_merge(weight, self.patches[key], device_to, temp_dtype,
+                                      set_func, convert_func)
+            if merged is not None:
+                # Preserve the original whole-matrix seeded requantization,
+                # dtype and publication contract. No per-tile RNG reset.
+                return set_func(merged, inplace_update=False, seed=string_to_seed(key),
+                                return_weight=return_weight)
         if device_to is not None:
             temp_weight = memory_management.cast_to_device(weight, device_to, temp_dtype, copy=True)
         else:

@@ -113,12 +113,16 @@ def try_modulated_projection(x, norm, scale, shift, linear, options, operation, 
             or scale.ndim != 3 or shift.ndim != 3
             or scale.shape[1] != 1 or shift.shape[1] != 1
             or scale.device != x.device or shift.device != x.device
-            or scale.dtype != x.dtype or shift.dtype != x.dtype
-            or type(linear) not in (torch.nn.Linear, ForgeOperations.Linear)):
+            or scale.dtype != x.dtype or shift.dtype != x.dtype):
         return None
     native = (_NATIVE_LAYERNORM if type(norm) is torch.nn.LayerNorm
               else ForgeOperations.LayerNorm._forge_native_forward)
     if getattr(norm.forward, "__func__", None) is not native:
         return None
-    return try_tokenwise(x, linear.out_features, 3 * x.shape[-1], (norm, linear), operation,
-                         split_widths=split_widths)
+    if type(linear) in (torch.nn.Linear, ForgeOperations.Linear):
+        return try_tokenwise(x, linear.out_features, 3 * x.shape[-1], (norm, linear), operation,
+                             split_widths=split_widths)
+    if split_widths is not None:
+        from backend.bounded_native_mlp import try_packed_modulated_projection
+        return try_packed_modulated_projection(x, norm, scale, shift, linear, split_widths)
+    return None

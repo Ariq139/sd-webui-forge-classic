@@ -2,7 +2,8 @@
 
 Only floating dense matrices with deterministic final dtype casts. The
 caller keeps the backup and publishes a new parameter only after success.
-Packed quantization and arbitrary adapter types retain the original path.
+Packed INT8 can use the same row-local merge before the original full-shape
+requantizer; arbitrary adapter types retain the original path.
 """
 import math
 import torch
@@ -12,10 +13,16 @@ DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
 
 def plain_plans(weight, patches):
-    from modules_forge.packages.comfy.weight_adapter.lora import LoRAAdapter
     if (type(weight) not in (torch.Tensor, torch.nn.Parameter)
             or weight.ndim != 2 or weight.dtype not in DTYPES or not weight.is_contiguous()
             or weight.requires_grad or not weight.numel() or not patches):
+        return None
+    return additive_plans(tuple(weight.shape), patches)
+
+
+def additive_plans(shape, patches):
+    from modules_forge.packages.comfy.weight_adapter.lora import LoRAAdapter
+    if len(shape) != 2 or min(shape) <= 0 or not patches:
         return None
     plans = []
     for patch in patches:
@@ -34,7 +41,7 @@ def plain_plans(weight, patches):
                 or type(down) not in (torch.Tensor, torch.nn.Parameter)
                 or up.dtype not in DTYPES or down.dtype not in DTYPES
                 or up.ndim != 2 or down.ndim != 2 or down.shape[0] <= 0
-                or up.shape != (weight.shape[0], down.shape[0]) or down.shape[1] != weight.shape[1]
+                or up.shape != (shape[0], down.shape[0]) or down.shape[1] != shape[1]
                 or alpha is not None and (type(alpha) not in (int,float) or not math.isfinite(alpha))):
             return None
         scale = strength * (alpha / down.shape[0] if alpha is not None else 1.0)
@@ -45,13 +52,18 @@ def plain_plans(weight, patches):
 
 
 def merge_tiles(weight, plans, device, dtype, rows, cast):
-    out = torch.empty(weight.shape, device=device, dtype=weight.dtype)
+    return merge_rows(tuple(weight.shape), plans, device, weight.dtype, rows, cast,
+                      lambda start,stop: cast(weight[start:stop],device,dtype,copy=True))
+
+
+def merge_rows(shape, plans, device, output_dtype, rows, cast, read):
+    out = torch.empty(shape, device=device, dtype=output_dtype)
     # Keep the small down factors only. Each base tile receives the same
     # sequential patches in the same compute and final dtype as the original.
     downs = [cast(down, device, torch.float32) for _,down,_ in plans]
-    for start in range(0,weight.shape[0],rows):
-        stop = min(start+rows,weight.shape[0])
-        tile = cast(weight[start:stop], device, dtype, copy=True)
+    for start in range(0,shape[0],rows):
+        stop = min(start+rows,shape[0])
+        tile = read(start,stop)
         for (up,_,scale), down in zip(plans,downs):
             up_tile = cast(up[start:stop], device, torch.float32)
             delta = torch.mm(up_tile,down)
