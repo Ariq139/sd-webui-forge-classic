@@ -27,14 +27,15 @@ class StageDispatch:
         if self.prefetch is not None:
             self.prefetch.close()
 
-    def try_graph(self, block, activation, attempt):
-        """A successful graph is exactly one stage in the ordinary dispatcher.
+    def try_graph(self, block, activation, attempt, *, count=1):
+        """A successful graph consumes exactly its contiguous ordinary stages.
 
         Declining leaves the stage index and fallback ownership untouched.
         Preserve prefetch for every other block, including overlap on replay.
         """
         index = self.indices.get(id(block))
         if (self.disabled or self.pipeline is not None or index != self.next_index
+                or count < 1 or index + count > len(self.blocks)
                 or self.prefetch is not None and activation.device != self.prefetch.device):
             return None
         ready = False
@@ -42,7 +43,7 @@ class StageDispatch:
             from backend.resident_denoiser_graph import native_graph_block_ready
             ready = native_graph_block_ready(block)
             if ready:
-                self.prefetch.stage_ahead(self.blocks, index, activation.dtype)
+                self.prefetch.stage_ahead(self.blocks, index+count-1, activation.dtype)
         if ready:
             with self.prefetch.compute_scope():
                 result = attempt(self.prefetch)
@@ -50,11 +51,12 @@ class StageDispatch:
             result = attempt(self.prefetch)
         if result is None:
             return None
-        self.next_index += 1
+        self.next_index += count
         if self.prefetch is not None:
-            self.prefetch.discard(block)
+            for consumed in self.blocks[index:index+count]:
+                self.prefetch.discard(consumed)
             if not ready:
-                self.prefetch.stage_ahead(self.blocks, index, activation.dtype)
+                self.prefetch.stage_ahead(self.blocks, index+count-1, activation.dtype)
         return result
 
     def run(self, block, activation, *args, **kwargs):
@@ -85,11 +87,11 @@ def run_stage(block, activation, *args, **kwargs):
     return runtime.run(block, activation, *args, **kwargs)
 
 
-def try_stage_graph(block, activation, attempt):
+def try_stage_graph(block, activation, attempt, *, count=1):
     runtime = _ACTIVE.get()
     if runtime is None:
         return attempt(None)
-    return runtime.try_graph(block, activation, attempt)
+    return runtime.try_graph(block, activation, attempt, count=count)
 
 
 @contextmanager

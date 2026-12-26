@@ -271,6 +271,26 @@ def current_invariant_revision():
     return _REVISION.get() if invariant_scope_active() else None
 
 
+def stable_vision_source(module, source):
+    """One versioned weak source owner per revision, never a cache of images."""
+    from weakref import ref
+    from backend.single_gpu_fastpaths import reference_signature
+    cache = _CACHE.get()
+    if (cache is None or _REVISION.get() is None or type(source) is not torch.Tensor
+            or source.numel()*source.element_size() > 16*1024**2):
+        return None
+    stamp = reference_signature((source,))
+    if stamp is None:
+        return None
+    key = ("vision_source",module)
+    previous = cache.sources.get(key)
+    if previous is None:
+        cache.sources[key] = (ref(source),stamp)
+    elif previous[0]() is not source or previous[1] != stamp:
+        return None
+    return stamp
+
+
 def retain_reference_sources(refs):
     cache = _CACHE.get()
     if cache is None or _REVISION.get() is None:

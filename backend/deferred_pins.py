@@ -1,4 +1,4 @@
-"""Demand registration of independent native INT8 CPU weights.
+"""Demand registration of independent native CPU weights.
 
 The existing ModelPatcher remains the sole registration owner. No raw
 host allocation is released, overwritten or unregistered here.
@@ -41,7 +41,7 @@ def _storage(module):
 def defer_pin_job(patcher, name, parameter):
     # Called only from an admitted native placement transaction.
     from backend.single_gpu_fastpaths import single_gpu_flag
-    from backend.stage_architectures import has_legacy_prefetch, residency_prefixes
+    from backend.stage_architectures import ordered_stages, residency_prefixes
     from backend.args import args
     if (parameter != "weight" or name + ".weight" in patcher.pinned
             or not single_gpu_flag("krea_comfy_memory")
@@ -54,7 +54,7 @@ def defer_pin_job(patcher, name, parameter):
         state = _state()
         if state is None or state.patcher is not patcher or not name.startswith("diffusion_model.blocks."):
             return False
-    elif (not has_legacy_prefetch(model) or not name.startswith(tuple(
+    elif (not ordered_stages(model, include_fixed=True) or not name.startswith(tuple(
             "diffusion_model." + prefix for prefix in residency_prefixes(model)))):
         return False
     module = patcher.model.get_submodule(name)

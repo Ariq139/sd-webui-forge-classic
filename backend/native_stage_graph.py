@@ -64,7 +64,32 @@ def _copies_idle(device):
     return True
 
 
-def _run(model, block, index, x, options, prepare, invoke, geometry, prefetch=None):
+def resident_span_count(model, blocks, index, x, *, block_type, native_forward):
+    """Choose at most two exact resident blocks, preserving the final stage."""
+    from backend.resident_denoiser_graph import _SLOT, _CANDIDATE, _HEADROOM
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    slot = _SLOT.get()
+    if (slot is None or slot.disabled or not _CANDIDATE.get() or not enabled()
+            or not single_gpu_flag("krea_comfy_memory") or index+2 >= len(blocks)
+            or type(x) is not torch.Tensor or not x.is_cuda or x.ndim != 3
+            or x.shape[0] != 1 or not x.is_contiguous()):
+        return 1
+    if slot.key is not None:
+        return slot.native_stage_span_count if slot.partial_native_stage and slot.key[:2] == (id(model),index) else 1
+    if (id(model), index, 2) in slot.native_stage_declined:
+        return 1
+    from backend.physical_vram import cuda_free_bytes
+    from backend.prefetch_runtime import retained_transfer_bytes
+    if cuda_free_bytes(x.device) < 2*slot.budget + _HEADROOM + retained_transfer_bytes():
+        return 1
+    from backend.tokenwise_workspace import resident_plain
+    if all(type(b) is block_type and getattr(b.forward,"__func__",None) is native_forward
+           and resident_plain(b,x) for b in (blocks[index],blocks[index+1])):
+        return 2
+    return 1
+
+
+def _run(model, block, index, x, options, prepare, invoke, geometry, prefetch=None, *, blocks=None):
     from backend import attention
     from backend.performance import profiler_enabled, record_region
     from backend.resident_denoiser_graph import (_SLOT, _CANDIDATE, _SAFE_OPTIONS,
@@ -72,7 +97,11 @@ def _run(model, block, index, x, options, prepare, invoke, geometry, prefetch=No
     slot = _SLOT.get()
     if slot is None or slot.disabled or not _CANDIDATE.get() or not enabled():
         return None
-    candidate = (id(model), index)
+    blocks = tuple(blocks) if blocks is not None else (block,)
+    count = len(blocks)
+    if count not in (1,2) or blocks[0] is not block:
+        return None
+    candidate = (id(model), index) if count==1 else (id(model),index,count)
     if candidate in slot.native_stage_declined:
         return None
 
@@ -91,7 +120,7 @@ def _run(model, block, index, x, options, prepare, invoke, geometry, prefetch=No
         if not slot.partial_native_stage or slot.key[0] != id(model):
             slot.disable()
             return None
-        if slot.key[1] != index:
+        if slot.key[1] != index or slot.native_stage_span_count != count:
             return None
     from backend.weight_prefetch import active_weight_prefetch, suspend_weight_prefetch
     from backend.tokenwise_workspace import resident_plain
@@ -107,15 +136,20 @@ def _run(model, block, index, x, options, prepare, invoke, geometry, prefetch=No
             or type(options) is not dict or options.keys() - (_SAFE_OPTIONS | {"block_index", "block_type", "total_blocks"})):
         return decline()
     plan = None
-    if not resident_plain(block, x):
+    if count==2:
+        if not all(resident_plain(member,x) for member in blocks):
+            return decline()
+    elif not resident_plain(block, x):
         from backend.staged_weight_graph import stage_plan
         plan = stage_plan(block, x, slot.budget)
         if plan is None:
             return decline()
-    weights = model_stamp(block, x.device, allow_cpu=plan is not None,
-                          extra_namespaces=("backend.nn.wan", "backend.nn.qwen21"))
-    if weights is None:
+    snapshots = tuple(model_stamp(member,x.device,allow_cpu=plan is not None,
+                          extra_namespaces=("backend.nn.wan","backend.nn.qwen21")) for member in blocks)
+    if any(snapshot is None for snapshot in snapshots):
         return decline()
+    weights = snapshots[0] if count==1 else (tuple(item[0] for item in snapshots),
+                                             tuple(owner for item in snapshots for owner in item[1]))
     from backend.physical_vram import cuda_free_bytes
     from backend.prefetch_runtime import retained_transfer_bytes
     slot.capture_margin = _HEADROOM + retained_transfer_bytes()
@@ -152,7 +186,8 @@ def _run(model, block, index, x, options, prepare, invoke, geometry, prefetch=No
     stamps, owners = weights
     metadata = {name: options[name] for name in ("block_index", "block_type", "total_blocks") if name in options}
     layout = None if plan is None else (plan[0],plan[2],plan[3])
-    key = (id(model), index, geometry, tuple(sorted(metadata.items())), stamps, signature, layout)
+    key = (id(model), index, geometry if count==1 else (*geometry,"span",count),
+           tuple(sorted(metadata.items())), stamps, signature, layout)
     if slot.key is not None and (key != slot.key or any(ref() is None for ref in slot.owner_refs)):
         slot.disable()
         return None
@@ -173,8 +208,16 @@ def _run(model, block, index, x, options, prepare, invoke, geometry, prefetch=No
     slot.partial_native_stage = True
     import weakref
     slot.native_stage_block_ref = weakref.ref(block)
+    slot.native_stage_span_count = count
 
     def call(*args, **kwargs):
+        if count==2:
+            value, tail = args[0],args[1:]
+            current_options = kwargs.get("transformer_options") if "transformer_options" in kwargs else tail[-1]
+            for offset,member in enumerate(blocks):
+                current_options["block_index"] = index+offset
+                value = member(value,*tail,**kwargs)
+            return value
         if slot.stage_mirror is None:
             return block(*args, **kwargs)
         return torch.func.functional_call(block,slot.stage_mirror[1],args,kwargs,
@@ -186,7 +229,7 @@ def _run(model, block, index, x, options, prepare, invoke, geometry, prefetch=No
         from backend.cross_model_invariants import wan_context_scope
         current_options = dict(metadata)
         current_options.update({name[7:]: value for name, value in inputs.items() if name.startswith("option:")})
-        with (suppress_features((*_INCOMPATIBLE_FLAGS, "memory_safeguards")),
+        with (suppress_features((*_INCOMPATIBLE_FLAGS, "memory_safeguards", "krea_comfy_memory")),
               sampling_invariant_scope(0), suspend_weight_prefetch(), wan_context_scope(None, None)):
             # Qwen's block updates residuals in place. Warmup/capture and
             # recoverable allocation failures must not mutate caller storage.
@@ -196,7 +239,7 @@ def _run(model, block, index, x, options, prepare, invoke, geometry, prefetch=No
         return slot.run(key, x.device, values, run, owners=owners)
 
 
-def try_wan_stage_graph(model, block, index, x, e, freqs, context, options, *, prefetch=None):
+def try_wan_stage_graph(model, block, index, x, e, freqs, context, options, *, prefetch=None, span_count=1):
     from backend.nn.wan import WanModel, WanAttentionBlock, _NATIVE_WAN_BLOCK_FORWARD
     if (not enabled() or type(model) is not WanModel or model.model_type != "t2v"
             or type(block) is not WanAttentionBlock
@@ -209,10 +252,14 @@ def try_wan_stage_graph(model, block, index, x, e, freqs, context, options, *, p
     def invoke(inputs, current_options, call):
         return call(inputs["x"].clone(), e=inputs["e"], freqs=inputs["freqs"],
                      context=inputs["context"], context_img_len=None, transformer_options=current_options)
-    return _run(model, block, index, x, options, prepare, invoke, ("wan",), prefetch)
+    members = tuple(model.blocks[index:index+span_count])
+    if len(members)!=span_count or any(type(member) is not WanAttentionBlock
+            or getattr(member.forward,"__func__",None) is not _NATIVE_WAN_BLOCK_FORWARD for member in members):
+        return None
+    return _run(model, block, index, x, options, prepare, invoke, ("wan",), prefetch,blocks=members)
 
 
-def try_qwen21_stage_graph(model, block, index, x, mod, pe, segments, prefix, options, *, prefetch=None):
+def try_qwen21_stage_graph(model, block, index, x, mod, pe, segments, prefix, options, *, prefetch=None, span_count=1):
     from backend.nn.qwen21 import (QwenImage21Transformer2DModel, QwenImage21TransformerBlock,
                                    _NATIVE_BLOCK_FORWARD, block_causal_attention)
     if (not enabled() or type(model) is not QwenImage21Transformer2DModel
@@ -236,4 +283,8 @@ def try_qwen21_stage_graph(model, block, index, x, mod, pe, segments, prefix, op
         current_segments = [(0, prefix, inputs["mask"]), (prefix, length, None)]
         return call(inputs["x"].clone(), current_mod, inputs["pe"],
                      block_causal_attention(current_segments, current_options), prefix, current_options)
-    return _run(model, block, index, x, options, prepare, invoke, ("qwen21", prefix, x.shape[1]), prefetch)
+    members = tuple(model.transformer_blocks[index:index+span_count])
+    if len(members)!=span_count or any(type(member) is not QwenImage21TransformerBlock
+            or getattr(member.forward,"__func__",None) is not _NATIVE_BLOCK_FORWARD for member in members):
+        return None
+    return _run(model, block, index, x, options, prepare, invoke, ("qwen21", prefix, x.shape[1]), prefetch,blocks=members)

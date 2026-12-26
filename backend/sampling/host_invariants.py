@@ -5,7 +5,8 @@ MIB = 1024**2
 MAX_HOST_BYTES = 128 * MIB
 MAX_STAGE_BYTES = 16 * MIB
 KINDS = {"anima_cross_kv": (0, 2), "qwen21_prefix_block": (2, 3),
-         "wan_text_kv": (0, 2), "unet_cross_kv": (0, 2)}
+         "wan_text_kv": (0, 2), "wan_i2v_text_kv": (0, 2),
+         "wan_vision_kv": (0, 2), "unet_cross_kv": (0, 2)}
 # These are existing audited text-only projections, not joint image K/V.
 SINGLE = frozenset({"flux_text_projection", "flux_guidance_projection",
                     "flux_pooled_projection", "lumina_text_projection",

@@ -34,8 +34,8 @@ def native_text_cache(model, latent, context, options, extra):
 
 
 @contextmanager
-def wan_context_scope(context, options):
-    token = _WAN_CONTEXT.set((context, options))
+def wan_context_scope(context, options, vision_stamp=None):
+    token = _WAN_CONTEXT.set((context, options, vision_stamp))
     try:
         yield
     finally:
@@ -45,3 +45,8 @@ def wan_context_scope(context, options):
 def wan_context_options(context):
     state = _WAN_CONTEXT.get()
     return state[1] if state is not None and state[0] is context else None
+
+
+def wan_vision_options(context):
+    state = _WAN_CONTEXT.get()
+    return (state[1],state[2]) if state is not None and state[0] is context and state[2] is not None else (None,None)

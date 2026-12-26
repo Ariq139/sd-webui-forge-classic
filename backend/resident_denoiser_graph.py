@@ -71,6 +71,7 @@ class ReplaySlot:
         self.external_bytes = 0
         self.native_stage_declined = set()
         self.native_stage_block_ref = None
+        self.native_stage_span_count = 1
         self.warmup_allocation_bound = None
         self.capture_margin = _HEADROOM
 
@@ -84,6 +85,7 @@ class ReplaySlot:
             self.stage_mirror = None
             self.external_bytes = 0
             self.native_stage_block_ref = None
+            self.native_stage_span_count = 1
             self.warmup_allocation_bound = None
 
     def disable(self):
@@ -332,7 +334,7 @@ def model_stamp(model, device, *, krea=False, extra_namespaces=(), allow_cpu=Fal
         if type(value) is QuantizedTensor:
             p = value._params
             if (value._layout_cls != "TensorWiseINT8Layout" or type(p) is not TensorWiseINT8Layout.Params
-                    or not p.is_weight or p.transposed or p.orig_dtype not in (torch.float16, torch.bfloat16)
+                    or not p.is_weight or p.transposed or getattr(p,"tiled",False) or p.orig_dtype not in (torch.float16, torch.bfloat16)
                     or value._qdata.device != device or p.scale.device != device):
                 return None
             raw, scale = tensor_stamp(value._qdata, storage=True), tensor_stamp(p.scale, storage=True)
