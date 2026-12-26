@@ -142,7 +142,7 @@ def evict_at_boundary(patcher, device, revision):
             or type(patcher) not in (ModelPatcher, UnetPatcher)
             or patcher.load_device != device or patcher.offload_device.type != "cpu"
             or mm.vram_state not in (mm.VRAMState.NORMAL_VRAM, mm.VRAMState.LOW_VRAM)
-            or getattr(args,"gpu_only",False) or getattr(args,"deterministic",False)
+            or getattr(args, "gpu_only", False) or getattr(args, "deterministic", False)
             or dynamic_args.ref_latents or dynamic_args.is_referencing or dynamic_args.context_handler is not None
             or active_weight_prefetch() is not None or batch_guard_active()
             or torch.is_grad_enabled() or torch.compiler.is_compiling()
@@ -172,7 +172,7 @@ def evict_at_boundary(patcher, device, revision):
             module = root.get_submodule(name)
         except AttributeError:
             continue
-        if (not getattr(module,"forge_patched_weights",False) or not _leaf(module)
+        if (not getattr(module, "forge_patched_weights", False) or not _leaf(module)
                 or module.weight.device != device or not pool.matches(name, module.weight)):
             continue
         size = entry[-1]

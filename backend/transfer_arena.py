@@ -122,7 +122,7 @@ def allocate_graph_inputs(values, device, plan):
     owner, views = allocate_arena(tuple(values[name] for name in names), device)
     if owner.numel() != size:
         raise RuntimeError("Static arena size does not match its plan")
-    result = {k:list(v) if type(v) is list else v for k, v in values.items() if k not in names}
+    result = {k: list(v) if type(v) is list else v for k, v in values.items() if k not in names}
     for name, view in zip(names, views):
         view.copy_(values[name])
         result[name] = view

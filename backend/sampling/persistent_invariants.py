@@ -13,9 +13,9 @@ MIB = 1024**2
 MAX_BYTES = 64 * MIB
 MAX_ENTRY = 16 * MIB
 MAX_SOURCE = 8 * MIB
-KINDS = frozenset(("flux_text_projection","lumina_text_projection",
-                   "wan_text_projection","qwen21_text_projection",
-                   "qwen_text_projection","chroma_text_projection"))
+KINDS = frozenset(("flux_text_projection", "lumina_text_projection",
+                   "wan_text_projection", "qwen21_text_projection",
+                   "qwen_text_projection", "chroma_text_projection"))
 
 
 class PersistentProjections:
@@ -83,13 +83,13 @@ def _dependency_stamp(dependencies, device):
             if type(child) not in allowed and not is_native_mixed_linear(child):
                 return None
             if (type(child) in (ForgeOperations.Linear, ForgeOperations.LayerNorm, ForgeOperations.RMSNorm)
-                    and getattr(child.forward,"__func__",None) is not type(child)._forge_native_forward):
+                    and getattr(child.forward, "__func__", None) is not type(child)._forge_native_forward):
                 return None
-            if getattr(child,"input_scale",None) is not None:
+            if getattr(child, "input_scale", None) is not None:
                 return None
             attrs.append((id(child), tuple((name, getattr(child, name, None)) for name in
-                ("in_features","out_features","eps","normalized_shape","approximate",
-                 "inplace","add","elementwise_affine","quant_format","layout_type","_full_precision_mm","parameters_manual_cast"))))
+                ("in_features", "out_features", "eps", "normalized_shape", "approximate",
+                 "inplace", "add", "elementwise_affine", "quant_format", "layout_type", "_full_precision_mm", "parameters_manual_cast"))))
         snapshot = model_stamp(root, device, allow_cpu=True)
         if snapshot is None:
             return None
@@ -113,7 +113,7 @@ def maybe_persistent_projection(cache, key, module, kind, source, dependencies, 
         return compute()
     from modules.shared import opts
     from backend import memory_management as mm
-    if not getattr(opts,"persistent_cond_cache",False) or mm.host_pressure_level():
+    if not getattr(opts, "persistent_cond_cache", False) or mm.host_pressure_level():
         clear_persistent_invariants()
         return compute()
     cache.persistent_attempts.add(key)
@@ -132,7 +132,7 @@ def maybe_persistent_projection(cache, key, module, kind, source, dependencies, 
         return compute()
     precision = (torch.get_float32_matmul_precision(),
         tuple(getattr(torch.backends.cuda.matmul, n, None) for n in
-              ("allow_tf32","allow_fp16_accumulation","allow_fp16_reduced_precision_reduction",
+              ("allow_tf32", "allow_fp16_accumulation", "allow_fp16_reduced_precision_reduction",
                "allow_bf16_reduced_precision_reduction")),
         installed_release(), tuple(feature_value(args, n) for n in _BOOLEAN_FIELDS))
     try:
@@ -166,7 +166,7 @@ def maybe_persistent_projection(cache, key, module, kind, source, dependencies, 
     after = _dependency_stamp(dependencies, source.device) if room else None
     if after is not None and after[0] == snapshot[0]:
         try:
-            _CACHE.put(persistent_key,result.detach().to("cpu",copy=True),(ref(module),*snapshot[1]))
+            _CACHE.put(persistent_key, result.detach().to("cpu", copy=True), (ref(module), *snapshot[1]))
         except (MemoryError, RuntimeError) as error:
             if not _cache_allocation_failure(error):
                 raise

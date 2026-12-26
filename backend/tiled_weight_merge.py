@@ -81,7 +81,7 @@ def try_tiled_merge(weight, patches, device, dtype):
             or torch.is_grad_enabled() or torch.compiler.is_compiling()):
         return None
     device = torch.device(device) if device is not None else weight.device
-    if (device.type not in ("cpu","cuda") or device.type == "cuda" and
+    if (device.type not in ("cpu", "cuda") or device.type == "cuda" and
             (torch.cuda.is_current_stream_capturing() or torch.is_autocast_enabled("cuda"))):
         return None
     plans = plain_plans(weight, patches)
@@ -102,8 +102,8 @@ def try_tiled_merge(weight, patches, device, dtype):
     native = weight.numel() * (dtype.itemsize + 8 + weight.element_size()) + down_bytes
     free = mm.get_free_memory(device)
     margin = 256 * MIB
-    if bounded+margin > free or (device.type=="cuda" and free>=native+margin
-                                  or device.type=="cpu" and not mm.host_pressure_level()):
+    if bounded + margin > free or (device.type == "cuda" and free >= native + margin
+                                  or device.type == "cpu" and not mm.host_pressure_level()):
         return None
     from backend.performance import record_region
     try:
@@ -154,12 +154,12 @@ def try_packed_merge(weight, patches, device, dtype, set_func, convert_func):
     if torch.cuda.is_current_stream_capturing() or torch.is_autocast_enabled("cuda"):
         return None
     from backend.operations_mixed_precision import is_native_mixed_linear
-    layer = getattr(set_func,"__self__",None)
+    layer = getattr(set_func, "__self__", None)
     cls = type(layer)
     if (not is_native_mixed_linear(layer) or layer.weight is not weight
-            or getattr(convert_func,"__self__",None) is not layer
-            or getattr(set_func,"__func__",None) is not cls.__dict__.get("_forge_native_set_weight")
-            or getattr(convert_func,"__func__",None) is not cls.__dict__.get("_forge_native_convert_weight")
+            or getattr(convert_func, "__self__", None) is not layer
+            or getattr(set_func, "__func__", None) is not cls.__dict__.get("_forge_native_set_weight")
+            or getattr(convert_func, "__func__", None) is not cls.__dict__.get("_forge_native_convert_weight")
             or weight.requires_grad):
         return None
     from backend.kitchen_compat import native_abi_enabled
@@ -173,7 +173,7 @@ def try_packed_merge(weight, patches, device, dtype, set_func, convert_func):
     p = weight._params
     # ConvRot and resident reordered layouts have separate dequant kernels;
     # do not assume row splitting preserves their execution.
-    if p.convrot or p.transposed or getattr(p,"tiled",False):
+    if p.convrot or p.transposed or getattr(p, "tiled", False):
         return None
     q, scale = storage.parts
     n, k = q.shape

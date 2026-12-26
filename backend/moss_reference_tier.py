@@ -23,20 +23,20 @@ def reference_stamp(model, x, refs, method, options, extra):
             or not native_bound_method(model.preprocess_refs, _NATIVE_MOSS_PREPROCESS)
             or not all(type(b) is Block and native_bound_method(b.forward, _NATIVE_MOSS_BLOCK)
                        for b in model.layers)
-            or getattr(model,"_anima_shard_devices",None) or torch.is_grad_enabled()
+            or getattr(model, "_anima_shard_devices", None) or torch.is_grad_enabled()
             or torch.compiler.is_compiling() or torch.cuda.is_current_stream_capturing()
             or torch.is_autocast_enabled(x.device.type)
-            or type(options) is not dict or options.keys()-{"cond_or_uncond","sigmas","cond_mark",
-                 "cond_indices","uncond_indices","sampling_sigmas"}
-            or set(extra)-{"control"} or extra.get("control") is not None):
+            or type(options) is not dict or options.keys() - {"cond_or_uncond", "sigmas", "cond_mark",
+                 "cond_indices", "uncond_indices", "sampling_sigmas"}
+            or set(extra) - {"control"} or extra.get("control") is not None):
         return None
     revision = current_invariant_revision()
     stamp = reference_signature(refs)
     if (revision is None or stamp is None or any(ref.ndim != 4 or ref.shape[0] != 1 for ref in refs)
             or not cache_dependencies_safe(model)):
         return None
-    if any(getattr(m,"weight_function",None) or getattr(m,"bias_function",None)
-           or getattr(m,"forge_force_cast_weights",False) for m in model.modules()):
+    if any(getattr(m, "weight_function", None) or getattr(m, "bias_function", None)
+           or getattr(m, "forge_force_cast_weights", False) for m in model.modules()):
         return None
     if not retain_reference_sources(refs):
         return None
@@ -56,7 +56,7 @@ def allocate_host_reference(x, layers):
     if not host_reference_admitted(size, cuda_free_bytes(x.device), room, 512 * MIB + 2 * x.numel() * x.element_size()):
         return None
     try:
-        return torch.empty(shape,device="cpu",dtype=x.dtype)
+        return torch.empty(shape, device="cpu", dtype=x.dtype)
     except (MemoryError, torch.OutOfMemoryError):
         return None
     except RuntimeError as error:

@@ -115,7 +115,7 @@ def prepare(plan, x, count, rows, stack):
     layer, packed, manual, loras, _, _ = plan
     if manual:
         weight, bias, signal = weights_manual_cast(layer, x=None, dtype=layer.weight.dtype,
-            device = x.device, bias_dtype=x.dtype, skip_weight_functions=loras is not None)
+            device=x.device, bias_dtype=x.dtype, skip_weight_functions=loras is not None)
         stack.enter_context(main_stream_worker(weight, bias, signal))
     else:
         weight, bias = layer.weight, layer.bias
@@ -243,7 +243,7 @@ def try_packed_modulated_projection(x, norm, scale, shift, linear, widths):
     """Split FLUX QKV/MLP ownership while preparing the packed matrix once."""
     if (not safe_input(x) or x.ndim != 3 or x.shape[0] != 1
             or type(widths) is not tuple or len(widths) != 2 or min(widths) <= 0
-            or sum(widths) != getattr(linear,"out_features",None)
+            or sum(widths) != getattr(linear, "out_features", None)
             or linear.in_features != x.shape[-1]):
         return None
     from backend.tokenwise_workspace import resident_plain, run_chunks
@@ -270,7 +270,7 @@ def try_packed_modulated_projection(x, norm, scale, shift, linear, widths):
             return run_chunks(x, linear.out_features, rows,
                 lambda piece: project(apply_norm_scale_shift(norm, piece, scale, shift)),
                 split_widths = widths)
-    return try_readonly_optional(run,feature="packed_split_modulated_projection",
+    return try_readonly_optional(run, feature="packed_split_modulated_projection",
                                  cleanup = lambda: mm.soft_empty_cache(force=True))
 
 

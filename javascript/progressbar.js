@@ -1,5 +1,6 @@
 // code related to showing and updating progressbar shown as the image is being made
 
+// Retained as compatibility hooks for extensions.
 function rememberGallerySelection() { }
 
 function getGallerySelectedIndex() { }

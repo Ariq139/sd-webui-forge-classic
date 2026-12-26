@@ -76,7 +76,7 @@ def plan_adapter(adapter, shape, strength):
     if alpha is not None and (type(alpha) not in (int, float) or not math.isfinite(alpha)):
         return None
     scale = strength * (alpha / dim if alpha is not None and dim is not None else 1.0)
-    return ("lokr", (a,b,a1,a2,b1,b2,t2), scale, (ashape,bshape)) if math.isfinite(scale) else None
+    return ("lokr", (a, b, a1, a2, b1, b2, t2), scale, (ashape, bshape)) if math.isfinite(scale) else None
 
 
 def reconstruct(weight, plan, rows):
@@ -86,7 +86,7 @@ def reconstruct(weight, plan, rows):
     result = weight.clone()
 
     def product(a, b, t):
-        return a @ b if t is None else torch.einsum("i j k l, j r, i p -> p r k l", t,b,a)
+        return a @ b if t is None else torch.einsum("i j k l, j r, i p -> p r k l", t, b, a)
 
     def add(start, stop, delta):
         # Match the existing merge: scale in FP32, cast the complete delta

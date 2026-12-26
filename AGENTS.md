@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Stable Diffusion WebUI Forge - Neo (branch `neo`). An A1111 WebUI fork with a Comfy-derived inference backend and support for newer models. Python 3.13, Gradio 4.40.
+Stable Diffusion WebUI Forge - Neo (branch `neo`). An A1111 WebUI fork with a Comfy-derived inference backend and support for newer models. Python 3.13, Gradio 5.29.0.
 
 ## Run
 
@@ -33,6 +33,8 @@ Stable Diffusion WebUI Forge - Neo (branch `neo`). An A1111 WebUI fork with a Co
     - inference in `backend/`
     - pipeline in `modules/`
     - UI glue in `modules_forge/`
+- Preserve extension-facing imports, signatures, callbacks, settings, and legacy command-line aliases when consolidating implementation. Retain compatibility wrappers for old module paths.
+- Follow the existing Python and JavaScript style; keep formatting changes separate from behavior changes.
 - Do not add dependencies; `requirements.txt` is pinned
 - Do **NOT** commit or push unless explicitly instructed
 

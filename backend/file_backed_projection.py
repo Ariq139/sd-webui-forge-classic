@@ -52,9 +52,9 @@ def try_file_backed_projection(layer, x):
     from backend.weight_prefetch import has_prefetched_weights
     w, b = layer.weight, layer.bias
     if (type(layer) is not ForgeOperations.Linear
-            or getattr(layer.forward,"__func__",None) is not ForgeOperations.Linear._forge_native_forward
+            or getattr(layer.forward, "__func__", None) is not ForgeOperations.Linear._forge_native_forward
             or not layer.parameters_manual_cast or layer.weight_function or layer.bias_function
-            or getattr(layer,"weight_scale",None) is not None or getattr(layer,"forge_force_cast_weights",False)
+            or getattr(layer, "weight_scale", None) is not None or getattr(layer, "forge_force_cast_weights", False)
             or torch.nn.functional.linear is not _NATIVE_TORCH_LINEAR
             or weights_manual_cast is not _NATIVE_WEIGHTS_MANUAL_CAST
             or type(w) is not torch.nn.Parameter or w.requires_grad or w.ndim != 2
@@ -82,5 +82,5 @@ def try_file_backed_projection(layer, x):
             # Synchronous H2D ensures the mapping and page-backed tile
             # cannot be released while the copy stream still reads it.
             return project_rows(x, w, b, rows, lambda value: value.to(x.device, non_blocking=False))
-    return try_readonly_optional(run,feature="file_backed_projection",
+    return try_readonly_optional(run, feature="file_backed_projection",
                                  cleanup = lambda: mm.soft_empty_cache(force=True))

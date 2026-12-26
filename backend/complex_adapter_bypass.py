@@ -157,7 +157,7 @@ def try_complex_linear(layer, x):
             or getattr(layer, "weight_scale", None) is not None
             or getattr(layer, "input_scale", None) is not None
             or w is None or w.ndim != 2 or x.shape[-1] != w.shape[1]
-            or w.device.type not in ("cpu","cuda") or w.is_cuda and w.device != x.device):
+            or w.device.type not in ("cpu", "cuda") or w.is_cuda and w.device != x.device):
         return None
     # Do not approximate quantized merging or change its activation
     # quantization regime. The existing mixed-linear path remains intact.
@@ -169,7 +169,7 @@ def try_complex_linear(layer, x):
     bias = layer.bias
     if bias is not None and (type(bias) not in (torch.Tensor, torch.nn.Parameter)
             or bias.shape != (layer.out_features,) or bias.dtype != x.dtype
-            or bias.device.type not in ("cpu","cuda") or bias.is_cuda and bias.device != x.device
+            or bias.device.type not in ("cpu", "cuda") or bias.is_cuda and bias.device != x.device
             or not layer.parameters_manual_cast and bias.device != x.device):
         return None
     if (type(w) not in (torch.Tensor, torch.nn.Parameter) or w.dtype != x.dtype
@@ -209,7 +209,7 @@ def try_complex_linear(layer, x):
             base, bias, signal = weights_manual_cast(layer, x, skip_weight_functions=True)
         else:
             base, bias, signal = layer.weight, layer.bias, None
-        with main_stream_worker(base,bias,signal), record_region("forge::complex_adapter_bypass"):
+        with main_stream_worker(base, bias, signal), record_region("forge::complex_adapter_bypass"):
             result = F.linear(x, base, bias)
         if layer.parameters_manual_cast:
             # The exact native dense GEMM has completed submission. A
