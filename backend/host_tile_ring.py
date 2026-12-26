@@ -72,6 +72,14 @@ class HostTileRing:
 
 def acquire_ring(scratch, width, k, scales):
     from backend import memory_management as mm
+    # Serialize all optional pinned ring admissions with raw registrations
+    # and the host KV tier. Ownership is still retired by the caller.
+    with mm._PIN_LOCK:
+        return _acquire_ring_locked(scratch, width, k, scales)
+
+
+def _acquire_ring_locked(scratch, width, k, scales):
+    from backend import memory_management as mm
     from backend.memory_pressure import windows_commit_headroom
     import psutil
 
@@ -100,13 +108,17 @@ def acquire_ring(scratch, width, k, scales):
     scratch.host_ring = None
     del old
     # Optional pinned host allocation, before any new H2D submission.
-    try:
-        ring = HostTileRing(width, k, scales, slots=slots)
-    except (torch.OutOfMemoryError, MemoryError):
-        return None
-    except RuntimeError as error:
-        if not mm.is_oom(error):
-            raise
-        return None
-    scratch.host_ring = ring
-    return ring
+    # A failed two-slot allocation can still admit one, with exactly the
+    # same copy retirement contract. Do not retry non-allocation errors.
+    for count in range(slots, 0, -1):
+        try:
+            ring = HostTileRing(width, k, scales, slots=count)
+        except (torch.OutOfMemoryError, MemoryError):
+            continue
+        except RuntimeError as error:
+            if not mm.is_oom(error):
+                raise
+            continue
+        scratch.host_ring = ring
+        return ring
+    return None

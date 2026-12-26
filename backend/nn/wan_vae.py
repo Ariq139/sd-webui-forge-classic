@@ -366,6 +366,7 @@ class WanVAE(nn.Module, ProcessLatent, ConfigMixin):
         return torch.cat(out, 2)
 
 
+_NATIVE_WAN_ENCODE = WanVAE.encode
 _NATIVE_WAN_DECODE = WanVAE.decode
 _NATIVE_WAN_DECODER_FORWARD = Decoder3d.forward
 _NATIVE_WAN_RUN_UP = Decoder3d.run_up

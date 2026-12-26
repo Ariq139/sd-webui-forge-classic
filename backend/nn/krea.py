@@ -228,10 +228,9 @@ class SwiGLU(nn.Module):
                     hidden = F.silu(gate).mul_(up)
             else:
                 hidden = F.silu(gate).mul_((self.up(x) if pair is None else pair[1]))
-        # Release wide activation owners before the next projection only
-        # for the admitted txt2img path. Image/reference execution is unchanged.
-        if text_only:
-            del pair, gate, up
+        # The hidden result owns its storage; discard the obsolete
+        # gate/up owners before the down projection.
+        del pair, gate, up
         update = self.down(hidden)
         return update if residual is None else residual.addcmul_(residual_scale, update)
 

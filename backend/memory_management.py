@@ -2283,6 +2283,12 @@ def _pin_raw_memory_locked(tensor):
     if tensor.is_pinned():
         return False
 
+    from backend.file_backed_weights import is_file_backed
+    if is_file_backed(tensor):
+        # Keep private mapped pages pageable; pinning the entire file
+        # defeats its purpose and competes with bounded transfer staging.
+        return False
+
     if not tensor.is_contiguous():
         return False
 
@@ -2297,8 +2303,13 @@ def _pin_raw_memory_locked(tensor):
     # Skip pinning when host memory is low.
     virtual_memory = psutil.virtual_memory()
     ram_headroom = max(2 * 1024 * 1024 * 1024, int(virtual_memory.total * 0.05))
-    if virtual_memory.available - size < ram_headroom:
-        logger.debug("Skipping pinned-memory registration because host RAM is under pressure")
+    available = virtual_memory.available
+    from backend.memory_pressure import windows_commit_headroom
+    commit = windows_commit_headroom()
+    if commit is not None:
+        available = min(available, commit)
+    if available - size < ram_headroom:
+        logger.debug("Skipping pinned-memory registration because host RAM/commit is under pressure")
         return False
 
     ptr = tensor.data_ptr()

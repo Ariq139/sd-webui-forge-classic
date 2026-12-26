@@ -103,7 +103,7 @@ class InvariantCache:
         with record_region("forge::invariant_host_restore"):
             return self.host_tier.take(key, device, self.bytes_used, self.host_margin())
 
-    def reclaim_invariants(self, required, device):
+    def reclaim_invariants(self, required, device, *, demote=True):
         """Yield request-local optional GPU outputs, not canonical weights."""
         from backend.sampling.host_invariants import enabled
         if required <= 0 or not enabled(device):
@@ -127,7 +127,8 @@ class InvariantCache:
                            or t.numel() * t.element_size() != t.untyped_storage().nbytes() for t in parts)
                     or len({t.untyped_storage().data_ptr() for t in parts}) != len(parts)):
                 continue
-            self.store_host(key, value, device)
+            if demote:
+                self.store_host(key, value, device)
             del parts
             self.entries.pop(key)
             size = _bytes(value)
@@ -221,9 +222,9 @@ def retained_invariant_bytes():
     return cache.bytes_used + cache.staged_bytes if cache is not None else 0
 
 
-def reclaim_invariants_for_transfer(required, device):
+def reclaim_invariants_for_transfer(required, device, *, demote=True):
     cache = _CACHE.get()
-    return cache.reclaim_invariants(required, device) if cache is not None else 0
+    return cache.reclaim_invariants(required, device, demote=demote) if cache is not None else 0
 
 
 def reclaimable_invariant_bytes(device):

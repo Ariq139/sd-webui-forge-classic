@@ -199,6 +199,11 @@ def weights_manual_cast(
         weight is None and layer.weight is not None and layer.weight.device != target_device
         or layer.bias is not None and layer.bias.device != target_device
     )
+    if (needs_offload_transfer and target_device.type == "cuda" and getattr(args, "krea_comfy_memory", False)
+            and weight is None and layer.weight is not None and layer.weight.device.type == "cpu"
+            and not weight_has_function and not bias_has_function):
+        from backend.native_pressure import required_bytes, relieve
+        relieve(target_device, required_bytes(layer.weight, weight_args.get("dtype")))
     if needs_offload_transfer and stream.should_use_stream():
         offload_stream = memory_management.get_offload_stream(target_device)
         context = stream.stream_context()(offload_stream) if offload_stream is not None else None
@@ -336,6 +341,11 @@ class ForgeOperations:
                           and not torch.is_grad_enabled() and cache_dependencies_safe(self))
                 activation_loras = linear_activation_lora(self, allow_low_vram=native
                         and not getattr(self, "forge_force_cast_weights", False))
+            if self.parameters_manual_cast and getattr(args, "krea_comfy_memory", False):
+                from backend.file_backed_projection import try_file_backed_projection
+                streamed = try_file_backed_projection(self, x)
+                if streamed is not None:
+                    return streamed
             if self.parameters_manual_cast and getattr(args, "remaining_experiments", False):
                 from backend.ordinary_transfer import try_pooled_dense_linear
                 pooled = try_pooled_dense_linear(self, x, allow_lora=activation_loras is not None and native)

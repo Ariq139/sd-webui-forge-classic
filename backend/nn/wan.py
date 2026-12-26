@@ -232,6 +232,7 @@ class WanAttentionBlock(nn.Module):
         y = self.self_attn(self.norm1(x) * (1 + repeat_e(e[1], x)) + repeat_e(e[0], x), freqs, transformer_options=transformer_options)
 
         x = x + y * repeat_e(e[2], x)
+        del y
 
         # cross-attention & ffn
         x = x + self.cross_attn(self.norm3(x), context, context_img_len=context_img_len)

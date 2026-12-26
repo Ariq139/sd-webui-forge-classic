@@ -46,6 +46,7 @@ jobs:
           tests/test_prefetch_runtime.py
           tests/test_native_memory_adaptation.py
           tests/test_bounded_native_workspace.py
+          tests/test_native_pressure_policy.py
           tests/test_host_invariants.py
           tests/test_invariant_cache.py
           tests/test_comfy_memory_policy.py

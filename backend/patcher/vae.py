@@ -651,7 +651,7 @@ class VAE:
         if self.is_wan and _samples.ndim < 5:
             _samples = _samples.movedim(1, 0).unsqueeze(0)
         from backend.vae_chunk_recovery import eligible as chunk_recovery_eligible, can_resume, finish_remaining
-        resume = chunk_recovery_eligible(self, _samples, output_device)
+        resume = (not self.is_wan or pixel_samples.ndim == 5) and chunk_recovery_eligible(self, _samples, output_device)
         completed = 0
         batch_number = 1
         samples = None
@@ -753,5 +753,7 @@ class VAE:
 _NATIVE_VAE_DECODE_MODEL = VAE._decode_model
 _NATIVE_VAE_TILED_METHODS = tuple((name, getattr(VAE, name)) for name in
     ("decode_tiled", "decode_tiled_", "encode_tiled", "encode_tiled_"))
+_NATIVE_VAE_VIDEO_TILED_METHODS = tuple((name, getattr(VAE, name)) for name in
+    ("decode_tiled_3d", "encode_tiled_3d"))
 _NATIVE_VAE_PROCESS_INPUT = VAE.process_input
 _NATIVE_VAE_PROCESS_OUTPUT = VAE.process_output

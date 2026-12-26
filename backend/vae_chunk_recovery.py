@@ -5,13 +5,15 @@ import torch
 def eligible(vae, samples, output_device):
     from backend.single_gpu_fastpaths import single_gpu_flag
     if (not single_gpu_flag("krea_comfy_memory") or type(samples) is not torch.Tensor
-            or samples.ndim != 4 or vae.is_wan or vae.device.type != "cuda"
+            or samples.ndim != (5 if vae.is_wan else 4) or samples.shape[0] < 2
+            or vae.device.type != "cuda"
             or torch.device(output_device).type != "cpu" or torch.is_grad_enabled()
             or torch.compiler.is_compiling() or torch.is_autocast_enabled("cuda")
             or torch.cuda.is_current_stream_capturing()):
         return False
     from backend.patcher.vae import (VAE, _NATIVE_VAE_DECODE_MODEL,
-        _NATIVE_VAE_TILED_METHODS, _NATIVE_VAE_PROCESS_INPUT, _NATIVE_VAE_PROCESS_OUTPUT)
+        _NATIVE_VAE_TILED_METHODS, _NATIVE_VAE_VIDEO_TILED_METHODS,
+        _NATIVE_VAE_PROCESS_INPUT, _NATIVE_VAE_PROCESS_OUTPUT)
     from backend.patcher.base import ModelPatcher
     from backend.nn.vae import (IntegratedAutoencoderKL, AutoencoderKLFlux2,
         _NATIVE_INTEGRATED_ENCODE, _NATIVE_INTEGRATED_DECODE,
@@ -33,7 +35,18 @@ def eligible(vae, samples, output_device):
             or any(getattr(layer, "weight_function", None) or getattr(layer, "bias_function", None)
                    or getattr(layer, "forge_force_cast_weights", False) for layer in m.modules())):
         return False
-    if type(m) is IntegratedAutoencoderKL:
+    if vae.is_wan:
+        from backend.nn.wan_vae import WanVAE, _NATIVE_WAN_ENCODE, _NATIVE_WAN_DECODE
+        from backend.wan_decode_transfer import native_wan_decode
+        if (type(m) is not WanVAE
+                or not native_wan_decode(vae, samples, "krea_comfy_memory", single_frame=False)
+                or any(not native_bound_method(getattr(vae, name), original)
+                       for name, original in _NATIVE_VAE_VIDEO_TILED_METHODS)):
+            return False
+        # Never splice a temporal feature map. Each retained item is an
+        # entire independent video, and only complete videos are retried.
+        originals = (_NATIVE_WAN_ENCODE, _NATIVE_WAN_DECODE)
+    elif type(m) is IntegratedAutoencoderKL:
         originals = (_NATIVE_INTEGRATED_ENCODE,_NATIVE_INTEGRATED_DECODE)
     elif type(m) is AutoencoderKLFlux2:
         originals = (_NATIVE_FLUX2_ENCODE,_NATIVE_FLUX2_DECODE)

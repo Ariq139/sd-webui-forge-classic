@@ -524,7 +524,7 @@ class DoubleStreamBlock(nn.Module):
 
         # calculate the txt blocks
         txt = gated_residual_(txt, self.txt_attn.proj(txt_attn), txt_mod1.gate, modulation_dims_txt)
-        del txt_attn
+        del txt_attn, attn
         txt = gated_residual_(txt, run_native_mlp(self.txt_mlp, apply_norm_scale_shift(self.txt_norm2, txt, txt_mod2.scale, txt_mod2.shift, modulation_dims_txt)), txt_mod2.gate, modulation_dims_txt)
 
         txt = fp16_fix(txt)

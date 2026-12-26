@@ -198,7 +198,11 @@ class FeedForward(nn.Module):
                  if type(self) is FeedForward and w1.dtype == torch.bfloat16
                  and single_gpu_flag("native_int8_mlp_activation") and cache_dependencies_safe(self)
                  and native_bound_method(self._forward_silu_gating, _NATIVE_LUMINA_GATING) else None)
-        return self.w2(self._forward_silu_gating(w1, w3)) if fused is None else fused
+        if fused is not None:
+            return fused
+        hidden = self._forward_silu_gating(w1, w3)
+        del pair, w1, w3
+        return self.w2(hidden)
 
 
 _NATIVE_LUMINA_GATING = FeedForward._forward_silu_gating
