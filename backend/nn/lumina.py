@@ -175,6 +175,12 @@ class FeedForward(nn.Module):
 
     def forward(self, x):
         if type(self) is FeedForward and single_gpu_flag("remaining_experiments") and native_bound_method(self._forward_silu_gating, _NATIVE_LUMINA_GATING):
+            if single_gpu_flag("krea_comfy_memory"):
+                from backend.bounded_native_mlp import try_mlp
+                bounded = try_mlp(self, x, (self.w1, self.w3), self.w2,
+                                  self._forward_silu_gating, 4 * getattr(self.w1, "out_features", 0))
+                if bounded is not None:
+                    return bounded
             from backend.operations import ForgeOperations
             from backend.tokenwise_workspace import try_tokenwise
             if all(type(layer) in (nn.Linear, ForgeOperations.Linear) for layer in (self.w1, self.w2, self.w3)):

@@ -149,7 +149,21 @@ class HostInvariantTier:
         entry = None
         for pinned in ((True, False) if pin else (False,)):
             try:
-                entry = copy(pinned)
+                if pinned:
+                    # Share the admission lock with other host registrations.
+                    with mm._PIN_LOCK:
+                        room, free, reserve = host_room(size)
+                        if (not room or not mm.PINNING_ENABLED or mm.PINNING_SUSPENDED
+                                or not ring_admitted(size, mm.TOTAL_PINNED_MEMORY, retained_host_ring_bytes(),
+                                                     mm.MAX_PINNED_MEMORY, free, reserve, 0)):
+                            continue
+                        entry = copy(True)
+                        track_host_ring(entry)
+                else:
+                    room, _, _ = host_room(size)
+                    if not room:
+                        break
+                    entry = copy(False)
                 break
             except (MemoryError, torch.OutOfMemoryError):
                 pass
@@ -159,8 +173,6 @@ class HostInvariantTier:
         if entry is None:
             self.failed.add(key)
             return False
-        if all(t.is_pinned() for t in entry.tensors):
-            track_host_ring(entry)
         self.entries[key] = entry
         self.bytes += entry.bytes
         return True

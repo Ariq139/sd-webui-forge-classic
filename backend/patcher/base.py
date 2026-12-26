@@ -484,9 +484,25 @@ class ModelPatcher:
         inplace_update = self.weight_inplace_update or inplace_update
 
         if key not in self.backup and not return_weight:
-            self.backup[key] = collections.namedtuple("Dimension", ["weight", "inplace_update"])(weight.to(device=self.offload_device, copy=inplace_update), inplace_update)
+            backup = weight.to(device=self.offload_device, copy=inplace_update)
+            if set_func is None and convert_func is None:
+                from backend.tiled_weight_merge import maybe_back_backup
+                backup = maybe_back_backup(weight, backup, independent=inplace_update or weight.device != backup.device)
+            self.backup[key] = collections.namedtuple("Dimension", ["weight", "inplace_update"])(backup, inplace_update)
+            del backup
 
         temp_dtype = memory_management.lora_compute_dtype(device_to) if key in self.patches else None
+        if key in self.patches and set_func is None and convert_func is None:
+            from backend.tiled_weight_merge import try_tiled_merge
+            tiled = try_tiled_merge(weight, self.patches[key], device_to, temp_dtype)
+            if tiled is not None:
+                if return_weight:
+                    return tiled
+                if inplace_update:
+                    utils.copy_to_param(self.model, key, tiled)
+                else:
+                    utils.set_attr(self.model, key, tiled)
+                return None
         if device_to is not None:
             temp_weight = memory_management.cast_to_device(weight, device_to, temp_dtype, copy=True)
         else:

@@ -481,7 +481,11 @@ class VAE:
             return finish(self.decode_tiled(samples_in, output_device=output_device, _adaptive=self._adaptive_tile_retry()))
 
         pixel_samples = None
+        completed = 0
+        batch_number = 1
         _tile = False
+        from backend.vae_chunk_recovery import eligible as chunk_recovery_eligible, can_resume, finish_remaining
+        resume = chunk_recovery_eligible(self, samples_in, output_device)
 
         try:
             memory_used = self.memory_used_decode(samples_in.shape, self.vae_dtype)
@@ -514,14 +518,16 @@ class VAE:
 
             if enabled:
                 def store(index, raw):
-                    nonlocal pixel_samples
+                    nonlocal pixel_samples, completed
                     out = finish(self.process_output(raw))
                     if pixel_samples is None:
                         if out.shape[0] == samples_in.shape[0]:
                             pixel_samples = out
+                            completed = out.shape[0]
                             return
                         pixel_samples = torch.empty((samples_in.shape[0],) + tuple(out.shape[1:]), device=output_device, dtype=out.dtype)
                     pixel_samples[index : index + out.shape[0]] = out
+                    completed = index + out.shape[0]
     
                 def decode_chunk(index):
                     # A failed decode unwinds its input and intermediate
@@ -576,20 +582,40 @@ class VAE:
                             break
                         pixel_samples = torch.empty((samples_in.shape[0],) + tuple(out.shape[1:]), device=output_device, dtype=out.dtype)
                     pixel_samples[x : x + out.shape[0]] = out
+                    completed = x + out.shape[0]
+                    del out, samples
         except Exception as e:
             if not memory_management.is_oom(e):
                 raise e
+            resume = resume and isinstance(e, torch.cuda.OutOfMemoryError)
             memory_management.logger.warning("Encountered Out of Memory during VAE decoding; Retrying with Tiled VAE Decoding...")
             _tile = True
 
         if _tile:
-            pixel_samples = None
             samples = None
             out = None
             # A failed optional copy may leave the current decode output in
             # this frame even after the transfer context drains its owners.
             raw = previous = None
+            keep = (resume and can_resume(pixel_samples, completed, samples_in.shape[0])
+                    and chunk_recovery_eligible(self, samples_in, output_device))
+            if not keep:
+                pixel_samples = None
             memory_management.soft_empty_cache(force=True)
+            if keep:
+                memory_management.logger.info("VAE: retaining %d completed images; tiling remaining decode chunks", completed)
+                def recover(chunk):
+                    return finish(self.decode_tiled(chunk, output_device=output_device,
+                                  _adaptive=self._adaptive_tile_retry())).movedim(-1, 1)
+                try:
+                    recovered = finish_remaining(pixel_samples, completed, samples_in, recover, batch_number)
+                except torch.cuda.OutOfMemoryError:
+                    recovered = None
+                if recovered is not None:
+                    return recovered.movedim(1, -1)
+                pixel_samples = None
+                memory_management.soft_empty_cache(force=True)
+            pixel_samples = None
             if self._adaptive_tile_retry():
                 return finish(self.decode_tiled(samples_in, output_device=output_device, _adaptive=True))
             return finish(self.decode_tiled(samples_in, output_device=output_device))
@@ -624,6 +650,11 @@ class VAE:
         _samples = pixel_samples.movedim(-1, 1)
         if self.is_wan and _samples.ndim < 5:
             _samples = _samples.movedim(1, 0).unsqueeze(0)
+        from backend.vae_chunk_recovery import eligible as chunk_recovery_eligible, can_resume, finish_remaining
+        resume = chunk_recovery_eligible(self, _samples, output_device)
+        completed = 0
+        batch_number = 1
+        samples = None
 
         try:
             memory_used = self.memory_used_encode(_samples.shape, self.vae_dtype)
@@ -641,18 +672,37 @@ class VAE:
                         break
                     samples = torch.empty((_samples.shape[0],) + tuple(out.shape[1:]), device=output_device, dtype=out.dtype)
                 samples[x : x + out.shape[0]] = out
+                completed = x + out.shape[0]
+                del out, pixels_in
             _tile = False
         except Exception as e:
             if not memory_management.is_oom(e):
                 raise e
+            resume = resume and isinstance(e, torch.cuda.OutOfMemoryError)
             memory_management.logger.warning("Encountered Out of Memory during VAE Encoding; Retrying with Tiled VAE Encoding...")
             _tile = True
 
         if _tile:
-            samples = None
             pixels_in = None
             out = None
+            keep = (resume and can_resume(samples, completed, pixel_samples.shape[0])
+                    and chunk_recovery_eligible(self, _samples, output_device))
+            if not keep:
+                samples = None
             memory_management.soft_empty_cache(force=True)
+            if keep:
+                memory_management.logger.info("VAE: retaining %d completed images; tiling remaining encode chunks", completed)
+                try:
+                    recovered = finish_remaining(samples, completed, pixel_samples,
+                        lambda chunk: self.encode_tiled(chunk, output_device=output_device,
+                                                        _adaptive=self._adaptive_tile_retry()), batch_number)
+                except torch.cuda.OutOfMemoryError:
+                    recovered = None
+                if recovered is not None:
+                    return recovered
+                samples = None
+                memory_management.soft_empty_cache(force=True)
+            samples = None
             if self._adaptive_tile_retry():
                 return self.encode_tiled(pixel_samples, output_device=output_device, _adaptive=True)
             return self.encode_tiled(pixel_samples, output_device=output_device)
@@ -701,3 +751,7 @@ class VAE:
 
 # Do not replay a replaced decode method after a speculative transfer OOM.
 _NATIVE_VAE_DECODE_MODEL = VAE._decode_model
+_NATIVE_VAE_TILED_METHODS = tuple((name, getattr(VAE, name)) for name in
+    ("decode_tiled", "decode_tiled_", "encode_tiled", "encode_tiled_"))
+_NATIVE_VAE_PROCESS_INPUT = VAE.process_input
+_NATIVE_VAE_PROCESS_OUTPUT = VAE.process_output

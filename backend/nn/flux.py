@@ -104,6 +104,15 @@ class YakMLP(nn.Module):
         self.act_fn = nn.SiLU()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if (type(self) is YakMLP and single_gpu_flag("krea_comfy_memory")
+                and type(self.act_fn) is nn.SiLU and not self.act_fn.inplace
+                and native_bound_method(self.act_fn.forward, _NATIVE_SILU_FORWARD)):
+            from backend.bounded_native_mlp import try_mlp
+            bounded = try_mlp(self, x, (self.gate_proj, self.up_proj), self.down_proj,
+                              lambda gate, up: silu_gate(gate, up) if can_fuse_silu(self.act_fn, gate) else self.act_fn(gate) * up,
+                              4 * self.intermediate_size)
+            if bounded is not None:
+                return bounded
         with shared_activation_scope(x, (self.gate_proj, self.up_proj), allow_lora=type(self) is YakMLP):
             pair = try_packed_gate_up(x, self.gate_proj, self.up_proj, allow_lora=type(self) is YakMLP)
             gate = self.gate_proj(x) if pair is None else pair[0]
@@ -147,6 +156,12 @@ def run_native_mlp(module, x):
         kind = "gelu_tanh"
     else:
         return module(x)
+    if single_gpu_flag("krea_comfy_memory"):
+        from backend.bounded_native_mlp import try_mlp
+        bounded = try_mlp(module, x, (module[0],), module[2], act,
+                          3 * getattr(module[0], "out_features", 0))
+        if bounded is not None:
+            return bounded
     if single_gpu_flag("remaining_experiments"):
         from backend.tokenwise_workspace import try_tokenwise
         # Only dense resident modules are eligible; quantized or offloaded
@@ -564,10 +579,13 @@ class SingleStreamBlock(nn.Module):
         projected = None
         if type(self) is SingleStreamBlock and modulation_dims is None:
             projected = try_modulated_projection(x, self.pre_norm, mod.scale, mod.shift, self.linear1, transformer_options,
-                lambda piece: self.linear1(apply_norm_scale_shift(self.pre_norm, piece, mod.scale, mod.shift)))
+                lambda piece: self.linear1(apply_norm_scale_shift(self.pre_norm, piece, mod.scale, mod.shift)),
+                split_widths=(3 * self.hidden_size, self.mlp_hidden_dim_first) if single_gpu_flag("krea_comfy_memory") else None)
         if projected is None:
             projected = self.linear1(apply_norm_scale_shift(self.pre_norm, x, mod.scale, mod.shift, modulation_dims))
-        qkv, mlp = torch.split(projected, [3 * self.hidden_size, self.mlp_hidden_dim_first], dim=-1)
+        # On the bounded path QKV and MLP own independent full storage,
+        # so the released attention projection does not pin the MLP tail.
+        qkv, mlp = projected if type(projected) is tuple else torch.split(projected, [3 * self.hidden_size, self.mlp_hidden_dim_first], dim=-1)
         del projected
 
         q, k, v = qkv.view(qkv.shape[0], qkv.shape[1], 3, self.num_heads, -1).permute(2, 0, 3, 1, 4)
@@ -587,11 +605,16 @@ class SingleStreamBlock(nn.Module):
         if self.yak_mlp:
             gate, up = mlp[..., self.mlp_hidden_dim_first // 2 :], mlp[..., : self.mlp_hidden_dim_first // 2]
             mlp = silu_gate(gate, up) if can_fuse_silu(self.mlp_act, gate) else self.mlp_act(gate) * up
+            del gate, up
         else:
             mlp = self.mlp_act(mlp)
         output = try_segmented_int8_linear(self.linear2, attn, mlp)
+        if output is None and type(self) is SingleStreamBlock and modulation_dims is None and single_gpu_flag("krea_comfy_memory"):
+            from backend.bounded_native_mlp import try_segmented_projection
+            output = try_segmented_projection(self.linear2, attn, mlp)
         if output is None:
             output = self.linear2(torch.cat((attn, mlp), 2))
+        del attn, mlp
         x = gated_residual_(x, output, mod.gate, modulation_dims)
 
         x = fp16_fix(x)

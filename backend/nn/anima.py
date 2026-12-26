@@ -148,10 +148,21 @@ class GPT2FeedForward(nn.Module):
         self.layer2 = nn.Linear(d_ff, d_model, bias=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if (type(self) is GPT2FeedForward and single_gpu_flag("krea_comfy_memory")
+                and type(self.activation) is nn.GELU
+                and getattr(self.activation.forward, "__func__", None) is _NATIVE_ANIMA_GELU):
+            from backend.bounded_native_mlp import try_mlp
+            bounded = try_mlp(self, x, (self.layer1,), self.layer2, self.activation,
+                              3 * getattr(self.layer1, "out_features", 0), allow_last_convrot=True)
+            if bounded is not None:
+                return bounded
         x = self.layer1(x)
         x = self.activation(x)
         x = self.layer2(x)
         return x
+
+
+_NATIVE_ANIMA_GELU = nn.GELU.forward
 
 
 class SelfCrossAttention(nn.Module):

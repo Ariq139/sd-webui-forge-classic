@@ -124,9 +124,18 @@ class Block(nn.Module):
         x = residual(x, self.proj["o"](out), mod, 2, ref)
         del out
         y = modulate(x, self.norm2, mod, 3, ref)
-        y = self.proj["ffn_up_gate"](y)
-        z = residual(x, linear_input_act(self.proj["ffn_down"], y, "situ"), mod, 5, ref)
-        del x, y
+        from backend.single_gpu_fastpaths import single_gpu_flag
+        bounded = None
+        if type(self) is Block and ref is None and ref_kv is None and kv_out is None and single_gpu_flag("krea_comfy_memory"):
+            from backend.bounded_native_mlp import try_mlp
+            bounded = try_mlp(self, y, (self.proj["ffn_up_gate"],), self.proj["ffn_down"],
+                              lambda value: situ(*value.chunk(2, dim=-1)),
+                              3 * getattr(self.proj["ffn_up_gate"], "out_features", 0), allow_packed_last=False)
+        if bounded is None:
+            y = self.proj["ffn_up_gate"](y)
+            bounded = linear_input_act(self.proj["ffn_down"], y, "situ")
+        z = residual(x, bounded, mod, 5, ref)
+        del x, y, bounded
         return fp16_fix(z)
 
 

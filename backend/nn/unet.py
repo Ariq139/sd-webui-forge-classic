@@ -127,7 +127,37 @@ class FeedForward(nn.Module):
         self.net = nn.Sequential(project_in, nn.Dropout(dropout), nn.Linear(inner_dim, dim_out))
 
     def forward(self, x):
+        from backend.single_gpu_fastpaths import single_gpu_flag
+        if (type(self) is FeedForward and single_gpu_flag("krea_comfy_memory")
+                and type(self.net) is nn.Sequential and len(self.net) == 3
+                and getattr(self.net.forward, "__func__", None) is _NATIVE_UNET_SEQUENTIAL
+                and type(self.net[1]) is nn.Dropout and not self.net[1].training
+                and getattr(self.net[1].forward, "__func__", None) is _NATIVE_UNET_DROPOUT):
+            from backend.bounded_native_mlp import try_mlp
+            first = self.net[0]
+            if type(first) is GEGLU and getattr(first.forward, "__func__", None) is _NATIVE_UNET_GEGLU:
+                def activate(value):
+                    hidden, gate = value.chunk(2, dim=-1)
+                    return hidden * torch.nn.functional.gelu(gate)
+                bounded = try_mlp(self, x, (first.proj,), self.net[2], activate,
+                                  3 * getattr(first.proj, "out_features", 0), allow_last_convrot=True)
+                if bounded is not None:
+                    return bounded
+            elif (type(first) is nn.Sequential and len(first) == 2
+                  and getattr(first.forward, "__func__", None) is _NATIVE_UNET_SEQUENTIAL
+                  and type(first[1]) is nn.GELU
+                  and getattr(first[1].forward, "__func__", None) is _NATIVE_UNET_GELU):
+                bounded = try_mlp(self, x, (first[0],), self.net[2], first[1],
+                                  3 * getattr(first[0], "out_features", 0), allow_last_convrot=True)
+                if bounded is not None:
+                    return bounded
         return self.net(x)
+
+
+_NATIVE_UNET_GEGLU = GEGLU.forward
+_NATIVE_UNET_SEQUENTIAL = nn.Sequential.forward
+_NATIVE_UNET_DROPOUT = nn.Dropout.forward
+_NATIVE_UNET_GELU = nn.GELU.forward
 
 
 class CrossAttention(nn.Module):

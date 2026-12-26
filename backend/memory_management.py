@@ -1864,8 +1864,39 @@ def encoder_spill_eligible(patcher):
                    for m in patcher.model.modules())
 
 
+def idle_denoiser_spill_eligible(patcher):
+    """Only inactive exact native denoisers, never force a full unload."""
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    if not single_gpu_flag("krea_comfy_memory"):
+        return False
+    from backend.patcher.base import ModelPatcher
+    from backend.patcher.unet import UnetPatcher
+    from backend.modules.k_model import KModel
+    from backend.stage_architectures import stage_roots
+    from backend.args import dynamic_args
+    from backend.sampling.invariant_cache import cache_dependencies_safe
+    if (type(patcher) not in (ModelPatcher, UnetPatcher) or type(patcher.model) is not KModel
+            or not stage_roots(patcher.model.diffusion_model)
+            or patcher.offload_device.type != "cpu" or patcher.patches or patcher.backup
+            or patcher.weight_wrapper_patches or patcher.object_patches or patcher.object_patches_backup
+            or patcher.force_cast_weights or patcher.weight_inplace_update
+            or patcher.model_options != {"transformer_options": {}}
+            or getattr(patcher, "extra_model_patchers_during_sampling", None)
+            or getattr(patcher, "controlnet_linked_list", None)
+            or getattr(patcher, "extra_concat_condition", None) is not None
+            or getattr(patcher.model.diffusion_model, "_anima_shard_devices", None)
+            or dynamic_args.ref_latents or dynamic_args.is_referencing or dynamic_args.context_handler is not None
+            or any(getattr(torch.nn.modules.module, name, {}) for name in
+                   ("_global_parameter_registration_hooks", "_global_module_registration_hooks",
+                    "_global_buffer_registration_hooks"))):
+        return False
+    return cache_dependencies_safe(patcher.model) and not any(
+        getattr(m, "weight_function", None) or getattr(m, "bias_function", None)
+        or getattr(m, "forge_force_cast_weights", False) for m in patcher.model.modules())
+
+
 def idle_spill_eligible(patcher):
-    if encoder_spill_eligible(patcher):
+    if encoder_spill_eligible(patcher) or idle_denoiser_spill_eligible(patcher):
         return True
     from backend.single_gpu_fastpaths import single_gpu_flag
     from backend.patcher.base import ModelPatcher
@@ -1893,6 +1924,7 @@ def spill_idle_weights(patcher):
     from backend.operations_gguf import ParameterGGUF
     from backend.quantized_storage import packed_storage
     encoder = encoder_spill_eligible(patcher)
+    denoiser = not encoder and idle_denoiser_spill_eligible(patcher)
     if not idle_spill_eligible(patcher) or patcher.pinned:
         return
     device = get_torch_device()
@@ -1902,7 +1934,7 @@ def spill_idle_weights(patcher):
         torch.cuda.synchronize(device)
 
     def describe(parameter):
-        if not encoder:
+        if not encoder and not denoiser:
             # Only exact dense VAE parameters; no packed wrapper rebuilds.
             return plain_description(parameter)
         if type(parameter) is ParameterGGUF:
@@ -1919,7 +1951,7 @@ def spill_idle_weights(patcher):
     size = spill_weights(patcher.model, describe=describe)
     if size:
         logger.info("Host memory pressure: file-backed %.0f MiB of inactive %s weights",
-                    size / 1024**2, "text encoder" if encoder else "VAE")
+                    size / 1024**2, "text encoder" if encoder else "denoiser" if denoiser else "VAE")
 
 
 def spill_text_encoder(patcher):

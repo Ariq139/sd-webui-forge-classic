@@ -200,6 +200,13 @@ class SwiGLU(nn.Module):
             bounded = try_bounded_swiglu(self, x)
             if bounded is not None:
                 return bounded if residual is None else residual.addcmul_(residual_scale, bounded)
+        if type(self) is SwiGLU and single_gpu_flag("krea_comfy_memory"):
+            from backend.bounded_native_mlp import try_mlp
+            bounded = try_mlp(self, x, (self.gate, self.up), self.down,
+                              lambda gate, up: silu_gate(gate, up) if fusion_enabled(gate) else F.silu(gate).mul_(up),
+                              4 * getattr(self.gate, "out_features", 0))
+            if bounded is not None:
+                return bounded if residual is None else residual.addcmul_(residual_scale, bounded)
         with shared_activation_scope(x, (self.gate, self.up), allow_lora=type(self) is SwiGLU):
             pair = try_packed_gate_up(x, self.gate, self.up, allow_lora=type(self) is SwiGLU)
             gate = self.gate(x) if pair is None else pair[0]

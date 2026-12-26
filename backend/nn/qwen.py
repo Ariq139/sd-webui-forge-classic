@@ -153,6 +153,13 @@ class FeedForward(nn.Module):
             from backend.sampling.invariant_cache import cache_dependencies_safe
             from backend.operations_mixed_precision import try_native_int8_input_act
             if cache_dependencies_safe(self):
+                if single_gpu_flag("krea_comfy_memory"):
+                    from backend.bounded_native_mlp import try_mlp
+                    bounded = try_mlp(self, hidden_states, (self.net[0].proj,), self.net[2],
+                                      lambda value: self.net[1](F.gelu(value, approximate="tanh")),
+                                      3 * getattr(self.net[0].proj, "out_features", 0))
+                    if bounded is not None:
+                        return bounded
                 from backend.operations import ForgeOperations
                 from backend.tokenwise_workspace import try_tokenwise
                 if all(type(layer) in (nn.Linear, ForgeOperations.Linear) for layer in (self.net[0].proj, self.net[2])):

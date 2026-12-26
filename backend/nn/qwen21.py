@@ -61,6 +61,20 @@ class SwiGLUFeedForward(nn.Module):
         self.out = nn.Linear(hidden_dim, dim, bias=False)
 
     def forward(self, x):
+        from backend.single_gpu_fastpaths import single_gpu_flag
+        if type(self) is SwiGLUFeedForward and single_gpu_flag("krea_comfy_memory"):
+            from backend.bounded_native_mlp import try_mlp
+            if self.fused:
+                def gate_up(value):
+                    gate, up = value.chunk(2, dim=-1)
+                    return F.silu(gate).mul_(up)
+                bounded = try_mlp(self, x, (self.gate_up,), self.out,
+                                  gate_up, 3 * getattr(self.gate_up, "out_features", 0), allow_packed_last=False)
+            else:
+                bounded = try_mlp(self, x, (self.gate_layer, self.proj), self.out,
+                                  lambda gate, up: F.silu(gate) * up, 4 * getattr(self.proj, "out_features", 0))
+            if bounded is not None:
+                return bounded
         if self.fused:
             return linear_input_act(self.out, self.gate_up(x), "swiglu")
         return self.out(F.silu(self.gate_layer(x)) * self.proj(x))
