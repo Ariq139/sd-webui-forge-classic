@@ -434,7 +434,9 @@ class Block(nn.Module):
             h=H,
             w=W,
         )
+        del normalized_x_B_T_H_W_D
         x_B_T_H_W_D = cast_gated_residual(x_B_T_H_W_D, gate_self_attn_B_T_1_1_D, result_B_T_H_W_D, residual_dtype)
+        del result_B_T_H_W_D
 
         # Avoid rebuilding a Python closure per block/step. Keep the native
         # norm -> cast -> attention -> reshape order (including dtype behavior).
@@ -452,7 +454,9 @@ class Block(nn.Module):
             "b (t h w) d -> b t h w d",
             t=T, h=H, w=W,
         )
+        del normalized_cross
         x_B_T_H_W_D = cast_gated_residual(x_B_T_H_W_D, gate_cross_attn_B_T_1_1_D, result_B_T_H_W_D, residual_dtype)
+        del result_B_T_H_W_D
 
         normalized_x_B_T_H_W_D = _fn_compute(
             x_B_T_H_W_D,
@@ -461,6 +465,7 @@ class Block(nn.Module):
             shift_mlp_B_T_1_1_D, compute_dtype,
         )
         result_B_T_H_W_D = self.mlp(normalized_x_B_T_H_W_D)
+        del normalized_x_B_T_H_W_D
         x_B_T_H_W_D = cast_gated_residual(x_B_T_H_W_D, gate_mlp_B_T_1_1_D, result_B_T_H_W_D, residual_dtype)
         return x_B_T_H_W_D
 
@@ -629,6 +634,11 @@ class Anima(nn.Module):
         with weight_prefetch_scope(x_B_T_H_W_D.device, block_kwargs['transformer_options'], enabled=not shard and not self.training,
                                    owner=self if type(self) is Anima else None,
                                    signature=(tuple(x_B_T_H_W_D.shape), t_embedding_B_T_D.dtype)) as prefetch:
+            if prefetch is not None and prefetch.keep_native_contents and len(self.blocks):
+                width = x_B_T_H_W_D.shape[-1]
+                prefetch.reserve_activations(x_B_T_H_W_D.numel() // width, width,
+                                             self.blocks[0].mlp.layer1.out_features,
+                                             x_B_T_H_W_D.element_size())
             if (prefetch is not None and type(self) is Anima
                     and single_gpu_flag("remaining_experiments")
                     and cached_invariant_kind_available("anima_cross_kv")

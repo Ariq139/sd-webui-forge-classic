@@ -534,6 +534,10 @@ class NextDiT(nn.Module):
         shard = getattr(self, "_anima_shard_devices", None)
         with weight_prefetch_scope(x.device, transformer_options, enabled=type(self) is NextDiT and not shard and not self.training,
                                    owner=self, signature=(tuple(x.shape), x.dtype)) as prefetch:
+            if prefetch is not None and prefetch.keep_native_contents and len(self.layers):
+                width = x.shape[-1]
+                prefetch.reserve_activations(x.numel() // width, width,
+                                             self.layers[0].feed_forward.w1.out_features, x.element_size())
             for i, layer in enumerate(self.layers):
                 if prefetch is not None:
                     prefetch.stage_ahead(self.layers, i, x.dtype)

@@ -91,11 +91,19 @@ class WeightPrefetch:
         # graphs can be rebuilt between denoiser calls without stale entries.
         self._module_snapshots = {}
         self.krea_offloaded = None
-        self.krea_live_margin = 0
+        self.krea_live_margin = 0  # live native activation reserve, also used by other denoisers
         self.keep_native_contents = False
         # A native model may identify weights whose invariant outputs are
         # already cached. This is a look-ahead hint, not a compute shortcut.
         self.cached_module_filter = None
+
+    def reserve_activations(self, rows, width, hidden, element):
+        if not self.keep_native_contents:
+            return
+        from backend.krea_batch_policy import workspace_margin
+        margin = workspace_margin(rows, width, hidden, element)
+        if margin is not None:
+            self.krea_live_margin = max(self.krea_live_margin, margin)
 
     def _modules(self, block):
         cached = self._module_snapshots.get(block)
@@ -584,7 +592,7 @@ def weight_prefetch_scope(device, options, enabled=True, *, owner=None, signatur
             if state is not None:
                 state.close(preserve_pool=completed and pool is not None)
             if shared and completed:
-                session.trim_idle()
+                session.trim_idle(activation_margin=state.krea_live_margin)
             clean = True
         finally:
             # Even when cleanup itself raises, do not leak this request's

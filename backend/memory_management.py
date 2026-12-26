@@ -662,10 +662,11 @@ class LoadedModel:
 
     def model_unload(self, memory_to_free=None, unpatch_weights=True):
         self._resident_state = None
-        # At severe host pressure, an inactive immutable text encoder can
-        # become pageable file-backed storage rather than anonymous RAM.
-        spill_encoder = unpatch_weights and host_pressure_level() >= 2 and encoder_spill_eligible(self.model)
-        if spill_encoder:
+        # At severe host pressure, inactive auxiliary weights may become
+        # pageable file-backed storage rather than anonymous RAM. Only the
+        # existing text-encoder policy may force a full unload.
+        spill_idle = unpatch_weights and host_pressure_level() >= 2 and idle_spill_eligible(self.model)
+        if spill_idle and encoder_spill_eligible(self.model):
             memory_to_free = None
         if hasattr(self.model, "resident_devices"):
             memory_to_free = None
@@ -675,8 +676,8 @@ class LoadedModel:
                 if freed >= memory_to_free:
                     return False
         self.model.detach(unpatch_weights)
-        if spill_encoder:
-            spill_text_encoder(self.model)
+        if spill_idle:
+            spill_idle_weights(self.model)
         if self.model_finalizer is not None:
             self.model_finalizer.detach()
         self.model_finalizer = None
@@ -864,7 +865,7 @@ def load_models_gpu(models: list["ModelPatcher"], memory_required: float = 0, fo
         for loaded in list(current_loaded_models):
             patcher = loaded.model
             if (patcher is not None and id(patcher.model) not in target_models
-                    and encoder_spill_eligible(patcher)
+                    and idle_spill_eligible(patcher)
                     and all(p.device.type == "cpu" for p in patcher.model.parameters())):
                 if loaded.model_unload():
                     current_loaded_models.remove(loaded)
@@ -1863,11 +1864,36 @@ def encoder_spill_eligible(patcher):
                    for m in patcher.model.modules())
 
 
-def spill_text_encoder(patcher):
+def idle_spill_eligible(patcher):
+    if encoder_spill_eligible(patcher):
+        return True
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    from backend.patcher.base import ModelPatcher
+    from backend.vae_phase_policy import phase_kind
+    if (not single_gpu_flag("krea_comfy_memory") or type(patcher) is not ModelPatcher
+            or phase_kind(patcher.model) != "auxiliary" or patcher.offload_device.type != "cpu"
+            or patcher.model.training or patcher.patches or patcher.weight_wrapper_patches
+            or patcher.backup or patcher.object_patches or patcher.object_patches_backup
+            or patcher.force_cast_weights or patcher.weight_inplace_update
+            or patcher.model_options != {"transformer_options": {}}
+            or getattr(patcher, "extra_model_patchers_during_sampling", None)):
+        return False
+    from backend.patcher.clip import JointTextEncoder
+    if type(patcher.model) is JointTextEncoder:
+        return False  # preserve the original encoder admission contract
+    from backend.sampling.invariant_cache import cache_dependencies_safe
+    return cache_dependencies_safe(patcher.model) and not any(
+        getattr(torch.nn.modules.module, name, {}) for name in
+        ("_global_parameter_registration_hooks", "_global_module_registration_hooks",
+         "_global_buffer_registration_hooks"))
+
+
+def spill_idle_weights(patcher):
     from backend.file_backed_weights import eligible_raw, plain_description, spill_weights
     from backend.operations_gguf import ParameterGGUF
     from backend.quantized_storage import packed_storage
-    if not encoder_spill_eligible(patcher) or patcher.pinned:
+    encoder = encoder_spill_eligible(patcher)
+    if not idle_spill_eligible(patcher) or patcher.pinned:
         return
     device = get_torch_device()
     if is_device_cuda(device):
@@ -1876,6 +1902,9 @@ def spill_text_encoder(patcher):
         torch.cuda.synchronize(device)
 
     def describe(parameter):
+        if not encoder:
+            # Only exact dense VAE parameters; no packed wrapper rebuilds.
+            return plain_description(parameter)
         if type(parameter) is ParameterGGUF:
             # Keep original GGUF mmap-backed weights rather than copying them.
             if parameter.baked and eligible_raw(parameter.data):
@@ -1889,7 +1918,14 @@ def spill_text_encoder(patcher):
 
     size = spill_weights(patcher.model, describe=describe)
     if size:
-        logger.info("Host memory pressure: file-backed %.0f MiB of inactive text encoder weights", size / 1024**2)
+        logger.info("Host memory pressure: file-backed %.0f MiB of inactive %s weights",
+                    size / 1024**2, "text encoder" if encoder else "VAE")
+
+
+def spill_text_encoder(patcher):
+    # Preserve the existing encoder-only entrypoint for external callers.
+    if encoder_spill_eligible(patcher):
+        spill_idle_weights(patcher)
 
 
 _PIN_DRAINED_DEVICES = ContextVar("forge_pin_drained_devices", default=frozenset())

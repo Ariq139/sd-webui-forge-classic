@@ -66,6 +66,7 @@ class ReplaySlot:
         self.owner_refs = ()
         self.partial_krea = False
         self.partial_native_stage = False
+        self.conservative_warmup = False
         self.stage_mirror = None
         self.external_bytes = 0
         self.native_stage_declined = set()
@@ -102,10 +103,11 @@ class ReplaySlot:
             self.key = key
             self.owner_refs = owners
         from backend.physical_vram import cuda_free_bytes
+        bound_warmup = self.partial_native_stage or self.conservative_warmup
         if self.graph is None:
             static_bytes = sum(v.numel() * v.element_size() for v in values.values() if type(v) is torch.Tensor)
             if (static_bytes + self.external_bytes >= self.budget
-                    or self.partial_native_stage and self.stream is not None
+                    or bound_warmup and self.stream is not None
                     and (self.warmup_allocation_bound is None
                          or static_bytes + self.external_bytes + self.warmup_allocation_bound > self.budget)
                     or cuda_free_bytes(device) < self.budget - self.external_bytes + self.capture_margin):
@@ -124,7 +126,7 @@ class ReplaySlot:
                 # when a previous job has a higher global peak. Do not reset
                 # another profiler's process-wide statistics.
                 prior_total = (torch.cuda.memory_stats(device).get("allocated_bytes.all.allocated")
-                               if self.partial_native_stage else None)
+                               if bound_warmup else None)
                 self.stream.wait_stream(current)
                 with torch.cuda.stream(self.stream):
                     for value in values.values():
@@ -144,12 +146,12 @@ class ReplaySlot:
                 observed = max(0, torch.cuda.memory_allocated(device) - baseline,
                                torch.cuda.memory_reserved(device) - reserved_before,
                                peak - baseline if peak > prior_peak else 0)
-                if self.partial_native_stage and prior_total is not None:
+                if bound_warmup and prior_total is not None:
                     after_total = torch.cuda.memory_stats(device).get("allocated_bytes.all.allocated")
                     if after_total is not None and after_total >= prior_total:
                         self.warmup_allocation_bound = max(observed, after_total - prior_total)
                 if (observed + self.external_bytes > self.budget
-                        or self.partial_native_stage and
+                        or bound_warmup and
                         (self.warmup_allocation_bound is None
                          or self.warmup_allocation_bound + self.external_bytes + static_bytes > self.budget)):
                     self.disable()
@@ -444,7 +446,7 @@ def krea_graph_plan(model, x, options):
     from backend.prefetch_runtime import retained_transfer_bytes
     from backend import memory_management
     from backend.physical_vram import cuda_free_bytes
-    from backend.graph_span_policy import choose_span, enough_graph_memory
+    from backend.graph_span_policy import choose_span, enough_graph_memory, graph_span_limit
     coexist = experiment("krea_comfy_memory")
     budget = memory_management.runtime_prefetch_budget(feature_value(args, "weight_prefetch_mib", 0) * 1024**2)
     free = cuda_free_bytes(x.device)
@@ -479,7 +481,7 @@ def krea_graph_plan(model, x, options):
     if coexist:
         eligible = [type(block) is SingleStreamBlock and model_stamp(block, x.device, krea=True) is not None
                     for block in model.blocks]
-        return choose_span(eligible, maximum=2)
+        return choose_span(eligible, maximum=graph_span_limit(free, slot.budget, margin, budget))
     for index, block in enumerate(model.blocks):
         if type(block) is SingleStreamBlock and model_stamp(block, x.device, krea=True) is not None:
             return index, index + 1
@@ -522,6 +524,7 @@ def try_krea_span_graph(model, span, x, tvec, freqs, options):
         return None
     key = (id(model), span, weights, signature)
     slot.partial_krea = True
+    slot.conservative_warmup = len(blocks) > 2
 
     def invoke(inputs):
         transformer_options = {k: inputs["option:" + k] for k in options}

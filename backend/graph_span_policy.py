@@ -24,6 +24,11 @@ def enough_graph_memory(free, graph_budget, activation_margin, transfer_budget, 
     return free >= activation_margin + (0 if captured else graph_budget + transfer_budget)
 
 
+def graph_span_limit(free, graph_budget, activation_margin, transfer_budget):
+    """A third block needs an extra pool-sized cushion, not a larger pool."""
+    return 3 if enough_graph_memory(free, 2 * graph_budget, activation_margin, transfer_budget) else 2
+
+
 def span_replay_prefetch(span, captured):
     # A graph capture may synchronize the device. Only overlap new transfers
     # with actual replay; keep the ordinary preceding/following stages intact.

@@ -659,6 +659,9 @@ class IntegratedFluxTransformer2DModel(nn.Module):
 
         self.hidden_size = hidden_size
         self.num_heads = num_heads
+        # Main-stage activation admission uses the actual configured MLP
+        # width, including the fused gate/up projection when present.
+        self._forge_prefetch_hidden = int(hidden_size * mlp_ratio) * (2 if mlp_silu_act or yak_mlp else 1)
 
         self.pe_embedder = EmbedND(dim=pe_dim, theta=theta, axes_dim=axes_dim)
         self.img_in = nn.Linear(self.in_channels, self.hidden_size, bias=ops_bias)
@@ -797,6 +800,9 @@ class IntegratedFluxTransformer2DModel(nn.Module):
             prefetch_signature = (tuple(img.shape), tuple(txt.shape), img.dtype)
             native_owner = self if type(self) is IntegratedFluxTransformer2DModel else None
             prefetch = prefetch_stack.enter_context(weight_prefetch_scope(img.device, transformer_options, enabled=not shard and not patches and not patches_replace and control is None and not self.training, owner=native_owner, signature=prefetch_signature))
+            if prefetch is not None and prefetch.keep_native_contents and native_owner is self:
+                prefetch.reserve_activations((img.numel() + txt.numel()) // self.hidden_size, self.hidden_size,
+                                             self._forge_prefetch_hidden, img.element_size())
             bridge_prefetch = prefetch is not None and prefetch.pool is not None and type(self) is IntegratedFluxTransformer2DModel
             prefetch_blocks = (*self.double_blocks, *self.single_blocks) if bridge_prefetch else self.double_blocks
             for i, block in enumerate(self.double_blocks):
@@ -843,6 +849,9 @@ class IntegratedFluxTransformer2DModel(nn.Module):
             transformer_options["block_type"] = "single"
             if not bridge_prefetch:
                 prefetch = prefetch_stack.enter_context(weight_prefetch_scope(img.device, transformer_options, enabled=not shard and not patches and not patches_replace and control is None and not self.training, owner=native_owner, signature=prefetch_signature))
+            if prefetch is not None and prefetch.keep_native_contents and native_owner is self:
+                prefetch.reserve_activations(img.numel() // self.hidden_size, self.hidden_size,
+                                             self._forge_prefetch_hidden, img.element_size())
             for i, block in enumerate(self.single_blocks):
                 if prefetch is not None:
                     prefetch.stage_ahead(prefetch_blocks if bridge_prefetch else self.single_blocks,

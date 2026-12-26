@@ -107,6 +107,7 @@ class PrefetchSession:
         # Sticky only for this sampler invocation, not subsequent requests.
         self.batch_acceleration_failed = False
         self.failed_optional_features = set()
+        self.demand_pin_attempts = set()
 
     def close_ordinary(self):
         ordinary, self.ordinary = self.ordinary, None
@@ -144,10 +145,11 @@ class PrefetchSession:
                 self.profile_key = timing_key(owner, state.revision, device, signature, budget, persistent)
                 restore_timing(owner, self.profile_key, self.timing, self.headroom)
             if persistent:
-                self.pool = StagingBufferPool(budget)
+                from backend.single_gpu_fastpaths import single_gpu_flag
+                self.pool = StagingBufferPool(budget, content_slots=2 if device.type == "cuda" and single_gpu_flag("krea_comfy_memory") else 1)
         return self.timing, self.pool
 
-    def trim_idle(self):
+    def trim_idle(self, *, activation_margin=0):
         if self.packed_projections.bytes:
             from backend import memory_management
             from backend.physical_vram import cuda_free_bytes
@@ -170,6 +172,14 @@ class PrefetchSession:
                     from backend.model_fit import optional_budget
                     device = self.key[1]
                     cap = optional_budget(cap, 0, cuda_free_bytes(device), self.headroom.margin)
+            if (self.pool.bytes and self.key is not None and self.key[1].type == "cuda"
+                    and self.headroom is not None and single_gpu_flag("krea_comfy_memory")):
+                from backend import memory_management
+                from backend.physical_vram import cuda_free_bytes
+                # No new cache allocation: tighten idle capacity when host
+                # or physical VRAM headroom falls, even outside Krea.
+                cap = min(cap, memory_management.runtime_prefetch_budget(cap),
+                          max(0, cuda_free_bytes(self.key[1]) - max(self.headroom.margin, activation_margin)))
             self.pool.trim(cap)
         if self.streamed_prefix is not None and self.key is not None:
             from backend.physical_vram import cuda_free_bytes

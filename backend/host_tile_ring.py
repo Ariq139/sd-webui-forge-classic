@@ -1,4 +1,4 @@
-"""Two reusable pageable-to-pinned INT8 tile sources.
+"""One or two reusable pageable-to-pinned INT8 tile sources.
 
 The caller owns copy completion and must drain its H2D stream before
 discarding this ring. A slot cannot be overwritten until its H2D event
@@ -29,17 +29,29 @@ def ring_admitted(size, registered, retained, limit, available, reserve, pressur
             and available >= size + reserve)
 
 
+def choose_ring_slots(tile_bytes, registered, retained, limit, available, reserve, pressure):
+    for slots in (2, 1):
+        if ring_admitted(slots * tile_bytes, registered, retained, limit, available, reserve, pressure):
+            return slots
+    return 0
+
+
 class HostTileRing:
-    def __init__(self, width, k, scales, *, allocate=None):
+    def __init__(self, width, k, scales, *, allocate=None, slots=2):
+        if slots not in (1, 2):
+            raise ValueError("Expected one or two host slots")
+        self.geometry = (width, k, scales)
+        self.slots = slots
         if allocate is None:
             allocate = lambda shape, dtype: torch.empty(shape, dtype=dtype, device="cpu", pin_memory=True)
-        self.raw = tuple(allocate((width, k), torch.int8) for _ in range(2))
-        self.scales = tuple(allocate((scales,), torch.float32) for _ in range(2))
+        self.raw = tuple(allocate((width, k), torch.int8) for _ in range(slots))
+        self.scales = tuple(allocate((scales,), torch.float32) for _ in range(slots))
         self.bytes = sum(v.untyped_storage().nbytes() for v in (*self.raw, *self.scales))
-        self.events = [None, None]
+        self.events = [None] * slots
         _LIVE.add(self)
 
     def fill(self, slot, raw, scale):
+        slot %= self.slots
         previous = self.events[slot]
         if previous is not None:
             previous.synchronize()
@@ -51,11 +63,11 @@ class HostTileRing:
         return q, s
 
     def submitted(self, slot, event):
-        self.events[slot] = event
+        self.events[slot % self.slots] = event
 
     def drained(self):
         # The caller already synchronized its copy stream.
-        self.events[:] = [None, None]
+        self.events[:] = [None] * self.slots
 
 
 def acquire_ring(scratch, width, k, scales):
@@ -74,17 +86,22 @@ def acquire_ring(scratch, width, k, scales):
     if commit is not None:
         available = min(available, commit)
     reserve = max(2 * 1024**3, memory.total // 20)
-    size = 2 * (width * k + 4 * scales)
-    retained = retained_host_ring_bytes() - (old.bytes if old is not None else 0)
-    if not ring_admitted(size, mm.TOTAL_PINNED_MEMORY, retained, mm.MAX_PINNED_MEMORY,
-                         available, reserve, 0):
+    tile_bytes = width * k + 4 * scales
+    retained = max(0, retained_host_ring_bytes() - (old.bytes if old is not None else 0))
+    slots = choose_ring_slots(tile_bytes, mm.TOTAL_PINNED_MEMORY, retained, mm.MAX_PINNED_MEMORY,
+                              available, reserve, 0)
+    if not slots:
         scratch.host_ring = None
         return None
-    if old is not None:
+    if old is not None and old.geometry == (width, k, scales) and old.slots <= slots:
         return old
+    # The owning streamed call drained its copies before returning.
+    # Drop its old allocation before allocating a different ring.
+    scratch.host_ring = None
+    del old
     # Optional pinned host allocation, before any new H2D submission.
     try:
-        ring = HostTileRing(width, k, scales)
+        ring = HostTileRing(width, k, scales, slots=slots)
     except (torch.OutOfMemoryError, MemoryError):
         return None
     except RuntimeError as error:

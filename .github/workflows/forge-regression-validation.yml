@@ -44,6 +44,15 @@ jobs:
           tests/test_staging_buffer_pool.py
           tests/test_vae_tile_policy.py
           tests/test_prefetch_runtime.py
+          tests/test_native_memory_adaptation.py
+          tests/test_comfy_memory_policy.py
+          tests/test_staging_contents.py
+          tests/test_host_tile_ring.py
+          tests/test_graph_span_policy.py
+          tests/test_file_backed_weights.py
+          tests/test_pin_reclamation.py
+          tests/test_native_resident_storage.py
+          tests/test_resident_denoiser_graph.py
           tests/test_gguf_remap_tiles.py
           tests/test_krea_batch_policy.py
   ui-contracts:
