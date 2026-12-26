@@ -30,6 +30,7 @@ class InvariantCache:
         self.entries = {}
         self.sources = {}
         self.complex_declined = set()
+        self.persistent_attempts = set()
         self.revision = None
         self.adapter_hits = self.adapter_misses = self.adapter_bypasses = 0
         self.peak_adapter_bytes = 0
@@ -173,6 +174,7 @@ class InvariantCache:
         self.entries.clear()
         self.sources.clear()
         self.complex_declined.clear()
+        self.persistent_attempts.clear()
         self.bytes_used = 0
         self.adapter_bytes = 0
 
@@ -467,7 +469,11 @@ def cached_invariant(module, kind, tensor, options, compute, *, geometry=(), clo
         with record_region("forge::invariant_cache_hit::" + kind):
             return value.clone() if clone else value
     with record_region("forge::invariant_cache_miss::" + kind):
-        value = compute()
+        if not geometry_only:
+            from backend.sampling.persistent_invariants import maybe_persistent_projection
+            value = maybe_persistent_projection(cache,key,module,kind,tensor,dependencies,geometry,compute)
+        else:
+            value = compute()
     admitted = not bounded or (tensor.is_cuda and optional_invariant_room(cache, tensor.device, _bytes(value)))
     if admitted and cache.put(key, value):
         return value.clone() if clone else value

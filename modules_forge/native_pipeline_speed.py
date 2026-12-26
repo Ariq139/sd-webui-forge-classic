@@ -141,6 +141,15 @@ def configure_attention(pipe, requested: str, device: torch.device, logger: logg
 
 def _enable_group_offload(pipe, device: torch.device):
     # Diffusers 0.39.0 requires a single block when transfer streams are enabled.
+    extra = {}
+    # Diffusers 0.39.0 supports demand-pinned group sources rather than
+    # retaining pinned copies of every model tensor on a pressured host.
+    from modules_forge.native_host_memory import experimental_host_memory
+    if experimental_host_memory():
+        import diffusers
+        from backend import memory_management as mm
+        if diffusers.__version__ == "0.39.0" and mm.host_pressure_level(force=True):
+            extra["low_cpu_mem_usage"] = True
     pipe.enable_group_offload(
         onload_device=device,
         offload_device=torch.device("cpu"),
@@ -148,6 +157,7 @@ def _enable_group_offload(pipe, device: torch.device):
         num_blocks_per_group=1,
         non_blocking=True,
         use_stream=True,
+        **extra,
     )
 
 
@@ -239,7 +249,7 @@ def _freeze(value):
 
 def _to_cpu(value):
     if isinstance(value, torch.Tensor):
-        return value.detach().to("cpu").clone()
+        return value.detach().to("cpu", copy=True)
     if isinstance(value, tuple):
         return tuple(_to_cpu(item) for item in value)
     if isinstance(value, list):
@@ -285,18 +295,30 @@ class PromptEmbeddingCache:
             self.bytes_used = 0
 
     def get_or_compute(self, key, device, factory):
+        from modules_forge.native_host_memory import host_cache_room
+        if not host_cache_room(0):
+            self.clear()
+            with torch.no_grad():
+                return factory()
         with self._lock:
             if key in self._values:
                 value = self._values.pop(key)
                 self._values[key] = value
-                return _to_device(value, device)
+                try:
+                    return _to_device(value, device)
+                except torch.OutOfMemoryError:
+                    self.clear()
 
         with torch.no_grad():
             computed = factory()
         size = _tensor_bytes(computed)
-        if size > self.max_bytes or not size:
+        if size > self.max_bytes or not size or not host_cache_room(size):
             return computed
-        value = _to_cpu(computed)
+        try:
+            value = _to_cpu(computed)
+        except (MemoryError, torch.OutOfMemoryError):
+            self.clear()
+            return computed
 
         with self._lock:
             previous = self._values.pop(key, None)

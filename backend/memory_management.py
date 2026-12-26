@@ -2010,9 +2010,11 @@ def reclaim_host_pins():
     if trim_optional and pressure:
         from backend.text_processing.krea_text_cache import reclaim_prompt_caches
         from backend.krea_txt2img_cache import clear_persistent_krea_outputs
+        from backend.sampling.persistent_invariants import clear_persistent_invariants
         from modules.batch_resources import current_bulk, evict_bulk_graph
         reclaim_prompt_caches()
         clear_persistent_krea_outputs()
+        clear_persistent_invariants()
         bulk = current_bulk()
         if bulk is not None:
             bulk.conditions.clear()

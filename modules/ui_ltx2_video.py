@@ -292,7 +292,8 @@ def _get_upsampler(path: str, dtype: torch.dtype):
     _release_cached_upsampler()
     upsampler = LTX2LatentUpsamplerModel.from_pretrained(
         path, torch_dtype=dtype, local_files_only=True)
-    if key is not None:
+    from modules_forge.native_host_memory import retain_upsampler
+    if key is not None and retain_upsampler(upsampler):
         upsampler.to("cpu")
         _upsampler, _upsampler_key = upsampler, key
         return upsampler, True
@@ -557,6 +558,10 @@ def generate(
                     pipe.scheduler = FlowMatchEulerDiscreteScheduler.from_config(original_scheduler.config, use_dynamic_shifting=False, shift_terminal=None)
                 video, audio = pipe(**first)
                 if refine is not None:
+                    # Stage-one audio is not consumed by the video upsampler.
+                    # Restore its original device before the refinement call.
+                    from modules_forge.native_host_memory import park_audio
+                    audio, audio_device = park_audio(audio)
                     if shared.state.interrupted or shared.state.stopping_generation or shared.state.skipped:
                         raise _LTXInterrupted()
                     shared.state.textinfo = "LTX-2.3: latent upsampling"
@@ -591,11 +596,20 @@ def generate(
                         pipe.set_adapters("forge_stage2", adapter_weights=1.0)
                     pipe.scheduler = FlowMatchEulerDiscreteScheduler.from_config(original_scheduler.config, use_dynamic_shifting=False, shift_terminal=None)
                     stage_offset = steps
+                    if audio_device is not None:
+                        audio = audio.to(audio_device, non_blocking=False)
                     refine.update(latents=video, audio_latents=audio)
-                    configure_vae_tiling(pipe.vae, resolve_vae_tiling_mode(auto_vae_tiling, tile_vae), _device(), width * 2, height * 2, frames)
-                    if shared.state.interrupted or shared.state.stopping_generation or shared.state.skipped:
-                        raise _LTXInterrupted()
-                    video, audio = pipe(**refine)
+                    del video, audio
+                    try:
+                        configure_vae_tiling(pipe.vae, resolve_vae_tiling_mode(auto_vae_tiling, tile_vae), _device(), width * 2, height * 2, frames)
+                        if shared.state.interrupted or shared.state.stopping_generation or shared.state.skipped:
+                            raise _LTXInterrupted()
+                        video, audio = pipe(**refine)
+                    finally:
+                        # Do not keep stage-one video/audio alive through
+                        # output encoding or failed refinement cleanup.
+                        refine.pop("latents", None)
+                        refine.pop("audio_latents", None)
             finally:
                 pipe.scheduler = original_scheduler
                 if loaded_adapter:
