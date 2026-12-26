@@ -178,7 +178,7 @@ class MOSSImage(nn.Module):
         kv = None
         if _host_cache:
             from backend.moss_reference_tier import allocate_host_reference
-            kv = allocate_host_reference(x,len(self.layers))
+            kv = allocate_host_reference(x, len(self.layers))
         if kv is None:
             kv = x.new_empty((x.shape[0], len(self.layers), 2) + x.shape[1:])
         host = kv.device.type == "cpu" and x.is_cuda
@@ -186,7 +186,7 @@ class MOSSImage(nn.Module):
         page = None
         if host and not shard and attention is _NATIVE_MOSS_ATTENTION:
             from backend.moss_reference_tier import allocate_reference_page
-            page = allocate_reference_page(kv[:,0],x.device)
+            page = allocate_reference_page(kv[:, 0], x.device)
         for i, block in enumerate(self.layers):
             if shard and i == shard[2]:
                 x, mod, pe = (_shard_to(value, shard[1]) for value in (x, mod, pe))
@@ -194,11 +194,11 @@ class MOSSImage(nn.Module):
                 if host:
                     # One writable slot on the current stream; blocking
                     # D2H publishes each completed layer before reuse.
-                    tile = page.view(kv[:,i],x.device) if page is not None else None
+                    tile = page.view(kv[:, i], x.device) if page is not None else None
                     if tile is None:
-                        tile = x.new_empty((x.shape[0],2,*x.shape[1:]))
-                    x = block(x,mod,pe,transformer_options,None,None,tile)
-                    kv[:,i].copy_(tile,non_blocking=False)
+                        tile = x.new_empty((x.shape[0], 2, *x.shape[1:]))
+                    x = block(x, mod, pe, transformer_options, None, None, tile)
+                    kv[:, i].copy_(tile, non_blocking=False)
                     del tile
                 else:
                     x = block(x, mod, pe, transformer_options, None, None, kv[:, i])
@@ -216,7 +216,7 @@ class MOSSImage(nn.Module):
         host_ref = False
         if ref_latents and method not in ("index", "index_timestep_zero", None):
             from backend.moss_reference_tier import reference_stamp
-            stamp = reference_stamp(self,x,ref_latents,method,transformer_options,kwargs)
+            stamp = reference_stamp(self, x, ref_latents, method, transformer_options, kwargs)
             ref_kv = dynamic_args.get("moss_ref_kv", None)
             if ref_kv is not None:
                 old_stamp = getattr(ref_kv, "_forge_reference_stamp", None)
@@ -225,7 +225,7 @@ class MOSSImage(nn.Module):
             if ref_kv is None:
                 sources = [ref.to(device=device, dtype=dtype) for ref in ref_latents]
                 if stamp is not None:
-                    ref_kv = self.preprocess_refs(sources,_host_cache=True)
+                    ref_kv = self.preprocess_refs(sources, _host_cache=True)
                     ref_kv._forge_reference_stamp = stamp
                 else:
                     ref_kv = self.preprocess_refs(sources)
@@ -262,8 +262,8 @@ class MOSSImage(nn.Module):
             from backend.sampling.invariant_cache import cached_invariant
             txt = cached_invariant(self, "moss_text_features", context, transformer_options,
                 lambda: self.text_embedder(context, pe[:, H * W : H * W + text_len], transformer_options),
-                bounded=True, geometry=(H, W, text_len, f_offset, tuple(self.pe_embedder.axes_dim), self.pe_embedder.theta),
-                dependencies=(self.text_embedder, self.pe_embedder))
+                bounded = True, geometry=(H, W, text_len, f_offset, tuple(self.pe_embedder.axes_dim), self.pe_embedder.theta),
+                dependencies = (self.text_embedder, self.pe_embedder))
         else:
             txt = self.text_embedder(context, pe[:, H * W : H * W + text_len], transformer_options)
         x = torch.cat([self.video_embedder(x.flatten(2).transpose(1, 2)), txt] + [self.video_embedder(r.flatten(2).transpose(1, 2)) for r in refs], dim=1)
@@ -276,14 +276,14 @@ class MOSSImage(nn.Module):
         page = None
         if host_ref and not shard and not blocks_replace and attention is _NATIVE_MOSS_ATTENTION:
             from backend.moss_reference_tier import allocate_reference_page
-            page = allocate_reference_page(ref_kv[:,0],x.device)
+            page = allocate_reference_page(ref_kv[:, 0], x.device)
         for i, block in enumerate(self.layers):
             if shard and i == shard[2]:
                 x, mod, pe, ref, vec = (_shard_to(value, shard[1]) for value in (x, mod, pe, ref, vec))
             transformer_options["block_index"] = i
             if host_ref:
                 from backend.moss_reference_tier import reference_block
-                ref_kv_i = reference_block(ref_kv,i,B,x.device,page)
+                ref_kv_i = reference_block(ref_kv, i, B, x.device, page)
             else:
                 ref_kv_i = None if ref_kv is None else ref_kv[:, i].to(x.device) if shard else ref_kv[:, i]
             if ("single_block", i) in blocks_replace:

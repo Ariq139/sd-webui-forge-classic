@@ -512,7 +512,7 @@ class ModelPatcher:
                 # Preserve the original whole-matrix seeded requantization,
                 # dtype and publication contract. No per-tile RNG reset.
                 return set_func(merged, inplace_update=False, seed=string_to_seed(key),
-                                return_weight=return_weight)
+                                return_weight = return_weight)
         if device_to is not None:
             temp_weight = memory_management.cast_to_device(weight, device_to, temp_dtype, copy=True)
         else:
@@ -680,7 +680,7 @@ class ModelPatcher:
                                 placement_prefixes = prefixes
                                 placement = placement_evidence(placement_owner, device_to, self.patches_uuid)
                             runtime_resident = adaptive_resident_set(ordered, measured, lowvram_model_memory,
-                                                                     memory_management.NUM_STREAMS, prefixes, placement=placement)
+                                                                     memory_management.NUM_STREAMS, prefixes, placement = placement)
                             if runtime_resident is not None:
                                 logger.info("Applying runtime-measured %s residency within the original memory budget",
                                             type(self.model.diffusion_model).__name__)
@@ -690,15 +690,15 @@ class ModelPatcher:
                     if state is not None and state.patcher is self and state.immutable():
                         from backend.krea_transfer_policy import fusion_is_cold, phase_resident_set
                         phase_plan = phase_resident_set(ordered, lowvram_model_memory, memory_management.NUM_STREAMS,
-                                                        cold=fusion_is_cold(state.model, state.revision),
-                                                        selected=runtime_resident)
+                                                        cold = fusion_is_cold(state.model, state.revision),
+                                                        selected = runtime_resident)
                         if phase_plan is not None:
                             runtime_resident = phase_plan
                             logger.info("Krea cache feedback: prefer hot block weights on fresh placement")
                         if single_gpu_flag("krea_fit_packing"):
                             from backend.fit_plan_cache import cached_fit_rows
                             fitted = cached_fit_rows(ordered, lowvram_model_memory, memory_management.NUM_STREAMS,
-                                                     selected=runtime_resident)
+                                                     selected = runtime_resident)
                             if fitted is not None:
                                 runtime_resident = fitted
                                 logger.info("Krea model fitting: improved fresh placement within existing reserve")
@@ -809,7 +809,7 @@ class ModelPatcher:
 
         from backend.resident_placement import placement_transfer
         with phase("placement/resident weight transfer"), placement_transfer(
-                self, device_to, full_load=full_load, force_patch_weights=force_patch_weights) as transfer:
+                self, device_to, full_load = full_load, force_patch_weights=force_patch_weights) as transfer:
             for x in load_completely:
                 _, name, module, params = x
                 relative = name.removeprefix("diffusion_model.")

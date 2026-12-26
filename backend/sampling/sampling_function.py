@@ -670,7 +670,7 @@ def calc_single_condition(model, cond, x, timestep, model_options, condition_cac
     with (record_region("forge::single_condition_cfg1"), invariant_condition(invariant_key),
           krea_text_fusion_condition(krea_key), graph_candidate(graph_ok),
           native_schedule_model(model, timestep, x,
-                                admitted=reuse_condition and _unit_full_area(item, x))):
+                                admitted = reuse_condition and _unit_full_area(item, x))):
         return model.apply_model(x, timestep, **c)
 
 
@@ -846,7 +846,7 @@ def sampling_function(self, denoiser_params, cond_scale, cond_composition, extra
             if ((diffusion_type is IntegratedFluxTransformer2DModel and single_gpu_flag("flux_reference_cache"))
                     or (diffusion_type is SingleStreamDiT and single_gpu_flag("krea_reference_cache"))
                     or (diffusion_type is MOSSImage and single_gpu_flag("krea_comfy_memory")
-                        and dynamic_args.moss_reference_method not in ("index","index_timestep_zero",None))):
+                        and dynamic_args.moss_reference_method not in ("index", "index_timestep_zero", None))):
                 ref_signature = reference_signature(dynamic_args.ref_latents)
         if (getattr(args, "invariant_cache_mib", 0) > 0 and condition_cache is not None
                 and cond_cache_key is not None and (uncond is None or math.isclose(cond_scale, 1.0) or uncond_cache_key is not None)
@@ -1007,7 +1007,7 @@ def _auto_sharded_fallback(unet):
             memory_management.current_loaded_models.remove(loaded)
     try:
         fallback = ShardedModelPatcher(model, unet.load_device, unet.offload_device, unet.model_size(),
-                                       current_device=unet.current_device, weight_inplace_update=unet.weight_inplace_update)
+                                       current_device = unet.current_device, weight_inplace_update=unet.weight_inplace_update)
     except (ValueError, RuntimeError):
         memory_management.logger.exception("Could not prepare the automatic sharded fallback")
         return None
@@ -1029,7 +1029,7 @@ def _load_auto_sharded_fallback(unet, fallback, memory_required, minimum_memory_
     """Load shards or restore the ordinary patcher if sharding cannot fit."""
     try:
         memory_management.load_models_gpu([fallback], memory_required=memory_required,
-                                          minimum_memory_required=minimum_memory_required)
+                                          minimum_memory_required = minimum_memory_required)
         if not getattr(unet.model, "_anima_shard", None):
             raise RuntimeError("The sharded model was not loaded")
         return True
@@ -1046,7 +1046,7 @@ def _load_auto_sharded_fallback(unet, fallback, memory_required, minimum_memory_
             fallback.detach()
         unet.model._forge_auto_sharded_fallback = None
         memory_management.load_models_gpu([unet], memory_required=memory_required,
-                                          minimum_memory_required=minimum_memory_required)
+                                          minimum_memory_required = minimum_memory_required)
         return False
 
 
@@ -1084,7 +1084,7 @@ def _auto_single_device_fallback(unet):
         unet.detach()
 
     fallback = UnetPatcher(model, unet.load_device, unet.offload_device, unet.model_size(),
-                           current_device=unet.offload_device, weight_inplace_update=unet.weight_inplace_update)
+                           current_device = unet.offload_device, weight_inplace_update=unet.weight_inplace_update)
     fallback.patches = {key: value[:] for key, value in unet.patches.items()}
     fallback.weight_wrapper_patches = {key: value[:] for key, value in unet.weight_wrapper_patches.items()}
     fallback.patches_uuid = unet.patches_uuid
@@ -1276,7 +1276,7 @@ def sampling_prepare(unet: "UnetPatcher", x: torch.Tensor, cfg_scale=None, cfg1_
         if krea_guarded:
             extra = estimate_extra(unet.model.diffusion_model, mem_shape,
                                    memory_management.dtype_size(unet.model.computation_dtype),
-                                   text_tokens=text_tokens if text_tokens is not None else 1024)
+                                   text_tokens = text_tokens if text_tokens is not None else 1024)
             base_reserve = max(0, memory_management.minimum_inference_memory() - memory_management.extra_reserved_memory())
             unet_inference_memory = activation_reserve(unet_inference_memory, base_reserve, extra)
             memory_management.logger.info("Krea batched native plan: batch %d, activation reserve %.0f MiB (incremental %.0f MiB); speculative staging subject to live workspace limits",

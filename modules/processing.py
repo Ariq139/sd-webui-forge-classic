@@ -876,9 +876,9 @@ def _split_batches_for_extra_networks(p: StableDiffusionProcessing):
             p._extra_network_original_n_iter = p.n_iter
             p.all_negative_prompts = inf.fit_batch(p.all_negative_prompts, count, p.negative_prompt)
             p.all_seeds = inf.fit_batch(p.all_seeds, count, p.seed,
-                                        step=0 if p.subseed_strength else 1, cycle=isinstance(p.seed, list))
+                                        step = 0 if p.subseed_strength else 1, cycle=isinstance(p.seed, list))
             p.all_subseeds = inf.fit_batch(p.all_subseeds, count, p.subseed,
-                                           step=1, cycle=isinstance(p.subseed, list))
+                                           step = 1, cycle=isinstance(p.subseed, list))
             if getattr(p, "enable_hr", False):
                 p.all_hr_prompts = inf.fit_batch(p.all_hr_prompts, count, p.hr_prompt or p.prompt)
                 p.all_hr_negative_prompts = inf.fit_batch(
@@ -1353,8 +1353,8 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
         and (grid_requested_images >= 8 or memory_management.host_pressure_level() > 0)
         and (p.do_not_save_grid or not (opts.return_grid or opts.grid_save)
              or skip_automatic_grid(getattr(opts, "forge_skip_grid_at_image_count", DEFAULT_THRESHOLD),
-                                    requested=grid_requested_images, completed=0,
-                                    preserve=p.scripts is not None and scripts_require_latents(
+                                    requested = grid_requested_images, completed=0,
+                                    preserve = p.scripts is not None and scripts_require_latents(
                                         p.scripts, p.script_args, "requires_image_grid")))
     )
     gallery_compacted = 0
@@ -1541,7 +1541,7 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
                     and (getattr(unet_patcher, "patches", None) or getattr(unet_patcher, "weight_wrapper_patches", None)))
             adapter_reserve = invariant_bytes // 2 if adaptive_adapters else 0
             with sampling_krea_cache_scope(cache_namespace, position_embedder=position_embedder), sampling_invariant_scope(
-                    invariant_bytes, adapter_reserve=adapter_reserve, adaptive_adapters=adaptive_adapters):
+                    invariant_bytes, adapter_reserve = adapter_reserve, adaptive_adapters=adaptive_adapters):
                 samples_ddim = p.sample(conditioning=p.c, unconditional_conditioning=p.uc, seeds=p.seeds, subseeds=p.subseeds, subseed_strength=p.subseed_strength, prompts=p.prompts)
 
             for sample_index, x_sample in enumerate(samples_ddim):
@@ -1618,8 +1618,8 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
 
             def infotext(index=0, use_main_prompt=False):
                 return create_infotext(p, info_prompts, p.seeds, p.subseeds,
-                    use_main_prompt=use_main_prompt, index=index,
-                    all_negative_prompts=info_negative_prompts)
+                    use_main_prompt = use_main_prompt, index=index,
+                    all_negative_prompts = info_negative_prompts)
 
             save_samples = p.save_samples(is_video=_is_video)
             completed_batch = [] if stream_completed else None
@@ -1870,10 +1870,10 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
                          or (p.scripts is not None and scripts_require_latents(p.scripts, p.script_args, "requires_image_grid")))
         skip_bulk_grid = skip_automatic_grid(
             getattr(opts, "forge_skip_grid_at_image_count", DEFAULT_THRESHOLD),
-            requested=grid_requested_images,
-            completed=completed_images(output_images, gallery_omitted),
-            infinite=p.infinite_generation,
-            preserve=preserve_grid,
+            requested = grid_requested_images,
+            completed = completed_images(output_images, gallery_omitted),
+            infinite = p.infinite_generation,
+            preserve = preserve_grid,
         )
         if (output_images and (opts.return_grid or opts.grid_save) and not p.do_not_save_grid
                 and not unwanted_grid_because_of_img_count and not skip_bulk_grid):
@@ -1917,10 +1917,10 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
         images_list=output_images,
         seed=p.all_seeds[0],
         info=infotexts[0],
-        subseed=p.all_subseeds[0],
-        index_of_first_image=index_of_first_image,
-        infotexts=infotexts,
-        extra_images_list=p.extra_result_images,
+        subseed = p.all_subseeds[0],
+        index_of_first_image = index_of_first_image,
+        infotexts = infotexts,
+        extra_images_list = p.extra_result_images,
     )
 
     if batch_plan is not None and output_order_records:

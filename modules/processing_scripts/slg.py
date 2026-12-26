@@ -23,7 +23,7 @@ def calc_cond_uncond_batch(model, cond, uncond, x_in, timestep, model_options, c
         return calc_batch_function(model, cond, uncond, x_in, timestep, model_options)
     return _calc_cond_uncond_batch(
         model, cond, uncond, x_in, timestep, model_options,
-        condition_cache=condition_cache, materialize_uncond=materialize_uncond,
+        condition_cache = condition_cache, materialize_uncond=materialize_uncond,
     )
 
 

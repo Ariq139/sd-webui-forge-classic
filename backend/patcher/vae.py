@@ -129,7 +129,7 @@ def tiled_scale_multidim(samples, function, tile=(64, 64), overlap=8, upscale_am
                 output[b : b + 1] = decoded
             continue
 
-        stripe = StripeAccumulator(output[b:b+1], add=accumulate_into is not None) if stripes else None
+        stripe = StripeAccumulator(output[b:b + 1], add=accumulate_into is not None) if stripes else None
         if stripe is None:
             # Original full accumulation for 3D and unsupported geometry.
             out = output[b : b + 1].zero_() if compact_blending else torch.zeros(
@@ -190,7 +190,7 @@ def tiled_scale_multidim(samples, function, tile=(64, 64), overlap=8, upscale_am
 
                 if stripe is not None:
                     stripe.blend(ps, mask, upscaled[0], upscaled[1],
-                                 fused=single_gpu_flag("remaining_experiments"))
+                                 fused = single_gpu_flag("remaining_experiments"))
                     continue
                 o = out
                 o_d = out_div
@@ -354,8 +354,8 @@ class VAE:
                 return None
             return lambda x, y: video_tile_memory(
                 samples.shape, tile_t, x, y, estimate, self.vae_dtype,
-                output_scale=ratio, output_channels=self.latent_channels if encode else self.output_channels,
-                output_on_device=same_device, downscale=encode)
+                output_scale = ratio, output_channels=self.latent_channels if encode else self.output_channels,
+                output_on_device = same_device, downscale=encode)
         if samples.ndim != 4 or not isinstance(ratio, (int, float)) or ratio <= 0:
             return None
         from backend.vae_stripes import stripe_execution_supported
@@ -363,9 +363,9 @@ class VAE:
         stripes = stripe_execution_supported(samples, (scale,), (scale,))
         return lambda x, y: tile_memory(
             samples.shape, x, y, estimate, self.vae_dtype,
-            output_scale=scale,
-            output_channels=self.latent_channels if encode else self.output_channels,
-            output_on_device=same_device, stripes=stripes)
+            output_scale = scale,
+            output_channels = self.latent_channels if encode else self.output_channels,
+            output_on_device = same_device, stripes=stripes)
 
     def _adaptive_tile_retry(self):
         from backend.single_gpu_fastpaths import single_gpu_flag
@@ -378,7 +378,7 @@ class VAE:
         transfer_enabled = single_gpu_flag("vae_host_tile_transfer")
         tiles = ((tile_y * 2, tile_x // 2), (tile_y // 2, tile_x * 2), (tile_y, tile_x))
         staged = stage_decode_tiles(samples, self.device, self.vae_dtype, tiles,
-                                    self.memory_used_decode, output_device, enabled=transfer_enabled)
+                                    self.memory_used_decode, output_device, enabled = transfer_enabled)
         reused = staged is not samples
         samples = staged
 
@@ -402,7 +402,7 @@ class VAE:
                     estimated = 2 * self.memory_used_decode(tile.shape, self.vae_dtype)
                     return torch.cuda.mem_get_info(self.device)[0] >= 512 * 1024**2 + estimated
         common = dict(upscale_amount=self.upscale_ratio, out_channels=self.output_channels,
-                      output_device=output_device, allow_pair=allow_pair)
+                      output_device = output_device, allow_pair=allow_pair)
         first = tiled_scale(samples, decode_fn, tile_x // 2, tile_y * 2, overlap, **common)
         if single_gpu_flag("memory_safeguards"):
             from backend.vae_stripes import stripe_execution_supported, same_output_device
@@ -424,7 +424,7 @@ class VAE:
         from backend.vae_tile_transfer import float_tile, own_staged_tile, stage_decode_tiles
         transfer_enabled = single_gpu_flag("vae_host_tile_transfer")
         staged = stage_decode_tiles(samples, self.device, self.vae_dtype, ((tile_t, tile_y, tile_x),),
-                                    self.memory_used_decode, output_device, enabled=transfer_enabled)
+                                    self.memory_used_decode, output_device, enabled = transfer_enabled)
         reused = staged is not samples
         samples = staged
 
@@ -606,7 +606,7 @@ class VAE:
                 memory_management.logger.info("VAE: retaining %d completed images; tiling remaining decode chunks", completed)
                 def recover(chunk):
                     return finish(self.decode_tiled(chunk, output_device=output_device,
-                                  _adaptive=self._adaptive_tile_retry())).movedim(-1, 1)
+                                  _adaptive = self._adaptive_tile_retry())).movedim(-1, 1)
                 try:
                     recovered = finish_remaining(pixel_samples, completed, samples_in, recover, batch_number)
                 except torch.cuda.OutOfMemoryError:
@@ -695,7 +695,7 @@ class VAE:
                 try:
                     recovered = finish_remaining(samples, completed, pixel_samples,
                         lambda chunk: self.encode_tiled(chunk, output_device=output_device,
-                                                        _adaptive=self._adaptive_tile_retry()), batch_number)
+                                                        _adaptive = self._adaptive_tile_retry()), batch_number)
                 except torch.cuda.OutOfMemoryError:
                     recovered = None
                 if recovered is not None:
@@ -738,7 +738,7 @@ class VAE:
         return retry_tiles(run, tile_x, tile_y, overlap, estimate if _adaptive else None,
                            available, memory_management.is_oom,
                            lambda: memory_management.soft_empty_cache(force=True),
-                           alignment=alignment, minimum=64, prepare=prepare)
+                           alignment = alignment, minimum=64, prepare=prepare)
 
     @staticmethod
     def process_input(image: torch.Tensor):

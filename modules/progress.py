@@ -287,12 +287,12 @@ def progressapi(req: ProgressRequest):
         # A slow preview encode may outlive its generation. Never associate
         # another job's image/progress with the previous request.
         return ProgressResponse(active=False, queued=False, completed=completed if private else req.id_task in finished_tasks,
-                                id_live_preview=-1, result_status=result_status, result_stats=result_stats, completed_gallery=gallery_summary)
+                                id_live_preview = -1, result_status=result_status, result_stats=result_stats, completed_gallery=gallery_summary)
     return ProgressResponse(active=active, queued=queued, completed=completed, progress=progress, eta=eta, live_preview=live_preview, id_live_preview=id_live_preview, textinfo=textinfo, result_status=result_status, result_stats=result_stats, completed_gallery=gallery_summary,
-                            sampling_active=sampling_active, sampling_step=current_step,
-                            sampling_steps=sampling_steps if sampling_active else None,
-                            job_no=job_no, job_count=job_count, elapsed=elapsed, infinite=infinite,
-                            batch_no=batch_no, batch_count=batch_count, batch_progress=batch_fraction)
+                            sampling_active = sampling_active, sampling_step=current_step,
+                            sampling_steps = sampling_steps if sampling_active else None,
+                            job_no = job_no, job_count=job_count, elapsed=elapsed, infinite=infinite,
+                            batch_no = batch_no, batch_count=batch_count, batch_progress=batch_fraction)
 
 
 class MobilePreviewRequest(BaseModel):
@@ -338,7 +338,7 @@ class CompletedMediaRequest(BaseModel):
 def completed_gallery_page(req: CompletedPageRequest):
     # POST bodies carry private capabilities; do not cache metadata responses.
     return JSONResponse(completed_gallery.page(req.recovery_token, req.recovery_tab, req.page),
-                        headers={"Cache-Control": "no-store"})
+                        headers = {"Cache-Control": "no-store"})
 
 
 def completed_gallery_media(req: CompletedMediaRequest):
@@ -364,8 +364,8 @@ def completed_gallery_media(req: CompletedMediaRequest):
             finally:
                 source.close()
         return StreamingResponse(view_chunks(), media_type=mime,
-                                 headers={**headers, "Content-Length": str(size)},
-                                 background=BackgroundTask(source.close))
+                                 headers = {**headers, "Content-Length": str(size)},
+                                 background = BackgroundTask(source.close))
     if not req.download:
         if not thumbnail_slots.acquire(blocking=False):
             return Response(status_code=503, headers=headers)
@@ -389,7 +389,7 @@ def completed_gallery_media(req: CompletedMediaRequest):
 
     return StreamingResponse(chunks(), media_type="application/octet-stream",
                              headers={**headers, "Content-Disposition": f'attachment; filename="image-{entry.ordinal}{entry.extension}"'},
-                             background=BackgroundTask(source.close))
+                             background = BackgroundTask(source.close))
 
 
 def restore_progress(id_task):

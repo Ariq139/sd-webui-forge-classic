@@ -588,7 +588,7 @@ class ExtraNetworksPage:
         category_order = prioritized_order if shared.opts.extra_networks_prioritize_group else default_order
         grouped_items = sorted(
             grouped.items(),
-            key=lambda pair: (category_order.get(pair[0], len(category_order)), pair[0].casefold()),
+            key = lambda pair: (category_order.get(pair[0], len(category_order)), pair[0].casefold()),
         )
 
         res = []
@@ -820,8 +820,8 @@ def create_ui(interface: gr.Blocks, unrelated_tabs, tabname):
 
         button_refresh = gr.Button("Refresh", elem_id=f"{tabname}_{page.extra_networks_tabname}_extra_refresh_internal", visible=False)
         button_refresh.click(fn=refresh, outputs=ui.pages).then(
-            fn=None,
-            inputs=ui.pages,
+            fn = None,
+            inputs = ui.pages,
             _js="function(){ setupExtraNetworks(); " + f"applyExtraNetworkFilter('{tabname}_{page.extra_networks_tabname}');" + " }",
         ).then(fn=None, _js="setupAllResizeHandles")
 
@@ -834,9 +834,9 @@ def create_ui(interface: gr.Blocks, unrelated_tabs, tabname):
         return ui.pages_contents
 
     interface.load(fn=pages_html, outputs=ui.pages).then(
-        fn=None,
-        inputs=ui.pages,
-        _js="function(){ setupExtraNetworks(); setupAllResizeHandles(); }",
+        fn = None,
+        inputs = ui.pages,
+        _js = "function(){ setupExtraNetworks(); setupAllResizeHandles(); }",
     )
 
     return ui

@@ -152,7 +152,7 @@ def _save_files(js_data, images, do_make_zip, index):
             p.all_seeds = data.get("all_seeds") or ([seed] if seed is not None else [])
             fullfn, txt_fullfn = modules.images.save_image(
                 image, path, "", seed=seed, prompt=prompt, extension=extension,
-                info=raw, grid=is_grid, p=p, save_to_dirs=save_to_dirs,
+                info = raw, grid=is_grid, p=p, save_to_dirs=save_to_dirs,
             )
             if not fullfn:
                 continue
@@ -275,10 +275,10 @@ def create_output_panel(tabname, outdir, toprow=None):
                         generation_info_button.click(
                             fn=update_generation_info,
                             _js="function(x, y, z){ return [x, y, selected_gallery_index()] }",
-                            inputs=[res.generation_info, res.infotext, gallery_index],
-                            outputs=[res.infotext],
-                            queue=False,
-                            show_progress="hidden",
+                            inputs = [res.generation_info, res.infotext, gallery_index],
+                            outputs = [res.infotext],
+                            queue = False,
+                            show_progress = "hidden",
                         )
                         # Gradio 5.29 validates file objects inside SelectData
                         # against its upload cache, even for already-authorized
@@ -287,12 +287,12 @@ def create_output_panel(tabname, outdir, toprow=None):
                         # send the selected image's file object to the backend.
                         res.gallery.select(
                             fn=update_generation_info,
-                            js="(x, y, z) => [x, y, forgeGalleryEventSelectionIndex()]",
-                            inputs=[res.generation_info, res.infotext, gallery_index],
-                            outputs=[res.infotext],
-                            queue=False,
-                            trigger_mode="always_last",
-                            show_progress="hidden",
+                            js = "(x, y, z) => [x, y, forgeGalleryEventSelectionIndex()]",
+                            inputs = [res.generation_info, res.infotext, gallery_index],
+                            outputs = [res.infotext],
+                            queue = False,
+                            trigger_mode = "always_last",
+                            show_progress = "hidden",
                         )
 
                     save.click(
@@ -352,11 +352,11 @@ def create_output_panel(tabname, outdir, toprow=None):
                 request = gr.Textbox(value="", visible=False)
                 with gr.Group(elem_id=f"{tabname}_completed_actions"):
                     saved_files = gr.File(None, file_count="multiple", interactive=False,
-                                          visible=False, show_label=False)
+                                          visible = False, show_label=False)
                     saved_status = gr.HTML()
                 for destination in ("img2img", "inpaint", "extras"):
                     button = gr.Button("Send completed image", elem_id=f"{tabname}_completed_{destination}",
-                                       elem_classes=["forge-workspace-hidden"])
+                                       elem_classes = ["forge-workspace-hidden"])
                     parameters_copypaste.register_completed_params_button(
                         button, request, tabname, destination, paste_field_names)
 
@@ -385,11 +385,11 @@ def create_output_panel(tabname, outdir, toprow=None):
                 # during an infinite batch. Save/ZIP acts on the selected image.
                 for action in ("save", "zip"):
                     button = gr.Button("Save completed image", elem_id=f"{tabname}_completed_{action}",
-                                       elem_classes=["forge-workspace-hidden"])
+                                       elem_classes = ["forge-workspace-hidden"])
                     button.click(fn=partial(save_completed, make_zip=action == "zip"), inputs=[request],
-                                 outputs=[saved_files, saved_status],
+                                 outputs = [saved_files, saved_status],
                                  js=f"() => forgeCompletedActionRequest({json.dumps(tabname)}, {json.dumps(action)})",
-                                 queue=False, show_progress=False, api_name=False, trigger_mode="once")
+                                 queue = False, show_progress=False, api_name=False, trigger_mode="once")
 
     return res
 

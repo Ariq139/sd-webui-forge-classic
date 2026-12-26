@@ -255,11 +255,11 @@ class SelfCrossAttention(nn.Module):
                     and cache_dependencies_safe(self.q_proj, self.q_norm)):
                 from backend.sampling.invariant_cache import stage_cached_invariant
                 stage_cached_invariant(self, "anima_cross_kv", context, transformer_options,
-                    geometry=(x.dtype, x.device), dependencies=(self.k_proj, self.v_proj, self.k_norm, self.v_norm))
+                    geometry = (x.dtype, x.device), dependencies=(self.k_proj, self.v_proj, self.k_norm, self.v_norm))
             q = self.q_norm(project(self.q_proj(x)))
             k, v = cached_invariant(self, "anima_cross_kv", context, transformer_options,
-                                    compute_kv, geometry=(x.dtype, x.device),
-                                    dependencies=(self.k_proj, self.v_proj, self.k_norm, self.v_norm))
+                                    compute_kv, geometry = (x.dtype, x.device),
+                                    dependencies = (self.k_proj, self.v_proj, self.k_norm, self.v_norm))
         else:
             q, k, v = self.compute_qkv(x, context, rope_emb=rope_emb)
         return self.compute_attention(q, k, v, transformer_options=transformer_options)
@@ -468,7 +468,7 @@ class Block(nn.Module):
                 transformer_options=transformer_options,
             ),
             "b (t h w) d -> b t h w d",
-            t=T, h=H, w=W,
+            t = T, h=H, w=W,
         )
         del normalized_cross
         x_B_T_H_W_D = cast_gated_residual(x_B_T_H_W_D, gate_cross_attn_B_T_1_1_D, result_B_T_H_W_D, residual_dtype)
@@ -507,7 +507,7 @@ def cached_cross_attention_modules(block, context, options, dtype, device):
                and layer.weight.device.type == "cpu" for layer in dependencies):
         return ()
     if not cached_invariant_available(attention, "anima_cross_kv", context, options,
-                                      geometry=(dtype, device), dependencies=dependencies):
+                                      geometry = (dtype, device), dependencies=dependencies):
         return ()
     return frozenset(dependencies)
 
@@ -623,7 +623,7 @@ class Anima(nn.Module):
 
         x_B_T_H_W_D, rope_emb_L_1_1_D, extra_pos_emb_None = call_native_with_options(
             self.prepare_embedded_sequence, _NATIVE_ANIMA_PREPARE, x_B_C_T_H_W,
-            padding_mask=padding_mask, transformer_options=kwargs.get("transformer_options", {}))
+            padding_mask = padding_mask, transformer_options=kwargs.get("transformer_options", {}))
 
         if timesteps_B_T.ndim == 1:
             timesteps_B_T = timesteps_B_T.unsqueeze(1)
@@ -648,8 +648,8 @@ class Anima(nn.Module):
         shard = getattr(self, "_anima_shard_devices", None)
 
         with weight_prefetch_scope(x_B_T_H_W_D.device, block_kwargs['transformer_options'], enabled=not shard and not self.training,
-                                   owner=self if type(self) is Anima else None,
-                                   signature=(tuple(x_B_T_H_W_D.shape), t_embedding_B_T_D.dtype)) as prefetch:
+                                   owner = self if type(self) is Anima else None,
+                                   signature = (tuple(x_B_T_H_W_D.shape), t_embedding_B_T_D.dtype)) as prefetch:
             if prefetch is not None and prefetch.keep_native_contents and len(self.blocks):
                 width = x_B_T_H_W_D.shape[-1]
                 prefetch.reserve_activations(x_B_T_H_W_D.numel() // width, width,

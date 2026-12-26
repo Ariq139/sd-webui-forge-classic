@@ -110,8 +110,8 @@ def compile_conditions(cond, cache_namespace=None):
     if isinstance(cond, torch.Tensor):
         result = dict(
             cross_attn=cond,
-            model_conds=dict(
-                c_crossattn=ConditionCrossAttn(cond, cache_key=_condition_namespace(cache_namespace, "crossattn")),
+            model_conds = dict(
+                c_crossattn = ConditionCrossAttn(cond, cache_key=_condition_namespace(cache_namespace, "crossattn")),
             ),
         )
         return [result]
@@ -122,9 +122,9 @@ def compile_conditions(cond, cache_namespace=None):
     result = dict(
         cross_attn=cross_attn,
         pooled_output=pooled_output,
-        model_conds=dict(
-            c_crossattn=ConditionCrossAttn(cross_attn, cache_key=_condition_namespace(cache_namespace, "crossattn")),
-            y=Condition(pooled_output, cache_key=_condition_namespace(cache_namespace, "vector")),
+        model_conds = dict(
+            c_crossattn = ConditionCrossAttn(cross_attn, cache_key=_condition_namespace(cache_namespace, "crossattn")),
+            y = Condition(pooled_output, cache_key=_condition_namespace(cache_namespace, "vector")),
         ),
     )
 
@@ -151,7 +151,7 @@ def compile_weighted_conditions(cond, weights, cache_namespace=None):
             group_cache_namespace = _condition_namespace(cache_namespace, term, tuple(image_indices), tuple(condition_indices))
             compiled = compile_conditions(
                 stack_conditioning([cond[index] for index in condition_indices]),
-                cache_namespace=group_cache_namespace,
+                cache_namespace = group_cache_namespace,
             )[0]
             compiled.update(batch_indices=image_indices, strength=weight)
             results.append(compiled)

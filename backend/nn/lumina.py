@@ -137,12 +137,12 @@ class JointAttention(nn.Module):
                 with record_region("forge::lumina_ck_compact_gqa"):
                     output = attention_function(
                         q, k, v, self.n_local_heads, x_mask, skip_reshape=True,
-                        transformer_options=transformer_options, enable_gqa=True)
+                        transformer_options = transformer_options, enable_gqa=True)
             if output is None and attention_function is attention_pytorch:
                 flash_gqa = device_flag("native_lumina_gqa", xq.device)
                 if flash_gqa or single_gpu_flag("memory_safeguards"):
                     output = try_compact_gqa(q, k, v, x_mask, transformer_options,
-                                             flash=flash_gqa)
+                                             flash = flash_gqa)
             # Release the original compact views *before* allocating expanded
             # K/V on a declined optional route, not after the attention call.
             del q, k, v
@@ -152,8 +152,8 @@ class JointAttention(nn.Module):
                 xv = xv.unsqueeze(3).repeat(1, 1, 1, n_rep, 1).flatten(2, 3)
             output = attention_function(
                 xq.movedim(1, 2), xk.movedim(1, 2), xv.movedim(1, 2),
-                self.n_local_heads, x_mask, skip_reshape=True,
-                transformer_options=transformer_options)
+                self.n_local_heads, x_mask, skip_reshape = True,
+                transformer_options = transformer_options)
 
         del xq, xk, xv
         return self.out(output)
@@ -247,7 +247,7 @@ class JointTransformerBlock(nn.Module):
             x = post_norm_gated_residual(
                 x, gate_msa.unsqueeze(1).tanh(), self.attention_norm2,
                 self.attention(norm_scale(self.attention_norm1, x, scale_msa),
-                               x_mask, freqs_cis, transformer_options=transformer_options))
+                               x_mask, freqs_cis, transformer_options = transformer_options))
             x = post_norm_gated_residual(
                 x, gate_mlp.unsqueeze(1).tanh(), self.ffn_norm2,
                 self.feed_forward(norm_scale(self.ffn_norm1, x, scale_mlp)))
@@ -484,7 +484,7 @@ class NextDiT(nn.Module):
             geometry = (H_tokens, W_tokens, cap_pos_ids.shape[1], self.pad_tokens_multiple,
                         tuple(self.rope_embedder.axes_dim), self.rope_embedder.theta, dtype)
             freqs_cis = cached_invariant(self.rope_embedder, "lumina_rope", position_ids, transformer_options,
-                                        compute_rope, geometry=geometry, geometry_only=True)
+                                        compute_rope, geometry = geometry, geometry_only=True)
             packed_rope_hook = getattr(self, "_forge_packed_rope_hook", None)
             if packed_rope_hook is not None and single_gpu_flag("nunchaku_rope_cache"):
                 packed_rope_hook.bind_geometry(self, freqs_cis, geometry, transformer_options)
@@ -500,7 +500,7 @@ class NextDiT(nn.Module):
         # A dynamic mask can alter the context-refiner output; do not cache it.
         if cap_mask is None and geometry is not None:
             cap_feats = cached_invariant(self, "lumina_context_refiner", cap_feats, transformer_options,
-                                         refine_context, geometry=geometry, dependencies=(self.context_refiner,))
+                                         refine_context, geometry = geometry, dependencies=(self.context_refiner,))
         else:
             cap_feats = refine_context()
 
@@ -526,7 +526,7 @@ class NextDiT(nn.Module):
 
         cap_feats = cached_invariant(self, "lumina_text_projection", cap_feats, transformer_options,
                                      lambda: self.cap_embedder(cap_feats), geometry=(x.dtype, x.device),
-                                     dependencies=(self.cap_embedder,))
+                                     dependencies = (self.cap_embedder,))
 
         if self.clip_text_pooled_proj is not None:
             pooled = kwargs.get("clip_text_pooled", None)
@@ -543,7 +543,7 @@ class NextDiT(nn.Module):
 
         shard = getattr(self, "_anima_shard_devices", None)
         with weight_prefetch_scope(x.device, transformer_options, enabled=type(self) is NextDiT and not shard and not self.training,
-                                   owner=self, signature=(tuple(x.shape), x.dtype)) as prefetch:
+                                   owner = self, signature=(tuple(x.shape), x.dtype)) as prefetch:
             if prefetch is not None and prefetch.keep_native_contents and len(self.layers):
                 width = x.shape[-1]
                 prefetch.reserve_activations(x.numel() // width, width,

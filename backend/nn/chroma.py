@@ -182,7 +182,7 @@ class IntegratedChromaTransformer2DModel(nn.Module):
             from backend.sampling.invariant_cache import cached_invariant
             txt = cached_invariant(self, "chroma_text_projection", txt, transformer_options,
                                    lambda: self.txt_in(txt), clone=True, bounded=True,
-                                   geometry=(img.dtype, img.device), dependencies=(self.txt_in,))
+                                   geometry = (img.dtype, img.device), dependencies=(self.txt_in,))
         else:
             txt = self.txt_in(txt)
 

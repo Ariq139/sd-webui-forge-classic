@@ -226,10 +226,10 @@ class QwenImage21Transformer2DModel(nn.Module):
             n, h, w = txt.shape[1], x.shape[-2], x.shape[-1]
             pe, mask = cached_invariant(self.pe_embedder, "qwen21_text_geometry", x, _cache_options,
                 lambda: _txt2img_geometry(self.pe_embedder, x, n),
-                geometry_only=True, geometry=(n, h, w, tuple(self.pe_embedder.axes_dim), self.pe_embedder.theta),
-                dependencies=(self.pe_embedder,), bounded=True)
+                geometry_only = True, geometry=(n, h, w, tuple(self.pe_embedder.axes_dim), self.pe_embedder.theta),
+                dependencies = (self.pe_embedder,), bounded=True)
             image = self.img_in(x.flatten(2).transpose(1, 2).to(x))
-            return torch.cat((txt, image), dim=1), pe, [(0, n, mask), (n, n + h*w, None)]
+            return torch.cat((txt, image), dim=1), pe, [(0, n, mask), (n, n + h * w, None)]
         txt = self.txt_in(context)
         slots = (image_slots + [txt.shape[1]] * len(ref_latents))[: len(ref_latents)]
         bounds = [0] + slots + [txt.shape[1]]
@@ -279,7 +279,7 @@ class QwenImage21Transformer2DModel(nn.Module):
             hidden_states, pe, segments = self.build_sequence(x, context, ref_latents, image_slots)
         else:
             hidden_states, pe, segments = self.build_sequence(x, context, ref_latents, image_slots,
-                                                               _cache_options=cache_options)
+                                                               _cache_options = cache_options)
         # build_sequence's native torch.cat owns fresh residual storage.
         # A replacement block or observable extension may retain its inputs;
         # keep the original out-of-place cleanup for those contracts.
@@ -328,23 +328,23 @@ class QwenImage21Transformer2DModel(nn.Module):
                     if stage_graph_enabled:
                         from backend.native_stage_graph import try_qwen21_stage_graph, resident_span_count
                         from backend.stage_runtime import try_stage_graph
-                        span = resident_span_count(self,self.transformer_blocks,i,hidden_states,
-                            block_type=QwenImage21TransformerBlock,native_forward=_NATIVE_BLOCK_FORWARD) if not shard and not blocks_replace and not patches else 1
+                        span = resident_span_count(self, self.transformer_blocks, i, hidden_states,
+                            block_type = QwenImage21TransformerBlock, native_forward=_NATIVE_BLOCK_FORWARD) if not shard and not blocks_replace and not patches else 1
                         graphed = try_stage_graph(block, hidden_states, lambda prefetch:
                             try_qwen21_stage_graph(self, block, i, hidden_states, mod, pe, segments,
-                                                   prefix_len, transformer_options, prefetch=prefetch,span_count=span),count=span)
+                                                   prefix_len, transformer_options, prefetch = prefetch, span_count=span), count=span)
                     if graphed is not None:
                         hidden_states = graphed
-                        skip_until = i+span
-                        transformer_options["block_index"] = skip_until-1
+                        skip_until = i + span
+                        transformer_options["block_index"] = skip_until - 1
                     elif (owned_residual and type(block) is QwenImage21TransformerBlock
                             and getattr(block.forward, "__func__", None) is _NATIVE_BLOCK_FORWARD):
                         prefix_context = ((context, cache_options,
                                            (H, W, tuple(self.pe_embedder.axes_dim), self.pe_embedder.theta))
                                           if cache_options is not None else None)
                         hidden_states = run_stage(block, hidden_states, hidden_states, mod, pe, attn_fn,
-                                                  prefix_len, transformer_options, _owned_residual=True,
-                                                  _prefix_context=prefix_context)
+                                                  prefix_len, transformer_options, _owned_residual = True,
+                                                  _prefix_context = prefix_context)
                     else:
                         # A changed/replaced stage ends the ownership proof.
                         owned_residual = False

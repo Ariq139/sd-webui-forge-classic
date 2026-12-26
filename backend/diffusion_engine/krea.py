@@ -113,7 +113,7 @@ class Krea2(ForgeDiffusionEngine):
         from backend.text_processing.krea_text_experiments import text_experiments
         engine = self.text_processing_engine_qwen
         signature = cache_signature(engine, clip_patcher, image_conditioning=has_image_conditioning,
-                                    conservative=conservative)
+                                    conservative = conservative)
         engine.note_emphasis(prompt)
         if signature is not None:
             hits, missing = engine.prompt_cache.prepare(signature, prompt)
@@ -141,12 +141,12 @@ class Krea2(ForgeDiffusionEngine):
             return result
 
         scope = () if has_image_conditioning else text_placement(
-            engine, clip_patcher, prompts=missing, conservative=conservative)
+            engine, clip_patcher, prompts = missing, conservative=conservative)
         with placement_scope(clip_patcher.model, scope):
             with text_experiments(engine, enabled=not has_image_conditioning
                                   and native_text_path(engine, clip_patcher), experiments=not conservative):
                 result = self._encode_conditioning(prompt, missing, has_image_conditioning, conservative,
-                                                   experiments=not conservative and not has_image_conditioning
+                                                   experiments = not conservative and not has_image_conditioning
                                                    and native_text_path(engine, clip_patcher))
         if signature is None:
             return result
@@ -172,7 +172,7 @@ class Krea2(ForgeDiffusionEngine):
             # Let the shared loader free only the required capacity; it can
             # partially unload the denoiser instead of discarding all weights.
             memory_management.load_models_gpu([clip_patcher], memory_required=reserve,
-                                               minimum_memory_required=reserve)
+                                               minimum_memory_required = reserve)
         else:
             active_bytes = clip_patcher.model_size() - sum(size for _, size in requested_scope(clip_patcher.model))
             headroom = active_bytes + max(4 * 1024**3, memory_management.minimum_inference_memory())

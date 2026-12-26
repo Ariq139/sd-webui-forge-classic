@@ -164,7 +164,7 @@ def run_krea_text_head(model, x):
     try:
         normalized_weight = norm.fp32_weight(x).to(x.dtype)
         fused = try_native_int8_input_act(linear, x, "rms_norm",
-                                         act_weight=normalized_weight, act_eps=norm.eps)
+                                         act_weight = normalized_weight, act_eps=norm.eps)
     except torch.cuda.OutOfMemoryError:
         fused = None
     if fused is None:
@@ -215,7 +215,7 @@ class SwiGLU(nn.Module):
                     and type(self) is SwiGLU and cache_dependencies_safe(self)):
                 up = (self.up(x) if pair is None else pair[1])
                 fused = try_native_int8_input_act(self.down, (gate, up), "swiglu",
-                                                  residual=residual, residual_scale=residual_scale)
+                                                  residual = residual, residual_scale=residual_scale)
                 if fused is not None:
                     return fused
                 hidden = silu_gate(gate, up) if fusion_enabled(gate) else F.silu(gate).mul_(up)
@@ -285,23 +285,23 @@ class Attention(nn.Module):
             if (type(self) is Attention and (flash_gqa or single_gpu_flag("memory_safeguards"))
                     and attention_function is attention_pytorch):
                 out = try_compact_gqa(q, k, v, mask, transformer_options, flash=flash_gqa,
-                                      rectangular=bool(query_start))
+                                      rectangular = bool(query_start))
             if out is None:
                 from backend.native_gqa import ck_gqa_eligible
                 if (type(self) is Attention and ck_gqa_eligible(
                         attention_function, q, k, v, mask, transformer_options,
-                        rectangular=bool(query_start))):
+                        rectangular = bool(query_start))):
                     # CK 0.2.40+ quantizes grouped K/V natively. Repeating
                     # 16-bit K/V before quantization wastes VRAM and bandwidth.
                     with record_region("forge::krea_ck_compact_gqa"):
                         out = attention_function(
                             q, k, v, self.heads, mask=mask, skip_reshape=True,
-                            transformer_options=transformer_options, enable_gqa=True)
+                            transformer_options = transformer_options, enable_gqa=True)
                 else:
                     keys, values = repeat_kv_for_gqa(k, v, self.heads, 1)
                     out = attention_function(
                         q, keys, values, self.heads, mask=mask, skip_reshape=True,
-                        transformer_options=transformer_options)
+                        transformer_options = transformer_options)
             return out
 
         from backend.krea_batch_policy import batch_guard_active, native_first
@@ -422,7 +422,7 @@ class SingleStreamBlock(nn.Module):
         prescale, preshift, pregate, postscale, postshift, postgate = self.mod(vec)
         if image_start:
             update = self.attn(self.prenorm.modulated(x, prescale, preshift), freqs, mask,
-                               transformer_options=transformer_options, query_start=image_start)
+                               transformer_options = transformer_options, query_start=image_start)
             x = x[:, image_start:].contiguous()
             x.addcmul_(pregate, update)
             del update
@@ -442,7 +442,7 @@ class SingleStreamBlock(nn.Module):
                 # Only the native immutable txt2img loop owns this residual.
                 # On decline the original in-place addcmul is retained.
                 return self.mlp(self.postnorm.modulated(x, postscale, postshift),
-                                residual=x, residual_scale=postgate)
+                                residual = x, residual_scale=postgate)
         x.addcmul_(postgate, self.mlp(self.postnorm.modulated(x, postscale, postshift)))
         return x
 
@@ -590,8 +590,8 @@ class SingleStreamDiT(nn.Module):
                         return project_reference(prepared), grid
                     projected, grid = cached_invariant(
                         self, "krea_reference_projection", ref, transformer_options, compute,
-                        geometry=(signature, tuple(x.shape), x.dtype, x.device, patch),
-                        geometry_only=True, dependencies=(self.first,))
+                        geometry = (signature, tuple(x.shape), x.dtype, x.device, patch),
+                        geometry_only = True, dependencies=(self.first,))
                     refs.append(projected)
                     ref_grids.append(grid)
 
@@ -602,7 +602,7 @@ class SingleStreamDiT(nn.Module):
         from backend.krea_txt2img_cache import persistent_outputs
         t, tvec = persistent_outputs(self, "modulation", timesteps, transformer_options,
                                       (self.tmlp, self.tproj), compute_modulation,
-                                      geometry=(img.dtype, self.tdim))
+                                      geometry = (img.dtype, self.tdim))
 
         def compute_text_features():
             with record_region("forge::krea_text_fusion"):
@@ -624,7 +624,7 @@ class SingleStreamDiT(nn.Module):
             context = compute_text_features()
         else:
             context = cached_krea_text_features(self, context, transformer_options, compute_text_features,
-                                                dependencies=(self.txtfusion, self.txtmlp))
+                                                dependencies = (self.txtfusion, self.txtmlp))
 
         txtlen, imglen = context.shape[1], img.shape[1]
         if _edit:
@@ -661,8 +661,8 @@ class SingleStreamDiT(nn.Module):
         image_only = native_text and ordinary and final_image_queries(self, combined, txtlen, transformer_options)
         with workspace, activation_scratch_scope(scratch_enabled), weight_prefetch_scope(
                 combined.device, transformer_options,
-                enabled=not shard and (not _edit or edit_prefetch) and not self.training and ordinary,
-                owner=self, signature=(tuple(combined.shape), combined.dtype)) as prefetch:
+                enabled = not shard and (not _edit or edit_prefetch) and not self.training and ordinary,
+                owner = self, signature=(tuple(combined.shape), combined.dtype)) as prefetch:
             if prefetch is not None and native_text:
                 prefetch.keep_native_contents = coexist and text_state.immutable()
                 # Cache the advisory mask for this sampler invocation;
@@ -709,7 +709,7 @@ class SingleStreamDiT(nn.Module):
                     with prefetch.compute_scope() if prefetch is not None else nullcontext():
                         if image_only and index == len(self.blocks) - 1:
                             combined = run_stage(block, combined, combined, tvec, freqs, None,
-                                                 transformer_options=transformer_options, image_start=txtlen)
+                                                 transformer_options = transformer_options, image_start=txtlen)
                         else:
                             combined = run_stage(block, combined, combined, tvec, freqs, None, transformer_options=transformer_options)
                 if prefetch is not None:

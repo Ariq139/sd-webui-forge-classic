@@ -73,7 +73,7 @@ def merge_lora_to_weight(patches: list[tuple], weight: torch.Tensor, key: str, c
             if (type(v) is LoRAAdapter and identity_function and offset is None
                     and single_gpu_flag("memory_safeguards")):
                 output = v.calculate_weight(weight, key, strength, strength_model, offset, function,
-                                            computation_dtype, bounded=True)
+                                            computation_dtype, bounded = True)
             else:
                 output = v.calculate_weight(weight, key, strength, strength_model, offset, function, computation_dtype)
             if output is None:

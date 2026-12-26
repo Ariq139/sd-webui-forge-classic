@@ -246,7 +246,7 @@ from backend.performance_profile import configure_performance, detect_hardware, 
 
 primary_device = get_torch_device()
 hardware = detect_hardware(torch, ck, primary_device,
-                           vram_bytes=int(total_vram * 1024**2), ram_bytes=int(total_ram * 1024**2))
+                           vram_bytes = int(total_vram * 1024**2), ram_bytes=int(total_ram * 1024**2))
 additional_devices = {}
 if not args.disable_auto_performance and not args.deterministic and primary_device.type in ("cuda", "xpu"):
     # Probe only the devices selected for this job, never enlist an idle GPU.
@@ -264,7 +264,7 @@ if not args.disable_auto_performance and not args.deterministic and primary_devi
             if device == primary_device or str(device) in additional_devices or not 0 <= device.index < api.device_count():
                 continue
             additional_devices[str(device)] = detect_hardware(
-                torch, ck, device, vram_bytes=get_total_memory(device), ram_bytes=int(total_ram * 1024**2))
+                torch, ck, device, vram_bytes = get_total_memory(device), ram_bytes=int(total_ram * 1024**2))
         except (RuntimeError, AttributeError, TypeError, ValueError, AssertionError):
             logger.warning("Performance capability probe unavailable for %s; retaining baseline on that device", value)
 profile = configure_performance(args, **hardware, device_key=str(primary_device), additional_devices=additional_devices)

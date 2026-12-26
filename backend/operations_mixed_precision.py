@@ -307,13 +307,13 @@ def _load_quantized_module(module: torch.nn.Module, super_load, state_dict: dict
                 params = layout_cls.Params(**scales, orig_dtype=compute_dtype, orig_shape=module._orig_shape)
                 module.weight = torch.nn.Parameter(
                     QuantizedTensor(weight.to(device=device, dtype=qconfig["storage_t"]), module.layout_type, params),
-                    requires_grad=False,
+                    requires_grad = False,
                 )
         else:
             params = layout_cls.Params(**scales, orig_dtype=compute_dtype, orig_shape=module._orig_shape)
             module.weight = torch.nn.Parameter(
                 QuantizedTensor(weight.to(device=device, dtype=qconfig["storage_t"]), module.layout_type, params),
-                requires_grad=False,
+                requires_grad = False,
             )
 
         if load_extra_params:
@@ -512,8 +512,8 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                                 and getattr(weight._params, "convrot_groupsize", 256) == 256):
                             raw_weight, scale = TensorWiseINT8Layout.get_plain_tensors(weight)
                             output = try_shared_int8_linear(input, raw_weight, scale, bias,
-                                                            convrot=getattr(weight._params, "convrot", False),
-                                                            transposed=getattr(weight._params, "transposed", False), module=self)
+                                                            convrot = getattr(weight._params, "convrot", False),
+                                                            transposed = getattr(weight._params, "transposed", False), module=self)
                         if (output is None and weight_only_quant and activation_loras is None
                                 and feature_value(cli_args, "remaining_experiments")):
                             from backend.chunked_int8_projection import try_chunked_int8
@@ -526,7 +526,7 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
 
                 if activation_loras is not None:
                     output = apply_activation_space_lora(output, lora_input, activation_loras,
-                                                         owned_output=is_native_mixed_linear(self)
+                                                         owned_output = is_native_mixed_linear(self)
                                                          and torch.nn.functional.linear is _NATIVE_TORCH_LINEAR
                                                          and weights_manual_cast is _NATIVE_WEIGHTS_MANUAL_CAST)
                 return output
@@ -811,7 +811,7 @@ def linear_input_act(linear: torch.nn.Linear, x: torch.Tensor, input_act: str, a
     from backend.single_gpu_fastpaths import single_gpu_flag
     if single_gpu_flag("krea_comfy_memory") and input_act in ("rms_norm", "situ"):
         compound = try_native_int8_input_act(linear, x, input_act, act_weight=act_weight,
-                                            act_eps=act_eps, residual=residual, residual_scale=residual_scale)
+                                            act_eps = act_eps, residual=residual, residual_scale=residual_scale)
         if compound is not None:
             return compound
     weight = linear.weight
@@ -850,18 +850,18 @@ def linear_input_act(linear: torch.nn.Linear, x: torch.Tensor, input_act: str, a
                 scale,
                 bias,
                 x.dtype,
-                convrot=getattr(weight._params, "convrot", False),
-                convrot_groupsize=getattr(weight._params, "convrot_groupsize", 256),
-                input_act=input_act,
-                input_act_weight=act_weight,
-                input_act_eps=act_eps,
-                residual=residual,
-                residual_scale=residual_scale,
+                convrot = getattr(weight._params, "convrot", False),
+                convrot_groupsize = getattr(weight._params, "convrot_groupsize", 256),
+                input_act = input_act,
+                input_act_weight = act_weight,
+                input_act_eps = act_eps,
+                residual = residual,
+                residual_scale = residual_scale,
             )
 
 
 def try_native_int8_input_act(linear, x, input_act, *, act_weight=None, act_eps=0.0,
-                             residual=None, residual_scale=None):
+                             residual = None, residual_scale=None):
     """Opt-in activation fusion only for the pinned native ConvRot implementation.
 
     Unlike linear_input_act, this helper deliberately does not bypass the
@@ -995,9 +995,9 @@ def try_native_int8_input_act(linear, x, input_act, *, act_weight=None, act_eps=
         else:
             packed = x
         kwargs = dict(x=packed, weight=raw, weight_scale=scale, bias=bias,
-                      out_dtype=packed.dtype, convrot=True, convrot_groupsize=256,
-                      input_act=input_act, input_act_weight=act_weight, input_act_eps=act_eps,
-                      residual=residual, residual_scale=residual_scale)
+                      out_dtype = packed.dtype, convrot=True, convrot_groupsize=256,
+                      input_act = input_act, input_act_weight=act_weight, input_act_eps=act_eps,
+                      residual = residual, residual_scale=residual_scale)
         try:
             if registry.get_capable_backend("int8_linear", kwargs) != "cuda":
                 return None

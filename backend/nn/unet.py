@@ -202,8 +202,8 @@ class CrossAttention(nn.Module):
             k, v = cached_invariant(
                 self, "unet_cross_kv", context, cache_options,
                 lambda: (self.to_k(context), self.to_v(context)),
-                geometry=(self.heads, self.dim_head, context.data_ptr()), bounded=True,
-                dependencies=(self.to_k, self.to_v))
+                geometry = (self.heads, self.dim_head, context.data_ptr()), bounded=True,
+                dependencies = (self.to_k, self.to_v))
         else:
             k = self.to_k(context)
             if value is not None:

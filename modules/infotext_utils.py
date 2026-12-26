@@ -288,7 +288,7 @@ def _connect_completed_params_button(button, request, source_tab, destination, p
 
     button.click(fn=send_completed, inputs=[request], outputs=outputs,
                  js=f"() => forgeCompletedActionRequest({json.dumps(source_tab)}, {json.dumps(destination)})",
-                 queue=False, show_progress=False, api_name=False, trigger_mode="once").success(
+                 queue = False, show_progress=False, api_name=False, trigger_mode="once").success(
                      fn=None, js=f"() => switch_to_{destination}()", queue=False, show_progress=False)
 
 

@@ -483,8 +483,8 @@ class QwenImageTransformer2DModel(nn.Module):
             from backend.sampling.invariant_cache import cached_invariant
             encoder_hidden_states = cached_invariant(self, "qwen_text_projection", encoder_hidden_states,
                 transformer_options, lambda: self.txt_in(self.txt_norm(encoder_hidden_states)),
-                clone=True, bounded=True, geometry=(hidden_states.dtype, hidden_states.device),
-                dependencies=(self.txt_norm, self.txt_in))
+                clone = True, bounded=True, geometry=(hidden_states.dtype, hidden_states.device),
+                dependencies = (self.txt_norm, self.txt_in))
         else:
             encoder_hidden_states = self.txt_norm(encoder_hidden_states)
             encoder_hidden_states = self.txt_in(encoder_hidden_states)
@@ -517,11 +517,11 @@ class QwenImageTransformer2DModel(nn.Module):
             else:
                 with torch.cuda.device(hidden_states.device) if shard else nullcontext():
                     encoder_hidden_states, hidden_states = run_stage(block, hidden_states,
-                        hidden_states=hidden_states,
-                        encoder_hidden_states=encoder_hidden_states,
-                        encoder_hidden_states_mask=encoder_hidden_states_mask,
-                        temb=temb,
-                        image_rotary_emb=image_rotary_emb,
+                        hidden_states = hidden_states,
+                        encoder_hidden_states = encoder_hidden_states,
+                        encoder_hidden_states_mask = encoder_hidden_states_mask,
+                        temb = temb,
+                        image_rotary_emb = image_rotary_emb,
                     )
 
             if "double_block" in patches:

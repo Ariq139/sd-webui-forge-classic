@@ -164,10 +164,10 @@ def run_postprocessing_video(_mode, _img, _folder, _in_dir, _out_dir, _show, vid
                 path = images.save_video(
                     os.path.splitext(os.path.basename(video_input))[0],
                     chain((first,), frames),
-                    fps=fps,
-                    basename=None,
-                    info=infotext,
-                    audio_copy=video_input,
+                    fps = fps,
+                    basename = None,
+                    info = infotext,
+                    audio_copy = video_input,
                 )
                 status = f"Saved: {path}"
             else:

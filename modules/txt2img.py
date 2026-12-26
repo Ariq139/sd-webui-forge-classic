@@ -51,34 +51,34 @@ def txt2img_create_processing(id_task: str, request: gr.Request, prompt: str, ne
         enable_hr = True
 
     p = processing.StableDiffusionProcessingTxt2Img(
-        outpath_samples=opts.outdir_samples or opts.outdir_txt2img_samples,
-        outpath_grids=opts.outdir_grids or opts.outdir_txt2img_grids,
-        prompt=prompt,
-        styles=prompt_styles,
-        negative_prompt=negative_prompt,
-        batch_size=batch_size,
-        n_iter=n_iter,
-        infinite_generation=infinite_generation,
-        cfg_scale=cfg_scale,
-        distilled_cfg_scale=distilled_cfg_scale,
-        width=width,
-        height=height,
-        enable_hr=enable_hr,
-        denoising_strength=denoising_strength,
-        hr_scale=hr_scale,
-        hr_upscaler=hr_upscaler,
-        hr_second_pass_steps=hr_second_pass_steps,
-        hr_resize_x=hr_resize_x,
-        hr_resize_y=hr_resize_y,
-        hr_checkpoint_name=None if hr_checkpoint_name == "Use same checkpoint" else hr_checkpoint_name,
-        hr_additional_modules=hr_additional_modules,
-        hr_sampler_name=None if hr_sampler_name == "Use same sampler" else hr_sampler_name,
-        hr_scheduler=None if hr_scheduler == "Use same scheduler" else hr_scheduler,
-        hr_prompt=hr_prompt,
-        hr_negative_prompt=hr_negative_prompt,
-        hr_cfg=hr_cfg,
-        hr_distilled_cfg=hr_distilled_cfg,
-        override_settings=override_settings,
+        outpath_samples = opts.outdir_samples or opts.outdir_txt2img_samples,
+        outpath_grids = opts.outdir_grids or opts.outdir_txt2img_grids,
+        prompt = prompt,
+        styles = prompt_styles,
+        negative_prompt = negative_prompt,
+        batch_size = batch_size,
+        n_iter = n_iter,
+        infinite_generation = infinite_generation,
+        cfg_scale = cfg_scale,
+        distilled_cfg_scale = distilled_cfg_scale,
+        width = width,
+        height = height,
+        enable_hr = enable_hr,
+        denoising_strength = denoising_strength,
+        hr_scale = hr_scale,
+        hr_upscaler = hr_upscaler,
+        hr_second_pass_steps = hr_second_pass_steps,
+        hr_resize_x = hr_resize_x,
+        hr_resize_y = hr_resize_y,
+        hr_checkpoint_name = None if hr_checkpoint_name == "Use same checkpoint" else hr_checkpoint_name,
+        hr_additional_modules = hr_additional_modules,
+        hr_sampler_name = None if hr_sampler_name == "Use same sampler" else hr_sampler_name,
+        hr_scheduler = None if hr_scheduler == "Use same scheduler" else hr_scheduler,
+        hr_prompt = hr_prompt,
+        hr_negative_prompt = hr_negative_prompt,
+        hr_cfg = hr_cfg,
+        hr_distilled_cfg = hr_distilled_cfg,
+        override_settings = override_settings,
     )
 
     p.scripts = modules.scripts.scripts_txt2img
@@ -200,8 +200,8 @@ def txt2img_function(id_task: str, request: gr.Request, *args, _native_seed=None
                 raise ValueError("LTX-2.3 supports one video per request; set Batch Count to 1.")
             negative_prompt = shared.prompt_styles.apply_negative_styles_to_prompt(native["negative_prompt"], native["prompt_styles"] or [])
             video_path, status = generate_from_preset(
-                prompt, negative_prompt, width=width, height=height,
-                frames=batch_size, guidance=guidance, steps=steps, seed=seed,
+                prompt, negative_prompt, width = width, height=height,
+                frames = batch_size, guidance=guidance, steps=steps, seed=seed,
             )
             if not video_path:
                 return gr.skip(), gr.skip(), gr.skip(), gr.skip(), plaintext_to_html(status)
@@ -214,8 +214,8 @@ def txt2img_function(id_task: str, request: gr.Request, *args, _native_seed=None
         from modules.ui_ideogram import generate_from_preset
 
         images, status = generate_from_preset(
-            prompt, width=width, height=height,
-            num_images=count * batch_size, steps=steps, guidance=guidance, seed=seed,
+            prompt, width = width, height=height,
+            num_images = count * batch_size, steps=steps, guidance=guidance, seed=seed,
         )
         if not images:
             return gr.skip(), gr.skip(), gr.skip(), gr.skip(), plaintext_to_html(status)

@@ -224,8 +224,8 @@ def weights_manual_cast(
             weight = memory_management.cast_to(
                 layer.weight,
                 **weight_args,
-                copy=weight_has_function,
-                context=context if layer.weight.device != target_device else None,
+                copy = weight_has_function,
+                context = context if layer.weight.device != target_device else None,
             )
             if ticket is not None:
                 ticket.finish()
@@ -237,8 +237,8 @@ def weights_manual_cast(
             bias = memory_management.cast_to(
                 layer.bias,
                 **bias_args,
-                copy=bias_has_function,
-                context=context if layer.bias.device != target_device else None,
+                copy = bias_has_function,
+                context = context if layer.bias.device != target_device else None,
             )
 
     if offload_stream is not None:
@@ -629,7 +629,7 @@ class ForgeOperationsGGUF(ForgeOperations):
                     and not isinstance(x, QuantizedTensor)):
                 activation_loras = activation_space_lora_patches(
                     self.weight_function, self.bias_function, self.weight.shape[1], self.weight.shape[0],
-                    allow_low_vram=type(self) is ForgeOperationsGGUF.Linear
+                    allow_low_vram = type(self) is ForgeOperationsGGUF.Linear
                     and not torch.is_grad_enabled() and not self.training
                     and weights_manual_cast is _NATIVE_WEIGHTS_MANUAL_CAST
                     and torch.nn.functional.linear is _NATIVE_TORCH_LINEAR)
@@ -644,7 +644,7 @@ class ForgeOperationsGGUF(ForgeOperations):
                     quantized_input,
                     skip_weight_dtype=True,
                     skip_bias_dtype=True,
-                    skip_weight_functions=activation_loras is not None,
+                    skip_weight_functions = activation_loras is not None,
                 )
                 with main_stream_worker(weight, bias, signal):
                     output = torch.nn.functional.linear(quantized_input, weight, bias)
@@ -675,9 +675,9 @@ class ForgeOperationsGGUF(ForgeOperations):
                 def run_prepared():
                     # Read-only packed kernels need no extra resident copy.
                     weight, bias, signal = weights_manual_cast(
-                        self, x, weight_fn=None if bounded else lambda value: value,
-                        skip_weight_dtype=True, skip_bias_dtype=True,
-                        skip_weight_functions=activation_loras is not None
+                        self, x, weight_fn = None if bounded else lambda value: value,
+                        skip_weight_dtype = True, skip_bias_dtype=True,
+                        skip_weight_functions = activation_loras is not None
                     )
                     with main_stream_worker(weight, bias, signal):
                         fast_output = try_packed_linear_with_recovery(weight, x, bias, allow_chunked=not bounded)
@@ -710,7 +710,7 @@ class ForgeOperationsGGUF(ForgeOperations):
 
             weight_fn = (lambda weight: dequantize_tensor(weight, input=x)) if args.enable_triton_backend else dequantize_tensor
             weight, bias, signal = weights_manual_cast(self, x, weight_fn=weight_fn, skip_bias_dtype=True,
-                                                       skip_weight_functions=activation_loras is not None)
+                                                       skip_weight_functions = activation_loras is not None)
             with main_stream_worker(weight, bias, signal):
                 with record_region("forge::gguf_dequantized_linear"):
                     output = torch.nn.functional.linear(x, weight, bias)
@@ -791,7 +791,7 @@ class ForgeOperationsGGUF(ForgeOperations):
                     # Patched/unsupported calls retain the eager dense
                     # semantics, including FP16 rounding before the cast.
                     weight, bias, signal = weights_manual_cast(self, x, weight_fn=dequantize_tensor,
-                                                               skip_weight_dtype=True, skip_bias_dtype=True)
+                                                               skip_weight_dtype = True, skip_bias_dtype=True)
                     with main_stream_worker(weight, bias, signal):
                         return torch.nn.functional.embedding(x, weight, self.padding_idx, self.max_norm,
                                                              self.norm_type, self.scale_grad_by_freq, self.sparse).to(self._dtype)
@@ -843,7 +843,7 @@ def fp8_linear(self: torch.nn.Linear, input: torch.Tensor, *, skip_weight_functi
     scale_input = torch.ones((), device=input.device, dtype=torch.float32)
 
     w, bias, signal = weights_manual_cast(self, input, dtype=dtype,
-                                         skip_weight_functions=skip_weight_functions)
+                                         skip_weight_functions = skip_weight_functions)
 
     with main_stream_worker(w, bias, signal):
         # A LoRA residual must read the original, unclamped activation.
@@ -1012,7 +1012,7 @@ def using_forge_operations(
 
         _full: bool = extra_dtype.pop("TE", False)  # https://github.com/Comfy-Org/ComfyUI/blob/v0.16.4/comfy/sd1_clip.py#L114
         operations = mixed_precision_ops(quant_config=extra_dtype, compute_dtype=_dtype, full_precision_mm=_full,
-                                         disabled=disabled, device_quant_formats=local_formats)
+                                         disabled = disabled, device_quant_formats=local_formats)
 
     if operations is None:
         if extra_dtype in ["gguf"]:

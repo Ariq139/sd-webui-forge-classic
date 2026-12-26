@@ -203,7 +203,7 @@ def _load_detected_vae(state_dict: dict[str, torch.Tensor], vae_format: str):
                 base_dim,
                 ".residual.0.gamma",
                 ".residual.2.weight",
-                temporal=True,
+                temporal = True,
             )
         )
         config = {
@@ -690,7 +690,7 @@ def load_huggingface_component(guess, component_name, lib_name, cls_name, repo_p
                                 memory_management.get_free_memory(torch.device("cuda", secondary_index))]
                     free_host = memory_management.get_free_memory(torch.device("cpu"))
                     auto_mode = automatic_multi_gpu_mode(state_dict, free_gpu, free_host, memory_management.minimum_inference_memory(),
-                                                         replicas_supported=can_replicate, sharding_supported=can_shard)
+                                                         replicas_supported = can_replicate, sharding_supported=can_shard)
                 except Exception:
                     logger.exception("Automatic multi-GPU memory check failed; using a single device")
                     auto_mode = "single"
@@ -774,8 +774,8 @@ def load_huggingface_component(guess, component_name, lib_name, cls_name, repo_p
                     quant_devices = (torch.device("cuda", second_index),) if multi_device_model else ()
                     with using_forge_operations(
                         **to_args, manual_cast_enabled=need_manual_cast, sd_dtype=state_dict_dtype,
-                        extra_dtype=quant_config, quant_compute_dtype=computation_dtype if multi_device_model else None,
-                        quant_devices=quant_devices, sharded_quant_dispatch=sharded_model,
+                        extra_dtype = quant_config, quant_compute_dtype=computation_dtype if multi_device_model else None,
+                        quant_devices = quant_devices, sharded_quant_dispatch=sharded_model,
                     ):
                         model = model_loader(unet_config)
 
@@ -1117,7 +1117,7 @@ def _load_diffuser(path: os.PathLike, load_file=load_torch_file):
 
 
 def split_state_dict(path: os.PathLike, additional_state_dicts: list[os.PathLike] = None, *, load_file=None,
-                     native_safetensors_reader=False):
+                     native_safetensors_reader = False):
     load_file = load_torch_file if load_file is None else load_file
     try:
         if ((load_file is load_torch_file or native_safetensors_reader)
@@ -1314,8 +1314,8 @@ def forge_loader(sd: os.PathLike, additional_state_dicts: list[os.PathLike] = No
                         return load_torch_file(path, **kwargs)
                     return plan.load_file(path, **kwargs)
                 state_dicts, estimated_config = split_state_dict(sd, additional_state_dicts=additional_state_dicts,
-                                                                 load_file=mixed_source,
-                                                                 native_safetensors_reader=True)
+                                                                 load_file = mixed_source,
+                                                                 native_safetensors_reader = True)
                 if (type(estimated_config) not in supported or getattr(estimated_config, "nunchaku", False)
                         or not component_metadata_supported(state_dicts)):
                     raise MetadataPlanUnsupported("Unaudited component routing")

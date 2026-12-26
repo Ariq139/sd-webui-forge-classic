@@ -189,9 +189,9 @@ def create_override_settings_dropdown(tabname, row):
     dropdown = gr.Dropdown([], label="Override settings", visible=False, elem_id=f"{tabname}_override_settings", multiselect=True)
 
     dropdown.change(
-        fn=lambda x: gr.update(visible=bool(x)),
-        inputs=[dropdown],
-        outputs=[dropdown],
+        fn = lambda x: gr.update(visible=bool(x)),
+        inputs = [dropdown],
+        outputs = [dropdown],
     )
 
     return dropdown
@@ -261,11 +261,11 @@ def create_ui():
                                 with enable_hr.extra():
                                     with gr.Row(elem_classes="input-accordion-extra-row"):
                                         hr_upscaler = gr.Dropdown(
-                                            label="Upscaler",
-                                            elem_id="txt2img_hr_upscaler",
-                                            choices=[*shared.latent_upscale_modes, *[x.name for x in shared.sd_upscalers]],
-                                            value=shared.latent_upscale_default_mode,
-                                            min_width=160,
+                                            label = "Upscaler",
+                                            elem_id = "txt2img_hr_upscaler",
+                                            choices = [*shared.latent_upscale_modes, *[x.name for x in shared.sd_upscalers]],
+                                            value = shared.latent_upscale_default_mode,
+                                            min_width = 160,
                                         )
                                         hr_final_resolution = FormHTML(value="", elem_id="txtimg_hr_finalres", label="Upscaled resolution")
 
@@ -341,16 +341,16 @@ def create_ui():
                 event = component.release if isinstance(component, gr.Slider) else component.change
 
                 event(
-                    fn=calc_resolution_hires,
-                    inputs=hr_resolution_preview_inputs,
-                    outputs=[hr_final_resolution],
-                    show_progress=False,
+                    fn = calc_resolution_hires,
+                    inputs = hr_resolution_preview_inputs,
+                    outputs = [hr_final_resolution],
+                    show_progress = False,
                 )
                 event(
                     None,
-                    _js="onCalcResolutionHires",
-                    inputs=hr_resolution_preview_inputs,
-                    show_progress=False,
+                    _js = "onCalcResolutionHires",
+                    inputs = hr_resolution_preview_inputs,
+                    show_progress = False,
                 )
 
             output_panel = create_output_panel("txt2img", opts.outdir_txt2img_samples, toprow)
@@ -395,12 +395,12 @@ def create_ui():
             ]
 
             txt2img_args = dict(
-                fn=wrap_gradio_gpu_call(modules.txt2img.txt2img, extra_outputs=[None, None, "", ""], result_tab="txt2img"),
+                fn = wrap_gradio_gpu_call(modules.txt2img.txt2img, extra_outputs=[None, None, "", ""], result_tab="txt2img"),
                 _js=f"(...args) => submitGeneration('txt2img', args.slice(0, {len(txt2img_inputs)}), false, {json.dumps(txt2img_workspace)})",
-                trigger_mode="multiple",
-                inputs=txt2img_inputs,
-                outputs=txt2img_outputs,
-                show_progress="hidden",
+                trigger_mode = "multiple",
+                inputs = txt2img_inputs,
+                outputs = txt2img_outputs,
+                show_progress = "hidden",
             )
 
             toprow.prompt.submit(**txt2img_args)
@@ -408,31 +408,31 @@ def create_ui():
 
             txt2img_upscale_inputs = txt2img_inputs[0:1] + [output_panel.gallery, dummy_component_number, output_panel.generation_info] + txt2img_inputs[1:]
             output_panel.button_upscale.click(
-                fn=wrap_gradio_gpu_call(modules.txt2img.txt2img_upscale_ui, extra_outputs=[gr.skip(), gr.skip(), gr.skip(), gr.skip()], result_tab="txt2img"),
+                fn = wrap_gradio_gpu_call(modules.txt2img.txt2img_upscale_ui, extra_outputs=[gr.skip(), gr.skip(), gr.skip(), gr.skip()], result_tab="txt2img"),
                 _js=f"(...args) => submitGeneration('txt2img', args.slice(0, {len(txt2img_upscale_inputs)}), true)",
-                trigger_mode="multiple",
-                inputs=txt2img_upscale_inputs,
-                outputs=txt2img_outputs,
-                show_progress="hidden",
+                trigger_mode = "multiple",
+                inputs = txt2img_upscale_inputs,
+                outputs = txt2img_outputs,
+                show_progress = "hidden",
             )
 
             res_switch_btn.click(lambda w, h: (h, w), inputs=[width, height], outputs=[width, height], show_progress=False)
 
             toprow.restore_progress_button.click(
-                fn=lambda token: progress.restore_ui_result(token, "txt2img"),
-                _js="restoreProgressTxt2img",
-                queue=False,
-                trigger_mode="multiple",
-                api_name=False,
-                inputs=[dummy_component],
-                outputs=[
+                fn = lambda token: progress.restore_ui_result(token, "txt2img"),
+                _js = "restoreProgressTxt2img",
+                queue = False,
+                trigger_mode = "multiple",
+                api_name = False,
+                inputs = [dummy_component],
+                outputs = [
                     output_panel.gallery,
                     output_panel.player,
                     output_panel.generation_info,
                     output_panel.infotext,
                     output_panel.html_log,
                 ],
-                show_progress="hidden",
+                show_progress = "hidden",
             )
 
             txt2img_paste_fields = [
@@ -467,10 +467,10 @@ def create_ui():
             parameters_copypaste.add_paste_fields("txt2img", None, txt2img_paste_fields, override_settings)
             parameters_copypaste.register_paste_params_button(
                 parameters_copypaste.ParamBinding(
-                    paste_button=toprow.paste,
-                    tabname="txt2img",
-                    source_text_component=toprow.prompt,
-                    negative_prompt_component=toprow.negative_prompt,
+                    paste_button = toprow.paste,
+                    tabname = "txt2img",
+                    source_text_component = toprow.prompt,
+                    negative_prompt_component = toprow.negative_prompt,
                 )
             )
 
@@ -580,12 +580,12 @@ def create_ui():
 
                         for button, name, elem in copy_image_buttons:
                             button.click(
-                                fn=copyCanvas_img2img,
-                                inputs=[elem.background, elem.foreground, img2img_selected_tab],
-                                outputs=[copy_image_destinations[name].background, copy_image_destinations[name].foreground],
+                                fn = copyCanvas_img2img,
+                                inputs = [elem.background, elem.foreground, img2img_selected_tab],
+                                outputs = [copy_image_destinations[name].background, copy_image_destinations[name].foreground],
                             )
                             button.click(
-                                fn=None,
+                                fn = None,
                                 _js=f"switch_to_{name.replace(' ', '_')}",
                             )
 
@@ -616,11 +616,11 @@ def create_ui():
                                             button_update_resize_to = gr.Button(visible=False, elem_id="img2img_update_resize_to")
 
                                     on_change_args = dict(
-                                        fn=resize_from_to_html,
-                                        _js="currentImg2imgSourceResolution",
-                                        inputs=[dummy_component, dummy_component, scale_by],
-                                        outputs=scale_by_html,
-                                        show_progress=False,
+                                        fn = resize_from_to_html,
+                                        _js = "currentImg2imgSourceResolution",
+                                        inputs = [dummy_component, dummy_component, scale_by],
+                                        outputs = scale_by_html,
+                                        show_progress = False,
                                     )
 
                                     scale_by.change(**on_change_args)
@@ -705,10 +705,10 @@ def create_ui():
 
             for i, elem in enumerate(img2img_tabs):
                 elem.select(
-                    fn=lambda tab=i: select_img2img_tab(tab),
-                    outputs=[inpaint_controls, mask_alpha],
-                    queue=False,
-                    show_progress="hidden",
+                    fn = lambda tab=i: select_img2img_tab(tab),
+                    outputs = [inpaint_controls, mask_alpha],
+                    queue = False,
+                    show_progress = "hidden",
                 )
 
             output_panel = create_output_panel("img2img", opts.outdir_img2img_samples, toprow)
@@ -760,18 +760,18 @@ def create_ui():
             mode_positions = [submit_img2img_inputs.index(component) for component in
                               (img2img_selected_tab, selected_scale_tab, img2img_batch_source_type)]
             img2img_args = dict(
-                fn=wrap_gradio_gpu_call(modules.img2img.img2img, extra_outputs=[None, None, "", ""], result_tab="img2img"),
+                fn = wrap_gradio_gpu_call(modules.img2img.img2img, extra_outputs=[None, None, "", ""], result_tab="img2img"),
                 _js=f"(...args) => submitGeneration('img2img', forgeImg2imgSubmitArgs(args.slice(0, {len(submit_img2img_inputs)}), {json.dumps(mode_positions)}), false, {json.dumps(img2img_workspace)})",
-                trigger_mode="multiple",
-                inputs=submit_img2img_inputs,
-                outputs=[
+                trigger_mode = "multiple",
+                inputs = submit_img2img_inputs,
+                outputs = [
                     output_panel.gallery,
                     output_panel.player,
                     output_panel.generation_info,
                     output_panel.infotext,
                     output_panel.html_log,
                 ],
-                show_progress="hidden",
+                show_progress = "hidden",
             )
 
             toprow.prompt.submit(**img2img_args)
@@ -780,28 +780,28 @@ def create_ui():
             res_switch_btn.click(lambda w, h: (h, w), inputs=[width, height], outputs=[width, height], show_progress=False)
 
             detect_image_size_btn.click(
-                fn=lambda w, h: (w or gr.skip(), h or gr.skip()),
-                _js="currentImg2imgDetectedResolution",
-                inputs=[dummy_component, dummy_component],
-                outputs=[width, height],
-                show_progress=False,
+                fn = lambda w, h: (w or gr.skip(), h or gr.skip()),
+                _js = "currentImg2imgDetectedResolution",
+                inputs = [dummy_component, dummy_component],
+                outputs = [width, height],
+                show_progress = False,
             )
 
             toprow.restore_progress_button.click(
-                fn=lambda token: progress.restore_ui_result(token, "img2img"),
-                _js="restoreProgressImg2img",
-                queue=False,
-                trigger_mode="multiple",
-                api_name=False,
-                inputs=[dummy_component],
-                outputs=[
+                fn = lambda token: progress.restore_ui_result(token, "img2img"),
+                _js = "restoreProgressImg2img",
+                queue = False,
+                trigger_mode = "multiple",
+                api_name = False,
+                inputs = [dummy_component],
+                outputs = [
                     output_panel.gallery,
                     output_panel.player,
                     output_panel.generation_info,
                     output_panel.infotext,
                     output_panel.html_log,
                 ],
-                show_progress="hidden",
+                show_progress = "hidden",
             )
 
             img2img_paste_fields = [
@@ -827,10 +827,10 @@ def create_ui():
             parameters_copypaste.add_paste_fields("inpaint", init_img_with_mask.background, img2img_paste_fields, override_settings)
             parameters_copypaste.register_paste_params_button(
                 parameters_copypaste.ParamBinding(
-                    paste_button=toprow.paste,
-                    tabname="img2img",
-                    source_text_component=toprow.prompt,
-                    negative_prompt_component=toprow.negative_prompt,
+                    paste_button = toprow.paste,
+                    tabname = "img2img",
+                    source_text_component = toprow.prompt,
+                    negative_prompt_component = toprow.negative_prompt,
                 )
             )
 
@@ -868,17 +868,17 @@ def create_ui():
                 for tabname, button in buttons.items():
                     parameters_copypaste.register_paste_params_button(
                         parameters_copypaste.ParamBinding(
-                            paste_button=button,
-                            tabname=tabname,
-                            source_text_component=generation_info,
-                            source_image_component=image,
+                            paste_button = button,
+                            tabname = tabname,
+                            source_text_component = generation_info,
+                            source_image_component = image,
                         )
                     )
 
         image.change(
-            fn=wrap_gradio_call_no_job(modules.extras.run_pnginfo),
-            inputs=[image],
-            outputs=[html, generation_info, html2],
+            fn = wrap_gradio_call_no_job(modules.extras.run_pnginfo),
+            inputs = [image],
+            outputs = [html, generation_info, html2],
         )
 
     modelmerger_ui = ui_checkpoint_merger.UiCheckpointMerger()
@@ -925,7 +925,7 @@ def create_ui():
             'Initializing WebUI… Loading interface scripts.</span>'
             '<button class="forge-startup-retry" type="button" hidden>Retry connection</button>'
             '</div>',
-            elem_id="forge_startup_notice", show_label=False,
+            elem_id = "forge_startup_notice", show_label=False,
         )
         settings.add_quicksettings()
 

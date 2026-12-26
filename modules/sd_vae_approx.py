@@ -119,4 +119,4 @@ def try_cheap_approximation_batch(samples):
     if reshape is not None or factors.shape != (3, samples.shape[1]):
         return None
     return torch.nn.functional.linear(samples.movedim(1, -1), factors.to(samples),
-                                      bias=None if bias is None else bias.to(samples))
+                                      bias = None if bias is None else bias.to(samples))

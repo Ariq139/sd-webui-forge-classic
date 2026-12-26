@@ -79,14 +79,14 @@ class CFGDenoiser(torch.nn.Module):
         if cond is None:
             return None
         keys = tuple(condition_source_key(cls._selected_schedule_entry(schedule, step).cond,
-                                          prompt_parser.DictWithShape, native_only=native_only) for schedule in cond)
+                                          prompt_parser.DictWithShape, native_only = native_only) for schedule in cond)
         return keys if all(key is not None for key in keys) else None
 
     @classmethod
     def _multicond_cache_key(cls, cond, step, *, native_only=False):
         keys = tuple(
             tuple((condition_source_key(cls._selected_schedule_entry(item.schedules, step).cond,
-                                        prompt_parser.DictWithShape, native_only=native_only), item.weight) for item in batch)
+                                        prompt_parser.DictWithShape, native_only = native_only), item.weight) for item in batch)
             for batch in cond.batch
         )
         return keys if all(key is not None and type(weight) in (int, float)
@@ -193,7 +193,7 @@ class CFGDenoiser(torch.nn.Module):
                         and schedule_options_safe(options.get("transformer_options", {}))
                         and cache_dependencies_safe(model.diffusion_model))
         cond_composition, cond, uncond = self._reconstruction_cache.get(
-            schedule_key, cond, uncond, reconstruct, enabled=eligible)
+            schedule_key, cond, uncond, reconstruct, enabled = eligible)
 
         if self.mask is not None:
             predictor = self.inner_model.inner_model.forge_objects.unet.model.predictor
@@ -230,14 +230,14 @@ class CFGDenoiser(torch.nn.Module):
         with phase("denoiser/first evaluation"), record_region("forge::denoiser_eval"):
             denoised = sampling_function(
                 self,
-                denoiser_params=denoiser_params,
-                cond_scale=cond_scale,
-                cond_composition=cond_composition,
-                extra_model_options=extra_model_options,
-                condition_cache=condition_cache,
-                cond_cache_key=cond_cache_key,
-                uncond_cache_key=uncond_cache_key,
-                return_full=False,
+                denoiser_params = denoiser_params,
+                cond_scale = cond_scale,
+                cond_composition = cond_composition,
+                extra_model_options = extra_model_options,
+                condition_cache = condition_cache,
+                cond_cache_key = cond_cache_key,
+                uncond_cache_key = uncond_cache_key,
+                return_full = False,
             )
         finish_preparation()
 

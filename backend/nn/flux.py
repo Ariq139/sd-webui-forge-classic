@@ -580,7 +580,7 @@ class SingleStreamBlock(nn.Module):
         if type(self) is SingleStreamBlock and modulation_dims is None:
             projected = try_modulated_projection(x, self.pre_norm, mod.scale, mod.shift, self.linear1, transformer_options,
                 lambda piece: self.linear1(apply_norm_scale_shift(self.pre_norm, piece, mod.scale, mod.shift)),
-                split_widths=(3 * self.hidden_size, self.mlp_hidden_dim_first) if single_gpu_flag("krea_comfy_memory") else None)
+                split_widths = (3 * self.hidden_size, self.mlp_hidden_dim_first) if single_gpu_flag("krea_comfy_memory") else None)
         if projected is None:
             projected = self.linear1(apply_norm_scale_shift(self.pre_norm, x, mod.scale, mod.shift, modulation_dims))
         # On the bounded path QKV and MLP own independent full storage,
@@ -752,9 +752,9 @@ class IntegratedFluxTransformer2DModel(nn.Module):
         control=None,
         transformer_options: dict[str, list] = {},
         attn_mask: torch.Tensor = None,
-        position_geometry=None,
-        projected_img=False,
-        target_tokens=None,
+        position_geometry = None,
+        projected_img = False,
+        target_tokens = None,
     ) -> torch.Tensor:
 
         patches = transformer_options.get("patches", {})
@@ -771,7 +771,7 @@ class IntegratedFluxTransformer2DModel(nn.Module):
             if guidance is not None:
                 projected_guidance = cached_invariant(self, "flux_guidance_projection", guidance, transformer_options,
                                                       lambda: self.guidance_in(timestep_embedding(guidance, 256).to(img.dtype)),
-                                                      geometry=(img.dtype, img.device), dependencies=(self.guidance_in,))
+                                                      geometry = (img.dtype, img.device), dependencies=(self.guidance_in,))
                 vec = vec + projected_guidance
 
         if hasattr(self, "vec_in_dim"):
@@ -779,7 +779,7 @@ class IntegratedFluxTransformer2DModel(nn.Module):
                 y = torch.zeros((img.shape[0], self.vec_in_dim), device=img.device, dtype=img.dtype)
             projected_y = cached_invariant(self, "flux_pooled_projection", y, transformer_options,
                                             lambda: self.vector_in(y[:, : self.vec_in_dim]),
-                                            geometry=(self.vec_in_dim, img.dtype, img.device), dependencies=(self.vector_in,))
+                                            geometry = (self.vec_in_dim, img.dtype, img.device), dependencies=(self.vector_in,))
             vec = vec + projected_y
 
         def project_text():
@@ -789,8 +789,8 @@ class IntegratedFluxTransformer2DModel(nn.Module):
         # DoubleStreamBlock updates its text stream in-place. The cached
         # projection must never be exposed to those writes.
         txt = cached_invariant(self, "flux_text_projection", txt, transformer_options,
-                               project_text, clone=True, geometry=(img.dtype, img.device),
-                               dependencies=(self.txt_norm, self.txt_in))
+                               project_text, clone = True, geometry=(img.dtype, img.device),
+                               dependencies = (self.txt_norm, self.txt_in))
 
         vec_orig = vec
         if self.global_modulation:
@@ -809,8 +809,8 @@ class IntegratedFluxTransformer2DModel(nn.Module):
             if position_geometry is not None and not patches and not patches_replace:
                 pe = cached_invariant(self.pe_embedder, "flux_rope", ids, transformer_options,
                                       lambda: self.pe_embedder(ids),
-                                      geometry=(position_geometry, tuple(self.pe_embedder.axes_dim), self.pe_embedder.theta),
-                                      geometry_only=True)
+                                      geometry = (position_geometry, tuple(self.pe_embedder.axes_dim), self.pe_embedder.theta),
+                                      geometry_only = True)
             else:
                 pe = self.pe_embedder(ids)
         else:
@@ -1008,9 +1008,9 @@ class IntegratedFluxTransformer2DModel(nn.Module):
                 else:
                     kontext, kontext_ids = cached_invariant(
                         self, "flux_reference_tokens", ref, transformer_options, prepare_ref,
-                        geometry=(reference_key[ref_number], x.device, x.dtype, index, h_offset, w_offset,
+                        geometry = (reference_key[ref_number], x.device, x.dtype, index, h_offset, w_offset,
                                   tuple(self.axes_dim), patch_size, project_refs),
-                        dependencies=(self.img_in,) if project_refs else ())
+                        dependencies = (self.img_in,) if project_refs else ())
                 if img.size(0) > 1:
                     kontext = kontext.expand(img.shape[0], *kontext.shape[1:])
                 img_parts.append(kontext)
@@ -1038,7 +1038,7 @@ class IntegratedFluxTransformer2DModel(nn.Module):
         if ref_latents and native_geometry and single_gpu_flag("target_only_output_head"):
             extra["target_tokens"] = img_tokens
         out = self.forward_orig(img, img_ids, context, txt_ids, timestep, y, guidance, control, transformer_options,
-                                attn_mask=kwargs.get("attention_mask", None), **extra)
+                                attn_mask = kwargs.get("attention_mask", None), **extra)
         out = out[:, :img_tokens]
 
         return rearrange(out, "b (h w) (c ph pw) -> b c (h ph) (w pw)", h=h_len, w=w_len, ph=self.patch_size, pw=self.patch_size)[:, :, :h_orig, :w_orig]

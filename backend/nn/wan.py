@@ -101,13 +101,13 @@ class WanT2VCrossAttention(WanSelfAttention):
         if candidate:
             from backend.sampling.invariant_cache import stage_cached_invariant
             stage_cached_invariant(self, "wan_text_kv", context, options,
-                                   geometry=(x.device, x.dtype), dependencies=(self.k, self.v, self.norm_k))
+                                   geometry = (x.device, x.dtype), dependencies=(self.k, self.v, self.norm_k))
         q = self.norm_q(self.q(x))
         if candidate:
             from backend.sampling.invariant_cache import cached_invariant
             k, v = cached_invariant(self, "wan_text_kv", context, options,
                                     lambda: (self.norm_k(self.k(context)), self.v(context)),
-                                    geometry=(x.device, x.dtype), dependencies=(self.k, self.v, self.norm_k), bounded=True)
+                                    geometry = (x.device, x.dtype), dependencies=(self.k, self.v, self.norm_k), bounded=True)
         else:
             k = self.norm_k(self.k(context))
             v = self.v(context)
@@ -151,35 +151,35 @@ class WanI2VCrossAttention(WanSelfAttention):
                                  for layer in (self.k, self.v, self.k_img, self.v_img)))
         from backend.sampling.invariant_cache import cached_invariant, stage_cached_invariant
         candidate = (late_text and vision_options is not None
-                     and getattr(self.forward,"__func__",None) is _NATIVE_WAN_I2V_FORWARD)
-        geometry = (x.device,x.dtype,context_img_len,vision_stamp)
+                     and getattr(self.forward, "__func__", None) is _NATIVE_WAN_I2V_FORWARD)
+        geometry = (x.device, x.dtype, context_img_len, vision_stamp)
 
         def text_kv():
-            return self.norm_k(self.k(context)),self.v(context)
+            return self.norm_k(self.k(context)), self.v(context)
 
         def vision_kv():
-            return self.norm_k_img(self.k_img(context_img)),self.v_img(context_img)
+            return self.norm_k_img(self.k_img(context_img)), self.v_img(context_img)
 
         if not late_text:
-            k,v = text_kv()
+            k, v = text_kv()
         if candidate:
             # The current text and vision slices share a condition identity
             # plus the original versioned vision source and split geometry.
-            k_img,v_img = cached_invariant(self,"wan_vision_kv",context_img,vision_options,vision_kv,
-                geometry=geometry,dependencies=(self.k_img,self.v_img,self.norm_k_img),bounded=True)
-            stage_cached_invariant(self,"wan_i2v_text_kv",context,vision_options,geometry=geometry,
-                                   dependencies=(self.k,self.v,self.norm_k))
+            k_img, v_img = cached_invariant(self, "wan_vision_kv", context_img, vision_options, vision_kv,
+                geometry = geometry, dependencies=(self.k_img, self.v_img, self.norm_k_img), bounded=True)
+            stage_cached_invariant(self, "wan_i2v_text_kv", context, vision_options, geometry=geometry,
+                                   dependencies = (self.k, self.v, self.norm_k))
         else:
-            k_img,v_img = vision_kv()
+            k_img, v_img = vision_kv()
         img_x = attention_function(q, k_img, v_img, heads=self.num_heads)
         del k_img, v_img
         # Only the audited opt-in path changes projection order.
         if late_text:
             if candidate:
-                k,v = cached_invariant(self,"wan_i2v_text_kv",context,vision_options,text_kv,
-                    geometry=geometry,dependencies=(self.k,self.v,self.norm_k),bounded=True)
+                k, v = cached_invariant(self, "wan_i2v_text_kv", context, vision_options, text_kv,
+                    geometry = geometry, dependencies=(self.k, self.v, self.norm_k), bounded=True)
             else:
-                k,v = text_kv()
+                k, v = text_kv()
         x = attention_function(q, k, v, heads=self.num_heads)
         del q, k, v
 
@@ -398,8 +398,8 @@ class WanModel(nn.Module):
         clip_fea=None,
         freqs=None,
         transformer_options={},
-        _native_cache_options=None,
-        _native_vision_stamp=None,
+        _native_cache_options = None,
+        _native_vision_stamp = None,
         **kwargs,
     ):
 
@@ -475,11 +475,11 @@ class WanModel(nn.Module):
                             from backend.native_stage_graph import try_wan_stage_graph, resident_span_count
                             from backend.stage_runtime import try_stage_graph
                             span = (resident_span_count(self, self.blocks, i, x,
-                                        block_type=WanAttentionBlock, native_forward=_NATIVE_WAN_BLOCK_FORWARD)
+                                        block_type = WanAttentionBlock, native_forward=_NATIVE_WAN_BLOCK_FORWARD)
                                     if not shard and not patches_replace else 1)
                             graphed = try_stage_graph(block, x, lambda prefetch:
                                 try_wan_stage_graph(self, block, i, x, e0, freqs, context,
-                                                    transformer_options, prefetch=prefetch, span_count=span), count=span)
+                                                    transformer_options, prefetch = prefetch, span_count=span), count=span)
                             if graphed is not None:
                                 skip_until = i + span
                                 transformer_options["block_index"] = skip_until - 1
@@ -515,7 +515,7 @@ class WanModel(nn.Module):
             if native_text_cache(self, x, context, transformer_options, kwargs):
                 if i2v:
                     from backend.sampling.invariant_cache import stable_vision_source
-                    vision_stamp = stable_vision_source(self,clip_fea)
+                    vision_stamp = stable_vision_source(self, clip_fea)
                 if t2v or vision_stamp is not None:
                     cache_options = dict(transformer_options)
 
@@ -552,12 +552,12 @@ class WanModel(nn.Module):
         if cache_options is not None:
             from backend.sampling.invariant_cache import cached_invariant
             freqs = cached_invariant(self.rope_embedder, "wan_rope", x, cache_options, build_freqs,
-                                     geometry_only=True, geometry=(bs, t_len, h_len, w_len,
+                                     geometry_only = True, geometry=(bs, t_len, h_len, w_len,
                                      tuple(self.rope_embedder.axes_dim), self.rope_embedder.theta),
-                                     dependencies=(self.rope_embedder,), bounded=True)
+                                     dependencies = (self.rope_embedder,), bounded=True)
             return self.forward_orig(x, timestep, context, clip_fea=clip_fea, freqs=freqs,
-                                     transformer_options=transformer_options, _native_cache_options=cache_options,
-                                     _native_vision_stamp=vision_stamp, **kwargs)[:, :, :t, :h, :w]
+                                     transformer_options = transformer_options, _native_cache_options=cache_options,
+                                     _native_vision_stamp = vision_stamp, **kwargs)[:, :, :t, :h, :w]
         freqs = build_freqs()
         return self.forward_orig(x, timestep, context, clip_fea=clip_fea, freqs=freqs, transformer_options=transformer_options, **kwargs)[:, :, :t, :h, :w]
 
@@ -595,6 +595,6 @@ def _wan_cached_modules(block, context, options, device, dtype):
                and layer.weight.device.type == "cpu" for layer in dependencies):
         return ()
     if not cached_invariant_available(attention, "wan_text_kv", context, options,
-                                      geometry=(device, dtype), dependencies=dependencies):
+                                      geometry = (device, dtype), dependencies=dependencies):
         return ()
     return frozenset(dependencies)
