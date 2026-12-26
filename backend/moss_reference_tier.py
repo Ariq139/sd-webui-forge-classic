@@ -65,9 +65,47 @@ def allocate_host_reference(x, layers):
         return None
 
 
-def reference_block(kv,index,batch,device):
+def reference_block(kv,index,batch,device,page=None):
     from backend.utils import resize_to_batch_size
-    part = kv[:,index].to(device=device,non_blocking=False)
+    source = kv[:,index]
+    target = page.view(source,device) if page is not None else None
+    if target is not None:
+        target.copy_(source, non_blocking=False)
+        part = target
+    else:
+        part = source.to(device=device,non_blocking=False)
     if part.shape[0] == 1 and batch>1:
         return part.expand(batch,-1,-1,-1)
     return resize_to_batch_size(part,batch)
+
+
+MAX_PAGE_BYTES = 16*MIB
+
+
+class ReferencePage:
+    """Single ordinary CUDA allocation, reused only on its original stream."""
+    def __init__(self,buffer,stream):
+        self.buffer,self.stream = buffer,stream
+
+    def view(self,source,device):
+        if (self.buffer.device != device or self.buffer.shape != source.shape
+                or self.buffer.dtype != source.dtype
+                or torch.cuda.current_stream(device) != self.stream):
+            return None
+        return self.buffer
+
+
+def allocate_reference_page(source,device):
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    from backend.physical_vram import cuda_free_bytes
+    size = source.numel()*source.element_size()
+    if (not single_gpu_flag("krea_comfy_memory") or device.type != "cuda"
+            or source.device.type != "cpu" or not 0 < size <= MAX_PAGE_BYTES
+            or torch.is_grad_enabled() or torch.compiler.is_compiling()
+            or torch.cuda.is_current_stream_capturing() or cuda_free_bytes(device)<size+256*MIB):
+        return None
+    try:
+        return ReferencePage(torch.empty(source.shape,device=device,dtype=source.dtype),
+                             torch.cuda.current_stream(device))
+    except torch.OutOfMemoryError:
+        return None

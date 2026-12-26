@@ -1,8 +1,8 @@
 """Cooperative allocation-boundary reclamation; not a CUDA allocator hook.
 
-Only optional, request-owned idle buffers are released here. Canonical model
-weights and in-flight transfers remain under their existing patcher/stream
-ownership. The ordinary allocation is still authoritative.
+Only optional, request-owned idle buffers are released inside the forward.
+Unresolved pressure may request shadow-backed eviction at a later, clean
+sampling boundary. The ordinary allocation remains authoritative.
 """
 from contextvars import ContextVar
 
@@ -56,7 +56,11 @@ def relieve(device, required, *, margin=256*MIB):
             pools.append(pool)
     if session.ordinary is not None and not any(p is session.ordinary.pool for p in pools):
         pools.append(session.ordinary.pool)
+    from backend.sampling.invariant_cache import current_invariant_revision
+    revision = current_invariant_revision()
     if not any(p.bytes for p in pools) and not retained_invariant_bytes():
+        if revision is not None:
+            observe_pressure(session, revision, device, deficit(mm.get_free_memory(device), required, margin))
         return 0
     before = mm.get_free_memory(device)
     needed = deficit(before, required, margin)
@@ -81,6 +85,111 @@ def relieve(device, required, *, margin=256*MIB):
             needed = deficit(mm.get_free_memory(device), required, margin)
             if needed:
                 reclaim_adapters_for_transfer(min(needed, reclaimable_adapter_bytes()))
-            return max(0, mm.get_free_memory(device)-before)
+            after = mm.get_free_memory(device)
+            observe_pressure(session, revision, device, deficit(after, required, margin))
+            return max(0, after-before)
     finally:
         _BUSY.reset(token)
+
+
+# Strictly bounded per-sampler relocation. Names refer to the patcher's
+# canonical module tree; only existing, versioned CPU originals are eligible.
+MIN_EVICTION = 64*MIB
+MAX_EVICTION = 256*MIB
+MAX_ATTEMPTS = 2
+
+
+def observe_pressure(session, revision, device, amount):
+    if revision is None or amount < MIN_EVICTION or session.native_pressure_attempts >= MAX_ATTEMPTS:
+        return
+    previous = session.native_pressure_observation
+    if previous is None or previous[:2] != (revision,device) or amount > previous[2]:
+        session.native_pressure_observation = (revision,device,min(amount,MAX_EVICTION))
+
+
+def select_shadows(candidates, needed, limit=MAX_EVICTION):
+    """Bound total physical storage, favor small, cheap-to-transfer leaves."""
+    target = min(max(0,int(needed)),limit)
+    selected, size = [],0
+    for name, bytes_, cost in sorted(candidates,key=lambda row:(row[2],row[1],row[0])):
+        if size >= target:
+            break
+        if 0 < bytes_ <= limit-size:
+            selected.append(name)
+            size += bytes_
+    return frozenset(selected)
+
+
+def evict_at_boundary(patcher, device, revision):
+    from backend.prefetch_runtime import current_prefetch_session,release_idle_prefetch
+    session = current_prefetch_session()
+    if session is None or session.native_pressure_observation is None:
+        return 0
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    from backend.args import args,dynamic_args
+    from backend import memory_management as mm
+    from backend.weight_prefetch import active_weight_prefetch
+    from backend.krea_batch_policy import batch_guard_active
+    from backend.patcher.base import ModelPatcher
+    from backend.patcher.unet import UnetPatcher
+    from backend.resident_placement import _contract,_leaf,native_transfer_request,_generalized_request
+    from backend.resident_shadows import existing_pool
+    from backend.stage_architectures import residency_prefixes
+    from backend.runtime_residency import runtime_evidence
+    observed,session.native_pressure_observation = session.native_pressure_observation,None
+    if (observed[:2] != (revision,device) or session.native_pressure_attempts >= MAX_ATTEMPTS
+            or not single_gpu_flag("krea_comfy_memory") or device.type != "cuda"
+            or type(patcher) not in (ModelPatcher,UnetPatcher)
+            or patcher.load_device != device or patcher.offload_device.type != "cpu"
+            or mm.vram_state not in (mm.VRAMState.NORMAL_VRAM,mm.VRAMState.LOW_VRAM)
+            or getattr(args,"gpu_only",False) or getattr(args,"deterministic",False)
+            or dynamic_args.ref_latents or dynamic_args.is_referencing or dynamic_args.context_handler is not None
+            or active_weight_prefetch() is not None or batch_guard_active()
+            or torch.is_grad_enabled() or torch.compiler.is_compiling()
+            or torch.cuda.is_current_stream_capturing() or torch.is_autocast_enabled(device.type)
+            or not any(loaded.model is patcher for loaded in mm.current_loaded_models)):
+        return 0
+    session.native_pressure_attempts += 1
+    if mm.host_pressure_level() or not _contract(patcher):
+        return 0
+    if not (native_transfer_request(patcher) or _generalized_request(patcher)):
+        return 0
+    root = patcher.model
+    pool = existing_pool(root)
+    if (pool is None or pool.revision != patcher.patches_uuid
+            or root.current_weight_patches_uuid != patcher.patches_uuid):
+        return 0
+    prefixes = residency_prefixes(root.diffusion_model)
+    evidence = runtime_evidence(root.diffusion_model,device,patcher.patches_uuid)
+    candidates = []
+    for name, entry in pool.entries.items():
+        if not name.startswith("diffusion_model."):
+            continue
+        relative = name[len("diffusion_model."):]
+        if not relative.startswith(prefixes):
+            continue
+        try:
+            module = root.get_submodule(name)
+        except AttributeError:
+            continue
+        if (not getattr(module,"forge_patched_weights",False) or not _leaf(module)
+                or module.weight.device != device or not pool.matches(name,module.weight)):
+            continue
+        size = entry[-1]
+        candidates.append((name,size,evidence.get(relative,0.0)))
+    names = select_shadows(candidates, observed[2])
+    if not names:
+        return 0
+    # No consumer or asynchronous staging may survive a canonical rebind.
+    torch.cuda.synchronize(device)
+    session.close_ordinary()
+    release_idle_prefetch()
+    from backend.sampling.invariant_cache import clear_invariants,drain_host_invariant_copy
+    drain_host_invariant_copy()
+    clear_invariants()
+    before = mm.get_free_memory(device)
+    freed = patcher.partially_unload(patcher.offload_device,observed[2],shadow_names=names)
+    if freed:
+        mm.logger.info("Deferred allocation-pressure eviction: %.0f MiB weights, %.0f MiB free-memory change",
+                       freed/MIB,(mm.get_free_memory(device)-before)/MIB)
+    return freed

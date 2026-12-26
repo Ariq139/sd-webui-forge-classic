@@ -106,10 +106,16 @@ class ReplaySlot:
             self.owner_refs = owners
         from backend.physical_vram import cuda_free_bytes
         bound_warmup = self.partial_native_stage or self.conservative_warmup
+        static_plan = None
         if self.graph is None:
             from backend.sampling.invariant_cache import drain_host_invariant_copy
             drain_host_invariant_copy()
             static_bytes = sum(v.numel() * v.element_size() for v in values.values() if type(v) is torch.Tensor)
+            if self.partial_native_stage:
+                from backend.native_allocation_plan import graph_input_plan
+                static_plan = graph_input_plan(values, device)
+                if static_plan is not None:
+                    static_bytes = static_plan[1]
             if (static_bytes + self.external_bytes >= self.budget
                     or bound_warmup and self.stream is not None
                     and (self.warmup_allocation_bound is None
@@ -173,7 +179,11 @@ class ReplaySlot:
                 baseline = torch.cuda.memory_allocated(device)
                 reserved = torch.cuda.memory_reserved(device)
                 try:
-                    self.inputs = static_inputs(values)
+                    if static_plan is not None:
+                        from backend.native_allocation_plan import allocate_graph_inputs
+                        self.inputs = allocate_graph_inputs(values, device, static_plan)
+                    else:
+                        self.inputs = static_inputs(values)
                     # Recheck physical headroom after the static copies, before
                     # entering capture (where eager retry is not generally safe).
                     allocated = max(0, torch.cuda.memory_allocated(device) - baseline)

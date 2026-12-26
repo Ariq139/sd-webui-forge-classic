@@ -884,6 +884,11 @@ def sampling_function(self, denoiser_params, cond_scale, cond_composition, extra
                     and not any(script_callbacks.callback_map.get(key) for key in
                                 ("callbacks_cfg_denoiser", "callbacks_cfg_denoised", "callbacks_cfg_after_cfg"))):
                 invariant_revision_key = (revision, ref_signature) if ref_signature is not None else revision
+        if (invariant_revision_key == revision and model is unet_patcher.model
+                and parallel_cfg is None and control is None and extra_concat_condition is None
+                and x.shape[0] == 1 and single_gpu_flag("krea_comfy_memory")):
+            from backend.native_pressure import evict_at_boundary
+            evict_at_boundary(unet_patcher, x.device, revision)
         residency_capture = contextlib.nullcontext()
         lora_residency = getattr(unet_patcher, "_forge_lora_residency_revision", None) == unet_patcher.patches_uuid
         if ((single_gpu_flag("memory_safeguards") or getattr(args, "experimental_performance", False))

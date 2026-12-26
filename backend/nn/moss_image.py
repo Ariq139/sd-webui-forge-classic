@@ -183,14 +183,20 @@ class MOSSImage(nn.Module):
             kv = x.new_empty((x.shape[0], len(self.layers), 2) + x.shape[1:])
         host = kv.device.type == "cpu" and x.is_cuda
         shard = getattr(self, "_anima_shard_devices", None)
+        page = None
+        if host and not shard and attention is _NATIVE_MOSS_ATTENTION:
+            from backend.moss_reference_tier import allocate_reference_page
+            page = allocate_reference_page(kv[:,0],x.device)
         for i, block in enumerate(self.layers):
             if shard and i == shard[2]:
                 x, mod, pe = (_shard_to(value, shard[1]) for value in (x, mod, pe))
             with torch.cuda.device(x.device) if shard else nullcontext():
                 if host:
-                    # The block writes only its own fresh GPU tile. Publish
-                    # the exact CPU slice after its copy completes.
-                    tile = x.new_empty((x.shape[0],2,*x.shape[1:]))
+                    # One writable slot on the current stream; blocking
+                    # D2H publishes each completed layer before reuse.
+                    tile = page.view(kv[:,i],x.device) if page is not None else None
+                    if tile is None:
+                        tile = x.new_empty((x.shape[0],2,*x.shape[1:]))
                     x = block(x,mod,pe,transformer_options,None,None,tile)
                     kv[:,i].copy_(tile,non_blocking=False)
                     del tile
@@ -267,13 +273,17 @@ class MOSSImage(nn.Module):
         transformer_options["total_blocks"] = len(self.layers)
         transformer_options["block_type"] = "single"
         shard = getattr(self, "_anima_shard_devices", None)
+        page = None
+        if host_ref and not shard and not blocks_replace and attention is _NATIVE_MOSS_ATTENTION:
+            from backend.moss_reference_tier import allocate_reference_page
+            page = allocate_reference_page(ref_kv[:,0],x.device)
         for i, block in enumerate(self.layers):
             if shard and i == shard[2]:
                 x, mod, pe, ref, vec = (_shard_to(value, shard[1]) for value in (x, mod, pe, ref, vec))
             transformer_options["block_index"] = i
             if host_ref:
                 from backend.moss_reference_tier import reference_block
-                ref_kv_i = reference_block(ref_kv,i,B,x.device)
+                ref_kv_i = reference_block(ref_kv,i,B,x.device,page)
             else:
                 ref_kv_i = None if ref_kv is None else ref_kv[:, i].to(x.device) if shard else ref_kv[:, i]
             if ("single_block", i) in blocks_replace:
@@ -297,3 +307,4 @@ _NATIVE_MOSS_FORWARD = MOSSImage.forward
 _NATIVE_MOSS_ROPE = MOSSImage.rope
 _NATIVE_MOSS_PREPROCESS = MOSSImage.preprocess_refs
 _NATIVE_MOSS_BLOCK = Block.forward
+_NATIVE_MOSS_ATTENTION = attention

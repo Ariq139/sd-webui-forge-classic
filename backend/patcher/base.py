@@ -933,7 +933,7 @@ class ModelPatcher:
 
         self.object_patches_backup.clear()
 
-    def partially_unload(self, device_to, memory_to_free=0, force_patch_weights=False):
+    def partially_unload(self, device_to, memory_to_free=0, force_patch_weights=False, *, shadow_names=None):
         from modules.batch_resources import evict_bulk_graph
         evict_bulk_graph(self.model)
         from backend.resident_denoiser_graph import discard_resident_graph
@@ -945,6 +945,18 @@ class ModelPatcher:
         unload_list.sort()
         from backend.resident_placement import shadow_restore_allowed, restore_cpu_shadow
         restore_shadows = shadow_restore_allowed(self, device_to, force_patch_weights=force_patch_weights)
+        if shadow_names is not None:
+            # Cooperative eviction must never fall back to a new D2H copy.
+            if not restore_shadows:
+                return 0
+            from backend.resident_shadows import existing_pool
+            from backend.resident_placement import _leaf
+            pool = existing_pool(self.model)
+            unload_list = [item for item in unload_list if item[2] in shadow_names
+                           and set(item[4]) == {"weight"} and _leaf(item[3])
+                           and item[3].weight.device == self.load_device
+                           and pool.matches(item[2], item[3].weight)
+                           and item[1] == pool.entries[item[2]][-1]]
 
         offload_buffer = self.model.model_offload_buffer_memory
         if len(unload_list) > 0:
@@ -981,6 +993,8 @@ class ModelPatcher:
                     cast_weight = self.force_cast_weights
                     if restore_shadows and restore_cpu_shadow(self, n, m, device_to):
                         shadow_freed += module_mem
+                    elif shadow_names is not None:
+                        continue
                     else:
                         m.to(device_to)
                     if lowvram_possible:
@@ -1011,6 +1025,8 @@ class ModelPatcher:
                     for param in params:
                         self.pin_weight_to_device(key_param_name_to_key(n, param))
 
+        if shadow_names is not None and not memory_freed:
+            return 0
         self.model.model_lowvram = True
         self.model.lowvram_patch_counter += patch_counter
         self.model.model_loaded_weight_memory -= memory_freed

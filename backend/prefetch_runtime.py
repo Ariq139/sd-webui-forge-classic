@@ -108,6 +108,8 @@ class PrefetchSession:
         self.batch_acceleration_failed = False
         self.failed_optional_features = set()
         self.demand_pin_attempts = set()
+        self.native_pressure_observation = None
+        self.native_pressure_attempts = 0
 
     def close_ordinary(self):
         ordinary, self.ordinary = self.ordinary, None
@@ -244,6 +246,7 @@ class PrefetchSession:
             self.release_weight_idle()
             self.key = self.owner = self.pool = self.timing = self.headroom = None
             self.bulk_key = self.profile_key = None
+            self.native_pressure_observation = None
             self.reset_stages()
             self.close_ordinary()
 
