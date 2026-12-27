@@ -243,17 +243,44 @@ class CompletedGallery:
 
 gallery = CompletedGallery()
 thumbnail_slots = BoundedSemaphore(2)
+_thumbnail_lock = RLock()
+_thumbnail_cache = OrderedDict()
+_thumbnail_bytes = 0
+_THUMBNAIL_BUDGET = 8 * 1024**2
 
 
 def thumbnail(entry):
     """Decode at most two moderately sized originals concurrently."""
-    with entry.open() as source, Image.open(source) as image:
-        if image.width * image.height > MAX_PREVIEW_PIXELS:
-            raise ValueError("Original exceeds thumbnail decode limit")
-        image.thumbnail((384, 384), Image.Resampling.BILINEAR)
-        with io.BytesIO() as output:
-            image.convert("RGB").save(output, format="JPEG", quality=78)
-            return output.getvalue()
+    global _thumbnail_bytes
+    # Cache by object identity; retain no original PNG payload in the key.
+    # Saved files must still pass the original open/identity check on hits.
+    import weakref
+
+    key = id(entry)
+    with entry.open() as source:
+        with _thumbnail_lock:
+            cached = _thumbnail_cache.get(key)
+            if cached is not None and cached[0]() is entry:
+                _thumbnail_cache.move_to_end(key)
+                return cached[1]
+        with Image.open(source) as image:
+            if image.width * image.height > MAX_PREVIEW_PIXELS:
+                raise ValueError("Original exceeds thumbnail decode limit")
+            image.thumbnail((384, 384), Image.Resampling.BILINEAR)
+            with io.BytesIO() as output:
+                image.convert("RGB").save(output, format="JPEG", quality=78)
+                data = output.getvalue()
+    with _thumbnail_lock:
+        old = _thumbnail_cache.pop(key, None)
+        if old is not None:
+            _thumbnail_bytes -= len(old[1])
+        if len(data) <= _THUMBNAIL_BUDGET:
+            while _thumbnail_cache and (_thumbnail_bytes + len(data) > _THUMBNAIL_BUDGET or len(_thumbnail_cache) >= 256):
+                _, (_, payload) = _thumbnail_cache.popitem(last=False)
+                _thumbnail_bytes -= len(payload)
+            _thumbnail_cache[key] = (weakref.ref(entry), data)
+            _thumbnail_bytes += len(data)
+    return data
 
 
 MAX_VIEW_BYTES = 64 * 1024**2

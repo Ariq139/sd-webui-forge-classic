@@ -1,4 +1,4 @@
-"""Request-owned, one-pending RGB PNG writer with main-thread naming."""
+"""Request-owned, bounded RGB PNG writer with main-thread naming."""
 from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 import os
@@ -48,13 +48,13 @@ class BulkSaver:
     def submit_png(self, image, filename, info, quality):
         # A bounded second image may overlap CPU PNG encoding with the next
         # sample; high-resolution images retain single-slot behavior.
-        size = image.width * image.height * 3
+        size = image.width * image.height * 4
         while self.pending and (len(self.pending) >= _MAX_PENDING
                                 or self.pending_bytes + size > _MAX_INFLIGHT):
             self._finish_oldest()
         snapshot = image.copy()
         if self.executor is None:
-            self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="forge-png")
+            self.executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="forge-png")
         try:
             future = self.executor.submit(_write_png, snapshot, filename, info, quality)
         except BaseException:

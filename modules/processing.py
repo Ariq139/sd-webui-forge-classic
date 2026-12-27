@@ -1704,14 +1704,14 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
                     p.scripts.postprocess_image_after_composite(p, pp)
                     image = pp.image
 
+                text = infotext(sample_index)
                 if save_samples:
                     if async_save:
-                        images.save_image(image, p.outpath_samples, "", p.seeds[sample_index], image_prompt, opts.samples_format, info=infotext(sample_index), p=p, allow_async=True)
+                        images.save_image(image, p.outpath_samples, "", p.seeds[sample_index], image_prompt, opts.samples_format, info=text, p=p, allow_async=True)
                     else:
-                        images.save_image(image, p.outpath_samples, "", p.seeds[sample_index], image_prompt, opts.samples_format, info=infotext(sample_index), p=p,
+                        images.save_image(image, p.outpath_samples, "", p.seeds[sample_index], image_prompt, opts.samples_format, info=text, p=p,
                                           **({"retained_gallery": output_images} if file_gallery else {}))
 
-                text = infotext(sample_index)
                 infotexts.append(text)
                 if batch_plan is not None:
                     infotext_order_records.append((original_index, len(infotext_order_records), text))

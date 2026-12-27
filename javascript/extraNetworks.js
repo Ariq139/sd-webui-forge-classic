@@ -19,6 +19,7 @@ function toggleCss(key, css, enable) {
 const extraNetworkGroupStates = new Map();
 const extraNetworkGroupBindings = new WeakSet();
 const extraNetworkPromptBindings = new WeakSet();
+const extraNetworkSearchText = new WeakMap();
 const activePromptFields = Object.create(null);
 let extraNetworkLastPreset = null;
 
@@ -164,8 +165,14 @@ function setupExtraNetworksForTab(tabname) {
                     if (searchOnly || (hiddenDirectory && hiddenMode === "When searched")) visible = false;
                 }
                 if (visible && splitSearch.length) {
-                    const text = Array.from(elem.querySelectorAll(".name, .search_terms, .description"),
-                        t => t.textContent.toLowerCase()).join(" ");
+                    let text = extraNetworkSearchText.get(elem);
+                    if (text === undefined) {
+                        text = Array.from(elem.querySelectorAll(".name, .search_terms, .description"),
+                            t => t.textContent.toLowerCase()).join(" ");
+                        extraNetworkSearchText.set(elem, text);
+                        const observer = new MutationObserver(() => extraNetworkSearchText.delete(elem));
+                        observer.observe(elem, {childList: true, characterData: true, subtree: true});
+                    }
                     visible = splitSearch.every(partial => text.includes(partial));
                 }
                 elem.classList.toggle("hidden", !visible);
