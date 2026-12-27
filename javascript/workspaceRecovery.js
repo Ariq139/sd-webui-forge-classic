@@ -833,17 +833,52 @@ function forgeWorkspaceDraftReady(tab) {
     return forgePresetReady() && (!forgeWorkspaceEnabled() || forgeDraftState(tab).ready);
 }
 
+const forgePendingDrafts = new Map();
+
+function forgeFlushDraftFields(tab) {
+    const pending = forgePendingDrafts.get(tab);
+    if (!pending) return;
+    forgePendingDrafts.delete(tab);
+    clearTimeout(pending.timer);
+    const store = pending.store;
+    if (!forgeWorkspaceEnabled() || store !== forgeWorkspaceStore() || store.isRevoked()) return;
+    const fields = store.read("draft:" + tab) || {};
+    let changed = false;
+    for (const [key, value] of pending.fields) {
+        if (fields[key] === value || (Array.isArray(value) && JSON.stringify(fields[key]) === JSON.stringify(value))) continue;
+        fields[key] = value;
+        changed = true;
+    }
+    if (changed) store.write("draft:" + tab, fields);
+}
+
+function forgeFlushAllDraftFields() {
+    for (const tab of forgePendingDrafts.keys()) forgeFlushDraftFields(tab);
+}
+
+window.addEventListener("pagehide", forgeFlushAllDraftFields);
+document.addEventListener("visibilitychange", () => {
+    if (document.hidden) forgeFlushAllDraftFields();
+});
+onOptionsChanged(() => {
+    if (!forgeWorkspaceEnabled()) forgeFlushAllDraftFields();
+});
+
 function forgeWorkspaceField(tab, key, value) {
     if (!forgeWorkspaceEnabled() || !forgeDraftState(tab).ready || !forgeDraftValue(value)) return [];
-    const store = forgeWorkspaceStore();
-    const fields = store.read("draft:" + tab) || {};
-    if (JSON.stringify(fields[key]) === JSON.stringify(value)) return [];
-    fields[key] = value;
-    store.write("draft:" + tab, fields);
+    let pending = forgePendingDrafts.get(tab);
+    if (!pending) {
+        pending = {store: forgeWorkspaceStore(), fields: new Map(), timer: null};
+        forgePendingDrafts.set(tab, pending);
+        // Bound the persistence delay even during continuous typing.
+        pending.timer = setTimeout(() => forgeFlushDraftFields(tab), 250);
+    }
+    pending.fields.set(key, Array.isArray(value) ? value.slice() : value);
     return [];
 }
 
 function forgeWorkspaceSubmitted(tab, positions, args) {
+    forgeFlushDraftFields(tab);
     if (!forgeWorkspaceEnabled() || !positions.length) return;
     const fields = {};
     for (const [index, key] of positions) if (forgeDraftValue(args[index])) fields[key] = args[index];
@@ -851,6 +886,7 @@ function forgeWorkspaceSubmitted(tab, positions, args) {
 }
 
 function forgeWorkspaceDraftRequest(tab) {
+    forgeFlushDraftFields(tab);
     const state = forgeDraftState(tab);
     return JSON.stringify({nonce: state.nonce, fields: forgeWorkspaceStore().read("draft:" + tab) || {}});
 }

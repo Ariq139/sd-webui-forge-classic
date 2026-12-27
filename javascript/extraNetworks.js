@@ -19,7 +19,30 @@ function toggleCss(key, css, enable) {
 const extraNetworkGroupStates = new Map();
 const extraNetworkGroupBindings = new WeakSet();
 const extraNetworkPromptBindings = new WeakSet();
-const extraNetworkSearchText = new WeakMap();
+const extraNetworkSearchIndexes = new WeakMap();
+
+function extraNetworkSearchIndex(container, force) {
+    let index = extraNetworkSearchIndexes.get(container);
+    if (!index) {
+        index = {texts: new WeakMap()};
+        const invalidate = records => {
+            for (const record of records) {
+                const node = record.target.nodeType === 1 ? record.target : record.target.parentElement;
+                const card = node?.closest(".card");
+                // Reordering entire cards does not alter their search text.
+                if (card && (record.type !== "attributes" || node !== card)) index.texts.delete(card);
+            }
+        };
+        index.observer = new MutationObserver(invalidate);
+        index.invalidate = invalidate;
+        index.observer.observe(container, {childList: true, characterData: true, subtree: true,
+            attributes: true, attributeFilter: ["class"]});
+        extraNetworkSearchIndexes.set(container, index);
+    }
+    index.invalidate(index.observer.takeRecords());
+    if (force) index.texts = new WeakMap();
+    return index.texts;
+}
 const activePromptFields = Object.create(null);
 let extraNetworkLastPreset = null;
 
@@ -157,6 +180,7 @@ function setupExtraNetworksForTab(tabname) {
                 ? opts.extra_networks_hidden_models
                 : "Always";
 
+            const searchTexts = extraNetworkSearchIndex(cardsContainer, force);
             cardsContainer.querySelectorAll(":scope .card").forEach(function (elem) {
                 const hiddenDirectory = elem.classList.contains("extra-network-hidden-directory");
                 let visible = !(hiddenDirectory && hiddenMode === "Never");
@@ -165,13 +189,11 @@ function setupExtraNetworksForTab(tabname) {
                     if (searchOnly || (hiddenDirectory && hiddenMode === "When searched")) visible = false;
                 }
                 if (visible && splitSearch.length) {
-                    let text = extraNetworkSearchText.get(elem);
+                    let text = searchTexts.get(elem);
                     if (text === undefined) {
                         text = Array.from(elem.querySelectorAll(".name, .search_terms, .description"),
                             t => t.textContent.toLowerCase()).join(" ");
-                        extraNetworkSearchText.set(elem, text);
-                        const observer = new MutationObserver(() => extraNetworkSearchText.delete(elem));
-                        observer.observe(elem, {childList: true, characterData: true, subtree: true});
+                        searchTexts.set(elem, text);
                     }
                     visible = splitSearch.every(partial => text.includes(partial));
                 }
