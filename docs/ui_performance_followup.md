@@ -45,3 +45,22 @@ Review range: `b5a5fee7` through `e275830b`. Concurrent branch updates in that r
 - Avoid duplicate preset configuration saves on the native preset-loading path and repeated LTX decoder-choice enumeration. Extension-replaced preset loaders retain their previous call sequence.
 
 All four experimental settings named above default to off. These changes do not establish measured speedups. The five changed JavaScript files were syntax-checked at `e275830b`; Python source/diffs were reviewed, not executed. No tracked tests or regression workflow were reintroduced. GPU timing, browser interaction, extension compatibility and sustained CPU/RAM performance remain unverified. Full asynchronous model/VAE execution, unrestricted CPU/GPU queue splitting and per-client preset component-delta tracking are intentionally not included: these require stronger ownership and compatibility guarantees. Explicit model discovery, save callbacks and necessary GPU synchronization must remain authoritative.
+
+
+## Final follow-up and isolated validation
+
+Review snapshot: `ea637353` (with the follow-up changes from `9ca0881` included). Preserve the original per-file line endings on unchanged source lines to keep the review diff focused.
+
+- Suppress unchanged scalar value-only updates on explicit preset input for txt2img steps and the configured hires preset fields; choices, visibility, ranges and other schema updates remain explicit. No per-client schema cache is assumed.
+- Serialize settings before writing and skip an identical on-disk configuration, while respecting external modifications/deletions and frozen settings. The lock serializes writes within this process; it does not make the file atomic across processes or power loss.
+- Use the recently prepared native Extra Networks index for eager initialization as well as lazy selection. The two-second reuse window is limited to startup; explicit refresh still enumerates files.
+- Preserve immediate direct prompt persistence; other draft fields retain the bounded 250 ms coalescing window. Flush pending fields on submission, visibility changes and draft requests. Preserve legacy post-save infotext recomputation when save callbacks or replacement save functions are present.
+
+Validation of the fetched source at this snapshot:
+
+- Five changed JavaScript files parsed successfully (`workspaceRecovery.js`, `extraNetworks.js`, `ui.js`, `progressbar.js`, `token-counters.js`).
+- Twelve isolated checks of the actual workspace-draft functions passed using mocked browser storage and timers: coalescing, no-op writes, immediate prompt persistence, pending-field merge, copied array values, pagehide/hidden flush, revoked/disabled workspace handling, submission and draft restore.
+- Fifteen isolated Python unittest cases passed. The copied source fragments were matched against the fetched files using FNV-1a checksums (after newline normalization): bounded PNG writer, thumbnail cache, configuration save, scalar preset delta and allocator admission. Tests used real Pillow PNG encoding and temporary files, and mocked the GPU and Gradio dependencies. They cover concurrent workers, immutable snapshots, filename aliases, errors, numbering, thumbnail validation and eviction, weak ownership, pixel limits, external configuration edits, concurrent saves, serialization failures, frozen settings and allocator fallback gates.
+- No regression tests were added to the repository. The local checkout is unavailable (GitHub DNS resolution fails); CUDA is unavailable (CPU-only PyTorch). These are focused checks, not end-to-end Forge integration, browser automation, extension compatibility or RTX 3060 Ti measurements.
+
+Remaining boundaries: retain model-dependent locking and forced end-of-job GPU cleanup. Actual model/LoRA discovery still performs explicit filesystem walks, arbitrary VAE preview decode is not asynchronous, and unsupported save modes remain synchronous. Do not claim a measured speedup without paired runtime profiling on Anima, Flux/Krea and Z-Image Turbo.
