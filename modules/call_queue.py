@@ -35,7 +35,20 @@ def wrap_gradio_gpu_call(func, extra_outputs=None, *, result_tab=None):
         try:
             if recovery_owner is not None:
                 progress.prepare_private_state()
-            shared.state.begin(job=id_task)
+            from modules.shared_state import State, _NATIVE_STATE_BEGIN, _NATIVE_STATE_END
+
+            state = shared.state
+            begin = state.begin
+            reuse_allocator = (
+                recovery_owner is not None and getattr(shared.opts, "forge_reuse_job_allocator", False)
+                and type(state) is State
+                and getattr(begin, "__func__", None) is _NATIVE_STATE_BEGIN
+                and getattr(state.end, "__func__", None) is _NATIVE_STATE_END
+            )
+            if reuse_allocator:
+                begin(job=id_task, reuse_allocator=True)
+            else:
+                begin(job=id_task)
             if progress.start_task(id_task, recovery_owner):
                 # A cancelled queued request must never reach the model.
                 result = ([], None, "{}", "", "Generation cancelled before it started.")

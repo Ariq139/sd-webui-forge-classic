@@ -225,6 +225,7 @@ options_templates.update(
         ("memory-management", "Miscellaneous", "system"),
         {
             "forge_oom_retry_enabled": OptionInfo(True, "Retry once after out-of-memory").info("clears model allocations before retrying"),
+            "forge_reuse_job_allocator": OptionInfo(False, "Avoid redundant native UI allocator trims").info("Experimental single NVIDIA GPU optimization. Keeps the final forced cleanup, explicit invalidations and OOM recovery; requires free driver memory and low host pressure."),
             "forge_retain_all_latents": OptionInfo(False, "Keep all batch latents for extensions").info("compatibility option for extensions that need earlier batches; increases memory use"),
             "forge_bulk_gallery_mib": OptionInfo(0, "Bulk saved-image gallery memory limit (MiB)", gr.Number).info("0 retains all results. Positive limit keeps a prefix of saved images in ordinary finite txt2img jobs; all samples are still saved. Grids cover retained results. Experimental performance only."),
             "forge_bulk_grid_mib": OptionInfo(128, "Bulk grid memory limit (MiB)", gr.Number).info("0 disables pagination. Experimental ordinary finite jobs save bounded grid pages and return only pages fitting the same total grid budget."),

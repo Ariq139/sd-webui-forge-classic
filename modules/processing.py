@@ -1918,6 +1918,15 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
                    and script_callbacks_safe(p.scripts, p.script_args, ("postprocess",), extensions_builtin_dir)
                    and not memory_management.host_pressure_level()
                    and memory_management.get_free_memory() >= memory_management.minimum_inference_memory() + 256 * 1024**2)
+    if (not reuse_cache and getattr(opts, "forge_reuse_job_allocator", False)
+            and getattr(p, "_forge_native_ui_request", False) and not p.is_api
+            and progress.current_recovery_owner is not None and not state.interrupted and not state.skipped
+            and _bulk_plain_txt2img(p, "requires_all_results", require_bulk=False, allow_krea_gallery=True)
+            and script_callbacks_safe(p.scripts, p.script_args, ("postprocess",), extensions_builtin_dir)):
+        from modules.shared_state import State, _NATIVE_STATE_END
+
+        reuse_cache = (type(state) is State and getattr(state.end, "__func__", None) is _NATIVE_STATE_END
+                       and devices.can_reuse_job_allocator())
     if reuse_cache:
         devices.torch_gc(force=False)
     else:

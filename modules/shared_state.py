@@ -129,7 +129,7 @@ class State:
 
         return obj
 
-    def begin(self, job: str = "(unknown)"):
+    def begin(self, job: str = "(unknown)", *, reuse_allocator=False):
         self._discard_async_preview()
         self.sampling_step = 0
         self.sampling_steps = 0
@@ -154,7 +154,11 @@ class State:
         self.infinite_batch = 0
         self.textinfo = None
         self.job = job
-        devices.torch_gc()
+        if reuse_allocator and devices.can_reuse_job_allocator():
+            # Still honor explicit allocator invalidation requests.
+            devices.torch_gc(force=False)
+        else:
+            devices.torch_gc()
         log.info("Starting job %s", job)
 
     def end(self):
@@ -300,5 +304,6 @@ class State:
             return self.id_live_preview, self.current_image
 
 
+_NATIVE_STATE_BEGIN = State.begin
 _NATIVE_STATE_END = State.end
 _NATIVE_PREVIEW_DECODE = State.do_set_current_image
