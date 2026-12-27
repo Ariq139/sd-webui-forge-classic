@@ -410,6 +410,7 @@ options_templates.update(
             "extra_networks_card_order": OptionInfo("Ascending", "Default sorting order for Extra Networks cards", gr.Radio, {"choices": ("Ascending", "Descending")}).needs_reload_ui(),
             "extra_networks_add_text_separator": OptionInfo(" ", "Extra Networks Separator").info("additional text to insert before the Extra Networks syntax"),
             "ui_extra_networks_tab_reorder": OptionInfo("", "Extra Networks Tab Order").info('tab names separated by "," character; empty = default').needs_reload_ui(),
+            "forge_lazy_extra_networks": OptionInfo(False, "Load built-in Extra Networks pages when selected").info("Experimental startup optimization for Checkpoints, LoRA and Textual Inversion. Extension pages retain eager loading. Enable only if extensions do not require built-in card metadata before the page is opened.").needs_reload_ui(),
             "extra_tree_div": OptionDiv(),
             "extra_networks_tree_view_default_enabled": OptionInfo(True, "Show the Extra Networks Tree view by default").info("show the Tree/Dirs directory pane alongside the card list").needs_reload_ui(),
             "extra_networks_tree_view_default_width": OptionInfo(180, "Default Width for the Tree view", gr.Number).needs_reload_ui(),

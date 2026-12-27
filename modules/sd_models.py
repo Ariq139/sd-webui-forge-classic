@@ -4,6 +4,7 @@ import os.path
 import re
 import sys
 import threading
+from functools import lru_cache
 from typing import OrderedDict
 
 import torch
@@ -79,7 +80,7 @@ class CheckpointInfo:
         self.name = name
         self.name_for_extra = os.path.splitext(os.path.basename(filename))[0]
         self.model_name = os.path.splitext(name.replace("/", "_").replace("\\", "_"))[0]
-        self.hash = model_hash(filename)
+        self.hash = _indexed_model_hash(filename)
 
         self.sha256 = hashes.sha256_from_cache(self.filename, f"checkpoint/{name}")
         self.shorthash = self.sha256[0:10] if self.sha256 else None
@@ -205,6 +206,28 @@ def model_hash(filename):
             return m.hexdigest()[0:8]
     except FileNotFoundError:
         return "NOFILE"
+
+
+_NATIVE_MODEL_HASH = model_hash
+
+
+@lru_cache(maxsize=4096)
+def _legacy_hash_for_identity(identity):
+    from backend.file_identity import file_identity
+
+    value = _NATIVE_MODEL_HASH(identity[0])
+    if file_identity(identity[0]) != identity:
+        raise OSError("Checkpoint changed while reading legacy hash")
+    return value
+
+
+def _indexed_model_hash(filename):
+    # Keep the public legacy hash function and extension replacements intact.
+    if model_hash is not _NATIVE_MODEL_HASH:
+        return model_hash(filename)
+    from backend.file_identity import file_identity
+
+    return _legacy_hash_for_identity(file_identity(filename))
 
 
 def select_checkpoint():

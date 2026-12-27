@@ -10,6 +10,7 @@ class ExtraNetworksPageCheckpoints(ui_extra_networks.ExtraNetworksPage):
         super().__init__("Checkpoints")
 
         self.allow_prompt = False
+        self._forge_native_page = type(self) is ExtraNetworksPageCheckpoints
 
     def refresh(self):
         shared.refresh_checkpoints()
@@ -26,21 +27,21 @@ class ExtraNetworksPageCheckpoints(ui_extra_networks.ExtraNetworksPage):
         if checkpoint.sha256:
             search_terms.append(checkpoint.sha256)
 
-        user_metadata: dict = ui_extra_networks.extra_networks.get_user_metadata(checkpoint.filename)
-        preferred_modules: list[str] = user_metadata.get("vae_te", [])
-
-        return {
+        item = {
             "name": checkpoint.name_for_extra,
             "filename": checkpoint.filename,
             "shorthash": checkpoint.shorthash,
             "preview": self.find_preview(path),
             "description": self.find_description(path),
             "search_terms": search_terms,
-            "onclick": html.escape(f"return selectCheckpoint({ui_extra_networks.quote_js(name)}, {ui_extra_networks.quote_js(preferred_modules)})"),
             "local_preview": f"{path}.{shared.opts.samples_format}",
             "metadata": checkpoint.metadata,
             "sort_keys": {"default": index, **self.get_sort_keys(checkpoint.filename)},
         }
+        self.read_user_metadata(item, use_cache=False)
+        preferred_modules = item.get("user_metadata", {}).get("vae_te", [])
+        item["onclick"] = html.escape(f"return selectCheckpoint({ui_extra_networks.quote_js(name)}, {ui_extra_networks.quote_js(preferred_modules)})")
+        return item
 
     def list_items(self):
         with sd_models.checkpoints_lock:

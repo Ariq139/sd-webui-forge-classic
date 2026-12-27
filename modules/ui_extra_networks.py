@@ -6,6 +6,8 @@ from base64 import b64decode
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
+from threading import RLock
+from time import monotonic
 from typing import Optional, Union
 
 import gradio as gr
@@ -187,6 +189,10 @@ class ExtraNetworksPage:
         self.metadata = {}
         self.items = {}
         self.lister = util.MassFileLister()
+        self._forge_native_page = False
+        self._forge_render_lock = RLock()
+        self._forge_index_time = 0.0
+        self._forge_index_options = None
         # HTML Templates
         self.pane_tpl = shared.html("extra-networks-pane.html")
         self.pane_content_tree_tpl = shared.html("extra-networks-pane-tree.html")
@@ -619,6 +625,17 @@ class ExtraNetworksPage:
         Returns:
             HTML formatted string.
         """
+        with self._forge_render_lock:
+            self._prepare_items(empty)
+            return self._render_html(tabname, empty)
+
+    def _index_options(self):
+        return tuple(getattr(shared.opts, name, None) for name in (
+            "forge_preset", "lora_preset_filter", "lora_preferred_name", "samples_format",
+            "list_hidden_files", "extra_networks_show_hidden_directories"))
+
+    def _prepare_items(self, empty):
+        self._forge_index_time = 0.0
         self.lister.reset()
         self.metadata = {}
 
@@ -633,7 +650,22 @@ class ExtraNetworksPage:
 
             if "user_metadata" not in item:
                 self.read_user_metadata(item)
+        if not empty and self._forge_native_page:
+            self._forge_index_options = self._index_options()
+            self._forge_index_time = monotonic()
 
+    def create_initial_html(self, tabname):
+        # Both generation tabs can share one freshly prepared native item
+        # index. Explicit refresh still calls create_html and rebuilds it.
+        if not self._forge_native_page or getattr(self.create_html, "__func__", None) is not _NATIVE_CREATE_HTML:
+            return self.create_html(tabname)
+        with self._forge_render_lock:
+            if (monotonic() - self._forge_index_time > 2
+                    or self._forge_index_options != self._index_options()):
+                self._prepare_items(False)
+            return self._render_html(tabname, False)
+
+    def _render_html(self, tabname, empty):
         show_tree = shared.opts.extra_networks_tree_view_default_enabled
 
         page_params = {
@@ -653,10 +685,11 @@ class ExtraNetworksPage:
             "tree_view_div_default_display_class": "" if show_tree else "extra-network-dirs-hidden",
         }
 
+        placeholder = empty and self._forge_native_page
         if shared.opts.extra_networks_tree_view_style == "Tree":
-            pane_content = self.pane_content_tree_tpl.format(**page_params, tree_html=self.create_tree_view_html(tabname))
+            pane_content = self.pane_content_tree_tpl.format(**page_params, tree_html="" if placeholder else self.create_tree_view_html(tabname))
         else:
-            pane_content = self.pane_content_dirs_tpl.format(**page_params, dirs_html=self.create_dirs_view_html(tabname))
+            pane_content = self.pane_content_dirs_tpl.format(**page_params, dirs_html="" if placeholder else self.create_dirs_view_html(tabname))
 
         return self.pane_tpl.format(**page_params, pane_content=pane_content)
 
@@ -733,6 +766,9 @@ class ExtraNetworksPage:
         return ui_extra_networks_user_metadata.UserMetadataEditor(ui, tabname, self)
 
 
+_NATIVE_CREATE_HTML = ExtraNetworksPage.create_html
+
+
 def initialize():
     extra_pages.clear()
 
@@ -786,8 +822,9 @@ def create_ui(interface: gr.Blocks, unrelated_tabs, tabname):
     ui.tabname = tabname
 
     related_tabs = []
+    lazy_states = {}
 
-    for page in ui.stored_extra_pages:
+    for index, page in enumerate(ui.stored_extra_pages):
         with gr.Tab(page.title, elem_id=f"{tabname}_{page.extra_networks_tabname}", elem_classes=["extra-page"]) as tab:
             with gr.Column(elem_id=f"{tabname}_{page.extra_networks_tabname}_prompts", elem_classes=["extra-page-prompts"]):
                 pass
@@ -795,6 +832,10 @@ def create_ui(interface: gr.Blocks, unrelated_tabs, tabname):
             elem_id = f"{tabname}_{page.extra_networks_tabname}_cards_html"
             page_elem = gr.HTML(page.create_html(tabname, empty=True), elem_id=elem_id)
             ui.pages.append(page_elem)
+            if (getattr(shared.opts, "forge_lazy_extra_networks", False)
+                    and getattr(page, "_forge_native_page", False)
+                    and getattr(page.create_html, "__func__", None) is _NATIVE_CREATE_HTML):
+                lazy_states[index] = gr.State(False)
 
             editor = page.create_user_metadata_editor(ui, tabname)
             editor.create_ui()
@@ -808,9 +849,20 @@ def create_ui(interface: gr.Blocks, unrelated_tabs, tabname):
     for tab in unrelated_tabs:
         tab.select(fn=None, _js=f"function(){{extraNetworksUnrelatedTabSelected('{tabname}');}}", show_progress=False)
 
-    for page, tab in zip(ui.stored_extra_pages, related_tabs):
+    for index, (page, tab) in enumerate(zip(ui.stored_extra_pages, related_tabs)):
         jscode = "function(){{" f"extraNetworksTabSelected('{tabname}', '{tabname}_{page.extra_networks_tabname}_prompts', {str(page.allow_prompt).lower()}, {str(page.allow_negative_prompt).lower()}, '{tabname}_{page.extra_networks_tabname}');" f"applyExtraNetworkFilter('{tabname}_{page.extra_networks_tabname}');" "}}"
         tab.select(fn=None, _js=jscode, show_progress=False)
+        if index in lazy_states:
+            loaded_state = lazy_states[index]
+
+            def load_selected(loaded, evt: gr.SelectData, page=page):
+                if loaded or not evt.selected:
+                    return gr.skip(), loaded
+                return page.create_initial_html(ui.tabname), True
+
+            tab.select(fn=load_selected, inputs=[loaded_state], outputs=[ui.pages[index], loaded_state],
+                       queue=False, show_progress="hidden").then(
+                fn=None, _js="function(){ setupExtraNetworks(); setupAllResizeHandles(); }")
 
         def refresh():
             for pg in ui.stored_extra_pages:
@@ -829,8 +881,11 @@ def create_ui(interface: gr.Blocks, unrelated_tabs, tabname):
 
     def pages_html():
         if not ui.pages_contents:
-            create_html()
-        return ui.pages_contents
+            ui.pages_contents = [
+                None if index in lazy_states else pg.create_html(ui.tabname)
+                for index, pg in enumerate(ui.stored_extra_pages)
+            ]
+        return [gr.skip() if content is None else content for content in ui.pages_contents]
 
     interface.load(fn=pages_html, outputs=ui.pages).then(
         fn = None,

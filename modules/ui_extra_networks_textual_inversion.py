@@ -15,6 +15,7 @@ class ExtraNetworksPageTextualInversion(ui_extra_networks.ExtraNetworksPage):
     def __init__(self):
         super().__init__('Textual Inversion')
         self.allow_negative_prompt = True
+        self._forge_native_page = type(self) is ExtraNetworksPageTextualInversion
 
     def refresh(self):
         embedding_db.load_textual_inversion_embeddings(force_reload=True, sync_with_sd_model=False)
