@@ -249,6 +249,19 @@ _thumbnail_bytes = 0
 _THUMBNAIL_BUDGET = 8 * 1024**2
 
 
+def cached_thumbnail(entry):
+    with _thumbnail_lock:
+        cached = _thumbnail_cache.get(id(entry))
+        if cached is None or cached[0]() is not entry:
+            return None
+        _thumbnail_cache.move_to_end(id(entry))
+        data = cached[1]
+    # Keep the same saved-file validation as a fresh decode.
+    with entry.open():
+        pass
+    return data
+
+
 def thumbnail(entry):
     """Decode at most two moderately sized originals concurrently."""
     global _thumbnail_bytes

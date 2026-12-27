@@ -20,7 +20,7 @@ from modules.shared import opts
 from modules.infinite_generation import progress_text
 from modules.ui_result_recovery import public_task, reserved_task_id, receipt, results as recoverable_results
 from modules.preview_delivery import previews
-from modules.completed_gallery import gallery as completed_gallery, thumbnail, thumbnail_slots, full_view
+from modules.completed_gallery import gallery as completed_gallery, thumbnail, thumbnail_slots, full_view, cached_thumbnail
 
 current_task = None
 current_recovery_owner = None
@@ -389,6 +389,12 @@ def completed_gallery_media(req: CompletedMediaRequest):
                                  headers = {**headers, "Content-Length": str(size)},
                                  background = BackgroundTask(source.close))
     if not req.download:
+        try:
+            cached = cached_thumbnail(entry)
+        except (OSError, ValueError):
+            return Response(status_code=404, headers=headers)
+        if cached is not None:
+            return Response(cached, media_type="image/jpeg", headers=headers)
         if not thumbnail_slots.acquire(blocking=False):
             return Response(status_code=503, headers=headers)
         try:

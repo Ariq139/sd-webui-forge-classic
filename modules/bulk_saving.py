@@ -28,7 +28,8 @@ class BulkSaver:
             self._finish_oldest()
 
     def has_pending(self, filename):
-        return any(path == filename for _, _, path, _ in self.pending)
+        target = os.path.normcase(os.path.realpath(filename))
+        return any(os.path.normcase(os.path.realpath(path)) == target for _, _, path, _ in self.pending)
 
     def next_sequence(self, path, basename, scan):
         key = (os.path.abspath(path), basename)
@@ -49,6 +50,12 @@ class BulkSaver:
         # A bounded second image may overlap CPU PNG encoding with the next
         # sample; high-resolution images retain single-slot behavior.
         size = image.width * image.height * 4
+        # Preserve submission order for aliased destinations and retire
+        # completed snapshots before allocating another one.
+        while self.pending and self.pending[0][0].done():
+            self._finish_oldest()
+        if self.has_pending(filename):
+            self.flush()
         while self.pending and (len(self.pending) >= _MAX_PENDING
                                 or self.pending_bytes + size > _MAX_INFLIGHT):
             self._finish_oldest()

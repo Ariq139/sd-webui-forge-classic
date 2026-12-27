@@ -296,13 +296,14 @@ def module_dropdown_update(preset: str):
     if preset == PresetArch.ltx2.name:
         from modules import ui_ltx2_video
 
+        choices = ui_ltx2_video._prunavaed_choices()
         return gr.update(
             value = ui_ltx2_video._prunavaed_value(),
-            choices = ui_ltx2_video._prunavaed_choices(),
+            choices = choices,
             label = "VAE / Decoder",
             multiselect = False,
             visible = True,
-            interactive = bool(ui_ltx2_video._prunavaed_choices()),
+            interactive = bool(choices),
         )
 
     choices = module_choices()
@@ -541,7 +542,7 @@ def dtype_change(dtype: str, preset: str, save=True, refresh=True) -> bool:
     return True
 
 
-def restore_standard_preset(preset: str):
+def restore_standard_preset(preset: str, *, save=True):
     """Restore saved normal-model state instead of stale native-page inputs."""
     shared_items.refresh_checkpoints()
     choices = checkpoint_choices(
@@ -566,7 +567,8 @@ def restore_standard_preset(preset: str):
     if checkpoint:
         shared.opts.set("sd_model_checkpoint", checkpoint)
         save_preset_model_setting("checkpoint", checkpoint)
-    shared.opts.save(shared.config_filename)
+    if save:
+        shared.opts.save(shared.config_filename)
     refresh_model_loading_parameters(refresh=bool(checkpoint))
 
 
@@ -681,8 +683,14 @@ def forge_main_entry():
         if name != selected_preset_name():
             shared.opts.set("forge_preset_name", name)
             shared.opts.set("forge_preset", preset)
-            shared.opts.save(shared.config_filename)
-            _load_presets(None, None, None, preset)
+            if _load_presets is _NATIVE_LOAD_PRESETS and restore_standard_preset is _NATIVE_RESTORE_PRESET:
+                try:
+                    _load_presets(None, None, None, preset, save=False)
+                finally:
+                    shared.opts.save(shared.config_filename)
+            else:
+                shared.opts.save(shared.config_filename)
+                _load_presets(None, None, None, preset)
         return preset_updates(preset)
 
     def checkpoint_update(preset, checkpoint, t2i_cfg, hr_cfg, i2i_cfg):
@@ -752,7 +760,7 @@ def forge_main_entry():
         refresh_model_loading_parameters()
 
 
-def _load_presets(ui_checkpoint: str, ui_vae: list[str], ui_forge_unet_dtype: str, ui_forge_preset: str):
+def _load_presets(ui_checkpoint: str, ui_vae: list[str], ui_forge_unet_dtype: str, ui_forge_preset: str, *, save=True):
     from modules import ui_ideogram, ui_ltx2_video
 
     ui_ltx2_video.unload()
@@ -768,10 +776,17 @@ def _load_presets(ui_checkpoint: str, ui_vae: list[str], ui_forge_unet_dtype: st
             logger.debug("No Forge image model needed unloading before native pipeline", exc_info=True)
         native_checkpoint = native_model_value(ui_forge_preset)
         if native_checkpoint:
-            checkpoint_change(native_checkpoint, ui_forge_preset, save=True, refresh=False)
+            checkpoint_change(native_checkpoint, ui_forge_preset, save=save, refresh=False)
         return
 
-    restore_standard_preset(ui_forge_preset)
+    if save:
+        restore_standard_preset(ui_forge_preset)
+    else:
+        restore_standard_preset(ui_forge_preset, save=False)
+
+
+_NATIVE_LOAD_PRESETS = _load_presets
+_NATIVE_RESTORE_PRESET = restore_standard_preset
 
 
 def on_preset_change(preset: str, checkpoint_override: str | None = None, *, apply_global=True, current_cfg=None):
