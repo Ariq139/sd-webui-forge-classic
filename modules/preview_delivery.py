@@ -27,13 +27,22 @@ class PreviewCache:
         # The caller captured the image and frame ID together. Keep only
         # encoded bytes, not PIL images or GPU tensors.
         key = (frame, fmt, side)
-        # Serialize encoders, not task transitions. Clearing a finished
-        # task must not wait for a potentially expensive PIL encode.
+        # Cached responses must not wait for a different preview to encode.
+        with self.lock:
+            if self.task != task:
+                return None
+            epoch = self.epoch
+            value = self.entries.get(key)
+            if value is not None:
+                self.entries.move_to_end(key)
+                return value
+
+        # Serialize only cache misses. A task transition may occur while
+        # waiting, including reuse of a legacy task ID.
         with self.encode_lock:
             with self.lock:
-                if self.task != task:
+                if self.task != task or self.epoch != epoch:
                     return None
-                epoch = self.epoch
                 value = self.entries.get(key)
                 if value is not None:
                     self.entries.move_to_end(key)

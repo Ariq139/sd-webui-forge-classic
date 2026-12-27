@@ -198,7 +198,8 @@ def setup_progress_api(app):
 
 def get_pending_tasks():
     # Preserve aggregate queue length, but never enumerate private task IDs.
-    pending = list(pending_tasks)
+    with _task_control_lock:
+        pending = list(pending_tasks)
     return PendingTasksResponse(size=len(pending), tasks=[task for task in pending if not reserved_task_id(task)])
 
 
@@ -208,20 +209,22 @@ def progressapi(req: ProgressRequest):
     private = reserved_task_id(req.id_task)
     matching = req.recovery_token and public_task(req.recovery_token) == req.id_task
     result_status = recoverable_results.status(*owner) if matching else ("unknown" if private else None)
-    active = req.id_task is not None and req.id_task == current_task
-    pending = pending_tasks.copy()
-    queued = req.id_task in pending
-    completed = req.id_task in finished_tasks
-    if private:
-        authorized_pending = result_status == "pending"
-        active = active and authorized_pending and current_recovery_owner == owner
-        queued = queued and authorized_pending and pending_recovery_owners.get(req.id_task) == owner
-        completed = result_status in ("ready", "partial", "unavailable")
+    with _task_control_lock:
+        active = req.id_task is not None and req.id_task == current_task
+        queued = req.id_task in pending_tasks
+        completed = req.id_task in finished_tasks
+        if private:
+            authorized_pending = result_status == "pending"
+            active = active and authorized_pending and current_recovery_owner == owner
+            queued = queued and authorized_pending and pending_recovery_owners.get(req.id_task) == owner
+            completed = result_status in ("ready", "partial", "unavailable")
+        # Active progress and preview polling never need a queue snapshot.
+        pending = pending_tasks.copy() if queued and not active else None
 
     result_stats = (recoverable_results.get_stats(req.recovery_token, req.recovery_tab)
                     if result_status in ("ready", "partial", "unavailable") else None)
     gallery_summary = (completed_gallery.summary(req.recovery_token, req.recovery_tab)
-                       if req.recovery_token and public_task(req.recovery_token) == req.id_task else None)
+                       if matching else None)
     if result_status == "unknown" and gallery_summary and gallery_summary.get("finished"):
         # A bounded final-gallery cache can be evicted before the independent
         # completed-image ledger. Report recoverable partial completion.
@@ -243,7 +246,8 @@ def progressapi(req: ProgressRequest):
     sampling_steps, sampling_step = shared.state.sampling_steps, shared.state.sampling_step
     sampling_active = bool(getattr(shared.state, "sampling_active", False) and sampling_steps > 0)
     current_step = max(0, min(sampling_steps, getattr(shared.state, "preview_step", sampling_step))) if sampling_active else None
-    elapsed = max(0, time.time() - shared.state.time_start) if shared.state.time_start is not None else None
+    time_start = shared.state.time_start
+    elapsed = max(0, time.time() - time_start) if time_start is not None else None
     infinite = shared.state.infinite_generation
 
     if job_count > 0:
@@ -265,9 +269,7 @@ def progressapi(req: ProgressRequest):
         textinfo = progress_text(shared.state)
         eta = None
     else:
-        elapsed_since_start = time.time() - shared.state.time_start
-        predicted_duration = elapsed_since_start / progress if progress > 0 else None
-        eta = max(0, predicted_duration - elapsed_since_start) if predicted_duration is not None else None
+        eta = max(0, elapsed / progress - elapsed) if elapsed is not None and progress > 0 else None
     progress = max(0, min(progress, 1))
 
     live_preview = None

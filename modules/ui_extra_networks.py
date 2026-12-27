@@ -821,7 +821,6 @@ def create_ui(interface: gr.Blocks, unrelated_tabs, tabname):
         button_refresh = gr.Button("Refresh", elem_id=f"{tabname}_{page.extra_networks_tabname}_extra_refresh_internal", visible=False)
         button_refresh.click(fn=refresh, outputs=ui.pages).then(
             fn = None,
-            inputs = ui.pages,
             _js="function(){ setupExtraNetworks(); " + f"applyExtraNetworkFilter('{tabname}_{page.extra_networks_tabname}');" + " }",
         ).then(fn=None, _js="setupAllResizeHandles")
 
@@ -835,7 +834,6 @@ def create_ui(interface: gr.Blocks, unrelated_tabs, tabname):
 
     interface.load(fn=pages_html, outputs=ui.pages).then(
         fn = None,
-        inputs = ui.pages,
         _js = "function(){ setupExtraNetworks(); setupAllResizeHandles(); }",
     )
 

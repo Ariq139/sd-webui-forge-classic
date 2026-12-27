@@ -124,7 +124,9 @@ def loop():
     while True:
         with condition:
             while not waiting_queue:
-                condition.wait(timeout=0.1)
+                # The normal submit path signals immediately. Keep a slow
+                # fallback for older extensions that manipulate the queue.
+                condition.wait(timeout=1.0)
 
             task = waiting_queue.popleft()
 
@@ -142,7 +144,9 @@ def async_run(func, *args, **kwargs):
         last_id += 1
         task = Task(task_id=last_id, func=func, args=args, kwargs=kwargs)
         waiting_queue.append(task)
-        condition.notify()
+        # Result waiters share this condition; notify() can wake the
+        # wrong waiter instead of the idle worker.
+        condition.notify_all()
 
         return task.task_id
 

@@ -151,7 +151,8 @@ def wrap_gradio_call(func, extra_outputs=None, add_stats=False):
     return wrap_gradio_call_no_job(f, extra_outputs, add_stats)
 
 
-def wrap_gradio_call_no_job(func, extra_outputs=None, add_stats=False):
+def wrap_gradio_call_no_job(func, extra_outputs=None, add_stats=False, *, gpu_cleanup=True):
+    """Keep legacy cleanup unless a built-in CPU-only callback opts out."""
     @wraps(func)
     def f(*args, extra_outputs_array=extra_outputs, **kwargs):
         monitor_requested = add_stats and shared.opts.memmon_poll_rate > 0
@@ -180,14 +181,15 @@ def wrap_gradio_call_no_job(func, extra_outputs=None, add_stats=False):
 
             res = extra_outputs_array + [f"<div class='error'>{html.escape(error_message)}</div>"]
 
-        try:
-            devices.torch_gc()
-        except Exception as e:
-            # Preserve a completed gallery and its timing even when cleanup fails.
-            logging.getLogger(__name__).exception("Post-generation cleanup failed")
-            if not add_stats:
-                raise
-            res[-1] = (res[-1] if isinstance(res[-1], str) else "") + f"<div class='error'>Cleanup failed: {html.escape(str(e))}</div>"
+        if gpu_cleanup:
+            try:
+                devices.torch_gc()
+            except Exception as e:
+                # Preserve a completed gallery and its timing even when cleanup fails.
+                logging.getLogger(__name__).exception("Post-generation cleanup failed")
+                if not add_stats:
+                    raise
+                res[-1] = (res[-1] if isinstance(res[-1], str) else "") + f"<div class='error'>Cleanup failed: {html.escape(str(e))}</div>"
 
         if not add_stats:
             return tuple(res)

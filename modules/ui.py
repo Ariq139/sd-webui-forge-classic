@@ -5,7 +5,6 @@ import os
 import sys
 import warnings
 from contextlib import ExitStack
-from functools import reduce
 
 import gradio as gr
 import gradio.utils
@@ -164,9 +163,8 @@ def update_token_counter(text, steps, styles, *, is_positive=True):
     else:
         from backend.text_processing.parsing import strip_emphasis
 
-    flat_prompts = reduce(lambda list1, list2: list1 + list2, prompt_schedules)
-    prompts = [strip_emphasis(prompt_text) for _, prompt_text in flat_prompts]
-    token_count, max_length = max([get_prompt_lengths_on_ui(prompt) for prompt in prompts], key=lambda args: args[0])
+    prompts = [strip_emphasis(prompt_text) for schedule in prompt_schedules for _, prompt_text in schedule]
+    token_count, max_length = max((get_prompt_lengths_on_ui(prompt) for prompt in prompts), key=lambda args: args[0])
     return f"<span class='gr-box gr-text-input'>{token_count}/{max_length}</span>"
 
 
@@ -876,7 +874,7 @@ def create_ui():
                     )
 
         image.change(
-            fn = wrap_gradio_call_no_job(modules.extras.run_pnginfo),
+            fn = wrap_gradio_call_no_job(modules.extras.run_pnginfo, gpu_cleanup=False),
             inputs = [image],
             outputs = [html, generation_info, html2],
         )
