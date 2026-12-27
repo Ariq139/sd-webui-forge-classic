@@ -1910,7 +1910,18 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
     if not p.disable_extra_networks and p.extra_network_data:
         extra_networks.deactivate(p, p.extra_network_data)
 
-    devices.torch_gc()
+    # The outer private UI job still performs its authoritative cleanup.
+    # Only skip this duplicate trim for an admitted CPU-only postprocess.
+    reuse_cache = (file_gallery and single_gpu_flag("krea_comfy_memory")
+                   and not state.interrupted and not state.skipped
+                   and devices.torch_gc is devices._NATIVE_TORCH_GC
+                   and script_callbacks_safe(p.scripts, p.script_args, ("postprocess",), extensions_builtin_dir)
+                   and not memory_management.host_pressure_level()
+                   and memory_management.get_free_memory() >= memory_management.minimum_inference_memory() + 256 * 1024**2)
+    if reuse_cache:
+        devices.torch_gc(force=False)
+    else:
+        devices.torch_gc()
 
     res = Processed(
         p,

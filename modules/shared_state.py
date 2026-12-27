@@ -42,6 +42,7 @@ class State:
 
     def __init__(self):
         self._preview_lock = threading.RLock()
+        self._next_preview_time = 0.0
         self.server_start = time.time()
         if stream.should_use_stream():
             self.vae_stream = stream.get_vae_stream()
@@ -104,6 +105,7 @@ class State:
             self.do_set_current_image()
 
         self.job_no += 1
+        self._next_preview_time = 0.0
         self.sampling_step = 0
         self.preview_step = 0
         self.current_image_sampling_step = 0
@@ -132,6 +134,7 @@ class State:
         self.forge_batch_progress = None
         self.preview_step = 0
         self.time_start = time.time()
+        self._next_preview_time = 0.0
         self.job_count = -1
         self.processing_has_refined_job_count = False
         self.job_no = 0
@@ -177,7 +180,20 @@ class State:
         if self.preview_step >= self.sampling_steps:
             return
         if self.preview_step - self.current_image_sampling_step >= interval:
+            from backend.single_gpu_fastpaths import single_gpu_flag
+
+            adaptive = (single_gpu_flag("krea_comfy_memory") and type(self) is State
+                        and getattr(self.do_set_current_image, "__func__", None) is _NATIVE_PREVIEW_DECODE)
+            now = time.monotonic()
+            if adaptive and not self.interrupted and now < self._next_preview_time:
+                return
             self.do_set_current_image()
+            if adaptive:
+                elapsed = time.monotonic() - now
+                period = max(0.1, shared.opts.live_preview_refresh_period / 1000)
+                # Preserve the configured step interval as a lower bound,
+                # but do not decode faster than the browser can consume.
+                self._next_preview_time = time.monotonic() + min(5.0, max(period, elapsed * 3))
 
     @torch.inference_mode()
     def do_set_current_image(self):
@@ -221,3 +237,4 @@ class State:
 
 
 _NATIVE_STATE_END = State.end
+_NATIVE_PREVIEW_DECODE = State.do_set_current_image

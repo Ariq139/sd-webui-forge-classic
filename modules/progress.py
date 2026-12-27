@@ -235,9 +235,16 @@ def progressapi(req: ProgressRequest):
     if not active:
         textinfo = "Waiting..."
         if queued:
-            sorted_queued = sorted(pending, key=pending.get)
-            queue_index = sorted_queued.index(req.id_task)
-            textinfo = "In queue: {}/{}".format(queue_index + 1, len(sorted_queued))
+            # Stable timestamp order, including insertion order on ties.
+            target = pending[req.id_task]
+            ahead = 0
+            seen = False
+            for task, queued_at in pending.items():
+                if task == req.id_task:
+                    seen = True
+                elif queued_at < target or (queued_at == target and not seen):
+                    ahead += 1
+            textinfo = "In queue: {}/{}".format(ahead + 1, len(pending))
         return ProgressResponse(active=active, queued=queued, completed=completed, id_live_preview=-1, textinfo=textinfo, result_status=result_status, result_stats=result_stats, completed_gallery=gallery_summary)
 
     progress = 0
@@ -278,7 +285,7 @@ def progressapi(req: ProgressRequest):
     if opts.live_previews_enable and req.live_preview:
         frame, image = shared.state.preview_snapshot()
         if frame != req.id_live_preview and image is not None:
-            encoded = previews.encode(req.id_task, frame, image, opts.live_previews_image_format)
+            encoded = previews.encode(req.id_task, frame, image, opts.live_previews_image_format, wait=False)
             if encoded is not None:
                 fmt, payload = encoded
                 live_preview = f"data:image/{fmt};base64,{base64.b64encode(payload).decode('ascii')}"
@@ -316,7 +323,7 @@ def mobile_preview(req: MobilePreviewRequest):
     frame, image = shared.state.preview_snapshot()
     if image is None or frame == req.id_live_preview:
         return Response(status_code=204, headers=headers)
-    encoded = previews.encode(task, frame, image, "jpeg", req.side)
+    encoded = previews.encode(task, frame, image, "jpeg", req.side, wait=False)
     if encoded is None or task != current_task or task_epoch != epoch or current_recovery_owner != owner:
         return Response(status_code=204, headers=headers)
     fmt, payload = encoded
