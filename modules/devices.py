@@ -47,6 +47,9 @@ def torch_gc(force=True):
     memory_management.soft_empty_cache(force=force)
 
 
+_NATIVE_TORCH_GC = torch_gc
+
+
 def autocast(*args, **kwargs):
     return contextlib.nullcontext()
 

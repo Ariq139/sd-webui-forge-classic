@@ -88,10 +88,14 @@ function randomId() {
     );
 }
 
+// Built-in token counters defer work while this browser has outstanding jobs.
+const forgeProgressRequests = new Set();
+
 // starts sending progress requests to "/internal/progress" uri, creating progressbar above progressbarContainer element and
 // preview inside gallery element. Cleans up all created stuff when the task is over and calls atEnd.
 // calls onProgress every time there is a progress update
 function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgress, inactivityTimeout = 40, recovery = null) {
+    const progressOwner = {};
     let dateStart = new Date();
     let wasEverActive = false;
     let parentProgressbar = progressbarContainer.parentNode;
@@ -242,7 +246,12 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
         }
         if (progressRequest && progressRequest.readyState !== 4) progressRequest.abort();
         if (previewRequest && previewRequest.readyState !== 4) previewRequest.abort();
-        if (notify) atEnd(response);
+        forgeProgressRequests.delete(progressOwner);
+        try {
+            if (notify) atEnd(response);
+        } finally {
+            if (!forgeProgressRequests.size) window.dispatchEvent(new Event("forge-progress-idle"));
+        }
     };
 
     let funProgress = function (id_task) {
@@ -450,6 +459,7 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
         );
     };
 
+    forgeProgressRequests.add(progressOwner);
     setTitle("Generating");
     funProgress(id_task, 0);
 

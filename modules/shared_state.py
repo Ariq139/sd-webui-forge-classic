@@ -218,3 +218,6 @@ class State:
     def preview_snapshot(self):
         with self._preview_lock:
             return self.id_live_preview, self.current_image
+
+
+_NATIVE_STATE_END = State.end

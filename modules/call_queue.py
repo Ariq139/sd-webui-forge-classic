@@ -22,8 +22,13 @@ def wrap_queued_call(func):
 
 
 def wrap_gradio_gpu_call(func, extra_outputs=None, *, result_tab=None):
+    # This closure is used only while the serialized generation lock is held.
+    cleanup_complete = False
+
     @wraps(func)
     def run_job(*args, **kwargs):
+        nonlocal cleanup_complete
+        cleanup_complete = False
         recovery_owner = kwargs.pop("_forge_recovery_owner", None)
         id_task = args[0] if args and isinstance(args[0], str) and args[0].startswith("task(") and args[0].endswith(")") else None
         result = None
@@ -38,7 +43,14 @@ def wrap_gradio_gpu_call(func, extra_outputs=None, *, result_tab=None):
                 result = func(*args, **kwargs)
         finally:
             try:
-                shared.state.end()
+                from modules.shared_state import State, _NATIVE_STATE_END
+
+                end = shared.state.end
+                native_cleanup = (type(shared.state) is State
+                                  and getattr(end, "__func__", None) is _NATIVE_STATE_END
+                                  and devices.torch_gc is devices._NATIVE_TORCH_GC)
+                end()
+                cleanup_complete = native_cleanup
             except Exception as error:
                 logging.getLogger(__name__).exception("Generation state cleanup failed")
                 if isinstance(result, (tuple, list)) and result and isinstance(result[-1], str):
@@ -52,10 +64,14 @@ def wrap_gradio_gpu_call(func, extra_outputs=None, *, result_tab=None):
                     _reset_job_state()
         return result
 
-    measured = wrap_gradio_call_no_job(run_job, extra_outputs=extra_outputs, add_stats=True)
+    # State.end already performs forced cleanup. Preserve the previous
+    # fallback for failed cleanup and extension-replaced state methods.
+    measured = wrap_gradio_call_no_job(run_job, extra_outputs=extra_outputs, add_stats=True,
+                                       gpu_cleanup=lambda: not cleanup_complete)
 
     @wraps(func)
     def wrapped(*args, **kwargs):
+        nonlocal cleanup_complete
         from modules.ui_result_recovery import public_task, reserved_task_id, recovery_ttl, DEFAULT_RECOVERY_MINUTES
         token = args[0] if result_tab is not None and args else None
         recovered_id = public_task(token)
@@ -73,6 +89,7 @@ def wrap_gradio_gpu_call(func, extra_outputs=None, *, result_tab=None):
         # by the serialized request, including the final performance report.
         with queue_lock:
             from modules.completed_gallery import gallery as completed_gallery
+            cleanup_complete = False
             main_thread.last_exception = None
             # Only a capability-bearing built-in UI request owns this ledger.
             if recovered_id is not None:
@@ -181,7 +198,8 @@ def wrap_gradio_call_no_job(func, extra_outputs=None, add_stats=False, *, gpu_cl
 
             res = extra_outputs_array + [f"<div class='error'>{html.escape(error_message)}</div>"]
 
-        if gpu_cleanup:
+        cleanup = gpu_cleanup() if callable(gpu_cleanup) else gpu_cleanup
+        if cleanup:
             try:
                 devices.torch_gc()
             except Exception as e:

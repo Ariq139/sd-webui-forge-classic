@@ -1,5 +1,6 @@
 const promptTokenCountUpdateFunctions = {};
 const forgeTokenCounterBindings = Object.create(null);
+const forgeDeferredTokenCounters = new Set();
 
 function update_txt2img_tokens(...args) {
     // Called from Gradio
@@ -54,9 +55,16 @@ function setupTokenCounting(id, id_counter, id_button) {
     const func = onEdit(id, textarea, 1000, () => {
         const current = forgeTokenCounterBindings[id];
         if (current?.textarea !== textarea || !textarea.isConnected) return;
-        const app = gradioApp();
-        if (!getUIOption("disable_token_counters", false))
-            app.getElementById(id_button)?.click();
+        if (getUIOption("disable_token_counters", false)) {
+            forgeDeferredTokenCounters.delete(id);
+            return;
+        }
+        if (typeof forgeProgressRequests !== "undefined" && forgeProgressRequests.size) {
+            forgeDeferredTokenCounters.add(id);
+            return;
+        }
+        forgeDeferredTokenCounters.delete(id);
+        gradioApp().getElementById(id_button)?.click();
     });
     forgeTokenCounterBindings[id] = {textarea, counter, func};
     promptTokenCountUpdateFunctions[id] = func;
@@ -85,7 +93,23 @@ function forgeSetupTokenCounters() {
 }
 
 onUiLoaded(forgeSetupTokenCounters);
-onAfterUiUpdate(forgeSetupTokenCounters);
+let forgeTokenCounterSetupPending = false;
+onUiUpdate(records => {
+    if (forgeTokenCounterSetupPending || !forgeUiMutationTouches(records,
+        "#txt2img_prompt, #txt2img_neg_prompt, #img2img_prompt, #img2img_neg_prompt, .token-counter-visible, #txt2img_token_counter, #txt2img_negative_token_counter, #img2img_token_counter, #img2img_negative_token_counter")) return;
+    forgeTokenCounterSetupPending = true;
+    setTimeout(() => {
+        forgeTokenCounterSetupPending = false;
+        forgeSetupTokenCounters();
+    }, 0);
+});
+window.addEventListener("forge-progress-idle", () => {
+    const pending = Array.from(forgeDeferredTokenCounters);
+    forgeDeferredTokenCounters.clear();
+    for (const id of pending) {
+        forgeTokenCounterBindings[id]?.func();
+    }
+});
 window.addEventListener("forge-scripts-ready", forgeSetupTokenCounters);
 onOptionsChanged(() => {
     runCodeForTokenCounters(toggleTokenCountingVisibility);
