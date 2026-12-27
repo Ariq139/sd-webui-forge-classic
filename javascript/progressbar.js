@@ -105,6 +105,7 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
     let progressTimer = null, previewTimer = null;
     let progressRequest = null, previewRequest = null;
     const mobile = !!recovery && forgeMobileToken(recovery.token);
+    let binaryPreview = !!recovery;
     let mobileFrame = -1, previewURL = null, decodingImage = null, previewFailures = 0;
     let mobileActive = false;
     let recoveryServer = recovery?.serverInstance || null;
@@ -118,6 +119,7 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
 
     function progressDelay(active) {
         const configured = Number(getUIOption("live_preview_refresh_period", 500)) || 500;
+        if (document.hidden) return Math.max(configured, 2000);
         return mobile ? Math.max(configured, active ? 1000 : 2000) : configured;
     }
 
@@ -237,7 +239,7 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
         divProgress = null;
         clearTimeout(progressTimer);
         clearTimeout(previewTimer);
-        if (mobile) {
+        if (recovery) {
             document.removeEventListener("visibilitychange", resumeMobilePreview);
             window.removeEventListener("pageshow", resumeMobilePreview);
             window.removeEventListener("focus", resumeMobilePreview);
@@ -327,7 +329,7 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
     };
 
     function resumeMobilePreview() {
-        if (!divProgress || !mobile || !gallery) return;
+        if (!divProgress || !binaryPreview || !gallery) return;
         clearTimeout(previewTimer);
         previewTimer = null;
         if (document.hidden || navigator.onLine === false) {
@@ -342,14 +344,14 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
 
     async function pollMobilePreview() {
         if (!divProgress || document.hidden || navigator.onLine === false || previewRequest) return;
-        const policy = mobilePolicy();
+        const policy = mobile ? mobilePolicy() : {delay: progressDelay(true)};
         const schedule = delay => {
             if (divProgress && !document.hidden && navigator.onLine !== false) {
                 clearTimeout(previewTimer);
                 previewTimer = setTimeout(pollMobilePreview, delay);
             }
         };
-        if (!mobileActive || !getUIOption("live_previews_enable", true)) {
+        if (!mobileActive || !getUIOption("live_previews_enable", true) || !gallery?.isConnected) {
             schedule(2000);
             return;
         }
@@ -358,15 +360,20 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
         const timeout = setTimeout(() => controller.abort(), 15000);
         let url = null;
         try {
-            const res = await fetch("./internal/mobile-preview", {
+            const res = await fetch(mobile ? "./internal/mobile-preview" : "./internal/preview", {
                 method: "POST", credentials: "same-origin", cache: "no-store",
                 headers: {"Content-Type": "application/json"}, signal: controller.signal,
                 body: JSON.stringify({recovery_token: recovery.token, recovery_tab: recovery.tab,
-                    id_live_preview: mobileFrame, side: policy.side})
+                    id_live_preview: mobileFrame, ...(mobile ? {side: policy.side} : {})})
             });
             if (!divProgress) return;
             if (res.status === 204) {
                 previewFailures = 0;
+                return;
+            }
+            if (!mobile && (res.status === 404 || res.status === 405)) {
+                // Older compatible servers can keep the original JSON route.
+                binaryPreview = false;
                 return;
             }
             if (!res.ok) throw new Error("Preview request failed: " + res.status);
@@ -401,7 +408,11 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
             if (url) URL.revokeObjectURL(url);
             decodingImage = null;
             if (previewRequest === controller) previewRequest = null;
-            schedule(Math.min(12000, Math.max(policy.delay, progressDelay(true)) * 2 ** previewFailures));
+            if (binaryPreview) {
+                schedule(Math.min(12000, Math.max(policy.delay, progressDelay(true)) * 2 ** previewFailures));
+            } else if (divProgress) {
+                previewTimer = setTimeout(() => funLivePreview(id_task, mobileFrame), progressDelay(true));
+            }
         }
     }
 
@@ -464,7 +475,7 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
     funProgress(id_task, 0);
 
     if (gallery) {
-        if (mobile) {
+        if (binaryPreview) {
             document.addEventListener("visibilitychange", resumeMobilePreview);
             window.addEventListener("pageshow", resumeMobilePreview);
             window.addEventListener("focus", resumeMobilePreview);

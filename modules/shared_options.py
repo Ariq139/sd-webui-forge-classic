@@ -573,6 +573,7 @@ options_templates.update(
             "show_progress_every_n_steps": OptionInfo(1, "Generate live preview every N steps", gr.Slider, lambda: {"minimum": -1, "maximum": 32, "step": 1, "visible": not shared.opts.use_live_previews_percent}).info("-1 = only after completion of a batch"),
             "show_progress_every_n_percent": OptionInfo(0.1, "Generate live preview every N percent", gr.Slider, lambda: {"minimum": 0.0, "maximum": 1.0, "step": 0.05, "visible": shared.opts.use_live_previews_percent}).info("1.0 = only after completion of a batch"),
             "live_preview_refresh_period": OptionInfo(500, "Progress Bar and Preview update interval").info("in ms"),
+            "forge_async_rgb_preview": OptionInfo(False, "Decode eligible RGB previews on a CPU worker").info("Uses a small independent CPU latent snapshot. Preview colors may differ slightly; unsupported layouts and other preview methods use the existing path."),
             "prevent_screen_sleep_during_generation": OptionInfo(True, "Force the screen to stay awake during generation"),
         },
     )

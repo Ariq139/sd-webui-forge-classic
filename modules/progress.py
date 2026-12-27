@@ -191,6 +191,7 @@ def setup_progress_api(app):
     app.add_api_route("/internal/pending-tasks", get_pending_tasks, methods=["GET"])
     app.add_api_route("/internal/generation-control", generation_control, methods=["POST"])
     app.add_api_route("/internal/mobile-preview", mobile_preview, methods=["POST"])
+    app.add_api_route("/internal/preview", desktop_preview, methods=["POST"])
     app.add_api_route("/internal/completed-gallery", completed_gallery_page, methods=["POST"])
     app.add_api_route("/internal/completed-image", completed_gallery_media, methods=["POST"])
     return app.add_api_route("/internal/progress", progressapi, methods=["POST"], response_model=ProgressResponse)
@@ -304,26 +305,38 @@ def progressapi(req: ProgressRequest):
                             batch_no = batch_no, batch_count=batch_count, batch_progress=batch_fraction)
 
 
-class MobilePreviewRequest(BaseModel):
+class DesktopPreviewRequest(BaseModel):
     recovery_token: str
     recovery_tab: str
     id_live_preview: int = -1
+
+
+class MobilePreviewRequest(DesktopPreviewRequest):
     side: int = 512
 
 
 def mobile_preview(req: MobilePreviewRequest):
+    return _private_preview(req, req.side)
+
+
+def desktop_preview(req: DesktopPreviewRequest):
+    return _private_preview(req)
+
+
+def _private_preview(req, side=None):
     headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
     task = public_task(req.recovery_token)
     epoch = task_epoch
     owner = (req.recovery_token, req.recovery_tab)
     if (task is None or task != current_task or current_recovery_owner != owner
             or recoverable_results.status(req.recovery_token, req.recovery_tab) != "pending"
-            or not opts.live_previews_enable or req.side not in (384, 512, 768)):
+            or not opts.live_previews_enable or side not in (None, 384, 512, 768)):
         return Response(status_code=204, headers=headers)
     frame, image = shared.state.preview_snapshot()
     if image is None or frame == req.id_live_preview:
         return Response(status_code=204, headers=headers)
-    encoded = previews.encode(task, frame, image, "jpeg", req.side, wait=False)
+    encoded = previews.encode(task, frame, image, "jpeg" if side else opts.live_previews_image_format,
+                              side, wait=False)
     if encoded is None or task != current_task or task_epoch != epoch or current_recovery_owner != owner:
         return Response(status_code=204, headers=headers)
     fmt, payload = encoded

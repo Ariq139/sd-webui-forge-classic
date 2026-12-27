@@ -254,6 +254,12 @@ def samples_to_image_grid(samples, approximation=None):
     return images.image_grid([single_sample_to_image(sample, approximation) for sample in samples])
 
 
+_NATIVE_SAMPLE_TO_IMAGE = sample_to_image
+_NATIVE_SAMPLES_TO_IMAGE_GRID = samples_to_image_grid
+_NATIVE_SINGLE_SAMPLE_TO_IMAGE = single_sample_to_image
+_NATIVE_SAMPLES_TO_IMAGES_TENSOR = samples_to_images_tensor
+
+
 def frames_to_gif(frames: list[Image.Image], fps=16):
     import io
 
