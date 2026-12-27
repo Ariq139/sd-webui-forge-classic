@@ -16,17 +16,8 @@ function settingsHintsLabel(div) {
 
 function settingsHintsApply() {
     let root = gradioApp();
-    let settingsJson = root.querySelector("#settings_json textarea");
-    if (!settingsJson) return;
-
-    let options;
-    try {
-        options = JSON.parse(settingsJson.value || "{}");
-    } catch (e) {
-        return;
-    }
-
-    if (!("_comments_before" in options) || !("_comments_after" in options)) return;
+    const options = forgeReadUIOptions();
+    if (!options || !("_comments_before" in options) || !("_comments_after" in options)) return;
 
     let commentsBefore = options._comments_before || {};
     let commentsAfter = options._comments_after || {};
@@ -68,8 +59,11 @@ function settingsHintsApply() {
 }
 
 function settingsHintsSchedule() {
-    clearTimeout(settingsHintsTimer);
-    settingsHintsTimer = setTimeout(settingsHintsApply, 0);
+    if (settingsHintsTimer !== null) return;
+    settingsHintsTimer = setTimeout(() => {
+        settingsHintsTimer = null;
+        settingsHintsApply();
+    }, 0);
 }
 
 function settingsHintsStart() {
@@ -79,8 +73,8 @@ function settingsHintsStart() {
     }
 
     let root = gradioApp();
-    settingsHintsObserver = new MutationObserver(function () {
-        if (root.querySelector("#settings [id^=setting_], #settings_json textarea")) settingsHintsSchedule();
+    settingsHintsObserver = new MutationObserver(function (records) {
+        if (forgeUiMutationTouches(records, "#settings, #settings_json")) settingsHintsSchedule();
     });
     settingsHintsObserver.observe(root, { childList: true, subtree: true });
     settingsHintsSchedule();

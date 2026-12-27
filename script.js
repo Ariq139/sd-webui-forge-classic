@@ -35,6 +35,23 @@ function get_uiCurrentTabContent() {
     return panels.find(shown) || null;
 }
 
+let forgeUIOptionsRaw = null;
+let forgeUIOptionsValues = null;
+
+function forgeReadUIOptions() {
+    const raw = gradioApp().querySelector("#settings_json textarea")?.value || null;
+    if (raw !== forgeUIOptionsRaw) {
+        forgeUIOptionsRaw = raw;
+        try {
+            const values = raw ? JSON.parse(raw) : null;
+            forgeUIOptionsValues = values && typeof values === "object" && !Array.isArray(values) ? values : null;
+        } catch (e) {
+            forgeUIOptionsValues = null;
+        }
+    }
+    return forgeUIOptionsValues;
+}
+
 /**
  * Read a frontend option after Gradio has hydrated the hidden settings field.
  * Gradio 5 can load the legacy scripts before that field is populated, so
@@ -43,10 +60,12 @@ function get_uiCurrentTabContent() {
  */
 function getUIOption(name, fallback) {
     try {
-        const settings = gradioApp().querySelector("#settings_json textarea");
-        const values = settings?.value ? JSON.parse(settings.value) : null;
+        const values = forgeReadUIOptions();
         if (values && Object.prototype.hasOwnProperty.call(values, name)) {
-            return values[name];
+            const value = values[name];
+            // Keep the old fresh-value contract for callers that edit arrays
+            // or objects. Scalar lookups no longer parse the settings JSON.
+            return value !== null && typeof value === "object" ? JSON.parse(forgeUIOptionsRaw)[name] : value;
         }
     } catch (e) {
         // The settings field may not exist while the page is hydrating.
@@ -141,6 +160,23 @@ function onOptionsAvailable(callback) {
     }
 
     optionsAvailableCallbacks.push(callback);
+}
+
+// Built-in callbacks can filter irrelevant mutations without changing
+// the global onUiUpdate contract used by extensions.
+function forgeUiMutationTouches(records, selector) {
+    if (!records) return true;
+    for (const record of records) {
+        const target = record.target;
+        const element = target.nodeType === 1 ? target : target.parentElement;
+        if (element?.closest(selector)) return true;
+        for (const nodes of [record.addedNodes, record.removedNodes]) {
+            for (const node of nodes) {
+                if (node.nodeType === 1 && (node.matches(selector) || node.querySelector(selector))) return true;
+            }
+        }
+    }
+    return false;
 }
 
 function executeCallbacks(queue, arg) {

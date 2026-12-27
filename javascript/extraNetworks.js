@@ -8,11 +8,9 @@ function toggleCss(key, css, enable) {
     }
     if (style && !enable) {
         document.head.removeChild(style);
+        return;
     }
-    if (style) {
-        style.innerHTML = "";
-        style.appendChild(document.createTextNode(css));
-    }
+    if (style && style.textContent !== css) style.textContent = css;
 }
 
 // Category disclosure belongs to the individual page, not the current
@@ -54,7 +52,7 @@ function syncExtraNetworkSearchGroups(page, cardsContainer, searching, resetCate
                     extraNetworkGroupStates.set(key, group.open);
             });
         }
-        const match = !!group.querySelector(".card:not(.hidden)");
+        const match = searching && !!group.querySelector(".card:not(.hidden)");
         const hidden = searching && !match;
         if (group.hidden !== hidden) group.hidden = hidden;
         const open = searching ? match : extraNetworkGroupStates.get(key);
@@ -120,6 +118,7 @@ function setupExtraNetworksForTab(tabname) {
         let sort_dir = controls.querySelector("#" + tabname_full + "_extra_sort_dir");
         let refresh = controls.querySelector("#" + tabname_full + "_extra_refresh");
         let currentSort = "";
+        let currentSortContainer = null;
         if (oldControls && oldControls !== controls) {
             const oldSearch = oldControls.querySelector("#" + tabname_full + "_extra_search");
             if (search && oldSearch) search.value = oldSearch.value;
@@ -158,25 +157,17 @@ function setupExtraNetworksForTab(tabname) {
                 : "Always";
 
             cardsContainer.querySelectorAll(":scope .card").forEach(function (elem) {
-                let hiddenDirectory = elem.classList.contains("extra-network-hidden-directory");
-                let searchOnly = elem.classList.contains("search_only") || elem.querySelector(".search_only");
-                let text = Array.prototype.map
-                    .call(elem.querySelectorAll(".name, .search_terms, .description"), function (t) {
-                        return t.textContent.toLowerCase();
-                    })
-                    .join(" ");
-
-                let visible = true;
-                if (hiddenDirectory && hiddenMode === "Never") {
-                    visible = false;
-                } else if ((searchOnly || (hiddenDirectory && hiddenMode === "When searched")) && searchTerm.length < 4) {
-                    visible = false;
+                const hiddenDirectory = elem.classList.contains("extra-network-hidden-directory");
+                let visible = !(hiddenDirectory && hiddenMode === "Never");
+                if (visible && searchTerm.length < 4) {
+                    const searchOnly = elem.classList.contains("search_only") || elem.querySelector(".search_only");
+                    if (searchOnly || (hiddenDirectory && hiddenMode === "When searched")) visible = false;
                 }
-
-                splitSearch.forEach(function (partial) {
-                    if (text.indexOf(partial) == -1) visible = false;
-                });
-
+                if (visible && splitSearch.length) {
+                    const text = Array.from(elem.querySelectorAll(".name, .search_terms, .description"),
+                        t => t.textContent.toLowerCase()).join(" ");
+                    visible = splitSearch.every(partial => text.includes(partial));
+                }
                 elem.classList.toggle("hidden", !visible);
             });
 
@@ -199,24 +190,25 @@ function setupExtraNetworksForTab(tabname) {
                 cardParents = [cardsContainer];
             }
 
-            let cards = cardParents.flatMap(function (parent) {
-                return Array.from(parent.querySelectorAll(":scope > .card"));
-            });
+            const groups = cardParents.map(parent => Array.from(parent.querySelectorAll(":scope > .card")));
+            const count = groups.reduce((total, cards) => total + cards.length, 0);
             let reverse = currentSortDir.dataset.sortdir == "Descending";
             let activeSearchElem = gradioApp().querySelector(
                 "#" + tabname_full + "_controls .extra-network-control--sort.extra-network-control--enabled",
             );
             let sortKey = activeSearchElem ? activeSearchElem.dataset.sortkey : "default";
             let sortKeyDataField = "sort" + sortKey.charAt(0).toUpperCase() + sortKey.slice(1);
-            let sortKeyStore = sortKey + "-" + currentSortDir.dataset.sortdir + "-" + cards.length + "-" + cardParents.length;
+            let sortKeyStore = sortKey + "-" + currentSortDir.dataset.sortdir + "-" + count + "-" + cardParents.length;
 
-            if (sortKeyStore == currentSort && !force) {
+            if (cardsContainer === currentSortContainer && sortKeyStore == currentSort && !force) {
                 return;
             }
             currentSort = sortKeyStore;
+            currentSortContainer = cardsContainer;
 
-            cardParents.forEach(function (parent) {
-                let sortedCards = Array.from(parent.querySelectorAll(":scope > .card"));
+            cardParents.forEach(function (parent, index) {
+                const original = groups[index];
+                const sortedCards = original.slice();
                 sortedCards.sort(function (cardA, cardB) {
                     let a = cardA.dataset[sortKeyDataField];
                     let b = cardB.dataset[sortKeyDataField];
@@ -231,6 +223,7 @@ function setupExtraNetworksForTab(tabname) {
                     sortedCards.reverse();
                 }
 
+                if (sortedCards.every((card, index) => card === original[index])) return;
                 let frag = document.createDocumentFragment();
                 sortedCards.forEach(function (card) {
                     frag.appendChild(card);
@@ -243,7 +236,7 @@ function setupExtraNetworksForTab(tabname) {
             // `input` fires for every typed character, paste, and clear-button
             // action. Do not wait for Enter or a Gradio backend event.
             search.addEventListener("input", function () {
-                applyFilter();
+                extraNetworksApplyFilter[tabname_full]?.();
             });
             // The controls live inside Gradio's tablist. Stop the tablist
             // handler from stealing focus when the search field is touched.
@@ -256,11 +249,9 @@ function setupExtraNetworksForTab(tabname) {
             });
             search.dataset.extraNetworksBound = "true";
         }
-        applySort();
-        applyFilter();
-
         extraNetworksApplySort[tabname_full] = applySort;
         extraNetworksApplyFilter[tabname_full] = applyFilter;
+        applyFilter();
 
         // The outer img2img/txt2img tab may be hidden; use the inner
         // tab's own visibility instead of offsetParent on the entire page.
@@ -694,7 +685,8 @@ function extraNetworksSetCategoryPriority(tabname, extra_networks_tabname, enabl
     let button = gradioApp().getElementById(tabname + "_" + extra_networks_tabname + "_extra_group_priority");
     if (!cardsContainer) return;
 
-    let groups = Array.from(cardsContainer.querySelectorAll(":scope > .extra-network-category"));
+    const original = Array.from(cardsContainer.querySelectorAll(":scope > .extra-network-category"));
+    const groups = original.slice();
     const priorityOrder = extraNetworksCategoryPriorityOrder();
     groups.sort(function (a, b) {
         let categoryA = (a.dataset.category || "").toLowerCase();
@@ -707,11 +699,11 @@ function extraNetworksSetCategoryPriority(tabname, extra_networks_tabname, enabl
         return orderDifference || a.dataset.category.localeCompare(b.dataset.category);
     });
 
-    let fragment = document.createDocumentFragment();
-    groups.forEach(function (group) {
-        fragment.appendChild(group);
-    });
-    cardsContainer.appendChild(fragment);
+    if (groups.some((group, index) => group !== original[index])) {
+        const fragment = document.createDocumentFragment();
+        groups.forEach(group => fragment.appendChild(group));
+        cardsContainer.appendChild(fragment);
+    }
 
     if (button) {
         button.classList.toggle("extra-network-control--enabled", enabled);

@@ -178,11 +178,14 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
     function paint(bar, value, label) {
         const known = Number.isFinite(value);
         const percent = known ? Math.max(0, Math.min(1, value)) * 100 : 0;
-        if (percent === 0) bar.fill.style.transition = "none";
-        else bar.fill.style.removeProperty("transition");
-        bar.fill.style.width = percent + "%";
-        if (known) bar.track.setAttribute("aria-valuenow", percent.toFixed(0));
-        else bar.track.removeAttribute("aria-valuenow");
+        const transition = percent === 0 ? "none" : "";
+        if (bar.fill.style.transition !== transition) bar.fill.style.transition = transition;
+        const width = percent + "%";
+        if (bar.fill.style.width !== width) bar.fill.style.width = width;
+        if (known) {
+            const value = percent.toFixed(0);
+            if (bar.track.getAttribute("aria-valuenow") !== value) bar.track.setAttribute("aria-valuenow", value);
+        } else if (bar.track.hasAttribute("aria-valuenow")) bar.track.removeAttribute("aria-valuenow");
         const text = label + (known ? " · " + percent.toFixed(0) + "%" : "");
         if (bar.text.textContent !== text) {
             bar.text.textContent = text;
@@ -192,9 +195,11 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
     }
 
     function updateBars(res) {
-        divProgress.hidden = !getUIOption("show_progressbar", true);
-        batchBar.row.hidden = !getUIOption("forge_show_sampling_progress", true) ||
+        const hidden = !getUIOption("show_progressbar", true);
+        const batchHidden = !getUIOption("forge_show_sampling_progress", true) ||
             !(batchTask || res.batch_no > 0 || res.sampling_active);
+        if (divProgress.hidden !== hidden) divProgress.hidden = hidden;
+        if (batchBar.row.hidden !== batchHidden) batchBar.row.hidden = batchHidden;
         const elapsed = Number.isFinite(res.elapsed) ? " · " + formatTime(res.elapsed) : "";
         const batch = res.batch_no > 0 ? " " + res.batch_no + (res.batch_count > 0 ? "/" + res.batch_count : "") : "";
         const step = res.sampling_active && res.sampling_steps > 0
@@ -394,6 +399,12 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
     let newestPreview = -1;
     let funLivePreview = function (id_task, id_live_preview) {
         if (!divProgress) return;
+        // The independent status request is authoritative. A queued job
+        // or disabled preview does not need a second network request.
+        if (!mobileActive || !getUIOption("live_previews_enable", true) || !gallery?.isConnected) {
+            previewTimer = setTimeout(() => funLivePreview(id_task, id_live_preview), Math.max(1000, progressDelay(false)));
+            return;
+        }
         previewRequest = request(
             "./internal/progress",
             { id_task: id_task, id_live_preview: id_live_preview, ...(recovery ? {recovery_token: recovery.token, recovery_tab: recovery.tab} : {}) },

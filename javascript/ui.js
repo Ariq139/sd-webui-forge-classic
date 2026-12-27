@@ -818,8 +818,10 @@ function restoreProgressAfterPageResume(reload = false) {
 }
 
 function reconcileRecoveryMounts() {
-    forgeSyncStartupIndicator();
-    if (!recoveryScriptsReady || typeof forgeWorkspaceStore !== "function") return;
+    if (!recoveryScriptsReady || typeof forgeWorkspaceStore !== "function") {
+        forgeSyncStartupIndicator();
+        return;
+    }
     forgeEnsurePresetHydration();
     forgeSyncStartupIndicator();
     if (!recoveryOptionsReady || recoveryMountTimer !== null) return;
@@ -958,7 +960,9 @@ function forgeScheduleScrollableTabs() {
 
 window.addEventListener("resize", forgeScheduleScrollableTabs);
 window.addEventListener("forge-scripts-ready", forgeScheduleScrollableTabs);
-if (typeof onUiUpdate === "function") onUiUpdate(forgeScheduleScrollableTabs);
+if (typeof onUiUpdate === "function") onUiUpdate(records => {
+    if (forgeUiMutationTouches(records, ".tab-wrapper, #forge_preset_architecture")) forgeScheduleScrollableTabs();
+});
 if (typeof onUiLoaded === "function") onUiLoaded(forgeScheduleScrollableTabs);
 if (typeof onUiTabChange === "function") onUiTabChange(forgeScheduleScrollableTabs);
 document.addEventListener("click", event => {
@@ -1063,6 +1067,7 @@ let forgeSettingsRetry = null;
 function load_webui_settings() {
     const json_elem = gradioApp().getElementById("settings_json");
     const textarea = json_elem?.querySelector("textarea");
+    if (textarea && forgeSettingsTextarea === textarea) return;
     let values = null;
     try { values = JSON.parse(textarea?.value || "null"); } catch (_) {}
     if (!textarea || !values || typeof values !== "object" || Array.isArray(values) || !Object.keys(values).length) {
@@ -1072,7 +1077,6 @@ function load_webui_settings() {
         }, 100);
         return;
     }
-    if (forgeSettingsTextarea === textarea) return;
     forgeSettingsTextarea = textarea;
     opts = values;
 
