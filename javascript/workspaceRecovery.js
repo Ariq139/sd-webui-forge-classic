@@ -864,7 +864,7 @@ onOptionsChanged(() => {
     if (!forgeWorkspaceEnabled()) forgeFlushAllDraftFields();
 });
 
-function forgeWorkspaceField(tab, key, value) {
+function forgeWorkspaceField(tab, key, value, immediate = false) {
     if (!forgeWorkspaceEnabled() || !forgeDraftState(tab).ready || !forgeDraftValue(value)) return [];
     let pending = forgePendingDrafts.get(tab);
     if (!pending) {
@@ -874,6 +874,7 @@ function forgeWorkspaceField(tab, key, value) {
         pending.timer = setTimeout(() => forgeFlushDraftFields(tab), 250);
     }
     pending.fields.set(key, Array.isArray(value) ? value.slice() : value);
+    if (immediate) forgeFlushDraftFields(tab);
     return [];
 }
 
@@ -1026,6 +1027,6 @@ if (typeof document !== "undefined") {
         const field = target.closest("#txt2img_prompt, #txt2img_neg_prompt, #img2img_prompt, #img2img_neg_prompt, #hires_prompt, #hires_neg_prompt");
         if (!field) return;
         const tab = field.id.startsWith("img2img_") ? "img2img" : "txt2img";
-        forgeWorkspaceField(tab, field.id, target.value);
+        forgeWorkspaceField(tab, field.id, target.value, true);
     }, true);
 }

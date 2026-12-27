@@ -882,7 +882,9 @@ def create_ui(interface: gr.Blocks, unrelated_tabs, tabname):
     def pages_html():
         if not ui.pages_contents:
             ui.pages_contents = [
-                None if index in lazy_states else pg.create_html(ui.tabname)
+                None if index in lazy_states else (
+                    pg.create_initial_html(ui.tabname) if getattr(pg, "_forge_native_page", False)
+                    else pg.create_html(ui.tabname))
                 for index, pg in enumerate(ui.stored_extra_pages)
             ]
         return [gr.skip() if content is None else content for content in ui.pages_contents]

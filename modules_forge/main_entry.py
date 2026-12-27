@@ -579,6 +579,18 @@ def get_a1111_ui_component(tab: str, label: str) -> gr.components.Component:
             return f.component
 
 
+def preset_value_delta(updates, current_values):
+    """Suppress equal scalar value-only updates; keep schema changes explicit."""
+    for index, current in current_values.items():
+        update = updates[index]
+        if (type(update) is dict and update.get("__type__") == "update"
+                and set(update) == {"__type__", "value"} and update["value"] == current
+                and type(current) is type(update["value"])
+                and type(current) in (str, int, float, bool)):
+            updates[index] = gr.skip()
+    return updates
+
+
 def forge_main_entry():
     ui_txt2img_steps = get_a1111_ui_component("txt2img", "Steps")
     ui_txt2img_hr_steps = get_a1111_ui_component("txt2img", "Hires steps")
@@ -675,8 +687,14 @@ def forge_main_entry():
         updates.append(f'<span data-forge-architecture="{html.escape(preset, quote=True)}"></span>')
         return updates
 
+    # Only compare scalar controls whose updates need no schema changes.
+    # Values come from this browser, not from a shared server-side UI cache.
+    delta_components = [ui_txt2img_steps, *hires_preset_fields.values()]
+    delta_indices = [index for index, component in enumerate(output_targets)
+                     if component is not None and any(component is field for field in delta_components)]
+
     # Commit preset and model state together, under the generation queue lock.
-    def apply_preset(name):
+    def apply_preset(name, *current_values):
         if name not in _presets:
             return [gr.skip() for _ in output_targets]
         preset = preset_architecture(name)
@@ -691,7 +709,7 @@ def forge_main_entry():
             else:
                 shared.opts.save(shared.config_filename)
                 _load_presets(None, None, None, preset)
-        return preset_updates(preset)
+        return preset_value_delta(preset_updates(preset), dict(zip(delta_indices, current_values)))
 
     def checkpoint_update(preset, checkpoint, t2i_cfg, hr_cfg, i2i_cfg):
         if preset != selected_preset_name():
@@ -701,7 +719,7 @@ def forge_main_entry():
     # Only user input may commit a preset or reset generation fields.
     # A freshly connected browser must not enqueue a model change or wait
     # for an hours-long generation before its workspace can hydrate.
-    ui_forge_preset.input(wrap_queued_call(apply_preset), inputs=[ui_forge_preset], outputs=output_targets, queue=False, show_progress=False).then(js="clickLoraRefresh", fn=None, queue=False, show_progress=False)
+    ui_forge_preset.input(wrap_queued_call(apply_preset), inputs=[ui_forge_preset, *[output_targets[index] for index in delta_indices]], outputs=output_targets, queue=False, show_progress=False).then(js="clickLoraRefresh", fn=None, queue=False, show_progress=False)
     ui_checkpoint.input(wrap_queued_call(checkpoint_update),
                         inputs = [ui_forge_preset, ui_checkpoint, ui_txt2img_cfg, ui_txt2img_hr_cfg, ui_img2img_cfg],
                         outputs = output_targets, queue=False, show_progress=False)

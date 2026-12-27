@@ -1712,6 +1712,13 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
                         images.save_image(image, p.outpath_samples, "", p.seeds[sample_index], image_prompt, opts.samples_format, info=text, p=p,
                                           **({"retained_gallery": output_images} if file_gallery else {}))
 
+                # Legacy save hooks can mutate generation metadata. Retain
+                # their post-save infotext semantics; reuse only the native
+                # callback-free result.
+                if save_samples and (images.save_image is not images._NATIVE_SAVE_IMAGE
+                        or script_callbacks.callback_map.get("callbacks_before_image_saved")
+                        or script_callbacks.callback_map.get("callbacks_image_saved")):
+                    text = infotext(sample_index)
                 infotexts.append(text)
                 if batch_plan is not None:
                     infotext_order_records.append((original_index, len(infotext_order_records), text))
