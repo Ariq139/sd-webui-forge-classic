@@ -92,28 +92,25 @@ def embedding_row_policy(layout, automatic, experimental, explicit):
     return bool(automatic or experimental and (layout == "TensorWiseINT8Layout" or explicit))
 
 
-def try_mixed_embedding_rows(layer, indices):
+def mixed_row_source(layer, *, resident_equivalent=False, indices=None):
+    """Validate a CPU table before choosing scoped or ordinary row decoding."""
     from backend.single_gpu_fastpaths import single_gpu_flag
     from backend.sampling.invariant_cache import cache_dependencies_safe
     from backend.quantized_storage import packed_storage
-    from backend.quant_ops import (QuantizedTensor, get_layout_class,
-                                   awq_w4a16_embedding_lookup, w4a8_embedding_lookup,
-                                   nvfp4_embedding_lookup)
+    from backend.quant_ops import QuantizedTensor
     from backend import memory_management
     from modules import shared
     automatic = (single_gpu_flag("memory_safeguards")
                  and getattr(shared.opts, "forge_auto_quantized_embedding_rows", True))
     experimental = single_gpu_flag("remaining_experiments")
-    if (not (automatic or experimental) or torch.is_grad_enabled()
-            or torch.compiler.is_compiling() or type(indices) is not torch.Tensor
-            or not indices.is_cuda or torch.cuda.is_current_stream_capturing()
-            or layer.weight.device.type != "cpu" or layer.padding_idx is not None
-            or layer.max_norm is not None or layer.scale_grad_by_freq or layer.sparse
-            or layer.weight_function or layer.bias_function
-            or getattr(layer, "forge_force_cast_weights", False) or not cache_dependencies_safe(layer)
-            or type(layer.weight) is not QuantizedTensor):
-        return None
     weight = layer.weight
+    if (not (automatic or experimental) or torch.is_grad_enabled() or torch.compiler.is_compiling()
+            or indices is not None and (not indices.is_cuda or torch.cuda.is_current_stream_capturing())
+            or type(weight) is not QuantizedTensor or weight.device.type != "cpu"
+            or layer.padding_idx is not None or layer.max_norm is not None
+            or layer.scale_grad_by_freq or layer.sparse or layer.weight_function or layer.bias_function
+            or getattr(layer, "forge_force_cast_weights", False) or not cache_dependencies_safe(layer)):
+        return None
     layout = weight._layout_cls
     if layout == "AsymW4A8Int8Layout" and weight._qdata.shape[1]*2 != weight._params.orig_shape[1]:
         return None
@@ -124,23 +121,37 @@ def try_mixed_embedding_rows(layer, indices):
     }.get(layout, False)
     if not embedding_row_policy(layout, automatic, experimental, explicit):
         return None
-    # Reuse the version-pinned metadata and geometry validator. The NVFP4
-    # scale swizzle matches the repository's existing rowwise decoder.
-    if packed_storage(weight) is None:
-        return None
+    # A new placement must not silently change the existing resident decoder.
+    if resident_equivalent:
+        from backend.quantized_storage import rowwise_storage_supported
+        formats = {"TensorWiseINT8Layout": "int8_tensorwise", "TensorCoreNVFP4Layout": "nvfp4",
+                   "TensorCoreAWQW4A16Layout": "awq_w4a16", "AsymW4A8Int8Layout": "asym_w4a8_int8"}
+        if (layout != "TensorWiseINT8Layout" and not explicit
+                or getattr(layer, "layout_type", None) != layout
+                or getattr(layer, "quant_format", None) != formats.get(layout)
+                or not rowwise_storage_supported(weight)):
+            return None
+    return packed_storage(weight)
+
+
+def decode_mixed_embedding_rows(weight, indices, device):
+    from backend.quant_ops import (QuantizedTensor, get_layout_class,
+                                   awq_w4a16_embedding_lookup, w4a8_embedding_lookup,
+                                   nvfp4_embedding_lookup)
     selected = row_indices(indices, weight._params.orig_shape[0])
     if selected is None:
         return None
     unique, inverse = selected
+    layout = weight._layout_cls
     subset = select_fields(layout, weight._qdata, weight._params, unique)
     if subset is None:
         return None
     raw, params = subset
     from dataclasses import fields, replace
-    params = replace(params, **{field.name: getattr(params, field.name).to(indices.device)
+    params = replace(params, **{field.name: getattr(params, field.name).to(device)
                                for field in fields(params) if isinstance(getattr(params, field.name), torch.Tensor)})
-    raw = raw.to(indices.device)
-    inverse = inverse.to(indices.device)
+    raw = raw.to(device)
+    inverse = inverse.to(device)
     if layout == "TensorWiseINT8Layout":
         q = QuantizedTensor(raw, layout, params)
         return get_layout_class(layout).dequantize_embedding(q, params, inverse)
@@ -149,6 +160,12 @@ def try_mixed_embedding_rows(layer, indices):
     if layout == "TensorCoreNVFP4Layout":
         return nvfp4_embedding_lookup(raw, params, inverse)
     return w4a8_embedding_lookup(raw, params, inverse)
+
+
+def try_mixed_embedding_rows(layer, indices):
+    if type(indices) is not torch.Tensor or mixed_row_source(layer, indices=indices) is None:
+        return None
+    return decode_mixed_embedding_rows(layer.weight, indices, indices.device)
 
 
 def dense_embedding_rows(weight, indices):

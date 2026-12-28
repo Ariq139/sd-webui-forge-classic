@@ -1,4 +1,4 @@
-"""Opt-in CPU token tables for native dense Qwen3 text conditioning.
+"""Opt-in CPU token tables and unused layer tails for native Qwen3 conditioning.
 
 Placement owns the model; the context only binds the exact encoder and its
 execution device. No tensor or prompt cache survives the conditioning call.
@@ -41,19 +41,91 @@ def dense_table_safe(layer):
             and cache_dependencies_safe(layer))
 
 
+def cpu_parts(tensor):
+    if type(tensor) in (torch.Tensor, torch.nn.Parameter) and tensor.layout == torch.strided:
+        return (tensor,)
+    from backend.quantized_storage import packed_storage
+    storage = packed_storage(tensor)
+    return storage.parts if storage is not None else None
+
+
+def table_kind(layer):
+    if dense_table_safe(layer):
+        return "dense"
+    from backend.operations_mixed_precision import is_native_mixed_embedding
+    if (not is_native_mixed_embedding(layer) or getattr(layer, "weight", None) is None or layer._modules or layer._buffers
+            or set(layer._parameters) != {"weight"} or not layer.parameters_manual_cast
+            or layer.num_embeddings < 5 or torch.nn.functional.embedding is not _NATIVE_EMBEDDING
+            or layer.weight.requires_grad or layer.weight.grad is not None
+            or tuple(layer.weight.shape) != (layer.num_embeddings, layer.embedding_dim)):
+        return None
+    from backend.embedding_rows import mixed_row_source
+    return "packed" if mixed_row_source(layer, resident_equivalent=True) is not None else None
+
+
 def independent_table(root, weight):
-    """Reject tied parameters and different tensor views of the CPU table."""
-    pointer = weight.untyped_storage().data_ptr()
+    """Reject tied parameters and different tensor views of every CPU table part."""
+    parts = cpu_parts(weight)
+    if parts is None:
+        return False
+    pointers = {part.untyped_storage().data_ptr() for part in parts}
+    if len(pointers) != len(parts):
+        return False
     count = 0
     for _, tensor in (*root.named_parameters(remove_duplicate=False), *root.named_buffers(remove_duplicate=False)):
         if tensor is weight:
             count += 1
         elif tensor.device.type == "cpu":
-            if type(tensor) not in (torch.Tensor, torch.nn.Parameter) or tensor.layout != torch.strided:
-                return False
-            if tensor.untyped_storage().data_ptr() == pointer:
+            others = cpu_parts(tensor)
+            if others is None or any(part.numel() and part.untyped_storage().data_ptr() in pointers for part in others):
                 return False
     return count == 1
+
+
+def tail_prefixes(encoder, device, component):
+    """Match the existing native early-exit contract, never infer a layer tap."""
+    if not getattr(encoder, "intermediate_only", False) or encoder.layer == "last" or encoder.layer_norm_hidden_state:
+        return ()
+    from backend.single_gpu_fastpaths import device_flag, requested_layer_stop
+    from backend.nn.llm.llama import Qwen3_4B, Qwen3_8B, Qwen3_4BConfig, Qwen3_8BConfig
+    from backend.text_processing.prefix_reuse import prefix_arithmetic_safe
+    wrapper = encoder.transformer
+    if (type(wrapper) not in (Qwen3_4B, Qwen3_8B)
+            or type(wrapper.model.config) not in (Qwen3_4BConfig, Qwen3_8BConfig)
+            or not device_flag("qwen_intermediate_only", device)
+            or not device_flag("qwen_intermediate_only", torch.device("cpu"))
+            or not prefix_arithmetic_safe(wrapper)):
+        return ()
+    model = wrapper.model
+    request = encoder.layer if type(encoder.layer) is list else encoder.layer_idx
+    stop = requested_layer_stop(request, len(model.layers))
+    if stop is None:
+        return ()
+    first = stop[0] if stop[1] else stop[0] + 1
+    names = [f"{component}.model.layers.{i}" for i in range(first, len(model.layers))]
+    if model.norm is not None:
+        names.append(f"{component}.model.norm")
+    return tuple(names)
+
+
+def dense_scope_storage_safe(root, prefixes):
+    """Detect cross-boundary aliases, including distinct dense tensor views."""
+    from backend.placement_scope import excluded
+    scope = tuple((name, 0) for name in prefixes)
+    owners = {}
+    for name, tensor in (*root.named_parameters(remove_duplicate=False), *root.named_buffers(remove_duplicate=False)):
+        if type(tensor) not in (torch.Tensor, torch.nn.Parameter) or tensor.layout != torch.strided:
+            return False
+        inside = excluded(scope, name)
+        if inside and tensor.device.type != "cpu":
+            return False
+        if not tensor.numel():
+            continue
+        key = (tensor.device, tensor.untyped_storage().data_ptr())
+        if key in owners and owners[key] != inside:
+            return False
+        owners[key] = inside
+    return True
 
 
 def gather_rows(weight, rows, device):
@@ -77,6 +149,28 @@ def gather_rows(weight, rows, device):
     return result.reshape(*ids.shape, width)
 
 
+def gather_packed_rows(layer, rows, device):
+    """Use the existing native row decoder; never materialize a whole table."""
+    from backend.embedding_rows import decode_mixed_embedding_rows
+    weight = layer.weight
+    ids = torch.tensor(rows, device="cpu", dtype=torch.long)
+    flat = ids.reshape(-1)
+    width = layer.embedding_dim
+    if flat.numel() and (flat.min().item() < 0 or flat.max().item() >= layer.num_embeddings):
+        raise IndexError("Embedding token index out of range")
+    chunk = max(1, min(2048, (layer.num_embeddings - 1) // 4,
+                       ROW_WORKSPACE // max(1, width * 16)))
+    result = torch.empty((flat.numel(), width), dtype=torch.float32, device=device)
+    for offset in range(0, flat.numel(), chunk):
+        part = flat[offset:offset + chunk]
+        selected = decode_mixed_embedding_rows(weight, part, device)
+        if selected is None:
+            raise RuntimeError("Scoped packed embedding row contract changed")
+        result[offset:offset + part.numel()].copy_(selected)
+        del selected
+    return result.reshape(*ids.shape, width)
+
+
 def rectangular_tokens(tokens):
     return (len(tokens) > 1 and bool(tokens[0])
             and all(len(row) == len(tokens[0]) and all(isinstance(t, numbers.Integral) for t in row)
@@ -93,7 +187,7 @@ def plan_scope(patcher, encoder, component):
     from backend.patcher.base import ModelPatcher
     from backend.patcher.clip import JointTextEncoder
     from backend.placement_scope import applied_scope, build_scope
-    from backend.text_processing.prefix_reuse import clip_wrapper_safe, prefix_arithmetic_safe
+    from backend.text_processing.prefix_reuse import clip_wrapper_safe
     from modules.lora_schedule import blocks_parallel
 
     if (blocks_parallel()
@@ -120,22 +214,38 @@ def plan_scope(patcher, encoder, component):
             or getattr(model.forward, "__func__", None) is not BaseLlama.forward
             or root._forward_hooks or root._forward_pre_hooks
             or any(name in vars(root) for name in ("forward", "_forward", "_call_impl"))
-            or not clip_wrapper_safe(encoder) or not prefix_arithmetic_safe(model)):
+            or not clip_wrapper_safe(encoder)
+            or any(getattr(m, "weight_function", None) or getattr(m, "bias_function", None)
+                   or getattr(m, "forge_force_cast_weights", False) for m in model.modules())):
         return ()
     layer = model.get_input_embeddings()
-    if not dense_table_safe(layer) or layer.weight.numel() * layer.weight.element_size() < MIN_TABLE_BYTES:
+    kind = table_kind(layer)
+    if kind is None:
+        return ()
+    from backend.text_processing.prefix_reuse import prefix_arithmetic_safe
+    if kind == "dense" and not prefix_arithmetic_safe(model):
+        return ()
+    if mm.module_size(layer) < MIN_TABLE_BYTES:
         return ()
     # Do not evict a warm GPU table or combine with an unrelated placement.
     prefix = component + ".model.embed_tokens"
     previous = applied_scope(root)
-    if previous and tuple(name for name, _ in previous) != (prefix,):
+    tail = tail_prefixes(encoder, patcher.load_device, component) if kind == "dense" else ()
+    previous_names = tuple(name for name, _ in previous)
+    # Do not tear down a warm table-only placement just to add an unused tail.
+    if previous_names == (prefix,):
+        tail = ()
+    if previous_names and previous_names[0] != prefix:
         return ()
+    if tail and not dense_scope_storage_safe(root, (prefix, *tail)):
+        tail = ()
     if not independent_table(root, layer.weight):
         return ()
     with torch.cuda.device(patcher.load_device):
         if torch.cuda.is_current_stream_capturing():
             return ()
-    return build_scope(root, (prefix,), mm.module_size)
+    scope = build_scope(root, (prefix, *tail), mm.module_size)
+    return scope or (build_scope(root, (prefix,), mm.module_size) if tail else ())
 
 
 @dataclass(frozen=True)
@@ -178,7 +288,9 @@ def active_binding(encoder):
             or p.model.current_weight_patches_uuid != binding.revision
             or p.current_device != p.load_device
             or p.model.get_submodule(binding.scope[0][0]) is not layer
-            or not dense_table_safe(layer)):
+            or table_kind(layer) is None
+            or (len(binding.scope) > 1 and tuple(name for name, _ in binding.scope[1:])
+                != tail_prefixes(encoder, p.load_device, binding.scope[0][0].split(".")[0]))):
         raise RuntimeError("Scoped text embedding placement changed during conditioning")
     return binding
 
@@ -198,12 +310,25 @@ def lookup_rows(encoder, rows, device):
         raise RuntimeError("Scoped text embedding execution device changed")
     from backend.performance import record_region
     with record_region("forge::text_embedding_cpu_rows"):
+        if table_kind(layer) == "packed":
+            with torch.cuda.device(device):
+                return gather_packed_rows(layer, rows, device)
         return gather_rows(layer.weight, rows, device)
 
 
 def fully_resident_except_table(encoder, device):
-    """The pairing/prefix paths still require every executed layer resident."""
+    """The pairing/prefix paths still require dense executed layers resident."""
     binding = active_binding(encoder)
     model = encoder.transformer
-    table = model.get_input_embeddings().weight if binding is not None else None
-    return all(p.device == device or p is table for p in model.parameters())
+    if binding is None:
+        return all(p.device == device for p in model.parameters())
+    from backend.text_processing.prefix_reuse import prefix_arithmetic_safe
+    if not prefix_arithmetic_safe(model):
+        return False
+    table = model.get_input_embeddings().weight
+    if len(binding.scope) == 1:
+        return all(p.device == device or p is table for p in model.parameters())
+    from backend.placement_scope import excluded
+    component = binding.scope[0][0].split(".")[0]
+    return all(p.device == device or excluded(binding.scope, component + "." + name)
+               for name, p in model.named_parameters())

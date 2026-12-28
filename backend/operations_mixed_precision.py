@@ -752,7 +752,18 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
     MixedPrecisionOps.Linear._forge_native_set_weight = MixedPrecisionOps.Linear.set_weight
     MixedPrecisionOps.Linear._forge_native_convert_weight = MixedPrecisionOps.Linear.convert_weight
     MixedPrecisionOps.Linear._forge_native_linear_methods = (MixedPrecisionOps.Linear.forward, MixedPrecisionOps.Linear._forward)
+    MixedPrecisionOps.Embedding._forge_native_embedding_methods = (MixedPrecisionOps.Embedding.forward, MixedPrecisionOps.Embedding._forward)
     return MixedPrecisionOps
+
+
+def is_native_mixed_embedding(layer):
+    cls = type(layer)
+    originals = cls.__dict__.get("_forge_native_embedding_methods")
+    return (cls.__module__ == __name__
+            and cls.__qualname__ == "mixed_precision_ops.<locals>.MixedPrecisionOps.Embedding"
+            and originals is not None
+            and getattr(layer.forward, "__func__", None) is originals[0]
+            and getattr(layer._forward, "__func__", None) is originals[1])
 
 
 def is_native_mixed_linear(layer):
