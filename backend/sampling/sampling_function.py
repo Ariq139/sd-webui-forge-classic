@@ -822,17 +822,20 @@ def sampling_function(self, denoiser_params, cond_scale, cond_composition, extra
     parallel_cfg = getattr(unet_patcher, "_experimental_parallel_cfg", None)
     from backend.multi_gpu.parallel import ParallelBatch
 
-    batch_mode = bool(getattr(unet_patcher, "_experimental_cfg_batch_mode", False)) and cond_scale == 1.0 and _parallel_batch_callbacks_safe()
+    from modules.lora_schedule import blocks_parallel
+    scheduled = blocks_parallel()
+    batch_mode = (not scheduled and bool(getattr(unet_patcher, "_experimental_cfg_batch_mode", False))
+                  and cond_scale == 1.0 and _parallel_batch_callbacks_safe())
     if parallel_cfg is not None:
         replica = getattr(unet_patcher, "_experimental_cfg_replica", None)
-        if (replica is None or replica.patches_uuid != unet_patcher.patches_uuid
+        if (scheduled or replica is None or replica.patches_uuid != unet_patcher.patches_uuid
                 or parallel_cfg.primary is not model or isinstance(parallel_cfg, ParallelBatch) != batch_mode
                 or (not batch_mode and math.isclose(cond_scale, 1.0))
                 or not _parallel_cfg_patcher_eligible(unet_patcher)
                 or not parallel_cfg.eligible(cond, uncond, model_options, x)):
             _release_parallel_cfg(unet_patcher)
             parallel_cfg = None
-    if parallel_cfg is None and (batch_mode or (args.parallel_cfg is not None and not math.isclose(cond_scale, 1.0))):
+    if not scheduled and parallel_cfg is None and (batch_mode or (args.parallel_cfg is not None and not math.isclose(cond_scale, 1.0))):
         parallel_cfg = _load_parallel_cfg(unet_patcher, cond, uncond, model_options, x, batch_mode=batch_mode)
     try:
         revision = (id(unet_patcher), unet_patcher.patches_uuid)
@@ -1178,7 +1181,9 @@ def sampling_prepare(unet: "UnetPatcher", x: torch.Tensor, cfg_scale=None, cfg1_
     from backend.prefetch_runtime import reset_sampling_prefetch
     reset_sampling_prefetch()
     _release_parallel_cfg(unet)
-    batch_mode = (cfg1_single_condition and cfg_scale == 1.0 and x.shape[0] > 1 and args.parallel_batch is not None
+    from modules.lora_schedule import blocks_parallel
+    scheduled = blocks_parallel()
+    batch_mode = (not scheduled and cfg1_single_condition and cfg_scale == 1.0 and x.shape[0] > 1 and args.parallel_batch is not None
                   and (args.parallel_cfg is None or args.parallel_cfg == args.parallel_batch)
                   and _parallel_batch_model_supported(unet)
                   and _parallel_batch_callbacks_safe())
@@ -1193,7 +1198,7 @@ def sampling_prepare(unet: "UnetPatcher", x: torch.Tensor, cfg_scale=None, cfg1_
     if args.parallel_batch is not None and cfg_scale == 1.0 and x.shape[0] > 1 and not batch_mode:
         memory_management.logger.info("Parallel batch unavailable for this model or conditioning; using the normal sampler")
     secondary_index = args.parallel_batch if batch_mode else args.parallel_cfg
-    if fallback is not None:
+    if scheduled or fallback is not None:
         secondary_index = None
     if getattr(getattr(unet.model, "diffusion_model", None), "_forge_auto_multi_gpu_mode", None) in ("sharding", "single"):
         secondary_index = None
@@ -1203,7 +1208,7 @@ def sampling_prepare(unet: "UnetPatcher", x: torch.Tensor, cfg_scale=None, cfg1_
     if secondary_index is None or (cfg_scale is not None and math.isclose(cfg_scale, 1.0) and not batch_mode):
         cached = _parallel_cfg_cache
         retained_index = args.parallel_batch if cfg_scale is not None and math.isclose(cfg_scale, 1.0) and args.parallel_batch is not None else secondary_index
-        keep_cached = (args.parallel_cfg_keep_resident and retained_index is not None and retained_index >= 0 and cached
+        keep_cached = (not scheduled and args.parallel_cfg_keep_resident and retained_index is not None and retained_index >= 0 and cached
                        and cached[0]() is unet.model and cached[1].patches_uuid == unet.patches_uuid
                        and cached[1].load_device == torch.device("cuda", retained_index)
                        and _parallel_cfg_patcher_eligible(unet))
@@ -1292,7 +1297,7 @@ def sampling_prepare(unet: "UnetPatcher", x: torch.Tensor, cfg_scale=None, cfg1_
         additional_model_patchers = unet.extra_model_patchers_during_sampling
 
         unet._forge_lora_residency_revision = None
-        if (single_gpu_flag("krea_hot_residency") and not krea_guarded
+        if (not scheduled and single_gpu_flag("krea_hot_residency") and not krea_guarded
                 and fallback is None and single_fallback is None and secondary_index is None
                 and unet.controlnet_linked_list is None and not additional_model_patchers
                 and not dynamic_args.ref_latents and dynamic_args.context_handler is None

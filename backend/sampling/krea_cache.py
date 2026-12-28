@@ -125,6 +125,10 @@ def cached_krea_text_features(module, context, transformer_options, compute, *, 
 
     cache = _CACHE.get()
     condition_key = _CONDITION_KEY.get()
+    if cache is not None:
+        from modules.lora_schedule import blocks_parallel
+        if blocks_parallel():
+            return compute()
     if (cache is None or condition_key is None or not isinstance(context, torch.Tensor)
             or torch.is_grad_enabled() or module.training or not _safe_transformer_options(transformer_options)):
         return compute()

@@ -109,6 +109,14 @@ def activate(p, extra_network_data):
     """call activate for extra networks in extra_network_data in specified order, then call
     activate for all remaining registered networks with an empty argument list"""
 
+    from modules.scripts import ScriptInputError
+    from modules.lora_schedule import is_schedule
+
+    if "lora" not in extra_network_registry and any(
+            len(params.positional) > 1 and is_schedule(params.positional[1])
+            for params in extra_network_data.get("lora", ())):
+        raise ScriptInputError("LoRA Control: enable the built-in LoRA extension")
+
     activated = []
 
     for extra_network, extra_network_args in lookup_extra_networks(extra_network_data).items():
@@ -116,6 +124,8 @@ def activate(p, extra_network_data):
         try:
             extra_network.activate(p, extra_network_args)
             activated.append(extra_network)
+        except ScriptInputError:
+            raise
         except Exception as e:
             errors.display(e, f"activating extra network {extra_network.name} with arguments {extra_network_args}")
 
@@ -125,6 +135,8 @@ def activate(p, extra_network_data):
 
         try:
             extra_network.activate(p, [])
+        except ScriptInputError:
+            raise
         except Exception as e:
             errors.display(e, f"activating extra network {extra_network_name}")
 

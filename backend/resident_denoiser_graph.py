@@ -241,7 +241,8 @@ def sampling_graph_scope():
     from backend.args import args
     from backend.single_gpu_fastpaths import single_gpu_flag
     budget = max(0, getattr(args, "resident_denoiser_graph_mib", 0)) * 1024**2
-    slot = ReplaySlot(budget) if budget and single_gpu_flag("resident_denoiser_graph_mib") else None
+    from modules.lora_schedule import blocks_parallel
+    slot = ReplaySlot(budget) if budget and single_gpu_flag("resident_denoiser_graph_mib") and not blocks_parallel() else None
     from modules.batch_resources import current_bulk, evict_bulk_graph
     bulk = current_bulk()
     if bulk is not None and bulk.graph is not None:
@@ -261,7 +262,8 @@ def sampling_graph_scope():
         raise
     else:
         if slot is not None:
-            if bulk is not None and slot.graph is not None and not slot.disabled and not slot.partial_krea and not slot.partial_native_stage:
+            if (not blocks_parallel() and bulk is not None and slot.graph is not None and not slot.disabled
+                    and not slot.partial_krea and not slot.partial_native_stage):
                 # Recheck every weight stamp and input signature before replay.
                 # The loader evicts this dormant graph before weight mutation
                 # or a competing memory request.
@@ -281,7 +283,10 @@ def discard_resident_graph(model=None):
 
 def graph_scope_active():
     slot = _SLOT.get()
-    return slot is not None and not slot.disabled
+    if slot is None or slot.disabled:
+        return False
+    from modules.lora_schedule import blocks_parallel
+    return not blocks_parallel()
 
 
 def graph_replay_ready():

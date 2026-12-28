@@ -388,7 +388,7 @@ def apply_lora_for_refiner(loras: list[extra_networks.ExtraNetworkParams]) -> li
 
     result = []
     for lora in loras:
-        items: list[str, float] = lora.items
+        items = list(lora.items)
         assert isinstance(items[0], str)
 
         if any(key in items[0] for key in _remove):

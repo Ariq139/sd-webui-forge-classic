@@ -1,5 +1,4 @@
 """Built-in UI adapter for the local Forge prompt randomizer."""
-import re
 from pathlib import Path
 
 import gradio as gr
@@ -179,8 +178,6 @@ class ForgePromptRandomizer(scripts.Script):
                     continue
                 for source, result, old_tags, new_tags in zip(original, values, before, after):
                     if source != result and (old_tags or new_tags):
-                        if old_tags != new_tags and re.search(r"<lora:[^:>]+:\[", result):
-                            raise ExpansionError("Randomized scheduled LoRA tags are not supported")
                         group_loras = True
 
         # Commit all arrays together only after every expansion validates.

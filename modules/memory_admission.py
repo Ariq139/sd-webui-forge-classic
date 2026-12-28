@@ -73,11 +73,16 @@ def sampling_callbacks_safe(callback_map, names, builtin_root):
         for item in callback_map.get(name, ()):
             callback = item.callback
             owner = getattr(callback, "__self__", None)
-            # The bundled callback is a no-op while its request-local
-            # mapping is empty. Active scheduling and unknown callbacks
-            # must preserve original batch shape.
+            # The bundled callback is a no-op outside scheduled requests.
+            # Keep the source/owner guard; unknown callbacks stay conservative.
+            predicate = getattr(callback, "_forge_parallel_batch_safe", None)
             if (name != "callbacks_cfg_denoiser" or getattr(owner, "__name__", None) != "LoRAControl"
                     or getattr(callback, "__name__", None) != "adjust_lora"
-                    or not _source_is(callback, path) or getattr(owner, "mapping", None) != {}):
+                    or not _source_is(callback, path) or not callable(predicate)):
+                return False
+            try:
+                if not predicate():
+                    return False
+            except Exception:
                 return False
     return True

@@ -338,9 +338,13 @@ def extra_noise_callback(params: ExtraNoiseParams):
 
 
 def cfg_denoiser_callback(params: CFGDenoiserParams):
+    from modules.scripts import ScriptInputError
+
     for c in ordered_callbacks("cfg_denoiser"):
         try:
             c.callback(params)
+        except ScriptInputError:
+            raise
         except Exception:
             report_exception(c, "cfg_denoiser_callback")
 

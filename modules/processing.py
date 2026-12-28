@@ -32,7 +32,7 @@ from backend.image_postprocessing import can_decode_direct_pixels, chw_to_uint8
 from backend.modules.k_prediction import rescale_zero_terminal_snr_sigmas
 from backend.utils import hash_tensor
 from modules.latent_retention import retain_latents, scripts_require_latents
-from modules import forge_prompt_metadata
+from modules import forge_prompt_metadata, lora_schedule
 from modules.grid_policy import DEFAULT_THRESHOLD, requested_images, completed_images, skip_automatic_grid
 from modules import infinite_generation as inf
 from modules import batch_planning, grouped_inputs, devices, errors, extra_networks, images, infotext_utils, masking, profiling, prompt_parser, rng, scripts, script_callbacks, sd_samplers, sd_samplers_common, sd_unet, sd_vae_approx
@@ -829,9 +829,13 @@ def _extra_network_signature(prompt: str):
     )
 
 
+def _strict_adapter_batches(p):
+    return not p.disable_extra_networks and (getattr(p, "_forge_prompt_randomizer_group_loras", False)
+                                            or getattr(p, "_forge_lora_schedule_planned", False))
+
+
 def _randomized_lora_batch_plan(p):
-    if (p.disable_extra_networks or p.batch_size <= 1
-            or not getattr(p, "_forge_prompt_randomizer_group_loras", False)):
+    if p.batch_size <= 1 or not _strict_adapter_batches(p):
         return None
     signatures = [_extra_network_signature(prompt) for prompt in p.all_prompts]
     if getattr(p, "enable_hr", False):
@@ -839,23 +843,26 @@ def _randomized_lora_batch_plan(p):
             raise scripts.ScriptInputError("Prompt Randomizer: Hires.fix prompt count does not match the image count")
         signatures = list(zip(signatures, map(_extra_network_signature, p.all_hr_prompts)))
     plan = batch_planning.contiguous_extra_network_batches(signatures, p.batch_size)
-    if plan is not None and p.scripts is not None and scripts_require_latents(p.scripts, p.script_args, "requires_original_batch"):
-        raise scripts.ScriptInputError("Prompt Randomizer: this script requires the original simultaneous batch; use Batch Size 1 or a single adapter configuration")
+    if plan is not None:
+        if getattr(shared.sd_model, "is_wan", False) and args.dynamic_args.wan:
+            raise scripts.ScriptInputError("LoRA: video frames cannot use different simultaneous adapter configurations")
+        if p.scripts is not None and scripts_require_latents(p.scripts, p.script_args, "requires_original_batch"):
+            raise scripts.ScriptInputError("LoRA: this script requires the original simultaneous batch; use Batch Size 1 or a single adapter configuration")
     return plan
 
 
 def _check_randomized_adapter_batch(p, prompts):
-    if (getattr(p, "_forge_prompt_randomizer_group_loras", False) and not p.disable_extra_networks
-            and len(prompts) > 1 and len({_extra_network_signature(prompt) for prompt in prompts}) > 1):
-        raise scripts.ScriptInputError("Prompt Randomizer: a batch callback introduced incompatible adapter tags after batch planning")
+    if (not p.disable_extra_networks and len(prompts) > 1
+            and (_strict_adapter_batches(p) or any(lora_schedule.has_scheduled_prompt(prompt) for prompt in prompts))
+            and len({_extra_network_signature(prompt) for prompt in prompts}) > 1):
+        raise scripts.ScriptInputError("LoRA: a batch callback introduced incompatible adapter tags after batch planning")
 
 
 def _split_batches_for_extra_networks(p: StableDiffusionProcessing):
-    """Preserve logical slots; split physical batches only for the native randomizer.
+    """Preserve logical slots; split incompatible randomized or scheduled adapters.
 
-    Ordinary text variation and legacy scripts retain their original batch
-    behavior. Randomized adapter tags cannot use the first image's LoRA for
-    all images, so split incompatible adjacent slots without reordering.
+    Ordinary text variation and unscheduled legacy scripts retain their
+    original batch behavior. Never reorder image slots.
     """
     p._extra_network_batch_plan = None
     p._current_output_index = None
@@ -870,7 +877,9 @@ def _split_batches_for_extra_networks(p: StableDiffusionProcessing):
     # LoRAs are currently installed on the shared model, not per image.
     # Preserve parallelism, but never silently imply that differing adapter
     # tags can be applied independently inside one native denoiser batch.
-    strict_adapters = getattr(p, "_forge_prompt_randomizer_group_loras", False) and not p.disable_extra_networks
+    p._forge_lora_schedule_planned = lora_schedule.plan(p, online=args.dynamic_args.online_lora,
+                                                       nunchaku=args.dynamic_args.nunchaku)
+    strict_adapters = _strict_adapter_batches(p)
     if not strict_adapters and not p.disable_extra_networks and p.batch_size > 1:
         for start in range(0, len(p.all_prompts), p.batch_size):
             batch = p.all_prompts[start : start + p.batch_size]
@@ -911,7 +920,7 @@ def _split_batches_for_extra_networks(p: StableDiffusionProcessing):
             p.n_iter = len(plan)
             if state.job_count == p._extra_network_original_n_iter and not state.processing_has_refined_job_count:
                 state.job_count = p.n_iter
-            logger.info("Prompt Randomizer: %d physical batches for compatible adapters (requested Batch Size %d).",
+            logger.info("LoRA: %d physical batches for compatible adapters (requested Batch Size %d).",
                         p.n_iter, p.batch_size)
         return
 
@@ -944,7 +953,7 @@ def _take_infinite_group(p: StableDiffusionProcessing):
     for field, items in values.items():
         setattr(p, field, items)
     p.batch_size = len(values["all_prompts"])
-    if getattr(p, "_forge_prompt_randomizer_group_loras", False):
+    if _strict_adapter_batches(p):
         p.main_prompt = p.all_prompts[0]
         p.main_negative_prompt = p.all_negative_prompts[0]
 
@@ -1118,7 +1127,7 @@ def process_images_inner(p: StableDiffusionProcessing) -> Processed:
             and p.refiner_checkpoint in (None, "", "None", "none")
             and not p.refiner_checkpoint_info)
     with (inf.generation_state(state, p.infinite_generation), retain_latents(p, retain_all),
-          batch_planning.restore_grouped_batch_settings(p), bulk_scope(bulk)):
+          batch_planning.restore_grouped_batch_settings(p), bulk_scope(bulk), lora_schedule.request_scope(p)):
         return _process_images_inner(p)
 
 
@@ -1460,6 +1469,7 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
                 else:
                     _refresh_infinite_batch(p)
 
+            lora_schedule.begin_activation(p, (), online=args.dynamic_args.online_lora)
             p.sd_model.forge_objects = p.sd_model.forge_objects_original.shallow_copy()
             if batch_plan is not None:
                 batch_indices = batch_plan[n]
