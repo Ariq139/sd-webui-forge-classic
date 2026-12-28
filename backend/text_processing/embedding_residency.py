@@ -1,7 +1,7 @@
 """Opt-in CPU token tables and unused layer tails for native Qwen3 conditioning.
 
 Placement owns the model; the context only binds the exact encoder and its
-execution device. No tensor or prompt cache survives the conditioning call.
+execution device. Embedding lookup itself retains no prompt tensors.
 """
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -44,14 +44,45 @@ def dense_table_safe(layer):
 def cpu_parts(tensor):
     if type(tensor) in (torch.Tensor, torch.nn.Parameter) and tensor.layout == torch.strided:
         return (tensor,)
+    if type(tensor).__name__ == "ParameterGGUF":
+        from backend.operations_gguf import ParameterGGUF
+        if type(tensor) is ParameterGGUF and tensor.data.is_contiguous():
+            return (tensor.data,)
+        return None
     from backend.quantized_storage import packed_storage
     storage = packed_storage(tensor)
     return storage.parts if storage is not None else None
 
 
+def gguf_table_safe(layer):
+    # Only retained remapper tables have an existing CPU FP16 reference
+    # decoder contract independent of the resident CUDA kernel selection.
+    weight = getattr(layer, "weight", None)
+    if type(weight).__name__ != "ParameterGGUF":
+        return False
+    from backend.operations import ForgeOperationsGGUF
+    from backend.operations_gguf import ParameterGGUF, _checkpoint_packed_rows
+    from backend.sampling.invariant_cache import cache_dependencies_safe
+    return (type(layer) is ForgeOperationsGGUF.Embedding
+            and getattr(layer.forward, "__func__", None) is ForgeOperationsGGUF.Embedding._forge_native_forward
+            and type(weight) is ParameterGGUF and weight.device.type == "cpu"
+            and getattr(weight, "_forge_preserved_embedding_fp16", False)
+            and weight.computation_dtype == torch.float16 and not weight.requires_grad
+            and tuple(weight.shape) == (layer.num_embeddings, layer.embedding_dim)
+            and layer._dtype in (torch.float16, torch.bfloat16, torch.float32)
+            and layer.max_norm is None and not layer.scale_grad_by_freq and not layer.sparse
+            and torch.nn.functional.embedding is _NATIVE_EMBEDDING
+            and not layer.weight_function and not layer.bias_function and not layer._modules and not layer._buffers
+            and set(layer._parameters) == {"weight"}
+            and not getattr(layer, "forge_force_cast_weights", False) and cache_dependencies_safe(layer)
+            and weight.data.is_contiguous() and _checkpoint_packed_rows(weight) is not None)
+
+
 def table_kind(layer):
     if dense_table_safe(layer):
         return "dense"
+    if gguf_table_safe(layer):
+        return "gguf"
     from backend.operations_mixed_precision import is_native_mixed_embedding
     if (not is_native_mixed_embedding(layer) or getattr(layer, "weight", None) is None or layer._modules or layer._buffers
             or set(layer._parameters) != {"weight"} or not layer.parameters_manual_cast
@@ -171,23 +202,39 @@ def gather_packed_rows(layer, rows, device):
     return result.reshape(*ids.shape, width)
 
 
+def gather_gguf_rows(layer, rows, device):
+    from backend.operations_gguf import try_preserved_gguf_embedding
+    ids = torch.tensor(rows, device="cpu", dtype=torch.long)
+    flat = ids.reshape(-1)
+    width = layer.embedding_dim
+    if flat.numel() and (flat.min().item() < 0 or flat.max().item() >= layer.num_embeddings):
+        raise IndexError("Embedding token index out of range")
+    chunk = max(1, min(2048, ROW_WORKSPACE // max(1, width * 16)))
+    result = torch.empty((flat.numel(), width), dtype=torch.float32, device=device)
+    for offset in range(0, flat.numel(), chunk):
+        part = flat[offset:offset + chunk]
+        unique, inverse = torch.unique(part, sorted=True, return_inverse=True)
+        selected = try_preserved_gguf_embedding(layer, unique)
+        if selected is None:
+            raise RuntimeError("Scoped GGUF embedding row contract changed")
+        result[offset:offset + part.numel()].copy_(selected.to(device).index_select(0, inverse.to(device)))
+    return result.reshape(*ids.shape, width)
+
+
 def rectangular_tokens(tokens):
     return (len(tokens) > 1 and bool(tokens[0])
             and all(len(row) == len(tokens[0]) and all(isinstance(t, numbers.Integral) for t in row)
                     for row in tokens))
 
 
-def plan_scope(patcher, encoder, component):
+def patcher_safe(patcher):
     from backend.single_gpu_fastpaths import single_gpu_flag
     if not single_gpu_flag("krea_comfy_memory"):
-        return ()
+        return False
     from backend import memory_management as mm
     from backend.args import args
-    from backend.nn.llm.llama import BaseLlama, Llama2_, Qwen3_06B, Qwen3_4B, Qwen3_8B
     from backend.patcher.base import ModelPatcher
     from backend.patcher.clip import JointTextEncoder
-    from backend.placement_scope import applied_scope, build_scope
-    from backend.text_processing.prefix_reuse import clip_wrapper_safe
     from modules.lora_schedule import blocks_parallel
 
     if (blocks_parallel()
@@ -203,8 +250,57 @@ def plan_scope(patcher, encoder, component):
             or patcher.force_cast_weights or patcher.weight_inplace_update
             or patcher.model_options != {"transformer_options": {}}
             or getattr(patcher, "extra_model_patchers_during_sampling", None)):
+        return False
+    with torch.cuda.device(patcher.load_device):
+        return not torch.cuda.is_current_stream_capturing()
+
+
+def clean_encoder(encoder):
+    from backend.text_processing.prefix_reuse import clip_wrapper_safe
+    return (clip_wrapper_safe(encoder)
+            and not any(getattr(m, "weight_function", None) or getattr(m, "bias_function", None)
+                        or getattr(m, "forge_force_cast_weights", False) for m in encoder.transformer.modules()))
+
+
+def t5_contract(patcher, encoder):
+    from backend.nn.t5 import T5, IntegratedT5
+    from backend.nn.clip import IntegratedCLIP
+    root = patcher.model
+    wrapper = getattr(root, "t5xxl", None)
+    return (set(root._modules) == {"clip_l", "t5xxl"}
+            and type(root.clip_l) is IntegratedCLIP and type(wrapper) is IntegratedT5
+            and wrapper.transformer is encoder.transformer and type(wrapper.transformer) is T5
+            and getattr(wrapper.transformer.get_input_embeddings, "__func__", None) is T5.get_input_embeddings
+            and getattr(wrapper.transformer.forward, "__func__", None) is T5.forward
+            and set(wrapper._parameters) == {"logit_scale"} and not wrapper._buffers
+            and not root._forward_hooks and not root._forward_pre_hooks
+            and not any(n in vars(root) for n in ("forward", "_forward", "_call_impl"))
+            and not wrapper._forward_hooks and not wrapper._forward_pre_hooks
+            and not any(n in vars(wrapper) for n in ("forward", "_forward", "_call_impl"))
+            and encoder.layer == "last" and not hasattr(encoder, "gen_empty_tokens") and clean_encoder(encoder))
+
+
+def plan_scope(patcher, encoder, component):
+    if not patcher_safe(patcher):
         return ()
+    from backend import memory_management as mm
+    from backend.nn.llm.llama import BaseLlama, Llama2_, Qwen3_06B, Qwen3_4B, Qwen3_8B
+    from backend.placement_scope import applied_scope, build_scope
+    from backend.text_processing.prefix_reuse import prefix_arithmetic_safe
     root, model = patcher.model, encoder.transformer
+    if component == "t5xxl":
+        if not t5_contract(patcher, encoder):
+            return ()
+        layer = model.get_input_embeddings()
+        kind = table_kind(layer)
+        if (kind is None or kind == "dense" and not prefix_arithmetic_safe(model)
+                or mm.module_size(layer) < MIN_TABLE_BYTES or not independent_table(root, layer.weight)):
+            return ()
+        prefix = "t5xxl.transformer.shared"
+        previous = applied_scope(root)
+        if previous and tuple(name for name, _ in previous) != (prefix, "t5xxl.logit_scale"):
+            return ()
+        return build_scope(root, (prefix,), mm.module_size, cpu_ancestor_parameters=("t5xxl.logit_scale",), storage_parts=cpu_parts)
     if (component not in ("qwen3_06b", "qwen3") or getattr(root, component, None) is not model
             or set(root._modules) != {component}
             or type(model) not in (Qwen3_06B, Qwen3_4B, Qwen3_8B)
@@ -214,15 +310,12 @@ def plan_scope(patcher, encoder, component):
             or getattr(model.forward, "__func__", None) is not BaseLlama.forward
             or root._forward_hooks or root._forward_pre_hooks
             or any(name in vars(root) for name in ("forward", "_forward", "_call_impl"))
-            or not clip_wrapper_safe(encoder)
-            or any(getattr(m, "weight_function", None) or getattr(m, "bias_function", None)
-                   or getattr(m, "forge_force_cast_weights", False) for m in model.modules())):
+            or not clean_encoder(encoder)):
         return ()
     layer = model.get_input_embeddings()
     kind = table_kind(layer)
     if kind is None:
         return ()
-    from backend.text_processing.prefix_reuse import prefix_arithmetic_safe
     if kind == "dense" and not prefix_arithmetic_safe(model):
         return ()
     if mm.module_size(layer) < MIN_TABLE_BYTES:
@@ -241,11 +334,50 @@ def plan_scope(patcher, encoder, component):
         tail = ()
     if not independent_table(root, layer.weight):
         return ()
-    with torch.cuda.device(patcher.load_device):
-        if torch.cuda.is_current_stream_capturing():
-            return ()
     scope = build_scope(root, (prefix, *tail), mm.module_size)
     return scope or (build_scope(root, (prefix,), mm.module_size) if tail else ())
+
+
+def extend_krea_scope(engine, patcher, scope, *, conservative=False):
+    from backend import memory_management as mm
+    from backend.placement_scope import applied_scope, build_scope
+    from backend.text_processing.krea_text_cache import native_text_path
+    if conservative or not scope or not patcher_safe(patcher) or not native_text_path(engine, patcher):
+        return scope
+    root, encoder = patcher.model, engine.text_encoder
+    layer = encoder.transformer.get_input_embeddings()
+    prefix = "qwen3vl_4b.model.embed_tokens"
+    previous = applied_scope(root)
+    if previous and prefix not in dict(previous):
+        return scope  # do not disrupt a warm vision-only scope
+    if (table_kind(layer) is None or mm.module_size(layer) < MIN_TABLE_BYTES
+            or not independent_table(root, layer.weight)):
+        return scope
+    return build_scope(root, (prefix, *(name for name, _ in scope)), mm.module_size) or scope
+
+
+def extra_scope_valid(binding):
+    p, encoder = binding.patcher, binding.encoder
+    first = binding.scope[0][0]
+    extras = tuple(name for name, _ in binding.scope[1:])
+    if first == "t5xxl.transformer.shared":
+        scalar = p.model.t5xxl.logit_scale
+        return (extras == ("t5xxl.logit_scale",) and t5_contract(p, encoder)
+                and type(scalar) is torch.nn.Parameter and scalar.ndim == 0 and scalar.device.type == "cpu")
+    if first == "qwen3vl_4b.model.embed_tokens":
+        from backend.single_gpu_fastpaths import device_flag
+        from backend.nn.llm.llama import Qwen3VL, Qwen3VL_4BConfig
+        model = encoder.transformer
+        if (type(model) is not Qwen3VL or type(model.model.config) is not Qwen3VL_4BConfig
+                or encoder.layer != list(range(2, 36, 3)) or not encoder.intermediate_only
+                or encoder.layer_norm_hidden_state or not clean_encoder(encoder)):
+            return False
+        if extras == ("qwen3vl_4b.visual",):
+            return True
+        return (extras == ("qwen3vl_4b.visual", "qwen3vl_4b.model.layers.35", "qwen3vl_4b.model.norm")
+                and device_flag("qwen_intermediate_only", p.load_device)
+                and device_flag("qwen_intermediate_only", torch.device("cpu")))
+    return not extras or extras == tail_prefixes(encoder, p.load_device, first.split(".")[0])
 
 
 @dataclass(frozen=True)
@@ -257,21 +389,27 @@ class Binding:
 
 
 @contextmanager
+def bind_loaded_scope(patcher, encoder, scope):
+    binding = Binding(patcher, encoder, scope, patcher.patches_uuid) if scope else None
+    token = _ACTIVE.set(binding)
+    try:
+        active_binding(encoder)
+        yield
+    finally:
+        _ACTIVE.reset(token)
+
+
+@contextmanager
 def text_encoder_scope(patcher, encoder, component):
     from backend import memory_management as mm
     from backend.placement_scope import placement_scope
+    from backend.text_processing.token_cache import token_cache_scope
     scope = plan_scope(patcher, encoder, component)
-    binding = Binding(patcher, encoder, scope, patcher.patches_uuid) if scope else None
     token = _ACTIVE.set(None)
     try:
-        if binding is None:
+        with placement_scope(patcher.model, scope):
             mm.load_model_gpu(patcher)
-            yield
-        else:
-            with placement_scope(patcher.model, scope):
-                mm.load_model_gpu(patcher)
-                _ACTIVE.set(binding)
-                active_binding(encoder)
+            with bind_loaded_scope(patcher, encoder, scope), token_cache_scope(patcher, encoder, component):
                 yield
     finally:
         _ACTIVE.reset(token)
@@ -289,8 +427,7 @@ def active_binding(encoder):
             or p.current_device != p.load_device
             or p.model.get_submodule(binding.scope[0][0]) is not layer
             or table_kind(layer) is None
-            or (len(binding.scope) > 1 and tuple(name for name, _ in binding.scope[1:])
-                != tail_prefixes(encoder, p.load_device, binding.scope[0][0].split(".")[0]))):
+            or not extra_scope_valid(binding)):
         raise RuntimeError("Scoped text embedding placement changed during conditioning")
     return binding
 
@@ -310,6 +447,8 @@ def lookup_rows(encoder, rows, device):
         raise RuntimeError("Scoped text embedding execution device changed")
     from backend.performance import record_region
     with record_region("forge::text_embedding_cpu_rows"):
+        if table_kind(layer) == "gguf":
+            return gather_gguf_rows(layer, rows, device)
         if table_kind(layer) == "packed":
             with torch.cuda.device(device):
                 return gather_packed_rows(layer, rows, device)

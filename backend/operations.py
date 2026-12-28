@@ -814,6 +814,8 @@ class ForgeOperationsGGUF(ForgeOperations):
                 o = torch.nn.functional.embedding(x, weight, self.padding_idx, self.max_norm, self.norm_type, self.scale_grad_by_freq, self.sparse)
                 return o.to(dtype=self._dtype)
 
+        _forge_native_forward = forward
+
 
 # region fp8
 

@@ -32,9 +32,12 @@ def excluded(scope, name):
     return any(name == prefix or name.startswith(prefix + ".") for prefix, _ in scope)
 
 
-def build_scope(root, prefixes, size_of):
+def build_scope(root, prefixes, size_of, *, cpu_ancestor_parameters=(), storage_parts=None):
     """Reject ambiguous paths, aliases and ancestor-local tensors."""
     prefixes = tuple(prefixes)
+    direct = tuple(cpu_ancestor_parameters)
+    if len(set(direct)) != len(direct):
+        return ()
     if not prefixes or len(set(prefixes)) != len(prefixes):
         return ()
     modules = dict(root.named_modules(remove_duplicate=False))
@@ -44,16 +47,48 @@ def build_scope(root, prefixes, size_of):
         return ()
     if len({id(module) for module in modules.values()}) != len(modules):
         return ()
-    # Do not split a shared parameter or buffer across the boundary.
+    # Explicitly excluded, unused CPU scalar parameters on scope ancestors
+    # may remain on CPU too. All other ancestor-local tensors still decline.
+    direct_sizes = {}
     owners = {}
     for name, module in modules.items():
         inside = any(name == p or name.startswith(p + ".") for p in prefixes)
         ancestor = any(not name or p.startswith(name + ".") for p in prefixes)
-        for tensor in (*module.parameters(recurse=False), *module.buffers(recurse=False)):
-            if ancestor or id(tensor) in owners and owners[id(tensor)] != inside:
+        for local, tensor in (*module.named_parameters(recurse=False, remove_duplicate=False),
+                              *module.named_buffers(recurse=False, remove_duplicate=False)):
+            path = f"{name}.{local}" if name else local
+            direct_inside = path in direct
+            if direct_inside:
+                import torch
+                if (not ancestor or inside or type(tensor) is not torch.nn.Parameter
+                        or tensor.device.type != "cpu" or tensor.ndim != 0 or tensor.grad is not None
+                        or tensor.layout != torch.strided or tensor.storage_offset() != 0
+                        or tensor.untyped_storage().nbytes() != tensor.element_size()):
+                    return ()
+                direct_sizes[path] = tensor.element_size()
+            elif ancestor:
                 return ()
-            owners[id(tensor)] = inside
-    return tuple((prefix, int(size_of(modules[prefix]))) for prefix in prefixes)
+            owned = inside or direct_inside
+            if id(tensor) in owners and owners[id(tensor)] != owned:
+                return ()
+            owners[id(tensor)] = owned
+    if set(direct_sizes) != set(direct):
+        return ()
+    if direct:
+        # No distinct views of an excluded scalar may cross the boundary.
+        for path, tensor in root.named_parameters(remove_duplicate=False):
+            if path in direct_sizes:
+                for other_path, other in (*root.named_parameters(remove_duplicate=False),
+                                          *root.named_buffers(remove_duplicate=False)):
+                    if other_path != path and other.device == tensor.device:
+                        parts = ((other,) if type(other) in (torch.Tensor, torch.nn.Parameter)
+                                 and other.layout == torch.strided else
+                                 storage_parts(other) if storage_parts is not None else None)
+                        if parts is None or any(part.numel() and part.untyped_storage().data_ptr()
+                                                == tensor.untyped_storage().data_ptr() for part in parts):
+                            return ()
+    return (tuple((prefix, int(size_of(modules[prefix]))) for prefix in prefixes)
+            + tuple((name, direct_sizes[name]) for name in direct))
 
 
 def placement_size(patcher):
@@ -67,6 +102,6 @@ def move_active_subtrees(root, device, scope, name=""):
     if not any(not name or prefix.startswith(name + ".") for prefix, _ in scope):
         root.to(device)
         return
-    # build_scope guarantees no direct tensors on ancestors.
+    # build_scope guarantees no active direct tensors on ancestors.
     for child_name, child in root.named_children():
         move_active_subtrees(child, device, scope, name + "." + child_name if name else child_name)

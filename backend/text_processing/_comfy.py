@@ -29,6 +29,10 @@ def gen_empty_tokens(special_tokens: dict[str, int], length: int) -> list[int]:
 
 class ClipTokenWeightEncoder:
     def encode_token_weights(self: "SDClipModel", token_weight_pairs: TOKEN_WEIGHTS):
+        from backend.text_processing.token_cache import lookup, remember
+        ticket, cached = lookup(self, token_weight_pairs)
+        if cached is not None:
+            return cached
         to_encode = []
         max_token_len = 0
         has_weights = False
@@ -79,6 +83,7 @@ class ClipTokenWeightEncoder:
                 extra[k] = v
 
             r = r + (extra,)
+        remember(self, ticket, r)
         return r
 
 

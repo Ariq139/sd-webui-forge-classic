@@ -532,6 +532,14 @@ def bake_gguf_model(model, *, defer_cpu=False):
                 and not getattr(module, "bias_function", None)}
     else:
         lazy = set()
+    # A scoped, preserved GGUF token table is decoded from selected CPU
+    # rows. Do not bake the complete table after its storage was budgeted.
+    for name, _ in applied_scope(model):
+        if name.endswith((".model.embed_tokens", ".transformer.shared")):
+            layer = model.get_submodule(name)
+            weight = getattr(layer, "weight", None)
+            if weight is not None and getattr(weight, "_forge_preserved_embedding_fp16", False):
+                lazy.add(id(weight))
     for p in model.parameters():
         gguf_cls = getattr(p, "gguf_cls", None)
         if gguf_cls is not None:

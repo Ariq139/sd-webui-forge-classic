@@ -64,7 +64,8 @@ def try_krea_pairs(encoder, chunks):
     if type(wrapper) is not Qwen3VL or type(wrapper.model) is not Llama2_:
         return {}
     model, cfg = wrapper.model, wrapper.model.config
-    device = wrapper.get_input_embeddings().weight.device
+    from backend.text_processing.embedding_residency import execution_device, active_binding, lookup_rows
+    device = execution_device(encoder)
     if (type(cfg) is not Qwen3VL_4BConfig or model.normalize_in
             or encoder.layer != list(range(2, 36, 3)) or encoder.layer_norm_hidden_state
             or encoder.zero_out_masked or not encoder.enable_attention_masks
@@ -91,7 +92,7 @@ def try_krea_pairs(encoder, chunks):
 
     def prefix_run(a, b, count):
         def embed(row):
-            return wrapper.get_input_embeddings()(torch.tensor([row], device=device, dtype=torch.long)).float()
+            return lookup_rows(encoder, [row], device)
 
         def rope(start, end):
             return precompute_freqs_cis(cfg.head_dim, torch.arange(start, end, device=device).unsqueeze(0),
@@ -108,7 +109,8 @@ def try_krea_pairs(encoder, chunks):
     # Shared-prefix execution makes several calls per block. Only use it
     # when all *executed* language weights are resident; vision and the
     # unused last layer do not need to be on the GPU.
-    resident = all(p.device == device for p in model.embed_tokens.parameters()) and all(
+    resident = (active_binding(encoder) is not None or all(
+        p.device == device for p in model.embed_tokens.parameters())) and all(
         p.device == device for layer in model.layers[:35] for p in layer.parameters())
     if resident and attention_function is attention_pytorch:
         for a, b, count in common_prefix_pairs(tokens):

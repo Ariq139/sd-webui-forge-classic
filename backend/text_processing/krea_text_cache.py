@@ -18,6 +18,8 @@ _PROMPT_CACHES = WeakSet()
 
 
 def reclaim_prompt_caches():
+    from backend.text_processing.token_cache import clear_raw_token_cache
+    clear_raw_token_cache()
     for cache in list(_PROMPT_CACHES):
         cache.clear()
 
@@ -36,17 +38,18 @@ class KreaPromptCache:
         self.used = 0
         self.signature = None
 
-    def prepare(self, signature, prompts):
+    def prepare(self, signature, prompts, *, keys=None):
         if signature is None or signature != self.signature:
             self.clear()
             self.signature = signature
         hits, missing = {}, []
         for line in dict.fromkeys(prompts):
-            value = self.entries.get(line)
+            key = line if keys is None else keys.get(line)
+            value = self.entries.get(key) if key is not None else None
             if value is None:
                 missing.append(line)
             else:
-                self.entries.move_to_end(line)
+                self.entries.move_to_end(key)
                 try:
                     hits[line] = value.clone()
                 except (MemoryError, RuntimeError) as error:
@@ -147,7 +150,9 @@ def cache_signature(engine, patcher, *, image_conditioning=False, conservative=F
     from backend import memory_management as mm
     from backend.args import args
     from modules.shared import opts
-    if (not opts.persistent_cond_cache or image_conditioning or conservative or patcher.load_device.type != "cuda"
+    from backend.single_gpu_fastpaths import single_gpu_flag, device_flag
+    from modules.lora_schedule import blocks_parallel
+    if (blocks_parallel() or not opts.persistent_cond_cache or image_conditioning or conservative or patcher.load_device.type != "cuda"
             or getattr(args, "deterministic", False)
             or getattr(args, "krea_text_int8_activations", False)
             or mm.host_pressure_level() != 0 or not native_text_path(engine, patcher)
@@ -155,8 +160,12 @@ def cache_signature(engine, patcher, *, image_conditioning=False, conservative=F
         return None
     # Standard model swaps construct a new engine; patcher revisions identify
     # the immutable native encoder state. Never reuse through a text LoRA/hook.
-    return (patcher.patches_uuid, patcher.load_device, id(engine.tokenizer.tokenizer), engine.llama_template,
+    return (patcher.patches_uuid, patcher.load_device, id(engine.text_encoder.transformer),
+            repr(engine.text_encoder.transformer.model.config), id(engine.tokenizer.tokenizer), engine.llama_template,
             tuple(engine.text_encoder.layer), torch.get_float32_matmul_precision(),
+            single_gpu_flag("krea_comfy_memory"), device_flag("qwen_intermediate_only", patcher.load_device),
+            bool(getattr(opts, "forge_auto_quantized_embedding_rows", True)),
+            mm.nvfp4_embedding_rowwise_enabled(), mm.w4a8_embedding_rowwise_enabled(), mm.w4a16_embedding_rowwise_enabled(),
             bool(torch.backends.cuda.matmul.allow_tf32),
             bool(getattr(args, "experimental_performance", False)),
             bool(getattr(args, "krea_text_weight_only_triton", False)),
