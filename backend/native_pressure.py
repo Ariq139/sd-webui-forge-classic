@@ -5,6 +5,7 @@ Unresolved pressure may request shadow-backed eviction at a later, clean
 sampling boundary. The ordinary allocation remains authoritative.
 """
 from contextvars import ContextVar
+from math import isfinite
 
 import torch
 
@@ -54,13 +55,17 @@ def relieve(device, required, *, margin=256 * MIB):
     for pool in (session.pool, active.pool if active is not None else None):
         if pool is not None and not any(p is pool for p in pools):
             pools.append(pool)
-    if session.ordinary is not None and not any(p is session.ordinary.pool for p in pools):
-        pools.append(session.ordinary.pool)
+    ordinary = session.ordinary
+    if ordinary is not None and not any(p is ordinary.pool for p in pools):
+        pools.append(ordinary.pool)
+    stage_pool = session.stage_pools.get(device)
+    if stage_pool is not None and not any(p is stage_pool for p in pools):
+        pools.append(stage_pool)
     from backend.sampling.invariant_cache import current_invariant_revision
     revision = current_invariant_revision()
-    if not any(p.bytes for p in pools) and not retained_invariant_bytes():
+    if not any(p.bytes for p in pools) and not retained_invariant_bytes() and not (ordinary is not None and ordinary.pending):
         if revision is not None:
-            observe_pressure(session, revision, device, deficit(mm.get_free_memory(device), required, margin))
+            observe_pressure(session, revision, device, mm.get_free_memory(device), required, margin)
         return 0
     before = mm.get_free_memory(device)
     needed = deficit(before, required, margin)
@@ -72,6 +77,10 @@ def relieve(device, required, *, margin=256 * MIB):
         with record_region("forge::native_allocation_pressure"):
             trim_host_invariants()
             drain_host_invariant_copy()
+            if ordinary is not None and ordinary.pending and deficit(mm.get_free_memory(device), required, margin):
+                # Only completion-proven retired owners can be dropped;
+                # an in-flight copy or an active borrower is never reclaimed.
+                ordinary.reap(0, reuse=False)
             for pool in pools:
                 needed = deficit(mm.get_free_memory(device), required, margin)
                 if not needed:
@@ -86,7 +95,7 @@ def relieve(device, required, *, margin=256 * MIB):
             if needed:
                 reclaim_adapters_for_transfer(min(needed, reclaimable_adapter_bytes()))
             after = mm.get_free_memory(device)
-            observe_pressure(session, revision, device, deficit(after, required, margin))
+            observe_pressure(session, revision, device, after, required, margin)
             return max(0, after - before)
     finally:
         _BUSY.reset(token)
@@ -99,19 +108,29 @@ MAX_EVICTION = 256 * MIB
 MAX_ATTEMPTS = 2
 
 
-def observe_pressure(session, revision, device, amount):
+def observe_pressure(session, revision, device, free, required, margin):
+    amount = deficit(free, required, margin)
     if revision is None or amount < MIN_EVICTION or session.native_pressure_attempts >= MAX_ATTEMPTS:
         return
+    target = max(0, int(required) + int(margin))
     previous = session.native_pressure_observation
-    if previous is None or previous[:2] != (revision, device) or amount > previous[2]:
-        session.native_pressure_observation = (revision, device, min(amount, MAX_EVICTION))
+    if (previous is None or previous[:2] != (revision, device)
+            or target > previous[3] or target == previous[3] and amount > previous[2]):
+        session.native_pressure_observation = (revision, device, min(amount, MAX_EVICTION), target)
+
+
+def outstanding_pressure(observed, free):
+    """Do not act on a stale deficit after optional owners have retired."""
+    return min(observed[2], deficit(free, observed[3], 0))
 
 
 def select_shadows(candidates, needed, limit=MAX_EVICTION):
-    """Bound total physical storage, favor small, cheap-to-transfer leaves."""
+    """Prefer measured low exposed transfer cost per released byte."""
     target = min(max(0, int(needed)), limit)
     selected, size = [], 0
-    for name, bytes_, cost in sorted(candidates, key=lambda row:(row[2], row[1], row[0])):
+    eligible = (row for row in candidates if row[1] > 0 and type(row[2]) in (int, float)
+                and isfinite(row[2]) and row[2] > 0)
+    for name, bytes_, cost in sorted(eligible, key=lambda row: (row[2] / row[1], row[2], row[0])):
         if size >= target:
             break
         if 0 < bytes_ <= limit - size:
@@ -135,7 +154,7 @@ def evict_at_boundary(patcher, device, revision):
     from backend.resident_placement import _contract, _leaf, native_transfer_request, _generalized_request
     from backend.resident_shadows import existing_pool
     from backend.stage_architectures import residency_prefixes
-    from backend.runtime_residency import runtime_evidence
+    from backend.runtime_residency import runtime_evidence, placement_evidence
     observed, session.native_pressure_observation = session.native_pressure_observation, None
     if (observed[:2] != (revision, device) or session.native_pressure_attempts >= MAX_ATTEMPTS
             or not single_gpu_flag("krea_comfy_memory") or device.type != "cuda"
@@ -149,8 +168,12 @@ def evict_at_boundary(patcher, device, revision):
             or torch.cuda.is_current_stream_capturing() or torch.is_autocast_enabled(device.type)
             or not any(loaded.model is patcher for loaded in mm.current_loaded_models)):
         return 0
+    needed = outstanding_pressure(observed, mm.get_free_memory(device))
+    if needed < MIN_EVICTION:
+        return 0
     session.native_pressure_attempts += 1
-    if mm.host_pressure_level() or not _contract(patcher):
+    from modules.lora_schedule import blocks_parallel
+    if blocks_parallel() or mm.host_pressure_level() or not _contract(patcher):
         return 0
     if not (native_transfer_request(patcher) or _generalized_request(patcher)):
         return 0
@@ -161,6 +184,7 @@ def evict_at_boundary(patcher, device, revision):
         return 0
     prefixes = residency_prefixes(root.diffusion_model)
     evidence = runtime_evidence(root.diffusion_model, device, patcher.patches_uuid)
+    placement = placement_evidence(root.diffusion_model, device, patcher.patches_uuid)
     candidates = []
     for name, entry in pool.entries.items():
         if not name.startswith("diffusion_model."):
@@ -176,8 +200,8 @@ def evict_at_boundary(patcher, device, revision):
                 or module.weight.device != device or not pool.matches(name, module.weight)):
             continue
         size = entry[-1]
-        candidates.append((name, size, evidence.get(relative, 0.0)))
-    names = select_shadows(candidates, observed[2])
+        candidates.append((name, size, evidence.get(relative, placement.get(relative))))
+    names = select_shadows(candidates, needed)
     if not names:
         return 0
     # No consumer or asynchronous staging may survive a canonical rebind.
@@ -188,7 +212,13 @@ def evict_at_boundary(patcher, device, revision):
     drain_host_invariant_copy()
     clear_invariants()
     before = mm.get_free_memory(device)
-    freed = patcher.partially_unload(patcher.offload_device, observed[2], shadow_names=names)
+    needed = outstanding_pressure(observed, before)
+    if needed < MIN_EVICTION:
+        return 0
+    names = select_shadows(candidates, needed)
+    if not names:
+        return 0
+    freed = patcher.partially_unload(patcher.offload_device, needed, shadow_names=names)
     if freed:
         mm.logger.info("Deferred allocation-pressure eviction: %.0f MiB weights, %.0f MiB free-memory change",
                        freed / MIB, (mm.get_free_memory(device) - before) / MIB)

@@ -169,7 +169,7 @@ class WeightPrefetch:
                         if tag.matches(source):
                             content = (tag, ready)
                     from backend.transfer_arena import arena_enabled
-                    self.pool.offer(values, transfer_budget_with_activations(self.budget) - self.bytes,
+                    self.pool.offer(values, transfer_budget_with_activations(self.budget, consumer="prefetch") - self.bytes,
                                     content = content, allow_arena=arena_enabled(values))
             else:
                 remaining.append((entry, event))
@@ -264,19 +264,19 @@ class WeightPrefetch:
         # Permit a single large packed matrix to occupy the remaining budget;
         # in-flight and retired buffers are still charged until completion.
         from backend import memory_management
-        allowance = transfer_budget_with_activations(self.budget) - self.bytes
+        allowance = transfer_budget_with_activations(self.budget, consumer="prefetch") - self.bytes
         session = current_prefetch_session()
         packed_cache = getattr(session, "packed_projections", None)
         if self.pool is not None:
             # Prefer reusable ordinary staging storage to a combined cache.
             if (not guarded and packed_cache is not None
                     and packed_cache.reclaim_for_transfer(self.pool.bytes - max(0, allowance))):
-                allowance = transfer_budget_with_activations(self.budget) - self.bytes
+                allowance = transfer_budget_with_activations(self.budget, consumer="prefetch") - self.bytes
             self.pool.trim(max(0, allowance))
         from backend.sampling.invariant_cache import (reclaim_adapters_for_transfer, reclaimable_adapter_bytes,
             reclaim_invariants_for_transfer, reclaimable_invariant_bytes, trim_host_invariants)
         if trim_host_invariants():
-            allowance = transfer_budget_with_activations(self.budget) - self.bytes
+            allowance = transfer_budget_with_activations(self.budget, consumer="prefetch") - self.bytes
             if self.pool is not None:
                 self.pool.trim(max(0, allowance))
         reclaimable = reclaimable_invariant_bytes(self.device) if not guarded else 0
@@ -352,7 +352,7 @@ class WeightPrefetch:
                 # decline prevents rebuilding the same cache each block.
                 if (not guarded and packed_cache is not None
                         and packed_cache.reclaim_for_transfer(size - allowance)):
-                    allowance = transfer_budget_with_activations(self.budget) - self.bytes
+                    allowance = transfer_budget_with_activations(self.budget, consumer="prefetch") - self.bytes
                     if checked_memory:
                         from backend.physical_vram import cuda_free_bytes
                         margin = self.headroom.margin if self.headroom is not None else _MIN_HEADROOM
@@ -361,12 +361,22 @@ class WeightPrefetch:
                 # native base transfer that otherwise fits the same budget.
                 deficit = size - allowance
                 if not guarded and 0 < deficit <= reclaimable_adapter_bytes():
-                    allowance += reclaim_adapters_for_transfer(deficit)
+                    reclaimed = reclaim_adapters_for_transfer(deficit)
+                    if self.keep_native_contents and reclaimed:
+                        # Dropped cache ownership is not proof of newly
+                        # available physical memory or budget.
+                        allowance = transfer_budget_with_activations(self.budget, consumer="prefetch") - self.bytes
+                        if checked_memory:
+                            from backend.physical_vram import cuda_free_bytes
+                            margin = self.headroom.margin if self.headroom is not None else _MIN_HEADROOM
+                            allowance = min(allowance, max(0, cuda_free_bytes(self.device) - max(margin, self.krea_live_margin)))
+                    else:
+                        allowance += reclaimed
                 deficit = size - allowance
                 if (not guarded and 0 < deficit <= reclaimable
                         and size + self.bytes <= memory_management.runtime_prefetch_budget(self.budget)):
                     if reclaim_invariants_for_transfer(deficit, self.device):
-                        allowance = transfer_budget_with_activations(self.budget) - self.bytes
+                        allowance = transfer_budget_with_activations(self.budget, consumer="prefetch") - self.bytes
                         reclaimable = reclaimable_invariant_bytes(self.device)
                         if checked_memory:
                             from backend.physical_vram import cuda_free_bytes
@@ -426,7 +436,7 @@ class WeightPrefetch:
                     values = self.pool.take(parts, self.device, max_bytes=size) if self.pool is not None else None
                     if values is None:
                         if self.pool is not None:
-                            self.pool.trim(transfer_budget_with_activations(self.budget) - self.bytes - size)
+                            self.pool.trim(transfer_budget_with_activations(self.budget, consumer="prefetch") - self.bytes - size)
                         values = allocate_parts(parts, self.device)
                     else:
                         with record_region("forge::weight_prefetch_buffer_reuse"):

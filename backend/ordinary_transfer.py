@@ -10,10 +10,11 @@ class OrdinaryTransferPool:
     def __init__(self, budget=32 * 1024**2):
         self.pool = StagingBufferPool(budget)
         self.pending = []
+        self.borrowed_bytes = 0
 
     @property
     def charged(self):
-        return sum(size for _, _, _, size in self.pending)
+        return self.borrowed_bytes + sum(size for _, _, _, size in self.pending)
 
     def retire(self, values, sources, event):
         from backend.transfer_arena import owned_storage_bytes
@@ -45,6 +46,11 @@ class OrdinaryTransferPool:
 
     @contextmanager
     def borrow(self, parts, device, budget, free):
+        # Never lend a second optional allocation through a reentrant
+        # caller while the first consumer owns its storage.
+        if self.borrowed_bytes:
+            yield None
+            return
         budget = min(self.pool.budget, budget)
         self.reap(budget)
         if (not parts or len(self.pending) >= 16
@@ -60,6 +66,10 @@ class OrdinaryTransferPool:
         values = self.pool.take(parts, device, max_bytes=size)
         if values is None:
             self.pool.trim(budget - self.charged - size)
+            from backend.single_gpu_fastpaths import single_gpu_flag
+            if single_gpu_flag("krea_comfy_memory"):
+                from backend.physical_vram import cuda_free_bytes
+                free = min(free, cuda_free_bytes(device))
             if free < size + 384 * 1024**2:
                 yield None
                 return
@@ -73,6 +83,7 @@ class OrdinaryTransferPool:
                 return
         stream = torch.cuda.current_stream(device)
         owners = tuple(t.detach() for t in parts)
+        self.borrowed_bytes = size
         try:
             for dst, source in zip(values, owners):
                 dst.record_stream(stream)
@@ -81,12 +92,15 @@ class OrdinaryTransferPool:
         finally:
             # Never recycle before both copy and consuming compute complete.
             try:
-                event = torch.cuda.Event()
-                event.record(stream)
-            except BaseException:
-                stream.synchronize()
-                raise
-            self.retire(values, owners, event)
+                try:
+                    event = torch.cuda.Event()
+                    event.record(stream)
+                except BaseException:
+                    stream.synchronize()
+                    raise
+                self.retire(values, owners, event)
+            finally:
+                self.borrowed_bytes = 0
 
 
 def ordinary_pool(device):
@@ -132,7 +146,7 @@ def try_pooled_dense_linear(layer, x, *, allow_lora=False):
     offloaded_bias = b is not None and b.device.type == "cpu"
     parts = (w.detach(), b.detach()) if offloaded_bias else (w.detach(),)
     from backend.prefetch_runtime import transfer_budget_with_activations
-    budget = transfer_budget_with_activations(pool.pool.budget)
+    budget = transfer_budget_with_activations(pool.pool.budget, consumer="ordinary")
     with pool.borrow(parts, x.device, budget, memory_management.get_free_memory(x.device)) as values:
         if values is None:
             return None

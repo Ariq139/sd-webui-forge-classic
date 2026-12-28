@@ -63,7 +63,7 @@ def owned_storage_bytes(values):
     storage = {}
     for value in values:
         item = value.untyped_storage()
-        storage[item.data_ptr()] = item.nbytes()
+        storage[(value.device, item.data_ptr())] = item.nbytes()
     return sum(storage.values())
 
 
