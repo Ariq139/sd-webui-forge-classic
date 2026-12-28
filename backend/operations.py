@@ -547,6 +547,8 @@ class ForgeOperations:
             else:
                 return super().forward(x)
 
+        _forge_native_forward = forward
+
 
 # region GGUF
 

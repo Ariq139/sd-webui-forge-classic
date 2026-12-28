@@ -148,13 +148,14 @@ def try_shared_prefix_pair(encoder, left, right, prefix_length, device):
             or getattr(wrapper.get_input_embeddings, "__func__", None) is not BaseLlama.get_input_embeddings
             or "get_input_embeddings" in vars(wrapper)):
         return None
+    from backend.text_processing.embedding_residency import fully_resident_except_table, lookup_rows
     model = wrapper.model
     cfg = model.config
     if (type(cfg) not in (Qwen3_06BConfig, Qwen3_4BConfig, Qwen3_8BConfig)
             or model.normalize_in or cfg.rope_dims is not None or isinstance(cfg.rope_theta, list)
             or not all(type(layer) is TransformerBlock and type(layer.self_attn) is Attention
                        and type(layer.mlp) is MLP for layer in model.layers)
-            or not all(p.device == device for p in wrapper.parameters())
+            or not fully_resident_except_table(encoder, device)
             or not prefix_arithmetic_safe(wrapper)):
         return None
     forbidden = tuple(v for k, v in encoder.special_tokens.items() if k in ("pad", "end"))
@@ -188,7 +189,7 @@ def try_shared_prefix_pair(encoder, left, right, prefix_length, device):
         return None
 
     def embed(row):
-        return wrapper.get_input_embeddings()(torch.tensor([row], device=device, dtype=torch.long)).float()
+        return lookup_rows(encoder, [row], device)
 
     def rope(start, end):
         pos = torch.arange(start, end, device=device).unsqueeze(0)

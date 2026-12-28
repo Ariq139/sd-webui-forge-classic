@@ -764,7 +764,7 @@ def reconcile_placement_scope(patcher, *, force_full_load=False):
         patcher.detach()
     root._forge_placement_scope = desired
     if desired:
-        logger.info("Scoped placement: %.0f MiB of unused weights remain on CPU",
+        logger.info("Scoped placement: %.0f MiB of weights excluded from GPU placement remain on CPU",
                     sum(size for _, size in desired) / 1024**2)
 
 

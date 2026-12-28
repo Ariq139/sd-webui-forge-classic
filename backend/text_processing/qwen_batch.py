@@ -15,8 +15,9 @@ def _resident_encoder(encoder):
             or not cache_dependencies_safe(model)
             or encoder._forward_hooks or encoder._forward_pre_hooks):
         return None
-    device = model.get_input_embeddings().weight.device
-    if device.type != "cuda" or not all(p.device == device for p in model.parameters()):
+    from backend.text_processing.embedding_residency import execution_device, fully_resident_except_table
+    device = execution_device(encoder)
+    if device.type != "cuda" or not fully_resident_except_table(encoder, device):
         return None
     return device
 

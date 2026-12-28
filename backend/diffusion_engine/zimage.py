@@ -36,8 +36,10 @@ class ZImage(ForgeDiffusionEngine):
 
     @torch.inference_mode()
     def get_learned_conditioning(self, prompt: list[str]):
-        memory_management.load_model_gpu(self.forge_objects.clip.patcher)
-        return self.text_processing_engine_qwen(prompt)
+        from backend.text_processing.embedding_residency import text_encoder_scope
+        with text_encoder_scope(self.forge_objects.clip.patcher, self.text_processing_engine_qwen.text_encoder,
+                                "qwen3"):
+            return self.text_processing_engine_qwen(prompt)
 
     @torch.inference_mode()
     def get_prompt_lengths_on_ui(self, prompt: str) -> tuple[int, int]:
