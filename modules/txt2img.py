@@ -186,6 +186,8 @@ def txt2img_function(id_task: str, request: gr.Request, *args, _native_seed=None
         # separate dynamic layout.
         native = inspect.signature(txt2img_create_processing).bind(id_task, request, *args).arguments
         runner = modules.scripts.scripts_txt2img
+        if native_requests.script_control(runner, native["args"], "ForgePromptRandomizer", "enabled", False):
+            raise ValueError("Prompt Randomizer is not supported by the native LTX/Ideogram pipeline.")
         steps = native_requests.script_control(runner, native["args"], "ScriptSampler", "steps")
         seed = _native_seed if _native_seed is not None else native_validation.actual_seed(native_requests.script_control(runner, native["args"], "ScriptSeed", "seed", getattr(opts, f"{opts.forge_preset}_seed", -1)))
         count = native_requests.positive_integer(native["n_iter"], "Batch Count")

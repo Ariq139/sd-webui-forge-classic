@@ -259,6 +259,8 @@ def img2img_function(id_task: str, request: gr.Request, mode: int, prompt: str, 
         if selected_scale_tab == 1:
             width, height = native_requests.scaled_video_dimensions(image.width, image.height, scale_by)
         runner = modules.scripts.scripts_img2img
+        if native_requests.script_control(runner, args, "ForgePromptRandomizer", "enabled", False):
+            raise ValueError("Prompt Randomizer is not supported by the native LTX pipeline.")
         steps = native_requests.script_control(runner, args, "ScriptSampler", "steps")
         seed = _native_seed if _native_seed is not None else native_validation.actual_seed(
             native_requests.script_control(runner, args, "ScriptSeed", "seed", getattr(opts, "ltx2_seed", -1)))

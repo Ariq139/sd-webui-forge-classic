@@ -14,6 +14,10 @@ topological_sort = util.topological_sort
 AlwaysVisible = object()
 
 
+class ScriptInputError(ValueError):
+    """A script explicitly rejects invalid request input before sampling."""
+
+
 class MaskBlendArgs:
     def __init__(self, current_latent, nmask, init_latent, mask, blended_latent, denoiser=None, sigma=None):
         self.current_latent = current_latent
@@ -856,6 +860,9 @@ class ScriptRunner:
             try:
                 script_args = p.script_args[script.args_from : script.args_to]
                 script.process(p, *script_args)
+            except ScriptInputError:
+                # Do not sample a partially prepared or invalid request.
+                raise
             except Exception:
                 errors.report(f"Error running process: {script.filename}", exc_info=True)
 
