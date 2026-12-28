@@ -14,7 +14,30 @@ class PromptStyle(typing.NamedTuple):
     path: str | None = None
 
 
+def _style_without_prompt(style: str) -> str:
+    """Remove an empty insertion point without doubling its separators."""
+    parts = style.split("{prompt}")
+    merged = parts[0]
+    for part in parts[1:]:
+        left, right = merged.rstrip(" ,\t\r\n"), part.lstrip(" ,\t\r\n")
+        boundary = merged[len(left):] + part[:len(part) - len(right)]
+        separator = ", " if "," in boundary else " " if boundary else ""
+        merged = left + separator + right if left and right else left + right
+    return merged
+
+
 def apply_styles_to_prompt(prompt: str, styles: list[str]) -> str:
+    # An explicit placement marker belongs to the native style merger, not
+    # to the random-choice grammar. Resolve it before script expansion.
+    if "{preset}" in prompt and styles:
+        preset = ""
+        for style in styles:
+            if "{prompt}" in style:
+                preset = style.replace("{prompt}", preset) if preset else _style_without_prompt(style)
+            else:
+                preset = ", ".join(filter(None, (preset.strip(), style.strip())))
+        return prompt.replace("{preset}", preset.strip())
+
     for style in styles:
         if "{prompt}" in style:
             prompt = style.replace("{prompt}", prompt)

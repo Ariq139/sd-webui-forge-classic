@@ -5,7 +5,7 @@ from pathlib import Path
 import gradio as gr
 
 from backend.args import dynamic_args
-from forge_prompt_randomizer import Expander, ExpansionError, has_template, parse_seed
+from forge_prompt_randomizer import BalancedSampler, Expander, ExpansionError, has_template, parse_seed
 from modules import infinite_generation, scripts, shared
 from modules.paths_internal import data_path
 from modules.ui_components import InputAccordion
@@ -21,27 +21,34 @@ class ForgePromptRandomizer(scripts.Script):
     def ui(self, is_img2img):
         with InputAccordion(False, label=self.title(), elem_id=self.elem_id("enabled")) as self.enabled:
             self.prompt_seed = gr.Textbox(label="Prompt seed", value="-1", elem_id=self.elem_id("seed"),
-                                          info="-1 follows each image seed; a fixed integer uses a separate sequence.")
-            gr.Markdown("Choices: `{red|blue}`, weighted: `{3::red|blue}`, nested choices and `__folder/name__` wildcard files. "
+                                          info="-1 uses image seeds; a fixed integer uses a separate prompt sequence.")
+            distribution = gr.Radio(label="Distribution", choices=("Balanced", "Random"), value="Balanced",
+                                    elem_id=self.elem_id("distribution"),
+                                    info="Balanced spreads choices across the request, including repeated image seeds. Random preserves per-image seeded choices.")
+            gr.Markdown("Choices: `{red|blue}`, weighted: `{3::red|blue}`, multi-select: `{2$$hat|scarf|coat}`, "
+                        "ranges: `{1-3$$hat|scarf|coat}`, nested choices and `__folder/name__` wildcard files. "
                         "Files go in the data directory's `wildcards/` folder. For still images; do not enable another prompt randomizer at the same time.")
-        return [self.enabled, self.prompt_seed]
+        return [self.enabled, self.prompt_seed, distribution]
 
-    def before_process(self, p, enabled=False, prompt_seed="-1"):
+    def before_process(self, p, enabled=False, prompt_seed="-1", distribution="Random"):
         if enabled:
             p._forge_prompt_randomizer_offset = 0
+            p._forge_prompt_randomizer_balanced = None
 
-    def process(self, p, enabled=False, prompt_seed="-1"):
+    def process(self, p, enabled=False, prompt_seed="-1", distribution="Random"):
         if not enabled:
             return
         try:
-            self._expand(p, parse_seed(prompt_seed))
+            if distribution not in ("Balanced", "Random"):
+                raise ExpansionError("Unknown prompt distribution")
+            self._expand(p, parse_seed(prompt_seed), distribution)
         except ExpansionError as exc:
             raise scripts.ScriptInputError(f"Prompt Randomizer: {exc}") from exc
         except Exception as exc:
             raise scripts.ScriptInputError("Prompt Randomizer: unable to expand request; check the server log") from exc
 
     @staticmethod
-    def _expand(p, seed):
+    def _expand(p, seed, distribution="Random"):
         # WAN's video batch size represents frames, not independent images.
         if shared.sd_model.is_wan and dynamic_args.wan and p.batch_size > 1:
             raise ExpansionError("Video frame batches are not supported")
@@ -64,6 +71,13 @@ class ForgePromptRandomizer(scripts.Script):
                                                     step=0 if p.subseed_strength else 1,
                                                     cycle=isinstance(p.seed, list))
         expander = Expander(Path(data_path) / "wildcards")
+        balanced = None
+        if distribution == "Balanced":
+            # Seed once per request, not once per image. Nested sites advance
+            # only when visited and retain their decks across infinite cycles.
+            balanced = getattr(p, "_forge_prompt_randomizer_balanced", None)
+            if balanced is None:
+                balanced = BalancedSampler(int(image_seeds[0]) if seed == -1 else seed)
         expanded = [[] for field in fields]
         total = 0
         channels = ("positive", "negative", "hires-positive", "hires-negative")
@@ -75,7 +89,7 @@ class ForgePromptRandomizer(scripts.Script):
                     # Inherited HR prompts must use the exact first-pass choice.
                     value = expanded[channel - 2][index]
                 elif has_template(text):
-                    value = expander.expand(text, actual_seed, channels[channel])
+                    value = expander.expand(text, actual_seed, channels[channel], balanced=balanced)
                 else:
                     value = text
                 total += len(value)
@@ -86,11 +100,18 @@ class ForgePromptRandomizer(scripts.Script):
         if not p.disable_extra_networks:
             from modules.processing import _extra_network_signature
 
+            signatures = {}
+
+            def signature(text):
+                if text not in signatures:
+                    signatures[text] = _extra_network_signature(text)
+                return signatures[text]
+
             for original, values in zip(templates[::2], expanded[::2]):
                 if not any("<" in text for text in original + values):
                     continue
-                before = [_extra_network_signature(text) for text in original]
-                after = [_extra_network_signature(text) for text in values]
+                before = [signature(text) for text in original]
+                after = [signature(text) for text in values]
                 if original == values:
                     continue
                 for source, result, old_tags, new_tags in zip(original, values, before, after):
@@ -106,3 +127,7 @@ class ForgePromptRandomizer(scripts.Script):
         p.main_prompt, p.main_negative_prompt = expanded[0][0], expanded[1][0]
         p._forge_prompt_randomizer_offset = offset + count
         p.extra_generation_params["Prompt randomizer"] = "Image seed" if seed == -1 else f"Fixed seed {seed}"
+        if balanced is not None:
+            p._forge_prompt_randomizer_balanced = balanced
+            p.extra_generation_params["Prompt distribution"] = "Balanced"
+            p.extra_generation_params["Prompt distribution seed"] = balanced.seed
