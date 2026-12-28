@@ -43,6 +43,13 @@ class Choice:
 @dataclass(frozen=True)
 class Wildcard:
     name: str
+    bounds: str | None = None
+    separator: str = ", "
+
+
+@dataclass(frozen=True)
+class Preset:
+    """A native style placement marker; never a random choice."""
 
 
 def _group(text, start):
@@ -84,6 +91,28 @@ def _group(text, start):
     raise ExpansionError("Unclosed prompt choice")
 
 
+def _wildcard_at(text, start):
+    """Recognize a wildcard path with balanced nested brace expressions."""
+    if not text.startswith("__", start):
+        return None
+    static = _WILDCARD.match(text, start)
+    if static:
+        return static.end(), static[1]
+    i = start + 2
+    while i < len(text) and i - start <= MAX_TEXT:
+        if text.startswith("__", i):
+            name = text[start + 2:i]
+            return (i + 2, name) if name else None
+        if text[i] == "{":
+            end, _, _, _ = _group(text, i)
+            i = end + 1
+        elif text[i].isalnum() or text[i] in "_./\\: -" or re.fullmatch(r"\w", text[i]):
+            i += 1
+        else:
+            return None
+    return None
+
+
 def _selection_bounds(bounds, available):
     if bounds is None:
         return 1, 1
@@ -111,10 +140,11 @@ def _parse(text, depth=0):
     while i < len(text):
         char = text[i]
         if char == "\\" and i + 1 < len(text):
-            escaped = _WILDCARD.match(text, i + 1)
+            escaped = _wildcard_at(text, i + 1)
             if escaped:
-                literal.append(escaped[0])
-                i = escaped.end()
+                end, _ = escaped
+                literal.append(text[i + 1:end])
+                i = end
                 continue
             next_char = text[i + 1]
             # Keep native escaping (including pipes) for Neo's parser.
@@ -123,12 +153,21 @@ def _parse(text, depth=0):
             continue
         if char == "{":
             end, parts, bounds, separator = _group(text, i)
-            if len(parts) == 1 and bounds is None:
+            if len(parts) == 1 and bounds is None and parts[0] == "preset":
+                flush()
+                nodes.append(Preset())
+            elif len(parts) == 1 and bounds is not None and (wild := _wildcard_at(parts[0].strip(), 0)) and wild[0] == len(parts[0].strip()):
+                # Numbered selection from a single wildcard means distinct file
+                # entries, not multiple draws from a one-option choice.
+                flush()
+                nodes.append(Wildcard(wild[1], bounds, separator))
+            elif len(parts) == 1 and bounds is None:
                 # Preserve reserved placeholders and ordinary literal braces.
                 # A brace wrapper around a single nested choice or wildcard
                 # is unambiguous and can be expanded as that nested template.
                 inner = parts[0].strip()
-                wrapped = (_WILDCARD.fullmatch(inner) is not None or
+                wild = _wildcard_at(inner, 0)
+                wrapped = ((wild is not None and wild[0] == len(inner)) or
                            (inner.startswith("{") and inner.endswith("}") and _group(inner, 0)[0] == len(inner) - 1))
                 nested = _parse(inner, depth + 1) if wrapped else ()
                 if any(isinstance(node, (Choice, Wildcard)) for node in nested):
@@ -162,11 +201,11 @@ def _parse(text, depth=0):
             continue
         if char == "}":
             raise ExpansionError("Unmatched closing prompt brace")
-        match = _WILDCARD.match(text, i) if char == "_" else None
+        match = _wildcard_at(text, i) if char == "_" else None
         if match:
             flush()
-            nodes.append(Wildcard(match[1]))
-            i = match.end()
+            i, name = match
+            nodes.append(Wildcard(name))
             continue
         literal.append(char)
         i += 1
@@ -258,7 +297,8 @@ class Expander:
         if len(self.names) >= MAX_FILES:
             raise ExpansionError("Wildcard name count limit exceeded")
         parts = name.split("/")
-        if (any(part in ("", ".", "..") for part in parts)
+        if (not 1 <= len(name) <= 200 or re.fullmatch(r"[\w./\\: -]+", name) is None
+                or any(part in ("", ".", "..") for part in parts)
                 or "\\" in name or ":" in name):
             raise ExpansionError("Wildcard names must stay inside the wildcard directory")
         relative = name if name.lower().endswith(".txt") else name + ".txt"
@@ -289,7 +329,7 @@ class Expander:
         self.file_bytes += len(raw)
         return path, lines
 
-    def expand(self, text, seed, channel="positive", *, balanced=None):
+    def expand(self, text, seed, channel="positive", *, balanced=None, preset=None):
         # Preserve the original independent per-image stream in Random mode.
         rng = random.Random(f"forge-prompt-v1:{seed}:{channel}") if balanced is None else None
         root = (channel, hashlib.blake2b(text.encode("utf-8", errors="surrogatepass"), digest_size=16).digest())
@@ -329,7 +369,7 @@ class Expander:
             return selected
 
         def visit(nodes, depth, parent):
-            nonlocal operations
+            nonlocal operations, length
             if depth > MAX_DEPTH:
                 raise ExpansionError("Prompt expansion depth limit exceeded")
             for position, node in enumerate(nodes):
@@ -339,6 +379,8 @@ class Expander:
                 site = parent + (position,)
                 if isinstance(node, str):
                     append(node)
+                elif isinstance(node, Preset):
+                    append(preset() if preset is not None else "{preset}")
                 elif isinstance(node, Choice):
                     emitted = False
                     for index in choose(node, site):
@@ -349,17 +391,41 @@ class Expander:
                                 append(node.separator, start)
                             emitted = True
                 else:
-                    path, lines = self._wildcard(node.name)
+                    name = node.name
+                    if "{" in name:
+                        start, before = len(out), length
+                        visit(self._template(name), depth + 1, site + ("path",))
+                        name = "".join(out[start:])
+                        del out[start:]
+                        length = before
+                    path, lines = self._wildcard(name)
                     if path in active:
-                        raise ExpansionError(f"Recursive wildcard __{node.name}__")
+                        raise ExpansionError(f"Recursive wildcard __{name}__")
                     active.add(path)
                     try:
                         version = self.file_versions[path]
-                        if balanced is not None:
-                            index = balanced.pick(site + ("wildcard", version), range(len(lines)))
+                        key = site + ("wildcard", name, version) if "{" in node.name else site + ("wildcard", version)
+                        if node.bounds is None:
+                            indices = [balanced.pick(key, range(len(lines))) if balanced is not None else rng.randrange(len(lines))]
                         else:
-                            index = rng.randrange(len(lines))
-                        visit(self._template(lines[index]), depth + 1, site + ("line", version, index))
+                            minimum, maximum = _selection_bounds(node.bounds, min(len(lines), MAX_CHOICES))
+                            count = minimum if minimum == maximum else (balanced.pick(key + ("count",), range(minimum, maximum + 1)) if balanced is not None else rng.randint(minimum, maximum))
+                            if balanced is None:
+                                indices = rng.sample(range(len(lines)), count)
+                            else:
+                                indices, candidates = [], list(range(len(lines)))
+                                for _ in range(count):
+                                    index = balanced.pick(key + ("multi", tuple(sorted(indices))), candidates)
+                                    candidates.remove(index)
+                                    indices.append(index)
+                        emitted = False
+                        for index in indices:
+                            start, before = len(out), length
+                            visit(self._template(lines[index]), depth + 1, site + ("line", name, version, index) if "{" in node.name else site + ("line", version, index))
+                            if length > before:
+                                if emitted:
+                                    append(node.separator, start)
+                                emitted = True
                     finally:
                         active.remove(path)
 

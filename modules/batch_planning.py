@@ -36,6 +36,24 @@ def group_extra_network_batches(signatures, batch_size):
     ]
 
 
+def contiguous_extra_network_batches(signatures, batch_size):
+    """Split only incompatible adjacent adapter slots; preserve logical order."""
+    if batch_size < 1:
+        raise ValueError("Batch size must be positive")
+    groups = []
+    split = False
+    for start in range(0, len(signatures), batch_size):
+        end = min(start + batch_size, len(signatures))
+        left = start
+        for index in range(start + 1, end):
+            if signatures[index] != signatures[left]:
+                groups.append(list(range(left, index)))
+                left = index
+                split = True
+        groups.append(list(range(left, end)))
+    return groups if split else None
+
+
 def restore_grouped_output_order(output_images, output_records, infotext_records):
     ordered_images = []
     for _, _, start, end in sorted(output_records):

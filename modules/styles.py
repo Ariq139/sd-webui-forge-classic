@@ -26,17 +26,22 @@ def _style_without_prompt(style: str) -> str:
     return merged
 
 
-def apply_styles_to_prompt(prompt: str, styles: list[str]) -> str:
+def compose_style_preset(styles: list[str]) -> str:
+    """Compose style-only text in native order for an explicit insertion."""
+    preset = ""
+    for style in styles:
+        if "{prompt}" in style:
+            preset = style.replace("{prompt}", preset) if preset else _style_without_prompt(style)
+        else:
+            preset = ", ".join(filter(None, (preset.strip(), style.strip())))
+    return preset.strip()
+
+
+def apply_styles_to_prompt(prompt: str, styles: list[str], *, placement=True) -> str:
     # An explicit placement marker belongs to the native style merger, not
     # to the random-choice grammar. Resolve it before script expansion.
-    if "{preset}" in prompt and styles:
-        preset = ""
-        for style in styles:
-            if "{prompt}" in style:
-                preset = style.replace("{prompt}", preset) if preset else _style_without_prompt(style)
-            else:
-                preset = ", ".join(filter(None, (preset.strip(), style.strip())))
-        return prompt.replace("{preset}", preset.strip())
+    if placement and "{preset}" in prompt and styles:
+        return prompt.replace("{preset}", compose_style_preset(styles))
 
     for style in styles:
         if "{prompt}" in style:

@@ -92,6 +92,23 @@ def txt2img_create_processing(id_task: str, request: gr.Request, prompt: str, ne
     return p
 
 
+def _reuse_randomized_gallery_prompt(p, parameters):
+    """Keep the selected image's actual conditioning; allow explicit HR text."""
+    if not ("Prompt randomizer" in parameters or "Prompt randomizer source" in parameters):
+        return
+    if "Prompt" not in parameters or "Negative prompt" not in parameters:
+        return
+    if p.hr_prompt:
+        p.hr_prompt = shared.prompt_styles.apply_styles_to_prompt(p.hr_prompt, p.styles or [])
+    if p.hr_negative_prompt:
+        p.hr_negative_prompt = shared.prompt_styles.apply_negative_styles_to_prompt(p.hr_negative_prompt, p.styles or [])
+    p.prompt = parameters["Prompt"]
+    p.negative_prompt = parameters["Negative prompt"]
+    p.styles = []
+    p._forge_prompt_randomizer_resolved_base = True
+    p.extra_generation_params["Prompt randomizer source"] = "Resolved gallery prompt"
+
+
 def txt2img_upscale_function(id_task: str, request: gr.Request, gallery, gallery_index, generation_info, *args):
     capabilities = get_capabilities(
         opts.forge_preset,
@@ -127,8 +144,13 @@ def txt2img_upscale_function(id_task: str, request: gr.Request, gallery, gallery
     image_info = gallery[gallery_index]
     p.firstpass_image = infotext_utils.image_from_url_text(image_info)
 
+    source_text = ui_result_utils.image_infotext(geninfo, gallery_index)
+    parameters = None
+    if source_text and "Prompt randomizer" in source_text:
+        parameters = parse_generation_parameters(source_text, [], style_mode="Ignore")
+        _reuse_randomized_gallery_prompt(p, parameters)
     if opts.txt2img_upscale_same_seed:
-        parameters = parse_generation_parameters(geninfo.get("infotexts")[gallery_index], [])
+        parameters = parameters or parse_generation_parameters(source_text, [])
         p.seed = parameters.get("Seed", -1)
         p.subseed = parameters.get("Variation seed", -1)
 

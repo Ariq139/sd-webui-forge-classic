@@ -821,7 +821,7 @@ def manage_model_and_prompt_cache(p: StableDiffusionProcessing):
 
 
 def _extra_network_signature(prompt: str):
-    """Identify adapter selections for diagnostics, never to resize a batch."""
+    """Identify exact shared-model adapter selections in prompt order."""
     _, extra_data = extra_networks.parse_prompt(prompt)
     return tuple(
         (name, tuple(tuple(params.items) for params in params_list))
@@ -829,14 +829,33 @@ def _extra_network_signature(prompt: str):
     )
 
 
-def _split_batches_for_extra_networks(p: StableDiffusionProcessing):
-    """Keep the requested batch size regardless of Dynamic Prompts expansion.
+def _randomized_lora_batch_plan(p):
+    if (p.disable_extra_networks or p.batch_size <= 1
+            or not getattr(p, "_forge_prompt_randomizer_group_loras", False)):
+        return None
+    signatures = [_extra_network_signature(prompt) for prompt in p.all_prompts]
+    if getattr(p, "enable_hr", False):
+        if len(p.all_hr_prompts) != len(signatures):
+            raise scripts.ScriptInputError("Prompt Randomizer: Hires.fix prompt count does not match the image count")
+        signatures = list(zip(signatures, map(_extra_network_signature, p.all_hr_prompts)))
+    plan = batch_planning.contiguous_extra_network_batches(signatures, p.batch_size)
+    if plan is not None and p.scripts is not None and scripts_require_latents(p.scripts, p.script_args, "requires_original_batch"):
+        raise scripts.ScriptInputError("Prompt Randomizer: this script requires the original simultaneous batch; use Batch Size 1 or a single adapter configuration")
+    return plan
 
-    Heterogeneous text/negative prompts must remain in their original slots.
-    In particular, do not turn Batch Size 4 into multiple one/two-image
-    denoiser batches just because the resolved prompts or LoRA tags differ.
-    This legacy-named hook only queues *overflow* from infinite scripts that
-    explicitly returned more prompts than the user's batch size.
+
+def _check_randomized_adapter_batch(p, prompts):
+    if (getattr(p, "_forge_prompt_randomizer_group_loras", False) and not p.disable_extra_networks
+            and len(prompts) > 1 and len({_extra_network_signature(prompt) for prompt in prompts}) > 1):
+        raise scripts.ScriptInputError("Prompt Randomizer: a batch callback introduced incompatible adapter tags after batch planning")
+
+
+def _split_batches_for_extra_networks(p: StableDiffusionProcessing):
+    """Preserve logical slots; split physical batches only for the native randomizer.
+
+    Ordinary text variation and legacy scripts retain their original batch
+    behavior. Randomized adapter tags cannot use the first image's LoRA for
+    all images, so split incompatible adjacent slots without reordering.
     """
     p._extra_network_batch_plan = None
     p._current_output_index = None
@@ -851,7 +870,8 @@ def _split_batches_for_extra_networks(p: StableDiffusionProcessing):
     # LoRAs are currently installed on the shared model, not per image.
     # Preserve parallelism, but never silently imply that differing adapter
     # tags can be applied independently inside one native denoiser batch.
-    if not p.disable_extra_networks and p.batch_size > 1:
+    strict_adapters = getattr(p, "_forge_prompt_randomizer_group_loras", False) and not p.disable_extra_networks
+    if not strict_adapters and not p.disable_extra_networks and p.batch_size > 1:
         for start in range(0, len(p.all_prompts), p.batch_size):
             batch = p.all_prompts[start : start + p.batch_size]
             if len({_extra_network_signature(prompt) for prompt in batch}) > 1:
@@ -885,9 +905,18 @@ def _split_batches_for_extra_networks(p: StableDiffusionProcessing):
                     p.all_hr_negative_prompts, count, p.hr_negative_prompt or p.negative_prompt)
             logger.info("Dynamic script expanded %s prompts; keeping Batch Size %s across %s batches.",
                         count, p.batch_size, p.n_iter)
+        plan = _randomized_lora_batch_plan(p) if strict_adapters else None
+        if plan is not None:
+            p._extra_network_batch_plan = plan
+            p.n_iter = len(plan)
+            if state.job_count == p._extra_network_original_n_iter and not state.processing_has_refined_job_count:
+                state.job_count = p.n_iter
+            logger.info("Prompt Randomizer: %d physical batches for compatible adapters (requested Batch Size %d).",
+                        p.n_iter, p.batch_size)
         return
 
-    if len(p.all_prompts) <= p.batch_size:
+    plan = _randomized_lora_batch_plan(p) if strict_adapters else None
+    if len(p.all_prompts) <= p.batch_size and plan is None:
         return
 
     # A script can return more than one batch per infinite cycle. Queue
@@ -898,8 +927,9 @@ def _split_batches_for_extra_networks(p: StableDiffusionProcessing):
     fields = ("all_prompts", "all_negative_prompts", "all_seeds", "all_subseeds",
               "all_hr_prompts", "all_hr_negative_prompts")
     p._infinite_pending_groups = []
-    for start in range(0, count, p.batch_size):
-        indices = list(range(start, min(start + p.batch_size, count)))
+    groups = plan or [list(range(start, min(start + p.batch_size, count)))
+                      for start in range(0, count, p.batch_size)]
+    for indices in groups:
         values = {"_infinite_source_indices": indices}
         for field in fields:
             items = getattr(p, field, None)
@@ -914,6 +944,9 @@ def _take_infinite_group(p: StableDiffusionProcessing):
     for field, items in values.items():
         setattr(p, field, items)
     p.batch_size = len(values["all_prompts"])
+    if getattr(p, "_forge_prompt_randomizer_group_loras", False):
+        p.main_prompt = p.all_prompts[0]
+        p.main_negative_prompt = p.all_negative_prompts[0]
 
 
 def _refresh_infinite_batch(p: StableDiffusionProcessing):
@@ -1475,6 +1508,7 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
                 break
 
             batch_prompts = list(p.prompts)
+            _check_randomized_adapter_batch(p, batch_prompts)
             p.parse_extra_network_prompts()
             parsed_batch_prompts = list(p.prompts)
 
@@ -2449,6 +2483,7 @@ class StableDiffusionProcessingTxt2Img(StableDiffusionProcessing):
                 self.hr_prompts = [self.all_hr_prompts[index] for index in batch_indices]
                 self.hr_negative_prompts = [self.all_hr_negative_prompts[index] for index in batch_indices]
 
+            _check_randomized_adapter_batch(self, self.hr_prompts)
             self.hr_prompts, self.hr_extra_network_data = extra_networks.parse_prompts(self.hr_prompts)
 
         return res

@@ -352,6 +352,11 @@ def restore_old_hires_fix_params(res: dict):
 
 
 def _extract_styles(res: dict, prompt: str, negative_prompt: str, style_mode=None) -> tuple[str, str]:
+    if "Prompt randomizer" in res or "Prompt randomizer source" in res:
+        # The stored strings already include all resolved style fragments.
+        # Restoring them must not reapply or reroll a selected template.
+        res["Styles array"] = []
+        return prompt, negative_prompt
     style_mode = shared.opts.infotext_styles if style_mode is None else style_mode
     if style_mode == "Ignore":
         return prompt, negative_prompt

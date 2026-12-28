@@ -39,6 +39,8 @@ MAX_DRAFT = 256 * 1024
 def select_fields(tab, inputs):
     allowed = {f"{tab}_{key}" for key in _COMMON}
     allowed |= _TXT if tab == "txt2img" else _IMG
+    allowed |= {f"script_{tab}_prompt_randomizer_integrated_{key}" for key in
+                ("enabled-checkbox", "seed", "distribution")}
     fields = {}
     positions = []
     for index, component in enumerate(inputs):
