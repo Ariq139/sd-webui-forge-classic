@@ -147,9 +147,9 @@ def ensure_demand_pin(module):
         return False
     # Never retry an incomplete registration: the patcher still owns any
     # successfully pinned parts and will unregister them at placement time.
-    pinned = pin_once(state._forge_pin_attempts, key,
-                      lambda: state.patcher.pin_weight_to_device(key),
-                      lambda: storage.matches(module.weight) and all(part.is_pinned() for part in storage.parts))
-    if pinned:
-        module._forge_demand_pin = False
-    return pinned
+    # Keep the demand marker after success. Host-pressure reclamation can
+    # unregister the source at a later placement boundary, and the next
+    # sampling request must be able to register it again.
+    return pin_once(state._forge_pin_attempts, key,
+                    lambda: state.patcher.pin_weight_to_device(key),
+                    lambda: storage.matches(module.weight) and all(part.is_pinned() for part in storage.parts))

@@ -1,8 +1,8 @@
 """Native, bounded initial H2D submission and CPU-original restoration.
 
-Only the audited native Krea sampler may start a shadow-backed transfer.
-Other architectures, custom movers, patches, views and unknown versions
-keep the ordinary placement path.
+Audited native denoisers may start a shadow-backed transfer under the
+existing experimental profile. Custom movers, patches, views and unknown
+versions keep the ordinary placement path.
 """
 from collections import Counter
 from contextlib import contextmanager
@@ -10,7 +10,7 @@ from contextlib import contextmanager
 import psutil
 import torch
 
-from backend.resident_shadows import existing_pool, pool_for, shadow_capacity, weight_stamp
+from backend.resident_shadows import existing_pool, pool_for, shadow_capacity, trim_shadow_pools, weight_stamp
 
 MIB = 1024**2
 
@@ -24,6 +24,9 @@ def _contract(patcher):
     from backend.patcher.base import ModelPatcher
     from backend.patcher.unet import UnetPatcher
     from backend.args import dynamic_args
+    from modules.lora_schedule import blocks_parallel
+    if blocks_parallel():
+        return False
     model = getattr(patcher.model, "diffusion_model", None)
     generalized = (type(model) is not SingleStreamDiT
                    and single_gpu_flag("krea_comfy_memory")
@@ -179,24 +182,34 @@ class PlacementTransfer:
             pool.put(name, weight, module.weight, size, self.limit)
 
 
+def live_shadow_capacity():
+    from backend import memory_management as mm
+    from backend.memory_pressure import windows_commit_headroom
+    try:
+        memory = psutil.virtual_memory()
+        return shadow_capacity(memory.total, memory.available, windows_commit_headroom(),
+                               mm.host_pressure_level(force=True))
+    except (OSError, RuntimeError, ValueError):
+        # A failed optional host probe must not abort ordinary placement.
+        return 0
+
+
 @contextmanager
 def placement_transfer(patcher, device, *, full_load, force_patch_weights):
     from backend import memory_management as mm
-    from backend.memory_pressure import windows_commit_headroom
     enabled = (not full_load and not force_patch_weights and getattr(device, "type", None) == "cuda"
                and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
                and not torch.cuda.is_current_stream_capturing()
                and (native_transfer_request(patcher) or _generalized_request(patcher)))
-    capacity = 0
-    if enabled:
-        memory = psutil.virtual_memory()
-        capacity = shadow_capacity(memory.total, memory.available, windows_commit_headroom(),
-                                   mm.host_pressure_level(force=True))
+    capacity = live_shadow_capacity() if enabled else 0
     transfer = PlacementTransfer(patcher, device, enabled, capacity)
     try:
         yield transfer
     finally:
         transfer.drain()
+        if enabled:
+            # Revalidate after H2D source owners drain, including errors.
+            trim_shadow_pools(live_shadow_capacity())
     if transfer.queued_bytes:
         mm.logger.info("Native placement: queued %.0f MiB H2D; retained CPU originals %.0f / %.0f MiB",
                        transfer.queued_bytes / MIB, transfer.pool.bytes / MIB, transfer.limit / MIB)

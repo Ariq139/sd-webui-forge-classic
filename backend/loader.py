@@ -1228,6 +1228,7 @@ def _forge_loader_from_components(state_dicts, estimated_config, sd: os.PathLike
             component_sd = state_dicts.pop(component_name, None)
             if metadata_plan:
                 from backend.metadata_checkpoint import (dense_component_streaming_supported,
+                                                         dense_t5_streaming_supported,
                                                          marked_component_streaming_supported, materialize_component)
                 from backend.single_gpu_fastpaths import single_gpu_flag
                 # These native paths inspect key names, counts and dtypes
@@ -1242,6 +1243,8 @@ def _forge_loader_from_components(state_dicts, estimated_config, sd: os.PathLike
                     dense_component_streaming_supported(component_sd)
                     or single_gpu_flag("remaining_experiments")
                     and marked_component_streaming_supported(component_sd))
+                if not streaming and single_gpu_flag("krea_comfy_memory"):
+                    streaming = dense_t5_streaming_supported(component_name, lib_name, cls_name, component_sd)
                 if not streaming:
                     with phase("checkpoint/materialize/" + component_name):
                         materialize_component(component_sd)

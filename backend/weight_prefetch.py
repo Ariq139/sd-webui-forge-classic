@@ -212,6 +212,17 @@ class WeightPrefetch:
                 from backend.prefetch_lookahead_policy import adaptive_distance
                 distance = adaptive_distance(self.timing.copy_ms, self.timing.compute_ms,
                                              self.timing.wait_ms, self.timing.wait_samples)
+        if self.keep_native_contents:
+            from backend import memory_management
+            from backend.prefetch_lookahead_policy import pressure_lookahead
+            distance, adaptive = pressure_lookahead(distance, adaptive, memory_management.host_pressure_level())
+            if not distance:
+                self._reap()
+                if self.pool is not None:
+                    self.pool.clear()
+                with record_region("forge::weight_prefetch_host_pressure_decline"):
+                    pass
+                return
         if self.krea_offloaded is not None:
             from backend.krea_txt2img import prefetch_targets
             targets = prefetch_targets(self.krea_offloaded, index, adaptive, distance=distance)
@@ -229,9 +240,17 @@ class WeightPrefetch:
         first = blocks[targets[0]]
         measure = self.timing is not None and index % 4 == 0 and len(self.timing.pending) < 16
         self.stage(first, dtype, measure=measure)
-        if (len(targets) > 1 and should_stage_second(self.budget, self.bytes,
-                    any(module in self.pending for module in self._modules(first)))):
-            self.stage(blocks[targets[1]], dtype)
+        if len(targets) > 1:
+            budget = self.budget
+            if self.keep_native_contents:
+                # After the first stage, use the live shared workspace rather
+                # than a cap captured before pressure/other cache changes.
+                if memory_management.host_pressure_level():
+                    return
+                budget = transfer_budget_with_activations(self.budget, consumer="prefetch")
+            if should_stage_second(budget, self.bytes,
+                    any(module in self.pending for module in self._modules(first))):
+                self.stage(blocks[targets[1]], dtype)
 
     @contextmanager
     def compute_scope(self):

@@ -1,4 +1,4 @@
-"""Reclaimable CPU originals for exact, versioned native INT8 placement."""
+"""Reclaimable CPU originals for audited exact, versioned native placement."""
 from weakref import WeakKeyDictionary, ref
 
 import torch
@@ -62,6 +62,20 @@ class ShadowPool:
         self.entries.clear()
         self.bytes = 0
 
+    def prune(self):
+        # Called at placement boundaries, not during a copy or denoiser step.
+        # A shadow without its exact live destination has no reuse value.
+        for name, entry in tuple(self.entries.items()):
+            destination = entry[3]()
+            if destination is None or not self.matches(name, destination):
+                self.drop(name)
+
+    def trim(self, capacity):
+        for name in tuple(self.entries):
+            if self.bytes <= max(0, capacity):
+                break
+            self.drop(name)
+
     def put(self, name, source, destination, size, capacity):
         self.drop(name)
         a, b = weight_stamp(source), weight_stamp(destination)
@@ -89,18 +103,33 @@ def existing_pool(root):
     return _POOLS.get(root)
 
 
+def trim_shadow_pools(capacity):
+    """Enforce the global cap on live originals; oldest placement first."""
+    pools = tuple(_POOLS.values())
+    for pool in pools:
+        pool.prune()
+    excess = max(0, sum(pool.bytes for pool in pools) - max(0, capacity))
+    for pool in pools:
+        if not excess:
+            break
+        before = pool.bytes
+        pool.trim(before - excess)
+        excess = max(0, excess - (before - pool.bytes))
+
+
 def pool_for(root, capacity, revision=None):
-    pool = _POOLS.get(root)
+    # Keep weak ownership; insertion order is last placement, not every
+    # lookup. Never evict another owner just to make room for a new shadow.
+    pool = _POOLS.pop(root, None)
     if pool is None:
-        pool = _POOLS[root] = ShadowPool()
+        pool = ShadowPool()
+    _POOLS[root] = pool
     if pool.revision != revision:
         pool.clear()
         pool.revision = revision
+    trim_shadow_pools(capacity)
     other = sum(p.bytes for owner, p in list(_POOLS.items()) if owner is not root)
-    limit = max(0, capacity - other)
-    if pool.bytes > limit:
-        pool.clear()
-    return pool, limit
+    return pool, max(0, capacity - other)
 
 
 def has_shadows():
