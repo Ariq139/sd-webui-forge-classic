@@ -58,6 +58,10 @@ class ForgeDiffusionEngine:
         else:
             return PredictionFlux(self.model_config)
 
+    def clear_raw_conditioning_cache(self):
+        from backend.text_processing.token_cache import clear_raw_token_cache
+        clear_raw_token_cache()
+
     def set_clip_skip(self, clip_skip):
         pass
 

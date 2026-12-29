@@ -5,9 +5,10 @@ import torch
 
 
 class StagingBufferPool:
-    def __init__(self, budget):
+    def __init__(self, budget, *, content_slots=1):
         self.budget = max(0, int(budget))
         self.bytes = 0
+        self.content_slots = max(1, min(2, int(content_slots)))
         self.entries = OrderedDict()
         # Optional content identity, not additional tensor storage.
         self.contents = {}
@@ -18,8 +19,12 @@ class StagingBufferPool:
         # Larger/sliced buffers remain deliberately excluded.
         return tuple((t.numel(), t.dtype) for t in parts)
 
-    def take(self, parts, device, *, max_bytes=None):
-        key = (device, self.key(parts))
+    def _compatible(self, geometry):
+        if self.content_slots == 1:
+            return (geometry,) if geometry in self.entries else ()
+        return tuple(key for key in self.entries if key[:2] == geometry)
+
+    def _take(self, key, parts, max_bytes):
         if max_bytes is not None and key in self.entries and self.entries[key][1] > max_bytes:
             return None
         entry = self.entries.pop(key, None)
@@ -32,8 +37,18 @@ class StagingBufferPool:
             return values
         return tuple(value.view(part.shape) for value, part in zip(values, parts))
 
+    def take(self, parts, device, *, max_bytes=None):
+        keys = self._compatible((device, self.key(parts)))
+        # Overwrite untagged allocations before discarding exact contents.
+        for key in sorted(keys, key=lambda key: key in self.contents):
+            values = self._take(key, parts, max_bytes)
+            if values is not None:
+                return values
+        return None
+
     def take_cached(self, parts, device, source, *, max_bytes=None):
-        key = (device, self.key(parts))
+        geometry = (device, self.key(parts))
+        key = geometry if self.content_slots == 1 else (*geometry, id(source))
         tag = self.contents.get(key)
         if tag is None:
             return None
@@ -41,15 +56,22 @@ class StagingBufferPool:
         if not version.matches(source):
             self.contents.pop(key, None)
             return None
-        values = self.take(parts, device, max_bytes=max_bytes)
+        values = self._take(key, parts, max_bytes)
         return (values, ready) if values is not None else None
 
     def trim(self, available):
         limit = min(self.budget, max(0, available))
         while self.entries and self.bytes > limit:
-            key, (_, size) = self.entries.popitem(last=False)
-            self.contents.pop(key, None)
-            self.bytes -= size
+            key = next(iter(self.entries))
+            if self.content_slots > 1:
+                key = next((k for k in self.entries if k not in self.contents), key)
+            self._drop(key)
+
+    def _drop(self, key):
+        entry = self.entries.pop(key, None)
+        self.contents.pop(key, None)
+        if entry is not None:
+            self.bytes -= entry[1]
 
     def offer(self, values, available, *, content=None, allow_arena=False):
         # Only independent full storages or an explicitly admitted, complete
@@ -69,11 +91,16 @@ class StagingBufferPool:
         limit = min(self.budget, max(0, available))
         if size > limit:
             return False
-        key = (values[0].device, self.key(values))
-        previous = self.entries.pop(key, None)
-        self.contents.pop(key, None)
-        if previous is not None:
-            self.bytes -= previous[1]
+        geometry = (values[0].device, self.key(values))
+        key = geometry
+        if self.content_slots > 1:
+            key = (*geometry, id(content[0].source) if content is not None else None)
+        self._drop(key)
+        if self.content_slots > 1:
+            keys = self._compatible(geometry)
+            while len(keys) >= self.content_slots:
+                self._drop(next((k for k in keys if k not in self.contents), keys[0]))
+                keys = self._compatible(geometry)
         self.trim(limit - size)
         self.entries[key] = (values, size)
         if content is not None:

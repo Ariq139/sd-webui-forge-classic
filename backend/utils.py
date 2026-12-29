@@ -83,8 +83,8 @@ def load_torch_file(ckpt: str, *, safe_load=True, device=None, return_metadata=F
                 if backend == "pread" and device.type == "cpu":
                     if parallel_signature is not None:
                         sd = read_parallel(ckpt, f, lambda path: safetensors.safe_open(
-                            path, framework="pt", device="cpu", backend="pread"),
-                            expected_signature=parallel_signature)
+                            path, framework = "pt", device="cpu", backend="pread"),
+                            expected_signature = parallel_signature)
                     else:
                         sd = read_ordered(f)
                 else:

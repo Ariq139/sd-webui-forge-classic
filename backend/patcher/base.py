@@ -484,9 +484,35 @@ class ModelPatcher:
         inplace_update = self.weight_inplace_update or inplace_update
 
         if key not in self.backup and not return_weight:
-            self.backup[key] = collections.namedtuple("Dimension", ["weight", "inplace_update"])(weight.to(device=self.offload_device, copy=inplace_update), inplace_update)
+            backup = weight.to(device=self.offload_device, copy=inplace_update)
+            if set_func is None and convert_func is None:
+                from backend.tiled_weight_merge import maybe_back_backup
+                backup = maybe_back_backup(weight, backup, independent=inplace_update or weight.device != backup.device)
+            self.backup[key] = collections.namedtuple("Dimension", ["weight", "inplace_update"])(backup, inplace_update)
+            del backup
 
         temp_dtype = memory_management.lora_compute_dtype(device_to) if key in self.patches else None
+        if key in self.patches and set_func is None and convert_func is None:
+            from backend.tiled_weight_merge import try_tiled_merge
+            tiled = try_tiled_merge(weight, self.patches[key], device_to, temp_dtype)
+            if tiled is not None:
+                if return_weight:
+                    return tiled
+                if inplace_update:
+                    utils.copy_to_param(self.model, key, tiled)
+                else:
+                    utils.set_attr(self.model, key, tiled)
+                return None
+        if (key in self.patches and set_func is not None and convert_func is not None
+                and not inplace_update and key.endswith(".weight")):
+            from backend.packed_weight_merge import try_packed_merge
+            merged = try_packed_merge(weight, self.patches[key], device_to, temp_dtype,
+                                      set_func, convert_func)
+            if merged is not None:
+                # Preserve the original whole-matrix seeded requantization,
+                # dtype and publication contract. No per-tile RNG reset.
+                return set_func(merged, inplace_update=False, seed=string_to_seed(key),
+                                return_weight = return_weight)
         if device_to is not None:
             temp_weight = memory_management.cast_to_device(weight, device_to, temp_dtype, copy=True)
         else:
@@ -614,6 +640,7 @@ class ModelPatcher:
         runtime_resident = None
         placement_owner = None
         placement_prefixes = ()
+        placement_root_prefix = "diffusion_model."
         placement_samples = []
         # Fresh, single-device loads only. Standard additive native patches
         # may use revision-specific evidence, with unchanged scratch reserves.
@@ -654,7 +681,8 @@ class ModelPatcher:
                                 placement_prefixes = prefixes
                                 placement = placement_evidence(placement_owner, device_to, self.patches_uuid)
                             runtime_resident = adaptive_resident_set(ordered, measured, lowvram_model_memory,
-                                                                     memory_management.NUM_STREAMS, prefixes, placement=placement)
+                                                                     memory_management.NUM_STREAMS, prefixes, placement=placement,
+                                                                     group_swaps=single_gpu_flag("krea_comfy_memory"))
                             if runtime_resident is not None:
                                 logger.info("Applying runtime-measured %s residency within the original memory budget",
                                             type(self.model.diffusion_model).__name__)
@@ -664,21 +692,38 @@ class ModelPatcher:
                     if state is not None and state.patcher is self and state.immutable():
                         from backend.krea_transfer_policy import fusion_is_cold, phase_resident_set
                         phase_plan = phase_resident_set(ordered, lowvram_model_memory, memory_management.NUM_STREAMS,
-                                                        cold=fusion_is_cold(state.model, state.revision),
-                                                        selected=runtime_resident)
+                                                        cold = fusion_is_cold(state.model, state.revision),
+                                                        selected = runtime_resident)
                         if phase_plan is not None:
                             runtime_resident = phase_plan
                             logger.info("Krea cache feedback: prefer hot block weights on fresh placement")
                         if single_gpu_flag("krea_fit_packing"):
                             from backend.fit_plan_cache import cached_fit_rows
                             fitted = cached_fit_rows(ordered, lowvram_model_memory, memory_management.NUM_STREAMS,
-                                                     selected=runtime_resident)
+                                                     selected = runtime_resident)
                             if fitted is not None:
                                 runtime_resident = fitted
                                 logger.info("Krea model fitting: improved fresh placement within existing reserve")
                 if [item[2] for item in ordered] != [item[2] for item in loading]:
                     logger.info("Applying %s residency priority within equal-size groups", "measured" if evidence else "Krea frequency")
                     loading = ordered
+        # VAE evidence belongs only to the currently proved encoder or decoder.
+        # Use the same fresh-placement budget replay, never a new reserve.
+        if (not full_load and not force_patch_weights and getattr(device_to, "type", None) == "cuda"
+                and single_gpu_flag("krea_comfy_memory")):
+            from backend.vae_phase_placement import vae_placement_plan
+            phase_plan = vae_placement_plan(self)
+            if phase_plan is not None:
+                from backend.runtime_residency import adaptive_resident_set, runtime_evidence, placement_evidence
+                placement_owner, placement_root_prefix = phase_plan
+                placement_prefixes = ("",)
+                runtime_resident = adaptive_resident_set(
+                    loading, runtime_evidence(placement_owner, device_to, self.patches_uuid),
+                    lowvram_model_memory, memory_management.NUM_STREAMS, placement_prefixes,
+                    placement=placement_evidence(placement_owner, device_to, self.patches_uuid),
+                    group_swaps=True, root_prefix=placement_root_prefix)
+                if runtime_resident is not None:
+                    logger.info("Applying measured VAE %s residency within the original reserve", placement_root_prefix)
         for i, x in enumerate(loading):
             module_offload_mem, module_mem, n, m, params = x
 
@@ -783,12 +828,12 @@ class ModelPatcher:
 
         from backend.resident_placement import placement_transfer
         with phase("placement/resident weight transfer"), placement_transfer(
-                self, device_to, full_load=full_load, force_patch_weights=force_patch_weights) as transfer:
+                self, device_to, full_load = full_load, force_patch_weights=force_patch_weights) as transfer:
             for x in load_completely:
                 _, name, module, params = x
-                relative = name.removeprefix("diffusion_model.")
+                relative = name.removeprefix(placement_root_prefix)
                 measure = (placement_owner is not None and len(placement_samples) < 128
-                           and name.startswith("diffusion_model.") and relative.startswith(placement_prefixes)
+                           and name.startswith(placement_root_prefix) and relative.startswith(placement_prefixes)
                            and hasattr(module, "parameters_manual_cast") and bool(params)
                            and all(type(p) is torch.nn.Parameter and p.device.type == "cpu"
                                    and p.dtype in (torch.float16, torch.bfloat16, torch.float32)
@@ -907,7 +952,7 @@ class ModelPatcher:
 
         self.object_patches_backup.clear()
 
-    def partially_unload(self, device_to, memory_to_free=0, force_patch_weights=False):
+    def partially_unload(self, device_to, memory_to_free=0, force_patch_weights=False, *, shadow_names=None):
         from modules.batch_resources import evict_bulk_graph
         evict_bulk_graph(self.model)
         from backend.resident_denoiser_graph import discard_resident_graph
@@ -919,6 +964,18 @@ class ModelPatcher:
         unload_list.sort()
         from backend.resident_placement import shadow_restore_allowed, restore_cpu_shadow
         restore_shadows = shadow_restore_allowed(self, device_to, force_patch_weights=force_patch_weights)
+        if shadow_names is not None:
+            # Cooperative eviction must never fall back to a new D2H copy.
+            if not restore_shadows:
+                return 0
+            from backend.resident_shadows import existing_pool
+            from backend.resident_placement import _leaf
+            pool = existing_pool(self.model)
+            unload_list = [item for item in unload_list if item[2] in shadow_names
+                           and set(item[4]) == {"weight"} and _leaf(item[3])
+                           and item[3].weight.device == self.load_device
+                           and pool.matches(item[2], item[3].weight)
+                           and item[1] == pool.entries[item[2]][-1]]
 
         offload_buffer = self.model.model_offload_buffer_memory
         if len(unload_list) > 0:
@@ -955,6 +1012,8 @@ class ModelPatcher:
                     cast_weight = self.force_cast_weights
                     if restore_shadows and restore_cpu_shadow(self, n, m, device_to):
                         shadow_freed += module_mem
+                    elif shadow_names is not None:
+                        continue
                     else:
                         m.to(device_to)
                     if lowvram_possible:
@@ -985,6 +1044,8 @@ class ModelPatcher:
                     for param in params:
                         self.pin_weight_to_device(key_param_name_to_key(n, param))
 
+        if shadow_names is not None and not memory_freed:
+            return 0
         self.model.model_lowvram = True
         self.model.lowvram_patch_counter += patch_counter
         self.model.model_loaded_weight_memory -= memory_freed

@@ -34,7 +34,7 @@ def replay(rows, budget, streams, wanted=None):
     used = reserve = 0
     actual = set()
     for i, (offload, size, name, _) in enumerate(rows):
-        potential = max(reserve, offload + sum(row[1] for row in rows[i+1:i+1+streams]))
+        potential = max(reserve, offload + sum(row[1] for row in rows[i + 1:i + 1 + streams]))
         fits = used + size + potential < budget
         admit = fits if wanted is None else name in wanted
         if admit:

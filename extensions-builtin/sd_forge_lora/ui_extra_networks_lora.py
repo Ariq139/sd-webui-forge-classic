@@ -135,6 +135,7 @@ class ExtraNetworksPageLora(ui_extra_networks.ExtraNetworksPage):
         super().__init__("Lora")
         self.allow_negative_prompt = True
         self.supports_category_grouping = True
+        self._forge_native_page = type(self) is ExtraNetworksPageLora
 
     def refresh(self):
         networks.list_available_networks()

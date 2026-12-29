@@ -281,7 +281,7 @@ def scheduled_embedding(model, timesteps, dtype):
         return None
     from backend.nn.anima import Timesteps, TimestepEmbedding
     stamp = _dense_stamp((model.t_embedder, model.t_embedding_norm),
-                         custom=(Timesteps, TimestepEmbedding))
+                         custom = (Timesteps, TimestepEmbedding))
     if stamp is None:
         active.state.lookup(("embedding", dtype), None)
         return None

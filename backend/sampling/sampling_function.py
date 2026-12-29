@@ -670,7 +670,7 @@ def calc_single_condition(model, cond, x, timestep, model_options, condition_cac
     with (record_region("forge::single_condition_cfg1"), invariant_condition(invariant_key),
           krea_text_fusion_condition(krea_key), graph_candidate(graph_ok),
           native_schedule_model(model, timestep, x,
-                                admitted=reuse_condition and _unit_full_area(item, x))):
+                                admitted = reuse_condition and _unit_full_area(item, x))):
         return model.apply_model(x, timestep, **c)
 
 
@@ -822,37 +822,48 @@ def sampling_function(self, denoiser_params, cond_scale, cond_composition, extra
     parallel_cfg = getattr(unet_patcher, "_experimental_parallel_cfg", None)
     from backend.multi_gpu.parallel import ParallelBatch
 
-    batch_mode = bool(getattr(unet_patcher, "_experimental_cfg_batch_mode", False)) and cond_scale == 1.0 and _parallel_batch_callbacks_safe()
+    from modules.lora_schedule import blocks_parallel
+    scheduled = blocks_parallel()
+    batch_mode = (not scheduled and bool(getattr(unet_patcher, "_experimental_cfg_batch_mode", False))
+                  and cond_scale == 1.0 and _parallel_batch_callbacks_safe())
     if parallel_cfg is not None:
         replica = getattr(unet_patcher, "_experimental_cfg_replica", None)
-        if (replica is None or replica.patches_uuid != unet_patcher.patches_uuid
+        if (scheduled or replica is None or replica.patches_uuid != unet_patcher.patches_uuid
                 or parallel_cfg.primary is not model or isinstance(parallel_cfg, ParallelBatch) != batch_mode
                 or (not batch_mode and math.isclose(cond_scale, 1.0))
                 or not _parallel_cfg_patcher_eligible(unet_patcher)
                 or not parallel_cfg.eligible(cond, uncond, model_options, x)):
             _release_parallel_cfg(unet_patcher)
             parallel_cfg = None
-    if parallel_cfg is None and (batch_mode or (args.parallel_cfg is not None and not math.isclose(cond_scale, 1.0))):
+    if not scheduled and parallel_cfg is None and (batch_mode or (args.parallel_cfg is not None and not math.isclose(cond_scale, 1.0))):
         parallel_cfg = _load_parallel_cfg(unet_patcher, cond, uncond, model_options, x, batch_mode=batch_mode)
     try:
         revision = (id(unet_patcher), unet_patcher.patches_uuid)
+        from backend.cross_model_invariants import inactive_native_context
+        context_inactive = inactive_native_context(getattr(model, "diffusion_model", None), x)
         invariant_revision_key = None
         ref_signature = None
         if dynamic_args.ref_latents:
             from backend.nn.flux import IntegratedFluxTransformer2DModel
             from backend.nn.krea import SingleStreamDiT
+            from backend.nn.moss_image import MOSSImage
             diffusion_type = type(getattr(model, "diffusion_model", None))
             if ((diffusion_type is IntegratedFluxTransformer2DModel and single_gpu_flag("flux_reference_cache"))
-                    or (diffusion_type is SingleStreamDiT and single_gpu_flag("krea_reference_cache"))):
+                    or (diffusion_type is SingleStreamDiT and single_gpu_flag("krea_reference_cache"))
+                    or (diffusion_type is MOSSImage and single_gpu_flag("krea_comfy_memory")
+                        and dynamic_args.moss_reference_method not in ("index", "index_timestep_zero", None))):
                 ref_signature = reference_signature(dynamic_args.ref_latents)
-        if (getattr(args, "invariant_cache_mib", 0) > 0 and condition_cache is not None
+        # Scheduled online wrappers mutate strength without changing patches_uuid.
+        # A cached projection/KV may depend on that strength even when its text
+        # conditioning is identical. Adapter factor casts have separate stamps.
+        if (not scheduled and getattr(args, "invariant_cache_mib", 0) > 0 and condition_cache is not None
                 and cond_cache_key is not None and (uncond is None or math.isclose(cond_scale, 1.0) or uncond_cache_key is not None)
                 and parallel_cfg is None and control is None and extra_concat_condition is None
                 and not unet_patcher.object_patches and not unet_patcher.extra_model_patchers_during_sampling
                 and not getattr(unet_patcher, "weight_wrapper_patches", None)
                 and set(model_options) <= {"transformer_options"}
                 and not getattr(getattr(model, "diffusion_model", None), "_anima_shard_devices", None)
-                and (not dynamic_args.ref_latents or ref_signature is not None) and dynamic_args.context_handler is None):
+                and (not dynamic_args.ref_latents or ref_signature is not None) and context_inactive):
             from modules import script_callbacks
             from backend.nn.anima import Anima
             from backend.nn.flux import IntegratedFluxTransformer2DModel
@@ -866,6 +877,13 @@ def sampling_function(self, denoiser_params, cond_scale, cond_composition, extra
                 from backend.nn.unet import IntegratedUNet2DConditionModel
                 native = type(diffusion) in (WanModel, QwenImage21Transformer2DModel,
                                             IntegratedUNet2DConditionModel)
+                if not native and single_gpu_flag("krea_comfy_memory"):
+                    from backend.nn.chroma import IntegratedChromaTransformer2DModel
+                    from backend.nn.qwen import QwenImageTransformer2DModel
+                    from backend.nn.moss_image import MOSSImage
+                    from backend.nn.pixeldit.pid import PidNet
+                    native = type(diffusion) in (IntegratedChromaTransformer2DModel,
+                                                QwenImageTransformer2DModel, MOSSImage, PidNet)
             packed_rope_only = False
             if (not native and single_gpu_flag("nunchaku_rope_cache")
                     and type(diffusion).__module__ == "backend.nn.svdq"):
@@ -875,9 +893,14 @@ def sampling_function(self, denoiser_params, cond_scale, cond_composition, extra
                     and not any(script_callbacks.callback_map.get(key) for key in
                                 ("callbacks_cfg_denoiser", "callbacks_cfg_denoised", "callbacks_cfg_after_cfg"))):
                 invariant_revision_key = (revision, ref_signature) if ref_signature is not None else revision
+        if (invariant_revision_key == revision and model is unet_patcher.model
+                and parallel_cfg is None and control is None and extra_concat_condition is None
+                and x.shape[0] == 1 and single_gpu_flag("krea_comfy_memory")):
+            from backend.native_pressure import evict_at_boundary
+            evict_at_boundary(unet_patcher, x.device, revision)
         residency_capture = contextlib.nullcontext()
         lora_residency = getattr(unet_patcher, "_forge_lora_residency_revision", None) == unet_patcher.patches_uuid
-        if ((single_gpu_flag("memory_safeguards") or getattr(args, "experimental_performance", False))
+        if (not scheduled and (single_gpu_flag("memory_safeguards") or getattr(args, "experimental_performance", False))
                 and single_gpu_flag("krea_hot_residency") and x.device.type == "cuda"
                 and not dynamic_args.ref_latents and not torch.is_grad_enabled()
                 and not torch.is_autocast_enabled(x.device.type) and not torch.compiler.is_compiling()
@@ -886,7 +909,7 @@ def sampling_function(self, denoiser_params, cond_scale, cond_composition, extra
                 and not unet_patcher.force_cast_weights and not unet_patcher.object_patches
                 and not unet_patcher.extra_model_patchers_during_sampling
                 and (not unet_patcher.backup or lora_residency and unet_patcher.backup.keys() <= unet_patcher.patches.keys())
-                and parallel_cfg is None and dynamic_args.context_handler is None
+                and parallel_cfg is None and context_inactive
                 and model_options.keys() <= {"transformer_options"}
                 and model_options.get("transformer_options", {}).keys() <= {
                     "cond_or_uncond", "sigmas", "cond_mark", "cond_indices", "uncond_indices", "sampling_sigmas"}):
@@ -993,7 +1016,7 @@ def _auto_sharded_fallback(unet):
             memory_management.current_loaded_models.remove(loaded)
     try:
         fallback = ShardedModelPatcher(model, unet.load_device, unet.offload_device, unet.model_size(),
-                                       current_device=unet.current_device, weight_inplace_update=unet.weight_inplace_update)
+                                       current_device = unet.current_device, weight_inplace_update=unet.weight_inplace_update)
     except (ValueError, RuntimeError):
         memory_management.logger.exception("Could not prepare the automatic sharded fallback")
         return None
@@ -1015,7 +1038,7 @@ def _load_auto_sharded_fallback(unet, fallback, memory_required, minimum_memory_
     """Load shards or restore the ordinary patcher if sharding cannot fit."""
     try:
         memory_management.load_models_gpu([fallback], memory_required=memory_required,
-                                          minimum_memory_required=minimum_memory_required)
+                                          minimum_memory_required = minimum_memory_required)
         if not getattr(unet.model, "_anima_shard", None):
             raise RuntimeError("The sharded model was not loaded")
         return True
@@ -1032,7 +1055,7 @@ def _load_auto_sharded_fallback(unet, fallback, memory_required, minimum_memory_
             fallback.detach()
         unet.model._forge_auto_sharded_fallback = None
         memory_management.load_models_gpu([unet], memory_required=memory_required,
-                                          minimum_memory_required=minimum_memory_required)
+                                          minimum_memory_required = minimum_memory_required)
         return False
 
 
@@ -1070,7 +1093,7 @@ def _auto_single_device_fallback(unet):
         unet.detach()
 
     fallback = UnetPatcher(model, unet.load_device, unet.offload_device, unet.model_size(),
-                           current_device=unet.offload_device, weight_inplace_update=unet.weight_inplace_update)
+                           current_device = unet.offload_device, weight_inplace_update=unet.weight_inplace_update)
     fallback.patches = {key: value[:] for key, value in unet.patches.items()}
     fallback.weight_wrapper_patches = {key: value[:] for key, value in unet.weight_wrapper_patches.items()}
     fallback.patches_uuid = unet.patches_uuid
@@ -1164,7 +1187,9 @@ def sampling_prepare(unet: "UnetPatcher", x: torch.Tensor, cfg_scale=None, cfg1_
     from backend.prefetch_runtime import reset_sampling_prefetch
     reset_sampling_prefetch()
     _release_parallel_cfg(unet)
-    batch_mode = (cfg1_single_condition and cfg_scale == 1.0 and x.shape[0] > 1 and args.parallel_batch is not None
+    from modules.lora_schedule import blocks_parallel
+    scheduled = blocks_parallel()
+    batch_mode = (not scheduled and cfg1_single_condition and cfg_scale == 1.0 and x.shape[0] > 1 and args.parallel_batch is not None
                   and (args.parallel_cfg is None or args.parallel_cfg == args.parallel_batch)
                   and _parallel_batch_model_supported(unet)
                   and _parallel_batch_callbacks_safe())
@@ -1179,7 +1204,7 @@ def sampling_prepare(unet: "UnetPatcher", x: torch.Tensor, cfg_scale=None, cfg1_
     if args.parallel_batch is not None and cfg_scale == 1.0 and x.shape[0] > 1 and not batch_mode:
         memory_management.logger.info("Parallel batch unavailable for this model or conditioning; using the normal sampler")
     secondary_index = args.parallel_batch if batch_mode else args.parallel_cfg
-    if fallback is not None:
+    if scheduled or fallback is not None:
         secondary_index = None
     if getattr(getattr(unet.model, "diffusion_model", None), "_forge_auto_multi_gpu_mode", None) in ("sharding", "single"):
         secondary_index = None
@@ -1189,7 +1214,7 @@ def sampling_prepare(unet: "UnetPatcher", x: torch.Tensor, cfg_scale=None, cfg1_
     if secondary_index is None or (cfg_scale is not None and math.isclose(cfg_scale, 1.0) and not batch_mode):
         cached = _parallel_cfg_cache
         retained_index = args.parallel_batch if cfg_scale is not None and math.isclose(cfg_scale, 1.0) and args.parallel_batch is not None else secondary_index
-        keep_cached = (args.parallel_cfg_keep_resident and retained_index is not None and retained_index >= 0 and cached
+        keep_cached = (not scheduled and args.parallel_cfg_keep_resident and retained_index is not None and retained_index >= 0 and cached
                        and cached[0]() is unet.model and cached[1].patches_uuid == unet.patches_uuid
                        and cached[1].load_device == torch.device("cuda", retained_index)
                        and _parallel_cfg_patcher_eligible(unet))
@@ -1262,7 +1287,7 @@ def sampling_prepare(unet: "UnetPatcher", x: torch.Tensor, cfg_scale=None, cfg1_
         if krea_guarded:
             extra = estimate_extra(unet.model.diffusion_model, mem_shape,
                                    memory_management.dtype_size(unet.model.computation_dtype),
-                                   text_tokens=text_tokens if text_tokens is not None else 1024)
+                                   text_tokens = text_tokens if text_tokens is not None else 1024)
             base_reserve = max(0, memory_management.minimum_inference_memory() - memory_management.extra_reserved_memory())
             unet_inference_memory = activation_reserve(unet_inference_memory, base_reserve, extra)
             memory_management.logger.info("Krea batched native plan: batch %d, activation reserve %.0f MiB (incremental %.0f MiB); speculative staging subject to live workspace limits",
@@ -1278,7 +1303,7 @@ def sampling_prepare(unet: "UnetPatcher", x: torch.Tensor, cfg_scale=None, cfg1_
         additional_model_patchers = unet.extra_model_patchers_during_sampling
 
         unet._forge_lora_residency_revision = None
-        if (single_gpu_flag("krea_hot_residency") and not krea_guarded
+        if (not scheduled and single_gpu_flag("krea_hot_residency") and not krea_guarded
                 and fallback is None and single_fallback is None and secondary_index is None
                 and unet.controlnet_linked_list is None and not additional_model_patchers
                 and not dynamic_args.ref_latents and dynamic_args.context_handler is None

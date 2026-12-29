@@ -62,7 +62,7 @@ def load_state_dict(model: torch.nn.Module, sd: dict[str, torch.Tensor], ignore_
                         return read_native_destination(value, module.weight)
                     return None
         missing, unexpected = consume_state_dict(model, sd, assign=is_meta, normalize=normalize,
-                                                 materialize=materialize, direct_read=direct_read)
+                                                 materialize = materialize, direct_read=direct_read)
     else:
         for name in target_dtypes:
             if name in sd:

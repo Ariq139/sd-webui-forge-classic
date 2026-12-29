@@ -46,6 +46,7 @@ class Krea2(ForgeDiffusionEngine):
         self.use_shift = True
 
     def clear_raw_conditioning_cache(self):
+        super().clear_raw_conditioning_cache()
         self.text_processing_engine_qwen.prompt_cache.clear()
         from backend.krea_txt2img_cache import clear_persistent_krea_outputs
         clear_persistent_krea_outputs(self.forge_objects.unet.model.diffusion_model)
@@ -111,12 +112,25 @@ class Krea2(ForgeDiffusionEngine):
         from backend.placement_scope import placement_scope
         from backend.text_processing.krea_text_cache import cache_signature, text_placement, native_text_path
         from backend.text_processing.krea_text_experiments import text_experiments
+        from backend.text_processing.embedding_residency import extend_krea_scope
+        from backend.single_gpu_fastpaths import single_gpu_flag
         engine = self.text_processing_engine_qwen
+        # Plan the experimental placement once, so cache lookup and any
+        # subsequent miss use the same decoder and placement contract.
+        planned_scope = None
+        if single_gpu_flag("krea_comfy_memory") and not has_image_conditioning and not conservative:
+            planned_scope = extend_krea_scope(engine, clip_patcher,
+                text_placement(engine, clip_patcher, prompts=prompt), conservative=conservative)
         signature = cache_signature(engine, clip_patcher, image_conditioning=has_image_conditioning,
-                                    conservative=conservative)
+                                    conservative=conservative, scope=planned_scope)
         engine.note_emphasis(prompt)
+        keys = token_chunks = None
+        if signature is not None and planned_scope is not None:
+            from backend.text_processing.token_cache import token_key
+            token_chunks = {line: engine._tokenize_with_weights(line, []) for line in dict.fromkeys(prompt)}
+            keys = {line: token_key(chunk) for line, chunk in token_chunks.items()}
         if signature is not None:
-            hits, missing = engine.prompt_cache.prepare(signature, prompt)
+            hits, missing = engine.prompt_cache.prepare(signature, prompt, keys=keys)
             if not missing:
                 if not prompt.is_negative_prompt:
                     dynamic_args.ref_latents.clear()
@@ -140,25 +154,34 @@ class Krea2(ForgeDiffusionEngine):
             self.ini_latent = None
             return result
 
-        scope = () if has_image_conditioning else text_placement(
-            engine, clip_patcher, prompts=missing, conservative=conservative)
+        scope = planned_scope if planned_scope is not None else (() if has_image_conditioning else text_placement(
+            engine, clip_patcher, prompts=missing, conservative=conservative))
         with placement_scope(clip_patcher.model, scope):
             with text_experiments(engine, enabled=not has_image_conditioning
                                   and native_text_path(engine, clip_patcher), experiments=not conservative):
                 result = self._encode_conditioning(prompt, missing, has_image_conditioning, conservative,
-                                                   experiments=not conservative and not has_image_conditioning
-                                                   and native_text_path(engine, clip_patcher))
+                                                   experiments = not conservative and not has_image_conditioning
+                                                   and native_text_path(engine, clip_patcher), token_chunks=token_chunks)
         if signature is None:
             return result
+        if planned_scope is not None and signature != cache_signature(
+                engine, clip_patcher, image_conditioning=has_image_conditioning,
+                conservative=conservative, scope=planned_scope):
+            # A changed option or revision invalidates retained results.
+            # The current encode still follows its ordinary return contract.
+            engine.prompt_cache.clear()
+            hits.update(zip(missing, result))
+            return [hits[line] for line in prompt]
         for line, cond in zip(missing, result):
-            if memory_management.host_pressure_level() == 0:
-                engine.prompt_cache.remember(line, cond)
+            key = line if keys is None else keys.get(line)
+            if key is not None and memory_management.host_pressure_level() == 0:
+                engine.prompt_cache.remember(key, cond)
             hits[line] = cond
         if memory_management.host_pressure_level() != 0:
             engine.prompt_cache.clear()
         return [hits[line] for line in prompt]
 
-    def _encode_conditioning(self, prompt, missing, has_image_conditioning, conservative, *, experiments=False):
+    def _encode_conditioning(self, prompt, missing, has_image_conditioning, conservative, *, experiments=False, token_chunks=None):
         clip_patcher = self.forge_objects.clip.patcher
         device = clip_patcher.load_device
         from backend.single_gpu_fastpaths import single_gpu_flag
@@ -172,7 +195,7 @@ class Krea2(ForgeDiffusionEngine):
             # Let the shared loader free only the required capacity; it can
             # partially unload the denoiser instead of discarding all weights.
             memory_management.load_models_gpu([clip_patcher], memory_required=reserve,
-                                               minimum_memory_required=reserve)
+                                               minimum_memory_required = reserve)
         else:
             active_bytes = clip_patcher.model_size() - sum(size for _, size in requested_scope(clip_patcher.model))
             headroom = active_bytes + max(4 * 1024**3, memory_management.minimum_inference_memory())
@@ -193,7 +216,13 @@ class Krea2(ForgeDiffusionEngine):
             else:
                 dynamic_args.ref_latents.clear()
 
-        return self.text_processing_engine_qwen(missing, experiments=experiments)
+        from backend.text_processing.embedding_residency import bind_loaded_scope
+        scope = requested_scope(clip_patcher.model)
+        table_scope = scope if scope and scope[0][0] == "qwen3vl_4b.model.embed_tokens" and not has_image_conditioning else ()
+        with bind_loaded_scope(clip_patcher, self.text_processing_engine_qwen.text_encoder, table_scope):
+            if token_chunks is None:
+                return self.text_processing_engine_qwen(missing, experiments=experiments)
+            return self.text_processing_engine_qwen(missing, experiments=experiments, token_chunks=token_chunks)
 
     @torch.inference_mode()
     def get_learned_conditioning_with_image(self, prompt: list[str], images: list[torch.Tensor]):

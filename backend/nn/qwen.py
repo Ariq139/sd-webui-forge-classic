@@ -153,6 +153,13 @@ class FeedForward(nn.Module):
             from backend.sampling.invariant_cache import cache_dependencies_safe
             from backend.operations_mixed_precision import try_native_int8_input_act
             if cache_dependencies_safe(self):
+                if single_gpu_flag("krea_comfy_memory"):
+                    from backend.bounded_native_mlp import try_mlp
+                    bounded = try_mlp(self, hidden_states, (self.net[0].proj,), self.net[2],
+                                      lambda value: self.net[1](F.gelu(value, approximate="tanh")),
+                                      3 * getattr(self.net[0].proj, "out_features", 0))
+                    if bounded is not None:
+                        return bounded
                 from backend.operations import ForgeOperations
                 from backend.tokenwise_workspace import try_tokenwise
                 if all(type(layer) in (nn.Linear, ForgeOperations.Linear) for layer in (self.net[0].proj, self.net[2])):
@@ -426,6 +433,9 @@ class QwenImageTransformer2DModel(nn.Module):
         return hidden_states, repeat(img_ids, "h w c -> b (h w) c", b=bs), orig_shape
 
     def forward(self, x, timesteps, context, attention_mask=None, guidance: torch.Tensor = None, transformer_options={}, control=None, **kwargs):
+        from backend.extended_stage_graphs import requested, try_qwen_graph
+        from backend.stage_runtime import try_stage_graph
+        stage_graph = requested(self, transformer_options, attention_mask is None and control is None and not kwargs)
         timestep = timesteps
         encoder_hidden_states = context
         encoder_hidden_states_mask = attention_mask
@@ -467,8 +477,20 @@ class QwenImageTransformer2DModel(nn.Module):
         del ids, txt_ids, img_ids
 
         hidden_states = self.img_in(hidden_states)
-        encoder_hidden_states = self.txt_norm(encoder_hidden_states)
-        encoder_hidden_states = self.txt_in(encoder_hidden_states)
+        from backend.cross_model_invariants import native_text_cache
+        from backend.single_gpu_fastpaths import single_gpu_flag
+        if (single_gpu_flag("krea_comfy_memory") and type(self) is QwenImageTransformer2DModel
+                and getattr(self.forward, "__func__", None) is _NATIVE_QWEN_FORWARD
+                and not ref_latents and attention_mask is None and control is None
+                and native_text_cache(self, x, encoder_hidden_states, transformer_options, kwargs)):
+            from backend.sampling.invariant_cache import cached_invariant
+            encoder_hidden_states = cached_invariant(self, "qwen_text_projection", encoder_hidden_states,
+                transformer_options, lambda: self.txt_in(self.txt_norm(encoder_hidden_states)),
+                clone = True, bounded=True, geometry=(hidden_states.dtype, hidden_states.device),
+                dependencies = (self.txt_norm, self.txt_in))
+        else:
+            encoder_hidden_states = self.txt_norm(encoder_hidden_states)
+            encoder_hidden_states = self.txt_in(encoder_hidden_states)
 
         if guidance is not None:
             guidance = guidance * 1000
@@ -481,6 +503,14 @@ class QwenImageTransformer2DModel(nn.Module):
 
         shard = getattr(self, "_anima_shard_devices", None)
         for i, block in enumerate(self.transformer_blocks):
+            if stage_graph:
+                graphed = try_stage_graph(block, hidden_states, lambda prefetch:
+                    try_qwen_graph(self, block, i, hidden_states, encoder_hidden_states, temb,
+                                   image_rotary_emb, transformer_options, prefetch=prefetch))
+                if graphed is not None:
+                    encoder_hidden_states, hidden_states = graphed
+                    del graphed
+                    continue
             if shard and i == shard[2]:
                 hidden_states, encoder_hidden_states, encoder_hidden_states_mask, temb, image_rotary_emb = (
                     _shard_to(value, shard[1]) for value in (hidden_states, encoder_hidden_states, encoder_hidden_states_mask, temb, image_rotary_emb)
@@ -498,11 +528,11 @@ class QwenImageTransformer2DModel(nn.Module):
             else:
                 with torch.cuda.device(hidden_states.device) if shard else nullcontext():
                     encoder_hidden_states, hidden_states = run_stage(block, hidden_states,
-                        hidden_states=hidden_states,
-                        encoder_hidden_states=encoder_hidden_states,
-                        encoder_hidden_states_mask=encoder_hidden_states_mask,
-                        temb=temb,
-                        image_rotary_emb=image_rotary_emb,
+                        hidden_states = hidden_states,
+                        encoder_hidden_states = encoder_hidden_states,
+                        encoder_hidden_states_mask = encoder_hidden_states_mask,
+                        temb = temb,
+                        image_rotary_emb = image_rotary_emb,
                     )
 
             if "double_block" in patches:
@@ -518,6 +548,7 @@ class QwenImageTransformer2DModel(nn.Module):
                     if add is not None:
                         hidden_states[:, : add.shape[1]] += add.to(hidden_states.device) if shard else add
 
+        del encoder_hidden_states, image_rotary_emb
         if shard:
             hidden_states, temb = hidden_states.to(shard[0]), temb.to(shard[0])
         hidden_states = self.norm_out(hidden_states, temb)
@@ -526,3 +557,13 @@ class QwenImageTransformer2DModel(nn.Module):
         hidden_states = hidden_states[:, :num_embeds].view(orig_shape[0], orig_shape[-2] // 2, orig_shape[-1] // 2, orig_shape[1], 2, 2)
         hidden_states = hidden_states.permute(0, 3, 1, 4, 2, 5)
         return hidden_states.reshape(orig_shape)[:, :, :, : x.shape[-2], : x.shape[-1]]
+
+
+_NATIVE_QWEN_FORWARD = QwenImageTransformer2DModel.forward
+
+_NATIVE_QWEN_PROCESS_IMG = QwenImageTransformer2DModel.process_img
+
+_NATIVE_QWEN_BLOCK = QwenImageTransformerBlock.forward
+_NATIVE_QWEN_MODULATE = QwenImageTransformerBlock._modulate
+_NATIVE_QWEN_ATTENTION = Attention.forward
+_NATIVE_QWEN_MLP = FeedForward.forward

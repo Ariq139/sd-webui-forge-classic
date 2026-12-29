@@ -39,7 +39,7 @@ def launch(a, b):
     block = triton.next_power_of_2(ka + kb)
     try:
         _quantize[(m,)](a, b, q, scale, ka, kb, torch.finfo(a.dtype).max, block,
-                        num_warps=8 if block >= 4096 else 4, enable_fp_fusion=False)
+                        num_warps = 8 if block >= 4096 else 4, enable_fp_fusion=False)
     except CompilationError:
         _FAILED.add(key)
         return None

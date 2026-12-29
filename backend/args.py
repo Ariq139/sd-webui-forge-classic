@@ -12,8 +12,8 @@ parser.add_argument("--disable-gpu-warning", action="store_true", help="Disable 
 performance_group = parser.add_mutually_exclusive_group()
 performance_group.add_argument("--disable-auto-performance", action="store_true", help="Disable automatic performance optimizations for troubleshooting")
 performance_group.add_argument("--experimental", "--experimental-performance", "--experimental-comfy-memory",
-                               dest="experimental_performance", action="store_true",
-                               help="Enable newer memory, transfer, graph and compiler experiments; established guarded optimizations are automatic. --experimental-performance and --experimental-comfy-memory are compatibility aliases")
+                               dest = "experimental_performance", action="store_true",
+                               help = "Enable newer memory, transfer, graph and compiler experiments; established guarded optimizations are automatic. --experimental-performance and --experimental-comfy-memory are compatibility aliases")
 parser.add_argument("--experimental-resident-stage-graphs", action="store_true", help="With --experimental, test one dense resident Wan or Qwen21 CUDA block graph; requires target-device validation")
 parser.add_argument("--experimental-staged-weight-graphs", action="store_true", help="With --experimental and --experimental-resident-stage-graphs, test a bounded fixed-address mirror of one CPU-offloaded native block")
 parser.add_argument("--experimental-gds-checkpoint", action="store_true", help="With --experimental, use optional KvikIO/cuFile for eligible Linux CUDA checkpoint destinations")
@@ -140,12 +140,12 @@ _LEGACY_BUDGETS = (
 )
 for _name in _LEGACY_SWITCHES + ("cuda-malloc", "expandable-segments"):
     parser.add_argument("--" + _name, dest="_legacy_" + _name.replace("-", "_"),
-                        action="store_true", help=argparse.SUPPRESS)
+                        action = "store_true", help=argparse.SUPPRESS)
 for _name in _LEGACY_BUDGETS:
     parser.add_argument("--" + _name, dest="_legacy_" + _name.replace("-", "_"),
-                        type=int, default=None, help=argparse.SUPPRESS)
+                        type = int, default=None, help=argparse.SUPPRESS)
 parser.add_argument("--cuda-stream", dest="_legacy_cuda_stream", type=int, nargs="?", const=2,
-                    default=None, help=argparse.SUPPRESS)
+                    default = None, help=argparse.SUPPRESS)
 
 
 def configure_legacy_performance(parsed):
@@ -164,12 +164,12 @@ def configure_legacy_performance(parsed):
     if malloc or expandable:
         warnings.warn("Deprecated allocator flags: use --cuda-allocator " + parsed.cuda_allocator +
                       " (explicit --cuda-allocator wins; async wins over expandable if both old flags are present).",
-                      FutureWarning, stacklevel=1)
+                      FutureWarning, stacklevel = 1)
     if legacy:
         warnings.warn("Retired performance flags accepted but ignored: " +
                       ", ".join("--" + name for name in legacy) +
                       ". Hardware policy selects compatible paths; use --experimental only if desired.",
-                      FutureWarning, stacklevel=1)
+                      FutureWarning, stacklevel = 1)
     return parsed
 
 parser.add_argument("--fast-fp8", action="store_true", help="torch._scaled_mm")

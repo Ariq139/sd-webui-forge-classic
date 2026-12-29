@@ -21,7 +21,7 @@ def strip_ranges(height, rows):
 def native_norm_conv(x, norm, conv, rows, ck):
     stats = ck.group_norm_stats3d(x.unsqueeze(2), norm.num_groups, norm.eps)
     out = torch.empty((x.shape[0], conv.out_channels, *x.shape[2:]), device=x.device,
-                      dtype=x.dtype, memory_format=torch.channels_last)
+                      dtype = x.dtype, memory_format=torch.channels_last)
     for a, b, lo, hi, top, bottom in strip_ranges(x.shape[2], rows):
         # Normalize into the original compute dtype before SiLU. Fusing
         # SiLU into the normalization kernel skips this FP16/BF16 rounding
@@ -112,3 +112,12 @@ from backend.operations import ForgeOperations
 _FORGE_CONV = ForgeOperations.Conv2d.forward
 _FORGE_NORM = ForgeOperations.GroupNorm.forward
 _NATIVE_SILU = torch.nn.SiLU.forward
+
+
+def upsample_conv_weight(weight):
+    """Compose nearest 2x expansion and a standard 3x3 convolution."""
+    import torch.nn.functional as F
+    flipped = weight.transpose(0, 1).flip(-1, -2).float()
+    result = (F.pad(flipped, (0, 1, 0, 1)) + F.pad(flipped, (1, 0, 0, 1))
+              + F.pad(flipped, (0, 1, 1, 0)) + F.pad(flipped, (1, 0, 1, 0)))
+    return result.to(weight.dtype)

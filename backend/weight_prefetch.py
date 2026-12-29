@@ -91,11 +91,40 @@ class WeightPrefetch:
         # graphs can be rebuilt between denoiser calls without stale entries.
         self._module_snapshots = {}
         self.krea_offloaded = None
-        self.krea_live_margin = 0
+        self.krea_live_margin = 0  # live native activation reserve, also used by other denoisers
         self.keep_native_contents = False
         # A native model may identify weights whose invariant outputs are
         # already cached. This is a look-ahead hint, not a compute shortcut.
         self.cached_module_filter = None
+
+    def reserve_activations(self, rows, width, hidden, element):
+        if not self.keep_native_contents:
+            return
+        from backend.krea_batch_policy import workspace_margin
+        margin = workspace_margin(rows, width, hidden, element)
+        if margin is not None:
+            self.krea_live_margin = max(self.krea_live_margin, margin)
+
+    def reserve_stage_activations(self, block, activation):
+        """Conservative token-workspace estimate for registered nonlegacy stages.
+
+        Only ordinary 3-D token streams and declared linear geometry are
+        considered; convolutional and PiD pixel-block workspaces retain their
+        original admission. This changes speculative copies, not placement.
+        """
+        if (not self.keep_native_contents or type(activation) is not torch.Tensor
+                or activation.ndim != 3 or activation.shape[-1] <= 0
+                or type(block).__module__ not in ("backend.nn.wan", "backend.nn.qwen",
+                    "backend.nn.qwen21", "backend.nn.moss_image", "backend.nn.flux",
+                    "backend.nn.pixeldit.model")):
+            return
+        widths = [child.out_features for child in self._modules(block)
+                  if isinstance(child, torch.nn.Linear)
+                  and type(child.out_features) is int and child.out_features > 0]
+        if widths:
+            width = activation.shape[-1]
+            self.reserve_activations(activation.numel() // width, width, max(width, *widths),
+                                     activation.element_size())
 
     def _modules(self, block):
         cached = self._module_snapshots.get(block)
@@ -161,8 +190,8 @@ class WeightPrefetch:
                         if tag.matches(source):
                             content = (tag, ready)
                     from backend.transfer_arena import arena_enabled
-                    self.pool.offer(values, transfer_budget_with_activations(self.budget) - self.bytes,
-                                    content=content, allow_arena=arena_enabled(values))
+                    self.pool.offer(values, transfer_budget_with_activations(self.budget, consumer="prefetch") - self.bytes,
+                                    content = content, allow_arena=arena_enabled(values))
             else:
                 remaining.append((entry, event))
         self.retired = remaining
@@ -204,6 +233,17 @@ class WeightPrefetch:
                 from backend.prefetch_lookahead_policy import adaptive_distance
                 distance = adaptive_distance(self.timing.copy_ms, self.timing.compute_ms,
                                              self.timing.wait_ms, self.timing.wait_samples)
+        if self.keep_native_contents:
+            from backend import memory_management
+            from backend.prefetch_lookahead_policy import pressure_lookahead
+            distance, adaptive = pressure_lookahead(distance, adaptive, memory_management.host_pressure_level())
+            if not distance:
+                self._reap()
+                if self.pool is not None:
+                    self.pool.clear()
+                with record_region("forge::weight_prefetch_host_pressure_decline"):
+                    pass
+                return
         if self.krea_offloaded is not None:
             from backend.krea_txt2img import prefetch_targets
             targets = prefetch_targets(self.krea_offloaded, index, adaptive, distance=distance)
@@ -221,9 +261,17 @@ class WeightPrefetch:
         first = blocks[targets[0]]
         measure = self.timing is not None and index % 4 == 0 and len(self.timing.pending) < 16
         self.stage(first, dtype, measure=measure)
-        if (len(targets) > 1 and should_stage_second(self.budget, self.bytes,
-                    any(module in self.pending for module in self._modules(first)))):
-            self.stage(blocks[targets[1]], dtype)
+        if len(targets) > 1:
+            budget = self.budget
+            if self.keep_native_contents:
+                # After the first stage, use the live shared workspace rather
+                # than a cap captured before pressure/other cache changes.
+                if memory_management.host_pressure_level():
+                    return
+                budget = transfer_budget_with_activations(self.budget, consumer="prefetch")
+            if should_stage_second(budget, self.bytes,
+                    any(module in self.pending for module in self._modules(first))):
+                self.stage(blocks[targets[1]], dtype)
 
     @contextmanager
     def compute_scope(self):
@@ -256,17 +304,23 @@ class WeightPrefetch:
         # Permit a single large packed matrix to occupy the remaining budget;
         # in-flight and retired buffers are still charged until completion.
         from backend import memory_management
-        allowance = transfer_budget_with_activations(self.budget) - self.bytes
+        allowance = transfer_budget_with_activations(self.budget, consumer="prefetch") - self.bytes
         session = current_prefetch_session()
         packed_cache = getattr(session, "packed_projections", None)
         if self.pool is not None:
             # Prefer reusable ordinary staging storage to a combined cache.
             if (not guarded and packed_cache is not None
                     and packed_cache.reclaim_for_transfer(self.pool.bytes - max(0, allowance))):
-                allowance = transfer_budget_with_activations(self.budget) - self.bytes
+                allowance = transfer_budget_with_activations(self.budget, consumer="prefetch") - self.bytes
             self.pool.trim(max(0, allowance))
-        from backend.sampling.invariant_cache import reclaim_adapters_for_transfer, reclaimable_adapter_bytes
-        if allowance <= 0 and not reclaimable_adapter_bytes() and not (not guarded and packed_cache is not None and packed_cache.bytes):
+        from backend.sampling.invariant_cache import (reclaim_adapters_for_transfer, reclaimable_adapter_bytes,
+            reclaim_invariants_for_transfer, reclaimable_invariant_bytes, trim_host_invariants)
+        if trim_host_invariants():
+            allowance = transfer_budget_with_activations(self.budget, consumer="prefetch") - self.bytes
+            if self.pool is not None:
+                self.pool.trim(max(0, allowance))
+        reclaimable = reclaimable_invariant_bytes(self.device) if not guarded else 0
+        if allowance <= 0 and not reclaimable and not reclaimable_adapter_bytes() and not (not guarded and packed_cache is not None and packed_cache.bytes):
             return
         from backend.operations_gguf import ParameterGGUF
 
@@ -338,7 +392,7 @@ class WeightPrefetch:
                 # decline prevents rebuilding the same cache each block.
                 if (not guarded and packed_cache is not None
                         and packed_cache.reclaim_for_transfer(size - allowance)):
-                    allowance = transfer_budget_with_activations(self.budget) - self.bytes
+                    allowance = transfer_budget_with_activations(self.budget, consumer="prefetch") - self.bytes
                     if checked_memory:
                         from backend.physical_vram import cuda_free_bytes
                         margin = self.headroom.margin if self.headroom is not None else _MIN_HEADROOM
@@ -347,7 +401,27 @@ class WeightPrefetch:
                 # native base transfer that otherwise fits the same budget.
                 deficit = size - allowance
                 if not guarded and 0 < deficit <= reclaimable_adapter_bytes():
-                    allowance += reclaim_adapters_for_transfer(deficit)
+                    reclaimed = reclaim_adapters_for_transfer(deficit)
+                    if self.keep_native_contents and reclaimed:
+                        # Dropped cache ownership is not proof of newly
+                        # available physical memory or budget.
+                        allowance = transfer_budget_with_activations(self.budget, consumer="prefetch") - self.bytes
+                        if checked_memory:
+                            from backend.physical_vram import cuda_free_bytes
+                            margin = self.headroom.margin if self.headroom is not None else _MIN_HEADROOM
+                            allowance = min(allowance, max(0, cuda_free_bytes(self.device) - max(margin, self.krea_live_margin)))
+                    else:
+                        allowance += reclaimed
+                deficit = size - allowance
+                if (not guarded and 0 < deficit <= reclaimable
+                        and size + self.bytes <= memory_management.runtime_prefetch_budget(self.budget)):
+                    if reclaim_invariants_for_transfer(deficit, self.device):
+                        allowance = transfer_budget_with_activations(self.budget, consumer="prefetch") - self.bytes
+                        reclaimable = reclaimable_invariant_bytes(self.device)
+                        if checked_memory:
+                            from backend.physical_vram import cuda_free_bytes
+                            margin = self.headroom.margin if self.headroom is not None else _MIN_HEADROOM
+                            allowance = min(allowance, max(0, cuda_free_bytes(self.device) - max(margin, self.krea_live_margin)))
                 if size > allowance:
                     continue
             # Fully resident blocks should not create a stream or query VRAM.
@@ -402,7 +476,7 @@ class WeightPrefetch:
                     values = self.pool.take(parts, self.device, max_bytes=size) if self.pool is not None else None
                     if values is None:
                         if self.pool is not None:
-                            self.pool.trim(transfer_budget_with_activations(self.budget) - self.bytes - size)
+                            self.pool.trim(transfer_budget_with_activations(self.budget, consumer="prefetch") - self.bytes - size)
                         values = allocate_parts(parts, self.device)
                     else:
                         with record_region("forge::weight_prefetch_buffer_reuse"):
@@ -584,7 +658,7 @@ def weight_prefetch_scope(device, options, enabled=True, *, owner=None, signatur
             if state is not None:
                 state.close(preserve_pool=completed and pool is not None)
             if shared and completed:
-                session.trim_idle()
+                session.trim_idle(activation_margin=state.krea_live_margin)
             clean = True
         finally:
             # Even when cleanup itself raises, do not leak this request's

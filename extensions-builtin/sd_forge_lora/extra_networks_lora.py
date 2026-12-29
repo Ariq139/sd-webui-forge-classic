@@ -5,7 +5,9 @@ if TYPE_CHECKING:
 
 import networks
 
-from modules import extra_networks, shared
+from backend.args import dynamic_args
+from backend.patcher.base import OnlineLoRAPatch
+from modules import extra_networks, lora_schedule, scripts, shared
 
 
 class ExtraNetworkLora(extra_networks.ExtraNetwork):
@@ -21,26 +23,39 @@ class ExtraNetworkLora(extra_networks.ExtraNetwork):
             p.all_prompts = [x + f"<lora:{additional}:{shared.opts.extra_networks_default_multiplier}>" for x in p.all_prompts]
             params_list.append(extra_networks.ExtraNetworkParams(items=[additional, shared.opts.extra_networks_default_multiplier]))
 
+        scheduled = lora_schedule.begin_activation(p, params_list, online=dynamic_args.online_lora,
+                                                   nunchaku=dynamic_args.nunchaku)
         names: list[str] = []
         te_multipliers: list[float] = []
         unet_multipliers: list[float] = []
 
-        for params in params_list:
-            assert params.items
+        try:
+            for params in params_list:
+                assert params.items
 
-            names.append(params.positional[0])
+                names.append(params.positional[0])
 
-            te_multiplier = (0.0 if "@" in str(params.positional[1]) else float(params.positional[1])) if len(params.positional) > 1 else 1.0
-            te_multiplier = float(params.named.get("te", te_multiplier))
+                te_multiplier = (0.0 if lora_schedule.is_schedule(params.positional[1]) else float(params.positional[1])) if len(params.positional) > 1 else 1.0
+                te_multiplier = float(params.named.get("te", te_multiplier))
 
-            unet_multiplier = float(params.positional[2]) if len(params.positional) > 2 else te_multiplier
-            unet_multiplier = float(params.named.get("unet", unet_multiplier))
+                unet_multiplier = float(params.positional[2]) if len(params.positional) > 2 else te_multiplier
+                unet_multiplier = float(params.named.get("unet", unet_multiplier))
 
-            te_multipliers.append(te_multiplier)
-            unet_multipliers.append(unet_multiplier)
+                te_multipliers.append(te_multiplier)
+                unet_multipliers.append(unet_multiplier)
 
-        self.errors.update({name: networks.failed_networks[name] for name in names if name in networks.failed_networks})
-        self.errors.update(networks.load_networks(names, te_multipliers, unet_multipliers))
+            self.errors.update({name: networks.failed_networks[name] for name in names if name in networks.failed_networks})
+            failed = networks.load_networks(names, te_multipliers, unet_multipliers)
+            self.errors.update(failed)
+            if scheduled:
+                lora_schedule.bind_activation(p, scheduled, networks.loaded_networks, failed,
+                    p.sd_model.forge_objects_after_applying_lora.unet, OnlineLoRAPatch)
+        except scripts.ScriptInputError:
+            raise
+        except Exception as exc:
+            if scheduled:
+                raise scripts.ScriptInputError(f"LoRA Control: adapter activation failed: {exc}") from exc
+            raise
 
         if shared.opts.lora_add_hashes_to_infotext:
             if not getattr(p, "is_hr_pass", False) or not hasattr(p, "lora_hashes"):

@@ -104,6 +104,15 @@ class YakMLP(nn.Module):
         self.act_fn = nn.SiLU()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if (type(self) is YakMLP and single_gpu_flag("krea_comfy_memory")
+                and type(self.act_fn) is nn.SiLU and not self.act_fn.inplace
+                and native_bound_method(self.act_fn.forward, _NATIVE_SILU_FORWARD)):
+            from backend.bounded_native_mlp import try_mlp
+            bounded = try_mlp(self, x, (self.gate_proj, self.up_proj), self.down_proj,
+                              lambda gate, up: silu_gate(gate, up) if can_fuse_silu(self.act_fn, gate) else self.act_fn(gate) * up,
+                              4 * self.intermediate_size)
+            if bounded is not None:
+                return bounded
         with shared_activation_scope(x, (self.gate_proj, self.up_proj), allow_lora=type(self) is YakMLP):
             pair = try_packed_gate_up(x, self.gate_proj, self.up_proj, allow_lora=type(self) is YakMLP)
             gate = self.gate_proj(x) if pair is None else pair[0]
@@ -147,6 +156,12 @@ def run_native_mlp(module, x):
         kind = "gelu_tanh"
     else:
         return module(x)
+    if single_gpu_flag("krea_comfy_memory"):
+        from backend.bounded_native_mlp import try_mlp
+        bounded = try_mlp(module, x, (module[0],), module[2], act,
+                          3 * getattr(module[0], "out_features", 0))
+        if bounded is not None:
+            return bounded
     if single_gpu_flag("remaining_experiments"):
         from backend.tokenwise_workspace import try_tokenwise
         # Only dense resident modules are eligible; quantized or offloaded
@@ -509,7 +524,7 @@ class DoubleStreamBlock(nn.Module):
 
         # calculate the txt blocks
         txt = gated_residual_(txt, self.txt_attn.proj(txt_attn), txt_mod1.gate, modulation_dims_txt)
-        del txt_attn
+        del txt_attn, attn
         txt = gated_residual_(txt, run_native_mlp(self.txt_mlp, apply_norm_scale_shift(self.txt_norm2, txt, txt_mod2.scale, txt_mod2.shift, modulation_dims_txt)), txt_mod2.gate, modulation_dims_txt)
 
         txt = fp16_fix(txt)
@@ -564,10 +579,13 @@ class SingleStreamBlock(nn.Module):
         projected = None
         if type(self) is SingleStreamBlock and modulation_dims is None:
             projected = try_modulated_projection(x, self.pre_norm, mod.scale, mod.shift, self.linear1, transformer_options,
-                lambda piece: self.linear1(apply_norm_scale_shift(self.pre_norm, piece, mod.scale, mod.shift)))
+                lambda piece: self.linear1(apply_norm_scale_shift(self.pre_norm, piece, mod.scale, mod.shift)),
+                split_widths = (3 * self.hidden_size, self.mlp_hidden_dim_first) if single_gpu_flag("krea_comfy_memory") else None)
         if projected is None:
             projected = self.linear1(apply_norm_scale_shift(self.pre_norm, x, mod.scale, mod.shift, modulation_dims))
-        qkv, mlp = torch.split(projected, [3 * self.hidden_size, self.mlp_hidden_dim_first], dim=-1)
+        # On the bounded path QKV and MLP own independent full storage,
+        # so the released attention projection does not pin the MLP tail.
+        qkv, mlp = projected if type(projected) is tuple else torch.split(projected, [3 * self.hidden_size, self.mlp_hidden_dim_first], dim=-1)
         del projected
 
         q, k, v = qkv.view(qkv.shape[0], qkv.shape[1], 3, self.num_heads, -1).permute(2, 0, 3, 1, 4)
@@ -587,11 +605,16 @@ class SingleStreamBlock(nn.Module):
         if self.yak_mlp:
             gate, up = mlp[..., self.mlp_hidden_dim_first // 2 :], mlp[..., : self.mlp_hidden_dim_first // 2]
             mlp = silu_gate(gate, up) if can_fuse_silu(self.mlp_act, gate) else self.mlp_act(gate) * up
+            del gate, up
         else:
             mlp = self.mlp_act(mlp)
         output = try_segmented_int8_linear(self.linear2, attn, mlp)
+        if output is None and type(self) is SingleStreamBlock and modulation_dims is None and single_gpu_flag("krea_comfy_memory"):
+            from backend.bounded_native_mlp import try_segmented_projection
+            output = try_segmented_projection(self.linear2, attn, mlp)
         if output is None:
             output = self.linear2(torch.cat((attn, mlp), 2))
+        del attn, mlp
         x = gated_residual_(x, output, mod.gate, modulation_dims)
 
         x = fp16_fix(x)
@@ -659,6 +682,9 @@ class IntegratedFluxTransformer2DModel(nn.Module):
 
         self.hidden_size = hidden_size
         self.num_heads = num_heads
+        # Main-stage activation admission uses the actual configured MLP
+        # width, including the fused gate/up projection when present.
+        self._forge_prefetch_hidden = int(hidden_size * mlp_ratio) * (2 if mlp_silu_act or yak_mlp else 1)
 
         self.pe_embedder = EmbedND(dim=pe_dim, theta=theta, axes_dim=axes_dim)
         self.img_in = nn.Linear(self.in_channels, self.hidden_size, bias=ops_bias)
@@ -726,14 +752,17 @@ class IntegratedFluxTransformer2DModel(nn.Module):
         control=None,
         transformer_options: dict[str, list] = {},
         attn_mask: torch.Tensor = None,
-        position_geometry=None,
-        projected_img=False,
-        target_tokens=None,
+        position_geometry = None,
+        projected_img = False,
+        target_tokens = None,
     ) -> torch.Tensor:
 
         patches = transformer_options.get("patches", {})
         patches_replace = transformer_options.get("patches_replace", {})
         shard = getattr(self, "_anima_shard_devices", None)
+        from backend.extended_stage_graphs import requested, try_flux_single_graph, run_legacy_graph
+        stage_graph = requested(self, transformer_options, not patches and not patches_replace
+                                and control is None and attn_mask is None and not shard)
         if img.ndim != 3 or txt.ndim != 3:
             raise ValueError("Input img and txt tensors must have 3 dimensions.")
 
@@ -745,16 +774,18 @@ class IntegratedFluxTransformer2DModel(nn.Module):
             if guidance is not None:
                 projected_guidance = cached_invariant(self, "flux_guidance_projection", guidance, transformer_options,
                                                       lambda: self.guidance_in(timestep_embedding(guidance, 256).to(img.dtype)),
-                                                      geometry=(img.dtype, img.device), dependencies=(self.guidance_in,))
+                                                      geometry = (img.dtype, img.device), dependencies=(self.guidance_in,))
                 vec = vec + projected_guidance
+                del projected_guidance
 
         if hasattr(self, "vec_in_dim"):
             if y is None:
                 y = torch.zeros((img.shape[0], self.vec_in_dim), device=img.device, dtype=img.dtype)
             projected_y = cached_invariant(self, "flux_pooled_projection", y, transformer_options,
                                             lambda: self.vector_in(y[:, : self.vec_in_dim]),
-                                            geometry=(self.vec_in_dim, img.dtype, img.device), dependencies=(self.vector_in,))
+                                            geometry = (self.vec_in_dim, img.dtype, img.device), dependencies=(self.vector_in,))
             vec = vec + projected_y
+            del projected_y
 
         def project_text():
             features = self.txt_norm(txt) if self.txt_norm is not None else txt
@@ -763,8 +794,8 @@ class IntegratedFluxTransformer2DModel(nn.Module):
         # DoubleStreamBlock updates its text stream in-place. The cached
         # projection must never be exposed to those writes.
         txt = cached_invariant(self, "flux_text_projection", txt, transformer_options,
-                               project_text, clone=True, geometry=(img.dtype, img.device),
-                               dependencies=(self.txt_norm, self.txt_in))
+                               project_text, clone = True, geometry=(img.dtype, img.device),
+                               dependencies = (self.txt_norm, self.txt_in))
 
         vec_orig = vec
         if self.global_modulation:
@@ -783,8 +814,8 @@ class IntegratedFluxTransformer2DModel(nn.Module):
             if position_geometry is not None and not patches and not patches_replace:
                 pe = cached_invariant(self.pe_embedder, "flux_rope", ids, transformer_options,
                                       lambda: self.pe_embedder(ids),
-                                      geometry=(position_geometry, tuple(self.pe_embedder.axes_dim), self.pe_embedder.theta),
-                                      geometry_only=True)
+                                      geometry = (position_geometry, tuple(self.pe_embedder.axes_dim), self.pe_embedder.theta),
+                                      geometry_only = True)
             else:
                 pe = self.pe_embedder(ids)
         else:
@@ -797,6 +828,9 @@ class IntegratedFluxTransformer2DModel(nn.Module):
             prefetch_signature = (tuple(img.shape), tuple(txt.shape), img.dtype)
             native_owner = self if type(self) is IntegratedFluxTransformer2DModel else None
             prefetch = prefetch_stack.enter_context(weight_prefetch_scope(img.device, transformer_options, enabled=not shard and not patches and not patches_replace and control is None and not self.training, owner=native_owner, signature=prefetch_signature))
+            if prefetch is not None and prefetch.keep_native_contents and native_owner is self:
+                prefetch.reserve_activations((img.numel() + txt.numel()) // self.hidden_size, self.hidden_size,
+                                             self._forge_prefetch_hidden, img.element_size())
             bridge_prefetch = prefetch is not None and prefetch.pool is not None and type(self) is IntegratedFluxTransformer2DModel
             prefetch_blocks = (*self.double_blocks, *self.single_blocks) if bridge_prefetch else self.double_blocks
             for i, block in enumerate(self.double_blocks):
@@ -832,7 +866,11 @@ class IntegratedFluxTransformer2DModel(nn.Module):
             if not bridge_prefetch:
                 prefetch_stack.close()
             img = fp16_fix(img)
+            text_tokens = txt.shape[1]
             img = torch.cat((txt, img), 1)
+            # The single stream only needs the text length, not the old
+            # double-stream allocation (including any projection clone).
+            del txt
 
             if self.global_modulation:
                 vec, _ = self.single_stream_modulation(vec_orig)
@@ -843,7 +881,21 @@ class IntegratedFluxTransformer2DModel(nn.Module):
             transformer_options["block_type"] = "single"
             if not bridge_prefetch:
                 prefetch = prefetch_stack.enter_context(weight_prefetch_scope(img.device, transformer_options, enabled=not shard and not patches and not patches_replace and control is None and not self.training, owner=native_owner, signature=prefetch_signature))
+            if prefetch is not None and prefetch.keep_native_contents and native_owner is self:
+                prefetch.reserve_activations(img.numel() // self.hidden_size, self.hidden_size,
+                                             self._forge_prefetch_hidden, img.element_size())
             for i, block in enumerate(self.single_blocks):
+                transformer_options["block_index"] = i
+                if stage_graph:
+                    graphed = run_legacy_graph(block, img, prefetch,
+                        prefetch_blocks if bridge_prefetch else self.single_blocks,
+                        len(self.double_blocks) + i if bridge_prefetch else i, img.dtype,
+                        lambda: try_flux_single_graph(self, block, i, img, vec, pe,
+                                                      transformer_options, prefetch=prefetch))
+                    if graphed is not None:
+                        img = graphed
+                        del graphed
+                        continue
                 if prefetch is not None:
                     prefetch.stage_ahead(prefetch_blocks if bridge_prefetch else self.single_blocks,
                                          len(self.double_blocks) + i if bridge_prefetch else i, img.dtype)
@@ -869,11 +921,11 @@ class IntegratedFluxTransformer2DModel(nn.Module):
                     if i < len(control_o):
                         add = control_o[i]
                         if add is not None:
-                            img[:, txt.shape[1] : txt.shape[1] + add.shape[1], ...] += add.to(img.device) if shard else add
+                            img[:, text_tokens : text_tokens + add.shape[1], ...] += add.to(img.device) if shard else add
                 if prefetch is not None:
                     prefetch.discard(block)
 
-        img = img[:, txt.shape[1] :, ...]
+        img = img[:, text_tokens :, ...]
 
         if shard:
             img = img.to(shard[0])
@@ -976,9 +1028,9 @@ class IntegratedFluxTransformer2DModel(nn.Module):
                 else:
                     kontext, kontext_ids = cached_invariant(
                         self, "flux_reference_tokens", ref, transformer_options, prepare_ref,
-                        geometry=(reference_key[ref_number], x.device, x.dtype, index, h_offset, w_offset,
+                        geometry = (reference_key[ref_number], x.device, x.dtype, index, h_offset, w_offset,
                                   tuple(self.axes_dim), patch_size, project_refs),
-                        dependencies=(self.img_in,) if project_refs else ())
+                        dependencies = (self.img_in,) if project_refs else ())
                 if img.size(0) > 1:
                     kontext = kontext.expand(img.shape[0], *kontext.shape[1:])
                 img_parts.append(kontext)
@@ -1006,7 +1058,7 @@ class IntegratedFluxTransformer2DModel(nn.Module):
         if ref_latents and native_geometry and single_gpu_flag("target_only_output_head"):
             extra["target_tokens"] = img_tokens
         out = self.forward_orig(img, img_ids, context, txt_ids, timestep, y, guidance, control, transformer_options,
-                                attn_mask=kwargs.get("attention_mask", None), **extra)
+                                attn_mask = kwargs.get("attention_mask", None), **extra)
         out = out[:, :img_tokens]
 
         return rearrange(out, "b (h w) (c ph pw) -> b c (h ph) (w pw)", h=h_len, w=w_len, ph=self.patch_size, pw=self.patch_size)[:, :, :h_orig, :w_orig]
@@ -1017,3 +1069,8 @@ _NATIVE_FORWARD_ORIG = IntegratedFluxTransformer2DModel.forward_orig
 _NATIVE_PROCESS_IMG = IntegratedFluxTransformer2DModel.process_img
 
 _NATIVE_SILU_ACTIVATION_FORWARD = SiLUActivation.forward
+_NATIVE_FLUX_FORWARD = IntegratedFluxTransformer2DModel.forward
+_NATIVE_FLUX_SINGLE_FORWARD = SingleStreamBlock.forward
+_NATIVE_FLUX_MODULATION_FORWARD = Modulation.forward
+_NATIVE_FLUX_QK_ROPE = QKNorm.try_fused_rope
+_NATIVE_FLUX_ATTENTION = attention

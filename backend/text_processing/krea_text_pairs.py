@@ -64,7 +64,10 @@ def try_krea_pairs(encoder, chunks):
     if type(wrapper) is not Qwen3VL or type(wrapper.model) is not Llama2_:
         return {}
     model, cfg = wrapper.model, wrapper.model.config
-    device = wrapper.get_input_embeddings().weight.device
+    from backend.text_processing.embedding_residency import active_binding, execution_device, lookup_rows
+    from backend.text_processing.prefix_reuse import prefix_arithmetic_safe
+    binding = active_binding(encoder)
+    device = execution_device(encoder)
     if (type(cfg) is not Qwen3VL_4BConfig or model.normalize_in
             or encoder.layer != list(range(2, 36, 3)) or encoder.layer_norm_hidden_state
             or encoder.zero_out_masked or not encoder.enable_attention_masks
@@ -91,24 +94,29 @@ def try_krea_pairs(encoder, chunks):
 
     def prefix_run(a, b, count):
         def embed(row):
-            return wrapper.get_input_embeddings()(torch.tensor([row], device=device, dtype=torch.long)).float()
+            return lookup_rows(encoder, [row], device)
 
         def rope(start, end):
             return precompute_freqs_cis(cfg.head_dim, torch.arange(start, end, device=device).unsqueeze(0),
                                         cfg.rope_theta, cfg.rope_scale, cfg.rope_dims, device=device,
-                                        interleaved_mrope=cfg.interleaved_mrope)
+                                        interleaved_mrope = cfg.interleaved_mrope)
 
         left, right = tokens[a], tokens[b]
         with record_region("forge::krea_text_shared_prefix"):
             return run_shared_prefix(model.layers, embed(left[:count]), [embed(left[count:]), embed(right[count:])],
                                      rope(0, count), [rope(count, len(left)), rope(count, len(right))],
                                      attention_pytorch, tuple(encoder.layer), model.norm,
-                                     reuse_workspace=True, direct_snapshots=True)
+                                     reuse_workspace = True, direct_snapshots=True)
 
     # Shared-prefix execution makes several calls per block. Only use it
     # when all *executed* language weights are resident; vision and the
     # unused last layer do not need to be on the GPU.
-    resident = all(p.device == device for p in model.embed_tokens.parameters()) and all(
+    table_resident = all(p.device == device for p in model.embed_tokens.parameters())
+    if binding is not None:
+        # Only the dense arithmetic contract may extend divergent replay
+        # to a scoped CPU table. Ordinary pairs still use native forward.
+        table_resident = prefix_arithmetic_safe(wrapper)
+    resident = table_resident and all(
         p.device == device for layer in model.layers[:35] for p in layer.parameters())
     if resident and attention_function is attention_pytorch:
         for a, b, count in common_prefix_pairs(tokens):
@@ -132,7 +140,7 @@ def try_krea_pairs(encoder, chunks):
             groups.setdefault(len(row), []).append(name)
     for length, names in groups.items():
         for i in range(0, len(names) - 1, 2):
-            a, b = names[i:i+2]
+            a, b = names[i:i + 2]
             if not fits(length):
                 continue
             try:

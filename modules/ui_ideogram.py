@@ -110,19 +110,19 @@ def bind_preset(preset_component, checkpoint_component=None):
         return
 
     preset_component.change(
-        fn=_sync_preset_controls,
-        inputs=[preset_component],
-        outputs=_preset_components,
-        queue=False,
-        show_progress=False,
+        fn = _sync_preset_controls,
+        inputs = [preset_component],
+        outputs = _preset_components,
+        queue = False,
+        show_progress = False,
     )
     if checkpoint_component is not None:
         checkpoint_component.change(
-            fn=_sync_model_to_page,
-            inputs=[preset_component, checkpoint_component],
-            outputs=[_preset_components[0]],
-            queue=False,
-            show_progress=False,
+            fn = _sync_model_to_page,
+            inputs = [preset_component, checkpoint_component],
+            outputs = [_preset_components[0]],
+            queue = False,
+            show_progress = False,
         )
     _preset_bound = True
 
@@ -241,7 +241,7 @@ def generate(
     custom_schedule: str = "",
     quantization: str = "Checkpoint",
     enhancer_path: str = "",
-    progress=gr.Progress(track_tqdm=True),
+    progress = gr.Progress(track_tqdm=True),
 ):
     if not model_path or not model_path.strip():
         return [], "Select a compatible Ideogram 4 Diffusers model from the global checkpoint dropdown."
@@ -313,7 +313,7 @@ def generate(
             from accelerate.hooks import remove_hook_from_module
             with native_runtime.ideogram_enhancement_device(pipe, remove_hook_from_module) as enhancer_device, torch.inference_mode():
                 enhanced = pipe.upsample_prompt(prompt, height=height, width=width, temperature=prompt_temperature,
-                                                generator=torch.Generator(device=enhancer_device).manual_seed(seed), device=enhancer_device)
+                                                generator = torch.Generator(device=enhancer_device).manual_seed(seed), device=enhancer_device)
             effective_prompt = enhanced[0] if isinstance(enhanced, list) else enhanced
             import json
             caption = json.loads(effective_prompt)
@@ -335,16 +335,16 @@ def generate(
             if shared.state.interrupted or shared.state.stopping_generation or shared.state.skipped:
                 raise _IdeogramInterrupted()
             result = pipe(
-                prompt=effective_prompt,
-                height=height,
-                width=width,
+                prompt = effective_prompt,
+                height = height,
+                width = width,
                 **recipe_kwargs,
-                prompt_upsampling=False,
-                num_images_per_prompt=num_images,
-                generator=generator,
+                prompt_upsampling = False,
+                num_images_per_prompt = num_images,
+                generator = generator,
                 output_type="pil",
-                return_dict=True,
-                callback_on_step_end=on_step_end,
+                return_dict = True,
+                callback_on_step_end = on_step_end,
             )
 
         if shared.state.interrupted or shared.state.stopping_generation or shared.state.skipped:
@@ -355,11 +355,11 @@ def generate(
         shared.state.textinfo = "Ideogram 4: saving results"
         schedule = recipe_kwargs["guidance_schedule"]
         metadata = dict(native_model="ideogram", prompt=prompt, effective_prompt=effective_prompt, negative_prompt="",
-                        request_seed=seed, width=width, height=height, steps=steps,
+                        request_seed = seed, width=width, height=height, steps=steps,
                         cfg_scale=schedule[0] if schedule else recipe_kwargs["guidance_scale"],
                         sampler_name="Ideogram 4", sd_model_name=model_path, recipe=recipe,
-                        quantization=quantization, precision=precision, enhancer_path=enhancer_path,
-                        prompt_upsampling=bool(prompt_upsampling), prompt_temperature=prompt_temperature,
+                        quantization = quantization, precision=precision, enhancer_path=enhancer_path,
+                        prompt_upsampling = bool(prompt_upsampling), prompt_temperature=prompt_temperature,
                         sampling=recipe_kwargs, runtime=getattr(pipe, "_forge_runtime", {}))
         saved, warnings = native_outputs.finalize_images(images, metadata, seeds)
         shared.state.current_image = images[0]
@@ -591,11 +591,11 @@ def create_ui():
         generate_button.click(generate_ideogram, inputs=[session, *inputs], outputs=[output, status])
         prompt.submit(generate_ideogram, inputs=[session, *inputs], outputs=[output, status])
         auto_vae_tiling.change(
-            fn=lambda enabled: gr.update(interactive=not enabled),
-            inputs=[auto_vae_tiling],
-            outputs=[tile_vae],
-            queue=False,
-            show_progress=False,
+            fn = lambda enabled: gr.update(interactive=not enabled),
+            inputs = [auto_vae_tiling],
+            outputs = [tile_vae],
+            queue = False,
+            show_progress = False,
         )
         interrupt_button.click(lambda session_id: owner.interrupt(session_id, interrupt_generation), inputs=[session], outputs=[], queue=False, show_progress=False)
         unload_button.click(wrap_queued_call(unload), outputs=[])

@@ -15,10 +15,25 @@ def _resident_encoder(encoder):
             or not cache_dependencies_safe(model)
             or encoder._forward_hooks or encoder._forward_pre_hooks):
         return None
-    device = model.get_input_embeddings().weight.device
-    if device.type != "cuda" or not all(p.device == device for p in model.parameters()):
+    from backend.text_processing.embedding_residency import execution_device, fully_resident_except_table
+    device = execution_device(encoder)
+    if device.type != "cuda" or not fully_resident_except_table(encoder, device):
         return None
     return device
+
+
+def _offloaded_pair_device(encoder, count):
+    # Equal-length batching amortizes ordinary per-layer transfers. Do not
+    # run divergent-prefix replay across offloaded blocks (extra transfers).
+    if not 2 <= count <= 8 or not single_gpu_flag("krea_comfy_memory"):
+        return None
+    from backend.text_processing.embedding_residency import active_binding, patcher_safe, clean_encoder
+    from backend.text_processing.prefix_reuse import prefix_arithmetic_safe
+    binding = active_binding(encoder)
+    if (binding is None or not patcher_safe(binding.patcher) or not clean_encoder(encoder)
+            or not prefix_arithmetic_safe(encoder.transformer)):
+        return None
+    return binding.patcher.load_device
 
 
 def _single_unweighted_section(chunks):
@@ -37,16 +52,22 @@ def encode_prompt_pairs(encoder, tokenizer, formatted_lines, format_condition, *
     if len(unique) < 2:
         return None
     device = _resident_encoder(encoder)
+    offloaded = device is None
+    if offloaded:
+        device = _offloaded_pair_device(encoder, len(unique))
     if device is None:
         return None
     if chunks is None:
         chunks = {line: tokenizer.tokenize_with_weights(line, disable_weights=True) for line in unique}
-    tokens = {line: _single_unweighted_section(value) for line, value in chunks.items()}
-    groups = {}
-    for line, row in tokens.items():
-        if row is not None:
-            groups.setdefault(len(row), []).append(line)
     cache = {}
+    if single_gpu_flag("krea_comfy_memory") and len(unique) <= 8:
+        from backend.text_processing.token_cache import lookup
+        for line in unique:
+            _, cached = lookup(encoder, chunks[line])
+            if cached is not None:
+                cache[line] = format_condition(cached[0])
+    tokens = {line: _single_unweighted_section(chunks[line]) for line in unique if line not in cache}
+    aliases = {}
     # A complete token prefix can be recovered from the longer causal output
     # without a KV cache. A separate layerwise path handles divergent suffixes.
     prefix_sources = {}
@@ -61,6 +82,16 @@ def encode_prompt_pairs(encoder, tokenizer, formatted_lines, format_condition, *
                             or getattr(m, "forge_force_cast_weights", False)
                             for m in encoder.transformer.modules())
                 and len(unique) <= 8):
+            if single_gpu_flag("krea_comfy_memory"):
+                owners = {}
+                for line, row in tuple(tokens.items()):
+                    if row is not None:
+                        key = tuple(row)
+                        if key in owners:
+                            aliases[line] = owners[key]
+                            del tokens[line]
+                        else:
+                            owners[key] = line
             prefix_sources = complete_prefix_sources(tokens, special_tokens=tuple(
                 value for key, value in encoder.special_tokens.items() if key in ("pad", "end")))
     if prefix_sources:
@@ -73,7 +104,7 @@ def encode_prompt_pairs(encoder, tokenizer, formatted_lines, format_condition, *
                 if owner == source:
                     cache[line] = format_condition(result[..., :len(tokens[line]), :].clone())
             cache[source] = format_condition(result)
-    if single_gpu_flag("remaining_experiments") and len(unique) <= 8:
+    if not offloaded and single_gpu_flag("remaining_experiments") and len(unique) <= 8:
         from backend.text_processing.prefix_reuse import common_prefix_pairs, try_shared_prefix_pair, clip_wrapper_safe
         if clip_wrapper_safe(encoder):
             candidates = {name: row for name, row in tokens.items() if name not in cache}
@@ -84,6 +115,10 @@ def encode_prompt_pairs(encoder, tokenizer, formatted_lines, format_condition, *
                     for line, row in zip((a, b), result):
                         cache[line] = format_condition(row.float().to(device=memory_management.intermediate_device()))
                 del result
+    groups = {}
+    for line, row in tokens.items():
+        if row is not None:
+            groups.setdefault(len(row), []).append(line)
     for length, group in groups.items():
         group = [line for line in group if line not in cache]
         from backend.text_processing.prefix_reuse import prefix_arithmetic_safe
@@ -97,12 +132,26 @@ def encode_prompt_pairs(encoder, tokenizer, formatted_lines, format_condition, *
             required = 512 * 1024**2 + 2 * length * (hidden * 12 + intermediate * 4) * 4 + 2 * length * length * 4
             if torch.cuda.mem_get_info(device)[0] < required:
                 continue
-            result = encoder([tokens[a], tokens[b]])[0]
+            try:
+                result = encoder([tokens[a], tokens[b]])[0]
+            except torch.OutOfMemoryError:
+                if not offloaded:
+                    raise
+                result = None
+            if result is None:
+                memory_management.soft_empty_cache(force=True)
+                continue
             if result.shape[0] != 2:
                 raise RuntimeError("Unexpected native Qwen prompt batch output")
             for line, row in zip((a, b), result):
                 cache[line] = format_condition(row.unsqueeze(0).to(device=memory_management.intermediate_device()))
     for line in unique:
-        if line not in cache:
+        if line not in cache and line not in aliases:
             cache[line] = format_condition(encoder.encode_token_weights(chunks[line])[0])
+    for line, owner in aliases.items():
+        # Different resolved strings may still tokenize identically. Preserve
+        # independent output ownership for those distinct strings.
+        value = cache[owner]
+        cache[line] = value.clone() if type(value) is torch.Tensor else format_condition(
+            encoder.encode_token_weights(chunks[line])[0])
     return [row for line in formatted_lines for row in cache[line]]

@@ -58,7 +58,7 @@ def limited_krea_batch(model, shape, device):
     # Avoid allocator statistics / driver free-memory queries on every
     # denoiser forward. Device properties are fixed for this process.
     return constrained_batch(shape[0], torch.cuda.get_device_properties(device).total_memory,
-                             enabled=True, explicit_mode=any(getattr(args, name, False)
+                             enabled = True, explicit_mode=any(getattr(args, name, False)
                              for name in ("gpu_only", "highvram", "novram")))
 
 

@@ -18,26 +18,29 @@ function settingsUpdateCategoryToggle() {
     if (!toggle || !groups.length) return;
 
     let allOpen = groups.every((group) => group.classList.contains("open"));
-    toggle.textContent = allOpen ? "Close all" : "Open all";
-    toggle.setAttribute("aria-pressed", allOpen ? "true" : "false");
+    const text = allOpen ? "Close all" : "Open all";
+    if (toggle.textContent !== text) toggle.textContent = text;
+    if (toggle.getAttribute("aria-pressed") !== String(allOpen)) toggle.setAttribute("aria-pressed", String(allOpen));
 }
 
-function settingsSetCategoryOpen(group, open) {
+function settingsSetCategoryOpen(group, open, updateToggle = true) {
     if (!group) return;
 
     group.classList.toggle("open", open);
     let toggle = group.querySelector(":scope > .settings-category-toggle");
     if (toggle) {
-        toggle.setAttribute("aria-expanded", open ? "true" : "false");
+        const expanded = open ? "true" : "false";
+        if (toggle.getAttribute("aria-expanded") !== expanded) toggle.setAttribute("aria-expanded", expanded);
         let indicator = toggle.querySelector("[data-settings-category-indicator]");
-        if (indicator) indicator.textContent = open ? "▼" : "▶";
+        const text = open ? "▼" : "▶";
+        if (indicator && indicator.textContent !== text) indicator.textContent = text;
     }
 
-    settingsUpdateCategoryToggle();
+    if (updateToggle) settingsUpdateCategoryToggle();
 }
 
 function settingsSetAllCategories(open) {
-    settingsCategoryGroups().forEach((group) => settingsSetCategoryOpen(group, open));
+    settingsCategoryGroups().forEach((group) => settingsSetCategoryOpen(group, open, false));
     settingsUpdateCategoryToggle();
 }
 
@@ -167,7 +170,8 @@ function settingsSyncExtraNetworksCardSettings() {
     ];
     visualCardSettings.forEach(function (key) {
         let setting = gradioApp().getElementById("setting_" + key);
-        if (setting) setting.style.display = simpleList.checked ? "none" : "";
+        const display = simpleList.checked ? "none" : "";
+        if (setting && setting.style.display !== display) setting.style.display = display;
     });
 
     if (simpleList.dataset.extraNetworksCardSettingsBound !== "1") {
@@ -178,15 +182,18 @@ function settingsSyncExtraNetworksCardSettings() {
 
 function settingsSetupNavigation() {
     let sidebar = settingsSidebar();
+    settingsSyncExtraNetworksCardSettings();
     if (!sidebar) return null;
 
-    settingsSyncExtraNetworksCardSettings();
-
+    if (sidebar.dataset.settingsNavBuilt === "1") return sidebar;
     let metadata = settingsMetadata();
-    if (!metadata.length || sidebar.dataset.settingsNavBuilt === "1") return sidebar;
+    if (!metadata.length) return sidebar;
 
+    const panels = settingsPanels();
+    const panelIds = new Set(panels.map(panel => panel.id));
+    const showAll = gradioApp().querySelector("#settings_show_all_pages");
     metadata.forEach((item) => {
-        if (!item?.id || !item?.label || !settingsPanels().some((panel) => panel.id === item.id)) return;
+        if (!item?.id || !item?.label || !panelIds.has(item.id)) return;
 
         let button = document.createElement("button");
         button.type = "button";
@@ -195,12 +202,11 @@ function settingsSetupNavigation() {
         button.textContent = item.label;
         button.addEventListener("click", () => settingsSelectPanel(item.id, button));
 
-        let showAll = gradioApp().querySelector("#settings_show_all_pages");
         if (showAll && showAll.parentElement === sidebar) sidebar.insertBefore(button, showAll);
         else sidebar.appendChild(button);
     });
 
-    let initialPanel = settingsPanels().find((elem) => getComputedStyle(elem).display !== "none")?.id || metadata[0]?.id;
+    let initialPanel = panels.find((elem) => getComputedStyle(elem).display !== "none")?.id || metadata[0]?.id;
     if (initialPanel) {
         let initialButton = sidebar.querySelector(`[data-settings-panel="${initialPanel}"]`);
         settingsSelectPanel(initialPanel, initialButton);
@@ -210,18 +216,10 @@ function settingsSetupNavigation() {
     return sidebar;
 }
 
-function addSettingsCategories() {
-    let settingsSidebarElement = settingsSetupNavigation();
+function addSettingsCategories(settingsSidebarElement = settingsSetupNavigation()) {
     if (!settingsSidebarElement || settingsSidebarElement.dataset.settingsCategoriesBuilt === "1") return;
 
-    let settingsJson = gradioApp().querySelector("#settings_json textarea");
-    let categories = [];
-    try {
-        categories = JSON.parse(settingsJson?.value || "{}")._categories || [];
-    } catch (e) {
-        return;
-    }
-
+    let categories = forgeReadUIOptions()?._categories;
     if (!Array.isArray(categories)) categories = [];
 
     let sectionMap = {};
@@ -274,15 +272,14 @@ function addSettingsCategories() {
         }
 
         groups.push(group);
-        settingsSetCategoryOpen(group, Boolean(group.querySelector(".settings-nav-button.selected")) || index === 0);
+        settingsSetCategoryOpen(group, Boolean(group.querySelector(".settings-nav-button.selected")) || index === 0, false);
     });
 
     if (groups.length) settingsSidebarElement.dataset.settingsCategoriesBuilt = "1";
     settingsUpdateCategoryToggle();
 }
 
-function setupSettingsSearch() {
-    let settingsSidebarElement = settingsSetupNavigation();
+function setupSettingsSearch(settingsSidebarElement = settingsSetupNavigation()) {
     const root = gradioApp();
     const edit = root.querySelector("#settings_search");
     const editTextarea = edit?.querySelector("input[data-testid='textbox'], textarea[data-testid='textbox'], textarea, input");
@@ -300,7 +297,8 @@ function setupSettingsSearch() {
                     let controls = panel.querySelectorAll("[id^=column_settings_] > *");
                     controls.forEach(function (elem) {
                         let visible = !searchText || elem.textContent.trim().toLowerCase().indexOf(searchText) !== -1;
-                        elem.style.display = visible ? "" : "none";
+                        const display = visible ? "" : "none";
+                        if (elem.style.display !== display) elem.style.display = display;
                     });
                 });
 
@@ -322,16 +320,18 @@ function setupSettingsSearch() {
     return Boolean(editTextarea || buttonShowAllPages);
 }
 
+let settingsLayoutStarted = false;
+
 function startSettingsLayoutObserver() {
-    let root = gradioApp();
+    if (settingsLayoutStarted) return;
+    settingsLayoutStarted = true;
     let initializationPending = false;
 
     function initializeSettings() {
-        setupSettingsControls();
-        settingsSyncExtraNetworksCardSettings();
-        settingsSetupNavigation();
-        setupSettingsSearch();
-        addSettingsCategories();
+        const sidebar = settingsSetupNavigation();
+        if (!sidebar) return;
+        setupSettingsSearch(sidebar);
+        addSettingsCategories(sidebar);
     }
 
     function scheduleInitialization() {
@@ -346,8 +346,9 @@ function startSettingsLayoutObserver() {
         else window.setTimeout(run, 0);
     }
 
-    let observer = new MutationObserver(scheduleInitialization);
-    observer.observe(root, { childList: true, subtree: true });
+    onUiUpdate(records => {
+        if (forgeUiMutationTouches(records, "#settings, #settings_json, #settings_nav_data")) scheduleInitialization();
+    });
     scheduleInitialization();
     setTimeout(scheduleInitialization, 500);
     setTimeout(scheduleInitialization, 1500);
@@ -360,13 +361,11 @@ if (document.readyState === "loading") {
 }
 
 onOptionsChanged(function () {
-    settingsSyncExtraNetworksCardSettings();
-    settingsSetupNavigation();
-    addSettingsCategories();
+    const sidebar = settingsSetupNavigation();
+    if (sidebar) addSettingsCategories(sidebar);
 });
 
 onOptionsAvailable(function () {
-    settingsSyncExtraNetworksCardSettings();
-    settingsSetupNavigation();
-    addSettingsCategories();
+    const sidebar = settingsSetupNavigation();
+    if (sidebar) addSettingsCategories(sidebar);
 });

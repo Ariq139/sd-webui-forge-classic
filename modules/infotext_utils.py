@@ -288,7 +288,7 @@ def _connect_completed_params_button(button, request, source_tab, destination, p
 
     button.click(fn=send_completed, inputs=[request], outputs=outputs,
                  js=f"() => forgeCompletedActionRequest({json.dumps(source_tab)}, {json.dumps(destination)})",
-                 queue=False, show_progress=False, api_name=False, trigger_mode="once").success(
+                 queue = False, show_progress=False, api_name=False, trigger_mode="once").success(
                      fn=None, js=f"() => switch_to_{destination}()", queue=False, show_progress=False)
 
 
@@ -352,6 +352,11 @@ def restore_old_hires_fix_params(res: dict):
 
 
 def _extract_styles(res: dict, prompt: str, negative_prompt: str, style_mode=None) -> tuple[str, str]:
+    if "Prompt randomizer" in res or "Prompt randomizer source" in res:
+        # The stored strings already include all resolved style fragments.
+        # Restoring them must not reapply or reroll a selected template.
+        res["Styles array"] = []
+        return prompt, negative_prompt
     style_mode = shared.opts.infotext_styles if style_mode is None else style_mode
     if style_mode == "Ignore":
         return prompt, negative_prompt

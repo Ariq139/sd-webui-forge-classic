@@ -1,5 +1,6 @@
 import os
 from functools import lru_cache
+from threading import Lock
 
 import torch
 from torch import nn
@@ -109,6 +110,10 @@ def cheap_approximation(sample: torch.Tensor):
     return z
 
 
+_NATIVE_CHEAP_APPROXIMATION = cheap_approximation
+_NATIVE_LATENT_FORMAT = latent_format
+
+
 def try_cheap_approximation_batch(samples):
     """Only the native linear RGB transform, without model-specific reshapes."""
     if (type(samples) is not torch.Tensor or samples.ndim != 4 or not samples.is_cuda
@@ -119,4 +124,65 @@ def try_cheap_approximation_batch(samples):
     if reshape is not None or factors.shape != (3, samples.shape[1]):
         return None
     return torch.nn.functional.linear(samples.movedim(1, -1), factors.to(samples),
-                                      bias=None if bias is None else bias.to(samples))
+                                      bias = None if bias is None else bias.to(samples))
+
+
+# A single process-wide slot prevents an interrupted/restarted job from
+# accumulating background preview work. The worker owns CPU tensors only.
+_preview_lock = Lock()
+_preview_executor = None
+_preview_work = None
+
+
+@torch.inference_mode()
+def _rgb_preview_cpu(samples, factors, bias):
+    from PIL import Image
+
+    rgb = torch.nn.functional.linear(samples.float().movedim(1, -1), factors, bias)
+    rgb = rgb.mul_(0.5).add_(0.5).mul_(255).round_().clamp_(0, 255).to(torch.uint8)
+    return [Image.fromarray(row) for row in rgb.numpy()]
+
+
+def submit_rgb_preview(samples, grid):
+    """Return (admitted, future). An occupied slot drops the intermediate frame."""
+    global _preview_executor, _preview_work
+    if (shared.opts.show_progress_type != "RGB" or type(samples) is not torch.Tensor
+            or samples.ndim != 4 or not samples.is_cuda or not samples.numel()
+            or samples.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+            or torch.compiler.is_compiling() or torch.cuda.is_current_stream_capturing()
+            or cheap_approximation is not _NATIVE_CHEAP_APPROXIMATION
+            or latent_format is not _NATIVE_LATENT_FORMAT):
+        return False, None
+
+    from backend import stream
+    if stream.current_stream is not None and torch.cuda.current_stream(samples.device) != stream.current_stream:
+        return False, None
+
+    from modules import sd_samplers, sd_samplers_common as common, script_callbacks
+    if (sd_samplers.sample_to_image is not common._NATIVE_SAMPLE_TO_IMAGE
+            or sd_samplers.samples_to_image_grid is not common._NATIVE_SAMPLES_TO_IMAGE_GRID
+            or common.single_sample_to_image is not common._NATIVE_SINGLE_SAMPLE_TO_IMAGE
+            or common.samples_to_images_tensor is not common._NATIVE_SAMPLES_TO_IMAGES_TENSOR
+            or grid and script_callbacks.callback_map.get("callbacks_image_grid")):
+        return False, None
+    source = samples if grid else samples[:1]
+    if source.shape[0] > 4 or source.numel() * 4 > 4 * 1024**2:
+        return False, None
+    factors, bias, reshape = latent_format(shared.sd_model.model_config.latent_format)
+    if reshape is not None or factors.shape != (3, source.shape[1]):
+        return False, None
+
+    with _preview_lock:
+        if _preview_work is not None and not _preview_work.done():
+            return True, None
+        from concurrent.futures import ThreadPoolExecutor
+
+        # Copy on the producer thread before sampling can modify its latent.
+        # The worker neither uses CUDA nor reads the current model/options.
+        snapshot = source.detach().to("cpu", copy=True, non_blocking=False).contiguous()
+        matrix = factors.to(dtype=torch.float32, device="cpu", copy=True)
+        offset = bias.to(dtype=torch.float32, device="cpu", copy=True) if bias is not None else None
+        if _preview_executor is None:
+            _preview_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="forge-preview")
+        _preview_work = _preview_executor.submit(_rgb_preview_cpu, snapshot, matrix, offset)
+        return True, _preview_work

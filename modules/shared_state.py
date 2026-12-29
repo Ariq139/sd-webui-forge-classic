@@ -42,6 +42,8 @@ class State:
 
     def __init__(self):
         self._preview_lock = threading.RLock()
+        self._preview_pending = None
+        self._next_preview_time = 0.0
         self.server_start = time.time()
         if stream.should_use_stream():
             self.vae_stream = stream.get_vae_stream()
@@ -100,10 +102,12 @@ class State:
         log.info("Received stop generating request")
 
     def nextjob(self):
+        self._discard_async_preview()
         if shared.opts.live_previews_enable and self._live_preview_interval(shared.opts.use_live_previews_percent) < 0:
             self.do_set_current_image()
 
         self.job_no += 1
+        self._next_preview_time = 0.0
         self.sampling_step = 0
         self.preview_step = 0
         self.current_image_sampling_step = 0
@@ -125,13 +129,15 @@ class State:
 
         return obj
 
-    def begin(self, job: str = "(unknown)"):
+    def begin(self, job: str = "(unknown)", *, reuse_allocator=False):
+        self._discard_async_preview()
         self.sampling_step = 0
         self.sampling_steps = 0
         self.sampling_active = False
         self.forge_batch_progress = None
         self.preview_step = 0
         self.time_start = time.time()
+        self._next_preview_time = 0.0
         self.job_count = -1
         self.processing_has_refined_job_count = False
         self.job_no = 0
@@ -148,10 +154,15 @@ class State:
         self.infinite_batch = 0
         self.textinfo = None
         self.job = job
-        devices.torch_gc()
+        if reuse_allocator and devices.can_reuse_job_allocator():
+            # Still honor explicit allocator invalidation requests.
+            devices.torch_gc(force=False)
+        else:
+            devices.torch_gc()
         log.info("Starting job %s", job)
 
     def end(self):
+        self._discard_async_preview()
         self.sampling_active = False
         duration = time.time() - self.time_start
         log.info("Ending job %s (%.2f seconds)", self.job, duration)
@@ -169,18 +180,91 @@ class State:
         else:
             return shared.opts.show_progress_every_n_steps
 
+    def _discard_async_preview(self):
+        pending = self._preview_pending
+        self._preview_pending = None
+        if pending is not None:
+            pending[0].cancel()
+
+    def _collect_async_preview(self):
+        pending = self._preview_pending
+        if pending is None:
+            return
+        future, job, step, steps, frame, grid = pending
+        if (job != self.job_no or frame != self.id_live_preview or step > self.preview_step
+                or steps != self.sampling_steps or shared.opts.show_progress_type != "RGB"
+                or grid != shared.opts.show_progress_grid):
+            self._discard_async_preview()
+            return
+        if not future.done():
+            return
+        self._preview_pending = None
+        try:
+            frames = future.result()
+            if grid:
+                from modules import images, script_callbacks
+
+                if script_callbacks.callback_map.get("callbacks_image_grid"):
+                    return
+                image = images.image_grid(frames)
+            else:
+                image = frames[0]
+            self.assign_current_image(image)
+            self.current_image_sampling_step = step
+        except Exception:
+            errors.record_exception()
+
     @torch.inference_mode()
     def set_current_image(self):
         interval: int = self._live_preview_interval(shared.opts.use_live_previews_percent)
         if not shared.opts.live_previews_enable or interval < 0:
+            self._discard_async_preview()
             return
-        if self.preview_step >= self.sampling_steps:
+        native = (type(self) is State
+                  and getattr(self.do_set_current_image, "__func__", None) is _NATIVE_PREVIEW_DECODE)
+        asynchronous = native and getattr(shared.opts, "forge_async_rgb_preview", False) and not self.interrupted
+        if asynchronous:
+            self._collect_async_preview()
+        else:
+            self._discard_async_preview()
+        if self._preview_pending is not None or self.preview_step >= self.sampling_steps:
             return
         if self.preview_step - self.current_image_sampling_step >= interval:
-            self.do_set_current_image()
+            from backend.single_gpu_fastpaths import single_gpu_flag
+
+            adaptive = (single_gpu_flag("krea_comfy_memory") and type(self) is State
+                        and getattr(self.do_set_current_image, "__func__", None) is _NATIVE_PREVIEW_DECODE)
+            now = time.monotonic()
+            if adaptive and not self.interrupted and now < self._next_preview_time:
+                return
+            admitted = False
+            if asynchronous and self.current_latent is not None:
+                try:
+                    from modules.sd_vae_approx import submit_rgb_preview
+
+                    grid = shared.opts.show_progress_grid
+                    admitted, future = submit_rgb_preview(self.current_latent, grid)
+                    if admitted and future is not None:
+                        self._preview_pending = (future, self.job_no, self.preview_step,
+                                                 self.sampling_steps, self.id_live_preview, grid)
+                except Exception:
+                    errors.record_exception()
+            if not admitted:
+                self.do_set_current_image()
+            if adaptive:
+                elapsed = time.monotonic() - now
+                try:
+                    period = max(0.1, float(shared.opts.live_preview_refresh_period) / 1000)
+                except (TypeError, ValueError):
+                    period = 0.5
+                # Preserve the configured step interval as a lower bound,
+                # but do not decode faster than the browser can consume.
+                self._next_preview_time = time.monotonic() + min(5.0, max(period, elapsed * 3))
 
     @torch.inference_mode()
     def do_set_current_image(self):
+        # Explicit and completion-only previews stay synchronous.
+        self._discard_async_preview()
         if self.current_latent is None:
             return
 
@@ -218,3 +302,8 @@ class State:
     def preview_snapshot(self):
         with self._preview_lock:
             return self.id_live_preview, self.current_image
+
+
+_NATIVE_STATE_BEGIN = State.begin
+_NATIVE_STATE_END = State.end
+_NATIVE_PREVIEW_DECODE = State.do_set_current_image

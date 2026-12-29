@@ -12,7 +12,7 @@ def group_geometry(rows, widths, k, bits, size, allowance):
     return (3 <= rows <= 512 and 2 <= len(widths) <= 4
             and k > 0 and k % 256 == 0 and bits in (4, 6)
             and all(n > 0 and n % 16 == 0 for n in widths)
-            and 0 < size <= min(64*MIB, allowance))
+            and 0 < size <= min(64 * MIB, allowance))
 
 
 def try_grouped_projections(x, layers, *, equal_width=False, contiguous_outputs=False):
@@ -73,7 +73,7 @@ def try_grouped_projections(x, layers, *, equal_width=False, contiguous_outputs=
                 or any(not t.is_pinned() for t in storage.parts)):
             return None
         b = q.shape[1] * 8 // k
-        if (b not in (4, 6) or q.shape[1]*8 != b*k
+        if (b not in (4, 6) or q.shape[1] * 8 != b * k
                 or (None if p.codebook is None else p.codebook.numel()) != (16 if b == 4 else None)
                 or storage.field_names != (("scale", "s_channel", "codebook") if b == 4 else ("scale", "s_channel"))):
             return None
@@ -100,20 +100,20 @@ def try_grouped_projections(x, layers, *, equal_width=False, contiguous_outputs=
         return None
     from backend.physical_vram import cuda_free_bytes
     # Native grouped GEMM may unpack weights, so charge more than compact bytes.
-    need = size + 2*n*k + rows*n*x.element_size()*(2 if contiguous_outputs else 1)
-    if cuda_free_bytes(x.device) < 512*MIB + need:
+    need = size + 2 * n * k + rows * n * x.element_size() * (2 if contiguous_outputs else 1)
+    if cuda_free_bytes(x.device) < 512 * MIB + need:
         return None
     from comfy_kitchen.exceptions import NoCapableBackendError
     from comfy_kitchen.tensor.w4a8_int8 import w4a8_int8_linear
     try:
         arena = torch.empty(size, dtype=torch.uint8, device=x.device)
-        views = tuple(arena[start:start+length].view(part.dtype).view(shape)
+        views = tuple(arena[start:start + length].view(part.dtype).view(shape)
                       for start, length, part, shape in zip(offsets, sizes, first.parts, shapes))
         offset = 0
         try:
             for width, storage in zip(widths, sources):
                 for dst, src in zip(views[:3], storage.transfer_parts[:3]):
-                    dst[offset:offset+width].copy_(src, non_blocking=True)
+                    dst[offset:offset + width].copy_(src, non_blocking=True)
                 offset += width
             if bits == 4:
                 views[3].copy_(first.transfer_parts[3], non_blocking=True)
@@ -123,17 +123,17 @@ def try_grouped_projections(x, layers, *, equal_width=False, contiguous_outputs=
         if any(not storage.matches(storage.source) for storage in sources):
             return None
         kwargs = dict(x=x, qdata=views[0], s_rel=views[1], s_channel=views[2],
-                      codebook=views[3] if bits == 4 else None, correction=None, bias=None,
-                      group_size=16, convrot_groupsize=256, out_dtype=x.dtype,
-                      input_act=None, input_act_weight=None, input_act_eps=0.0,
-                      residual=None, residual_scale=None)
+                      codebook = views[3] if bits == 4 else None, correction=None, bias=None,
+                      group_size = 16, convrot_groupsize=256, out_dtype=x.dtype,
+                      input_act = None, input_act_weight=None, input_act_eps=0.0,
+                      residual = None, residual_scale=None)
         # Preserve the backend selected for every individual projection as
         # well as the combined shape. No silent eager/dequantized fallback.
         offset = 0
         for width in widths:
-            individual = dict(kwargs, qdata=views[0][offset:offset+width],
-                              s_rel=views[1][offset:offset+width],
-                              s_channel=views[2][offset:offset+width])
+            individual = dict(kwargs, qdata=views[0][offset:offset + width],
+                              s_rel = views[1][offset:offset + width],
+                              s_channel = views[2][offset:offset + width])
             if ck.registry.get_capable_backend("w4a8_int8_linear", individual) != "cuda":
                 return None
             offset += width

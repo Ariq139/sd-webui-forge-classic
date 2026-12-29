@@ -1,23 +1,11 @@
-import logging
-import re
-
-from networks import available_network_aliases
-
-from backend.args import dynamic_args
-from backend.logging import setup_logger
-from backend.patcher.base import ModelPatcher, OnlineLoRAPatch
-from modules import scripts, shared
-from modules.processing import StableDiffusionProcessing
+"""Built-in scheduled LoRA callback; registration happens at activation."""
+from backend.patcher.base import OnlineLoRAPatch
+from modules import lora_schedule, scripts
 from modules.script_callbacks import CFGDenoiserParams, on_cfg_denoiser
-
-logger = logging.getLogger("lora_ctl")
-setup_logger(logger)
-
-lora_ctl = re.compile(r"<lora:([^\:\>]+):\[([^\]\>]+)\]>")
 
 
 class LoRAControl(scripts.Script):
-    mapping: dict[str, list[tuple[float, float]]] = {}
+    _forge_lora_control = True
 
     def title(self):
         return "LoRA Control Integrated"
@@ -28,71 +16,17 @@ class LoRAControl(scripts.Script):
     def ui(self, is_img2img):
         return None
 
-    @staticmethod
-    def _parse_schedule(syntax: str) -> list[tuple[float, float]]:
-        return [tuple(map(float, chunk.split("@"))) for chunk in syntax.split(",")]
-
-    def before_process(self, p: StableDiffusionProcessing):
-        self.mapping.clear()
-
-        if not isinstance(p.prompt, str):
-            return
-
-        matches = re.finditer(lora_ctl, p.prompt)
-        ctl = False
-
-        for m in matches:
-            ctl = True
-
-            alias: str = m.group(1)
-            lora: str = available_network_aliases[alias].filename
-
-            try:
-                self.mapping[lora] = self._parse_schedule(m.group(2))
-                assert len(self.mapping[lora]) > 1
-            except Exception:
-                logger.error(f'Invalid Syntax for "{alias}": "{m.group(2)}"')
-                continue
-
-        if ctl and not dynamic_args.online_lora:
-            logger.error("LoRA Control requires on-the-fly Patching")
-            self.mapping.clear()
-
     @classmethod
     def adjust_lora(cls, params: CFGDenoiserParams):
-        if not cls.mapping:
+        if not lora_schedule.blocks_parallel() or params.denoiser is None:
             return
-
-        m: ModelPatcher = shared.sd_model.forge_objects.unet
-        assert m.has_online_lora()
-
-        patches: list[list[OnlineLoRAPatch]] = m.weight_wrapper_patches.values()
-        t: float = params.sampling_step / params.total_sampling_steps
-
-        for loras in patches:
-            for lora in loras:
-                for name, schedule in cls.mapping.items():
-                    if lora.name != name:
-                        continue
-
-                    if schedule[-1][1] <= t:
-                        w = schedule[-1][0]
-                    else:
-                        for i in range(len(schedule) - 1):
-                            w1, t1 = schedule[i]
-                            w2, t2 = schedule[i + 1]
-
-                            if t1 <= t < t2:
-                                ratio = (t - t1) / (t2 - t1)
-                                w = w1 + (w2 - w1) * ratio
-                                break
-
-                    lora.patch[0][0] = w
+        p = params.denoiser.p
+        lora_schedule.adjust(p, p.sd_model.forge_objects.unet, params.sampling_step,
+                             params.total_sampling_steps, OnlineLoRAPatch)
 
 
-# This callback only changes LoRA strengths; it does not add conditioning
-# branches or alter latent batch size.
+# Schedules do not change conditioning branches or the latent batch shape,
+# but mutable online strengths cannot be used by independent replicas.
 LoRAControl.adjust_lora.__func__._forge_preserves_cfg1_memory_plan = True
-# A live LoRA schedule mutates patch strengths after replicas are created.
-LoRAControl.adjust_lora.__func__._forge_parallel_batch_safe = lambda: not LoRAControl.mapping
+LoRAControl.adjust_lora.__func__._forge_parallel_batch_safe = lambda: not lora_schedule.blocks_parallel()
 on_cfg_denoiser(LoRAControl.adjust_lora)

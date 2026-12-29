@@ -32,7 +32,7 @@ from backend.image_postprocessing import can_decode_direct_pixels, chw_to_uint8
 from backend.modules.k_prediction import rescale_zero_terminal_snr_sigmas
 from backend.utils import hash_tensor
 from modules.latent_retention import retain_latents, scripts_require_latents
-from modules import forge_prompt_metadata
+from modules import forge_prompt_metadata, lora_schedule
 from modules.grid_policy import DEFAULT_THRESHOLD, requested_images, completed_images, skip_automatic_grid
 from modules import infinite_generation as inf
 from modules import batch_planning, grouped_inputs, devices, errors, extra_networks, images, infotext_utils, masking, profiling, prompt_parser, rng, scripts, script_callbacks, sd_samplers, sd_samplers_common, sd_unet, sd_vae_approx
@@ -821,7 +821,7 @@ def manage_model_and_prompt_cache(p: StableDiffusionProcessing):
 
 
 def _extra_network_signature(prompt: str):
-    """Identify adapter selections for diagnostics, never to resize a batch."""
+    """Identify exact shared-model adapter selections in prompt order."""
     _, extra_data = extra_networks.parse_prompt(prompt)
     return tuple(
         (name, tuple(tuple(params.items) for params in params_list))
@@ -829,14 +829,40 @@ def _extra_network_signature(prompt: str):
     )
 
 
-def _split_batches_for_extra_networks(p: StableDiffusionProcessing):
-    """Keep the requested batch size regardless of Dynamic Prompts expansion.
+def _strict_adapter_batches(p):
+    return not p.disable_extra_networks and (getattr(p, "_forge_prompt_randomizer_group_loras", False)
+                                            or getattr(p, "_forge_lora_schedule_planned", False))
 
-    Heterogeneous text/negative prompts must remain in their original slots.
-    In particular, do not turn Batch Size 4 into multiple one/two-image
-    denoiser batches just because the resolved prompts or LoRA tags differ.
-    This legacy-named hook only queues *overflow* from infinite scripts that
-    explicitly returned more prompts than the user's batch size.
+
+def _randomized_lora_batch_plan(p):
+    if p.batch_size <= 1 or not _strict_adapter_batches(p):
+        return None
+    signatures = [_extra_network_signature(prompt) for prompt in p.all_prompts]
+    if getattr(p, "enable_hr", False):
+        if len(p.all_hr_prompts) != len(signatures):
+            raise scripts.ScriptInputError("Prompt Randomizer: Hires.fix prompt count does not match the image count")
+        signatures = list(zip(signatures, map(_extra_network_signature, p.all_hr_prompts)))
+    plan = batch_planning.contiguous_extra_network_batches(signatures, p.batch_size)
+    if plan is not None:
+        if getattr(shared.sd_model, "is_wan", False) and args.dynamic_args.wan:
+            raise scripts.ScriptInputError("LoRA: video frames cannot use different simultaneous adapter configurations")
+        if p.scripts is not None and scripts_require_latents(p.scripts, p.script_args, "requires_original_batch"):
+            raise scripts.ScriptInputError("LoRA: this script requires the original simultaneous batch; use Batch Size 1 or a single adapter configuration")
+    return plan
+
+
+def _check_randomized_adapter_batch(p, prompts):
+    if (not p.disable_extra_networks and len(prompts) > 1
+            and (_strict_adapter_batches(p) or any(lora_schedule.has_scheduled_prompt(prompt) for prompt in prompts))
+            and len({_extra_network_signature(prompt) for prompt in prompts}) > 1):
+        raise scripts.ScriptInputError("LoRA: a batch callback introduced incompatible adapter tags after batch planning")
+
+
+def _split_batches_for_extra_networks(p: StableDiffusionProcessing):
+    """Preserve logical slots; split incompatible randomized or scheduled adapters.
+
+    Ordinary text variation and unscheduled legacy scripts retain their
+    original batch behavior. Never reorder image slots.
     """
     p._extra_network_batch_plan = None
     p._current_output_index = None
@@ -851,7 +877,10 @@ def _split_batches_for_extra_networks(p: StableDiffusionProcessing):
     # LoRAs are currently installed on the shared model, not per image.
     # Preserve parallelism, but never silently imply that differing adapter
     # tags can be applied independently inside one native denoiser batch.
-    if not p.disable_extra_networks and p.batch_size > 1:
+    p._forge_lora_schedule_planned = lora_schedule.plan(p, online=args.dynamic_args.online_lora,
+                                                       nunchaku=args.dynamic_args.nunchaku)
+    strict_adapters = _strict_adapter_batches(p)
+    if not strict_adapters and not p.disable_extra_networks and p.batch_size > 1:
         for start in range(0, len(p.all_prompts), p.batch_size):
             batch = p.all_prompts[start : start + p.batch_size]
             if len({_extra_network_signature(prompt) for prompt in batch}) > 1:
@@ -876,18 +905,27 @@ def _split_batches_for_extra_networks(p: StableDiffusionProcessing):
             p._extra_network_original_n_iter = p.n_iter
             p.all_negative_prompts = inf.fit_batch(p.all_negative_prompts, count, p.negative_prompt)
             p.all_seeds = inf.fit_batch(p.all_seeds, count, p.seed,
-                                        step=0 if p.subseed_strength else 1, cycle=isinstance(p.seed, list))
+                                        step = 0 if p.subseed_strength else 1, cycle=isinstance(p.seed, list))
             p.all_subseeds = inf.fit_batch(p.all_subseeds, count, p.subseed,
-                                           step=1, cycle=isinstance(p.subseed, list))
+                                           step = 1, cycle=isinstance(p.subseed, list))
             if getattr(p, "enable_hr", False):
                 p.all_hr_prompts = inf.fit_batch(p.all_hr_prompts, count, p.hr_prompt or p.prompt)
                 p.all_hr_negative_prompts = inf.fit_batch(
                     p.all_hr_negative_prompts, count, p.hr_negative_prompt or p.negative_prompt)
             logger.info("Dynamic script expanded %s prompts; keeping Batch Size %s across %s batches.",
                         count, p.batch_size, p.n_iter)
+        plan = _randomized_lora_batch_plan(p) if strict_adapters else None
+        if plan is not None:
+            p._extra_network_batch_plan = plan
+            p.n_iter = len(plan)
+            if state.job_count == p._extra_network_original_n_iter and not state.processing_has_refined_job_count:
+                state.job_count = p.n_iter
+            logger.info("LoRA: %d physical batches for compatible adapters (requested Batch Size %d).",
+                        p.n_iter, p.batch_size)
         return
 
-    if len(p.all_prompts) <= p.batch_size:
+    plan = _randomized_lora_batch_plan(p) if strict_adapters else None
+    if len(p.all_prompts) <= p.batch_size and plan is None:
         return
 
     # A script can return more than one batch per infinite cycle. Queue
@@ -898,8 +936,9 @@ def _split_batches_for_extra_networks(p: StableDiffusionProcessing):
     fields = ("all_prompts", "all_negative_prompts", "all_seeds", "all_subseeds",
               "all_hr_prompts", "all_hr_negative_prompts")
     p._infinite_pending_groups = []
-    for start in range(0, count, p.batch_size):
-        indices = list(range(start, min(start + p.batch_size, count)))
+    groups = plan or [list(range(start, min(start + p.batch_size, count)))
+                      for start in range(0, count, p.batch_size)]
+    for indices in groups:
         values = {"_infinite_source_indices": indices}
         for field in fields:
             items = getattr(p, field, None)
@@ -914,6 +953,9 @@ def _take_infinite_group(p: StableDiffusionProcessing):
     for field, items in values.items():
         setattr(p, field, items)
     p.batch_size = len(values["all_prompts"])
+    if _strict_adapter_batches(p):
+        p.main_prompt = p.all_prompts[0]
+        p.main_negative_prompt = p.all_negative_prompts[0]
 
 
 def _refresh_infinite_batch(p: StableDiffusionProcessing):
@@ -1085,7 +1127,7 @@ def process_images_inner(p: StableDiffusionProcessing) -> Processed:
             and p.refiner_checkpoint in (None, "", "None", "none")
             and not p.refiner_checkpoint_info)
     with (inf.generation_state(state, p.infinite_generation), retain_latents(p, retain_all),
-          batch_planning.restore_grouped_batch_settings(p), bulk_scope(bulk)):
+          batch_planning.restore_grouped_batch_settings(p), bulk_scope(bulk), lora_schedule.request_scope(p)):
         return _process_images_inner(p)
 
 
@@ -1353,8 +1395,8 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
         and (grid_requested_images >= 8 or memory_management.host_pressure_level() > 0)
         and (p.do_not_save_grid or not (opts.return_grid or opts.grid_save)
              or skip_automatic_grid(getattr(opts, "forge_skip_grid_at_image_count", DEFAULT_THRESHOLD),
-                                    requested=grid_requested_images, completed=0,
-                                    preserve=p.scripts is not None and scripts_require_latents(
+                                    requested = grid_requested_images, completed=0,
+                                    preserve = p.scripts is not None and scripts_require_latents(
                                         p.scripts, p.script_args, "requires_image_grid")))
     )
     gallery_compacted = 0
@@ -1427,6 +1469,7 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
                 else:
                     _refresh_infinite_batch(p)
 
+            lora_schedule.begin_activation(p, (), online=args.dynamic_args.online_lora)
             p.sd_model.forge_objects = p.sd_model.forge_objects_original.shallow_copy()
             if batch_plan is not None:
                 batch_indices = batch_plan[n]
@@ -1475,6 +1518,7 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
                 break
 
             batch_prompts = list(p.prompts)
+            _check_randomized_adapter_batch(p, batch_prompts)
             p.parse_extra_network_prompts()
             parsed_batch_prompts = list(p.prompts)
 
@@ -1541,7 +1585,7 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
                     and (getattr(unet_patcher, "patches", None) or getattr(unet_patcher, "weight_wrapper_patches", None)))
             adapter_reserve = invariant_bytes // 2 if adaptive_adapters else 0
             with sampling_krea_cache_scope(cache_namespace, position_embedder=position_embedder), sampling_invariant_scope(
-                    invariant_bytes, adapter_reserve=adapter_reserve, adaptive_adapters=adaptive_adapters):
+                    invariant_bytes, adapter_reserve = adapter_reserve, adaptive_adapters=adaptive_adapters):
                 samples_ddim = p.sample(conditioning=p.c, unconditional_conditioning=p.uc, seeds=p.seeds, subseeds=p.subseeds, subseed_strength=p.subseed_strength, prompts=p.prompts)
 
             for sample_index, x_sample in enumerate(samples_ddim):
@@ -1618,8 +1662,8 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
 
             def infotext(index=0, use_main_prompt=False):
                 return create_infotext(p, info_prompts, p.seeds, p.subseeds,
-                    use_main_prompt=use_main_prompt, index=index,
-                    all_negative_prompts=info_negative_prompts)
+                    use_main_prompt = use_main_prompt, index=index,
+                    all_negative_prompts = info_negative_prompts)
 
             save_samples = p.save_samples(is_video=_is_video)
             completed_batch = [] if stream_completed else None
@@ -1704,14 +1748,21 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
                     p.scripts.postprocess_image_after_composite(p, pp)
                     image = pp.image
 
+                text = infotext(sample_index)
                 if save_samples:
                     if async_save:
-                        images.save_image(image, p.outpath_samples, "", p.seeds[sample_index], image_prompt, opts.samples_format, info=infotext(sample_index), p=p, allow_async=True)
+                        images.save_image(image, p.outpath_samples, "", p.seeds[sample_index], image_prompt, opts.samples_format, info=text, p=p, allow_async=True)
                     else:
-                        images.save_image(image, p.outpath_samples, "", p.seeds[sample_index], image_prompt, opts.samples_format, info=infotext(sample_index), p=p,
+                        images.save_image(image, p.outpath_samples, "", p.seeds[sample_index], image_prompt, opts.samples_format, info=text, p=p,
                                           **({"retained_gallery": output_images} if file_gallery else {}))
 
-                text = infotext(sample_index)
+                # Legacy save hooks can mutate generation metadata. Retain
+                # their post-save infotext semantics; reuse only the native
+                # callback-free result.
+                if save_samples and (images.save_image is not images._NATIVE_SAVE_IMAGE
+                        or script_callbacks.callback_map.get("callbacks_before_image_saved")
+                        or script_callbacks.callback_map.get("callbacks_image_saved")):
+                    text = infotext(sample_index)
                 infotexts.append(text)
                 if batch_plan is not None:
                     infotext_order_records.append((original_index, len(infotext_order_records), text))
@@ -1870,10 +1921,10 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
                          or (p.scripts is not None and scripts_require_latents(p.scripts, p.script_args, "requires_image_grid")))
         skip_bulk_grid = skip_automatic_grid(
             getattr(opts, "forge_skip_grid_at_image_count", DEFAULT_THRESHOLD),
-            requested=grid_requested_images,
-            completed=completed_images(output_images, gallery_omitted),
-            infinite=p.infinite_generation,
-            preserve=preserve_grid,
+            requested = grid_requested_images,
+            completed = completed_images(output_images, gallery_omitted),
+            infinite = p.infinite_generation,
+            preserve = preserve_grid,
         )
         if (output_images and (opts.return_grid or opts.grid_save) and not p.do_not_save_grid
                 and not unwanted_grid_because_of_img_count and not skip_bulk_grid):
@@ -1910,17 +1961,37 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
     if not p.disable_extra_networks and p.extra_network_data:
         extra_networks.deactivate(p, p.extra_network_data)
 
-    devices.torch_gc()
+    # The outer private UI job still performs its authoritative cleanup.
+    # Only skip this duplicate trim for an admitted CPU-only postprocess.
+    reuse_cache = (file_gallery and single_gpu_flag("krea_comfy_memory")
+                   and not state.interrupted and not state.skipped
+                   and devices.torch_gc is devices._NATIVE_TORCH_GC
+                   and script_callbacks_safe(p.scripts, p.script_args, ("postprocess",), extensions_builtin_dir)
+                   and not memory_management.host_pressure_level()
+                   and memory_management.get_free_memory() >= memory_management.minimum_inference_memory() + 256 * 1024**2)
+    if (not reuse_cache and getattr(opts, "forge_reuse_job_allocator", False)
+            and getattr(p, "_forge_native_ui_request", False) and not p.is_api
+            and progress.current_recovery_owner is not None and not state.interrupted and not state.skipped
+            and _bulk_plain_txt2img(p, "requires_all_results", require_bulk=False, allow_krea_gallery=True)
+            and script_callbacks_safe(p.scripts, p.script_args, ("postprocess",), extensions_builtin_dir)):
+        from modules.shared_state import State, _NATIVE_STATE_END
+
+        reuse_cache = (type(state) is State and getattr(state.end, "__func__", None) is _NATIVE_STATE_END
+                       and devices.can_reuse_job_allocator())
+    if reuse_cache:
+        devices.torch_gc(force=False)
+    else:
+        devices.torch_gc()
 
     res = Processed(
         p,
         images_list=output_images,
         seed=p.all_seeds[0],
         info=infotexts[0],
-        subseed=p.all_subseeds[0],
-        index_of_first_image=index_of_first_image,
-        infotexts=infotexts,
-        extra_images_list=p.extra_result_images,
+        subseed = p.all_subseeds[0],
+        index_of_first_image = index_of_first_image,
+        infotexts = infotexts,
+        extra_images_list = p.extra_result_images,
     )
 
     if batch_plan is not None and output_order_records:
@@ -2422,6 +2493,7 @@ class StableDiffusionProcessingTxt2Img(StableDiffusionProcessing):
                 self.hr_prompts = [self.all_hr_prompts[index] for index in batch_indices]
                 self.hr_negative_prompts = [self.all_hr_negative_prompts[index] for index in batch_indices]
 
+            _check_randomized_adapter_batch(self, self.hr_prompts)
             self.hr_prompts, self.hr_extra_network_data = extra_networks.parse_prompts(self.hr_prompts)
 
         return res

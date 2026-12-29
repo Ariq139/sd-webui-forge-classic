@@ -181,6 +181,21 @@ def component_metadata_supported(components):
                for state in components.values())
 
 
+def materialize_ordered_entries(source, entries):
+    """Read only selected descriptors in physical order; preserve mapping order.
+
+    Keep per-entry materialization on the serial path, including repeated
+    source keys. Do not introduce new shared tensor storage between aliases.
+    """
+    from backend.checkpoint_read_order import storage_order
+    by_key = {}
+    for name, value in entries:
+        by_key.setdefault(value.key, []).append((name, value))
+    for key in storage_order(source.reader, by_key):
+        for name, value in by_key[key]:
+            yield name, value.materialize()
+
+
 def materialize_component(state):
     if state is None:
         return None
@@ -194,14 +209,18 @@ def materialize_component(state):
             if type(value) is DeferredTensor and getattr(value.source, "direct_stack", None) is not None:
                 groups.setdefault(value.source, []).append((key, value))
     for source, entries in groups.items():
-        if len(entries) < 2 or not parallel_pread_admitted(source.path):
+        if len(entries) < 2:
+            continue
+        if not parallel_pread_admitted(source.path):
+            for key, tensor in materialize_ordered_entries(source, entries):
+                state[key] = tensor
             continue
         if _signature(source.path) != source.signature:
             raise RuntimeError(f"Checkpoint changed during load: {source.path}")
         values = read_parallel(source.path, source.reader, lambda path: safetensors.safe_open(
             path, framework="pt", device="cpu", backend="pread"),
-            keys=dict.fromkeys(value.key for _, value in entries),
-            expected_signature=source.signature)
+            keys = dict.fromkeys(value.key for _, value in entries),
+            expected_signature = source.signature)
         if _signature(source.path) != source.signature:
             raise RuntimeError(f"Checkpoint changed during load: {source.path}")
         for key, value in entries:
@@ -231,6 +250,15 @@ def dense_component_streaming_supported(state):
                                    ".weight_zero", ".weight_zeros", ".weight_s_rel",
                                    ".weight_s_channel", ".input_scale"))
                for k, v in state.items())
+
+
+def dense_t5_streaming_supported(component_name, lib_name, cls_name, state):
+    """Native dense T5 has no value-dependent pre-load tensor transforms."""
+    return (component_name.startswith("text_encoder") and lib_name == "transformers"
+            and cls_name in ("T5EncoderModel", "UMT5EncoderModel")
+            and type(state) is dict and "transformer.filename" not in state
+            and dense_component_streaming_supported(state)
+            and not any(k.rpartition(".")[2] in _QUANT_FIELDS for k in state))
 
 
 def materialize_entry(value):

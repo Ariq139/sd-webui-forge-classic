@@ -15,7 +15,7 @@ class HiddenStateAssembly:
             return
         if self.buffer is None and self.count > 0:
             self.buffer = torch.empty((value.shape[0], self.count, *value.shape[1:]),
-                                      dtype=value.dtype, device=value.device)
+                                      dtype = value.dtype, device=value.device)
         if (self.buffer is None or self.written == self.count
                 or value.dtype != self.buffer.dtype or value.device != self.buffer.device
                 or value.shape != self.buffer[:, 0].shape):

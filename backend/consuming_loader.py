@@ -17,7 +17,7 @@ def can_consume(model, state):
 
 
 def consume_state_dict(model, state, *, assign=False, normalize=None, materialize=None,
-                       direct_read=None):
+                       direct_read = None):
     if not can_consume(model, state):
         raise ValueError("Checkpoint is not eligible for destructive loading")
     missing, unexpected, errors = [], [], []

@@ -5,6 +5,7 @@ from html.parser import HTMLParser
 from secrets import token_hex
 import os
 import re
+import stat
 import sys
 from threading import RLock
 from time import monotonic
@@ -70,9 +71,9 @@ def compact_gallery(value):
         if isinstance(path, (str, os.PathLike)):
             try:
                 path = os.path.abspath(path)
-                if os.path.isfile(path):
-                    stat = os.stat(path)
-                    return SavedImage(path, stat.st_size, stat.st_mtime_ns, value.width, value.height, stat.st_dev, stat.st_ino)
+                info = os.stat(path)
+                if stat.S_ISREG(info.st_mode):
+                    return SavedImage(path, info.st_size, info.st_mtime_ns, value.width, value.height, info.st_dev, info.st_ino)
             except OSError:
                 pass
         return value
@@ -239,6 +240,9 @@ class ResultCache:
             return True
 
     def finish(self, token, tab, result, *, ttl=None):
+        with self.lock:
+            if self.pending.get(token) != tab:
+                return
         stats = stats_text(result)
         partial = False
         if isinstance(result, (list, tuple)) and len(result) == 5:

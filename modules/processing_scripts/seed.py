@@ -108,4 +108,4 @@ def connect_reuse_seed(seed: gr.Number, reuse_seed: gr.Button, generation_info: 
 
     tab = generation_info.elem_id.removeprefix("generation_info_")
     reuse_seed.click(fn=copy_seed, _js=f"(x, y) => forgeReuseSeedArgs('{tab}', x)",
-                     queue=False, show_progress="hidden", inputs=[generation_info, seed], outputs=[seed])
+                     queue = False, show_progress="hidden", inputs=[generation_info, seed], outputs=[seed])

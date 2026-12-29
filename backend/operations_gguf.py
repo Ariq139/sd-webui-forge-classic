@@ -554,7 +554,7 @@ def try_chunked_gguf_linear(weight, x, bias=None, *, after_oom=False):
                                            retained_transfer_bytes())
         overlap = 2 * tile_rows * rows.shape[1] <= spare
     return retry_packed_tiles(lambda count, *, overlap: _chunked_linear_once(
-        weight, x, bias, rows, count, overlap=overlap), tile_rows, gguf_allocation_oom,
+        weight, x, bias, rows, count, overlap = overlap), tile_rows, gguf_allocation_oom,
         lambda: memory_management.soft_empty_cache(force=True), overlap=overlap)
 
 

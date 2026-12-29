@@ -44,19 +44,20 @@ class Flux2(ForgeDiffusionEngine):
 
     @torch.inference_mode()
     def get_learned_conditioning(self, prompt: "SdConditioning"):
-        memory_management.load_model_gpu(self.forge_objects.clip.patcher)
+        from backend.text_processing.embedding_residency import text_encoder_scope
+        with text_encoder_scope(self.forge_objects.clip.patcher, self.text_processing_engine_qwen.text_encoder,
+                                "qwen3"):
+            if not prompt.is_negative_prompt:
+                if not opts.klein_do_reference:
+                    dynamic_args.ref_latents.clear()
+                else:
+                    _references = [*self.ref_latents]
+                    if self.ini_latent is not None:
+                        _references.insert(0, self.ini_latent)
+                        self.ini_latent = None
+                    dynamic_args.ref_latents = version_reference_latents(_references)
 
-        if not prompt.is_negative_prompt:
-            if not opts.klein_do_reference:
-                dynamic_args.ref_latents.clear()
-            else:
-                _references = [*self.ref_latents]
-                if self.ini_latent is not None:
-                    _references.insert(0, self.ini_latent)
-                    self.ini_latent = None
-                dynamic_args.ref_latents = version_reference_latents(_references)
-
-        return self.text_processing_engine_qwen(prompt)
+            return self.text_processing_engine_qwen(prompt)
 
     @torch.inference_mode()
     def get_prompt_lengths_on_ui(self, prompt: str) -> tuple[int, int]:

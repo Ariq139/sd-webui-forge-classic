@@ -3,7 +3,7 @@ let modalGallery = null;
 let modalCompleted = null;
 let modalTrigger = null;
 let modalPageTransition = null;
-let modalZoomState = {scale:1, x:0, y:0, native:false};
+let modalZoomState = {scale: 1, x: 0, y: 0, native: false};
 let modalZoomFocus = null;
 
 // Coordinates are relative to the viewer's center, not the center of
@@ -39,11 +39,11 @@ function modalApplyZoom(image, useNative = false) {
     const geometry = modalGeometry(image);
     if (!geometry) return;
     if (useNative && modalZoomState.native) {
-        const focus = modalZoomFocus || {x:0,y:0};
-        modalZoomState = {...modalFocalZoom(modalZoomState, geometry.nativeScale, focus, focus, geometry), native:true};
+        const focus = modalZoomFocus || {x: 0, y: 0};
+        modalZoomState = {...modalFocalZoom(modalZoomState, geometry.nativeScale, focus, focus, geometry), native: true};
     }
     modalZoomState = modalClampZoom(modalZoomState, geometry);
-    const {x,y,scale} = modalZoomState;
+    const {x, y, scale} = modalZoomState;
     image.style.transform = `translate(${x}px, ${y}px) scale(${scale})`;
     image.classList.toggle("forge-image-pannable", geometry.width * scale > geometry.viewportWidth + 1 ||
         geometry.height * scale > geometry.viewportHeight + 1);
@@ -95,7 +95,7 @@ function closeModal(restoreFocus = true) {
         image.style.removeProperty("transform");
         image.classList.remove("forge-image-pannable");
     }
-    modalZoomState = {scale:1,x:0,y:0,native:false};
+    modalZoomState = {scale: 1, x: 0, y: 0, native: false};
     modalZoomFocus = null;
     modal.style.setProperty("background-image", "none");
     const completed = modalCompleted, trigger = modalTrigger;
@@ -449,7 +449,7 @@ function setupImageForLightbox(e) {
 
 function modalZoomSet(modalImage, enable) {
     if (!modalImage) return;
-    modalZoomState = {scale:1, x:0, y:0, native:!enable};
+    modalZoomState = {scale: 1, x: 0, y: 0, native: !enable};
     modalZoomFocus = null;
     modalImage.classList.toggle("modalImageFullscreen", !!enable);
     modalImage.classList.remove("forge-image-pannable");
@@ -465,7 +465,7 @@ function modalZoomToggle(event) {
         if (modalZoomState.native || Math.abs(modalZoomState.scale - 1) > .01) {
             modalZoomSet(image, true);
         } else {
-            const focus = modalZoomFocus || {x:0,y:0};
+            const focus = modalZoomFocus || {x: 0, y: 0};
             modalZoomAt(image, geometry.nativeScale > 1.05 ? geometry.nativeScale : 2, focus);
             modalZoomState.native = geometry.nativeScale > 1.05;
         }
@@ -648,7 +648,7 @@ function createLightboxModal() {
             if (event.cancelable) event.preventDefault();
         } else if (event.touches.length === 1 && !gesture.multi) {
             const point = event.touches[0];
-            if (Math.hypot(point.clientX-gesture.x, point.clientY-gesture.y) > 10) gesture.moved = true;
+            if (Math.hypot(point.clientX - gesture.x, point.clientY - gesture.y) > 10) gesture.moved = true;
             if (gesture.pan && gesture.moved) {
                 modalPan(modalImage, point.clientX-gesture.lastX, point.clientY-gesture.lastY);
                 if (event.cancelable) event.preventDefault();
@@ -663,19 +663,19 @@ function createLightboxModal() {
     modal.addEventListener("touchend", event => {
         if (!gesture || event.touches.length) return;
         if (event.changedTouches.length === 1 && !gesture.multi) {
-            const point = event.changedTouches[0], dx = point.clientX-gesture.x, dy = point.clientY-gesture.y;
-            if (Math.hypot(dx,dy) > 10) gesture.moved = true;
+            const point = event.changedTouches[0], dx = point.clientX - gesture.x, dy = point.clientY - gesture.y;
+            if (Math.hypot(dx, dy) > 10) gesture.moved = true;
             if (gesture.swipe && Math.abs(dx) >= 60 && Math.abs(dx) > 1.5 * Math.abs(dy)) {
                 modalImageSwitch(dx < 0 ? 1 : -1);
             } else if (!gesture.moved && modalPointInsideImage(modalImage.getBoundingClientRect(), modalImage.naturalWidth,
                     modalImage.naturalHeight, point.clientX, point.clientY, true)) {
                 const now = Date.now();
-                if (lastTap && now-lastTap.time < 350 && Math.hypot(point.clientX-lastTap.x,point.clientY-lastTap.y) < 32) {
-                    const focus = modalCenterPoint(modalImage,point.clientX,point.clientY);
+                if (lastTap && now - lastTap.time < 350 && Math.hypot(point.clientX - lastTap.x, point.clientY - lastTap.y) < 32) {
+                    const focus = modalCenterPoint(modalImage, point.clientX, point.clientY);
                     modalZoomAt(modalImage, modalZoomState.scale > 1.01 ? 1 : 2.5, focus);
                     gesture.moved = true;
                     lastTap = null;
-                } else lastTap = {time:now,x:point.clientX,y:point.clientY};
+                } else lastTap = {time: now, x: point.clientX, y: point.clientY};
             }
         }
         if (gesture.multi || gesture.moved) {

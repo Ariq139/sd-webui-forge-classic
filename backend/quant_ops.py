@@ -327,11 +327,11 @@ def w4a8_embedding_lookup(qdata: torch.Tensor, params, input: torch.Tensor) -> t
         selected_qdata,
         s_rel,
         s_channel,
-        codebook=params.codebook,
-        correction=correction,
-        group_size=params.group_size,
-        convrot_groupsize=params.convrot_groupsize,
-        output_dtype=params.orig_dtype,
+        codebook = params.codebook,
+        correction = correction,
+        group_size = params.group_size,
+        convrot_groupsize = params.convrot_groupsize,
+        output_dtype = params.orig_dtype,
     )
     return torch.nn.functional.embedding(inverse, decoded[:, :original_cols])
 

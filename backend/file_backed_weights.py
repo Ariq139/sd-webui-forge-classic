@@ -87,7 +87,7 @@ def map_tensor(tensor, directory=None, *, minimum_bytes=8 * _MIB):
         file.flush()
         os.fsync(file.fileno())
         mapping = mmap.mmap(file.fileno(), size, access=mmap.ACCESS_WRITE)
-    except (OSError, RuntimeError, ValueError, TypeError):
+    except (OSError, RuntimeError, ValueError, TypeError, MemoryError):
         _release(file, size)
         return None
     finalizer = weakref.finalize(mapping, _release, file, size)
@@ -97,7 +97,7 @@ def map_tensor(tensor, directory=None, *, minimum_bytes=8 * _MIB):
             result = torch.frombuffer(mapping, dtype=torch.uint8).view(tensor.dtype).reshape(tensor.shape)
             result.untyped_storage()._forge_file_backed = True
         return result
-    except (RuntimeError, ValueError, TypeError):
+    except (RuntimeError, ValueError, TypeError, MemoryError):
         return None
 
 

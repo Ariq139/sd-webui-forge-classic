@@ -267,10 +267,10 @@ class UiSettings:
             reload_script_bodies.click(fn=reload_scripts, inputs=[], outputs=[])
 
             restart_gradio.click(
-                fn=shared.state.request_restart,
-                _js="restart_reload",
-                inputs=[],
-                outputs=[],
+                fn = shared.state.request_restart,
+                _js = "restart_reload",
+                inputs = [],
+                outputs = [],
             )
 
             def check_file(x):
@@ -283,9 +283,9 @@ class UiSettings:
                 return "Invalid"
 
             sysinfo_check_file.change(
-                fn=check_file,
-                inputs=[sysinfo_check_file],
-                outputs=[sysinfo_check_output],
+                fn = check_file,
+                inputs = [sysinfo_check_file],
+                outputs = [sysinfo_check_output],
             )
 
             def calculate_all_checkpoint_hash_fn(max_thread):
@@ -300,8 +300,8 @@ class UiSettings:
                     print("Finish calculating hash for all checkpoints")
 
             calculate_all_checkpoint_hash.click(
-                fn=calculate_all_checkpoint_hash_fn,
-                inputs=[calculate_all_checkpoint_hash_threads],
+                fn = calculate_all_checkpoint_hash_fn,
+                inputs = [calculate_all_checkpoint_hash_threads],
             )
 
         self.interface = settings_interface
@@ -328,9 +328,9 @@ class UiSettings:
 
     def add_functionality(self, demo):
         self.submit.click(
-            fn=wrap_gradio_call_no_job(lambda *args: self.run_settings(*args), extra_outputs=[gr.skip()]),
-            inputs=self.components,
-            outputs=[self.text_settings, self.result],
+            fn = wrap_gradio_call_no_job(lambda *args: self.run_settings(*args), extra_outputs=[gr.skip()]),
+            inputs = self.components,
+            outputs = [self.text_settings, self.result],
         )
 
         for _i, k, _item in self.quicksettings_list:
@@ -345,10 +345,10 @@ class UiSettings:
 
             for method in methods:
                 method(
-                    fn=lambda value, k=k: self.run_settings_single(value, key=k),
-                    inputs=[component],
-                    outputs=[component, self.text_settings],
-                    show_progress=False,
+                    fn = lambda value, k=k: self.run_settings_single(value, key=k),
+                    inputs = [component],
+                    outputs = [component, self.text_settings],
+                    show_progress = False,
                 )
 
         preview_use_percent: gr.components.Checkbox = self.component_dict["use_live_previews_percent"]
@@ -384,16 +384,16 @@ class UiSettings:
 
 
         button_set_checkpoint.click(
-            fn=wrap_queued_call(_change_model),
-            inputs=[text_set_checkpoint, text_set_modules],
-            outputs=[main_entry.ui_checkpoint, main_entry.ui_vae],
-            queue=False,
-            show_progress=False,
+            fn = wrap_queued_call(_change_model),
+            inputs = [text_set_checkpoint, text_set_modules],
+            outputs = [main_entry.ui_checkpoint, main_entry.ui_vae],
+            queue = False,
+            show_progress = False,
         ).success(
-            fn=main_entry._load_presets,
-            inputs=[main_entry.ui_checkpoint, main_entry.ui_vae, main_entry.ui_forge_unet_dtype, main_entry.ui_forge_preset],
-            queue=False,
-            show_progress=False,
+            fn = main_entry._load_presets,
+            inputs = [main_entry.ui_checkpoint, main_entry.ui_vae, main_entry.ui_forge_unet_dtype, main_entry.ui_forge_preset],
+            queue = False,
+            show_progress = False,
         )
 
         component_keys = [k for k in opts.data_labels.keys() if k in self.component_dict]
@@ -402,8 +402,8 @@ class UiSettings:
             return [get_value_for_setting(key) for key in component_keys]
 
         demo.load(
-            fn=get_settings_values,
-            inputs=[],
-            outputs=[self.component_dict[k] for k in component_keys],
-            queue=False,
+            fn = get_settings_values,
+            inputs = [],
+            outputs = [self.component_dict[k] for k in component_keys],
+            queue = False,
         )

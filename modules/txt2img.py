@@ -51,34 +51,34 @@ def txt2img_create_processing(id_task: str, request: gr.Request, prompt: str, ne
         enable_hr = True
 
     p = processing.StableDiffusionProcessingTxt2Img(
-        outpath_samples=opts.outdir_samples or opts.outdir_txt2img_samples,
-        outpath_grids=opts.outdir_grids or opts.outdir_txt2img_grids,
-        prompt=prompt,
-        styles=prompt_styles,
-        negative_prompt=negative_prompt,
-        batch_size=batch_size,
-        n_iter=n_iter,
-        infinite_generation=infinite_generation,
-        cfg_scale=cfg_scale,
-        distilled_cfg_scale=distilled_cfg_scale,
-        width=width,
-        height=height,
-        enable_hr=enable_hr,
-        denoising_strength=denoising_strength,
-        hr_scale=hr_scale,
-        hr_upscaler=hr_upscaler,
-        hr_second_pass_steps=hr_second_pass_steps,
-        hr_resize_x=hr_resize_x,
-        hr_resize_y=hr_resize_y,
-        hr_checkpoint_name=None if hr_checkpoint_name == "Use same checkpoint" else hr_checkpoint_name,
-        hr_additional_modules=hr_additional_modules,
-        hr_sampler_name=None if hr_sampler_name == "Use same sampler" else hr_sampler_name,
-        hr_scheduler=None if hr_scheduler == "Use same scheduler" else hr_scheduler,
-        hr_prompt=hr_prompt,
-        hr_negative_prompt=hr_negative_prompt,
-        hr_cfg=hr_cfg,
-        hr_distilled_cfg=hr_distilled_cfg,
-        override_settings=override_settings,
+        outpath_samples = opts.outdir_samples or opts.outdir_txt2img_samples,
+        outpath_grids = opts.outdir_grids or opts.outdir_txt2img_grids,
+        prompt = prompt,
+        styles = prompt_styles,
+        negative_prompt = negative_prompt,
+        batch_size = batch_size,
+        n_iter = n_iter,
+        infinite_generation = infinite_generation,
+        cfg_scale = cfg_scale,
+        distilled_cfg_scale = distilled_cfg_scale,
+        width = width,
+        height = height,
+        enable_hr = enable_hr,
+        denoising_strength = denoising_strength,
+        hr_scale = hr_scale,
+        hr_upscaler = hr_upscaler,
+        hr_second_pass_steps = hr_second_pass_steps,
+        hr_resize_x = hr_resize_x,
+        hr_resize_y = hr_resize_y,
+        hr_checkpoint_name = None if hr_checkpoint_name == "Use same checkpoint" else hr_checkpoint_name,
+        hr_additional_modules = hr_additional_modules,
+        hr_sampler_name = None if hr_sampler_name == "Use same sampler" else hr_sampler_name,
+        hr_scheduler = None if hr_scheduler == "Use same scheduler" else hr_scheduler,
+        hr_prompt = hr_prompt,
+        hr_negative_prompt = hr_negative_prompt,
+        hr_cfg = hr_cfg,
+        hr_distilled_cfg = hr_distilled_cfg,
+        override_settings = override_settings,
     )
 
     p.scripts = modules.scripts.scripts_txt2img
@@ -90,6 +90,23 @@ def txt2img_create_processing(id_task: str, request: gr.Request, prompt: str, ne
         print(f"\ntxt2img: {prompt}", file=shared.progress_print_out)
 
     return p
+
+
+def _reuse_randomized_gallery_prompt(p, parameters):
+    """Keep the selected image's actual conditioning; allow explicit HR text."""
+    if not ("Prompt randomizer" in parameters or "Prompt randomizer source" in parameters):
+        return
+    if "Prompt" not in parameters or "Negative prompt" not in parameters:
+        return
+    if p.hr_prompt:
+        p.hr_prompt = shared.prompt_styles.apply_styles_to_prompt(p.hr_prompt, p.styles or [])
+    if p.hr_negative_prompt:
+        p.hr_negative_prompt = shared.prompt_styles.apply_negative_styles_to_prompt(p.hr_negative_prompt, p.styles or [])
+    p.prompt = parameters["Prompt"]
+    p.negative_prompt = parameters["Negative prompt"]
+    p.styles = []
+    p._forge_prompt_randomizer_resolved_base = True
+    p.extra_generation_params["Prompt randomizer source"] = "Resolved gallery prompt"
 
 
 def txt2img_upscale_function(id_task: str, request: gr.Request, gallery, gallery_index, generation_info, *args):
@@ -127,8 +144,13 @@ def txt2img_upscale_function(id_task: str, request: gr.Request, gallery, gallery
     image_info = gallery[gallery_index]
     p.firstpass_image = infotext_utils.image_from_url_text(image_info)
 
+    source_text = ui_result_utils.image_infotext(geninfo, gallery_index)
+    parameters = None
+    if source_text and "Prompt randomizer" in source_text:
+        parameters = parse_generation_parameters(source_text, [], style_mode="Ignore")
+        _reuse_randomized_gallery_prompt(p, parameters)
     if opts.txt2img_upscale_same_seed:
-        parameters = parse_generation_parameters(geninfo.get("infotexts")[gallery_index], [])
+        parameters = parameters or parse_generation_parameters(source_text, [])
         p.seed = parameters.get("Seed", -1)
         p.subseed = parameters.get("Variation seed", -1)
 
@@ -186,6 +208,8 @@ def txt2img_function(id_task: str, request: gr.Request, *args, _native_seed=None
         # separate dynamic layout.
         native = inspect.signature(txt2img_create_processing).bind(id_task, request, *args).arguments
         runner = modules.scripts.scripts_txt2img
+        if native_requests.script_control(runner, native["args"], "ForgePromptRandomizer", "enabled", False):
+            raise ValueError("Prompt Randomizer is not supported by the native LTX/Ideogram pipeline.")
         steps = native_requests.script_control(runner, native["args"], "ScriptSampler", "steps")
         seed = _native_seed if _native_seed is not None else native_validation.actual_seed(native_requests.script_control(runner, native["args"], "ScriptSeed", "seed", getattr(opts, f"{opts.forge_preset}_seed", -1)))
         count = native_requests.positive_integer(native["n_iter"], "Batch Count")
@@ -200,8 +224,8 @@ def txt2img_function(id_task: str, request: gr.Request, *args, _native_seed=None
                 raise ValueError("LTX-2.3 supports one video per request; set Batch Count to 1.")
             negative_prompt = shared.prompt_styles.apply_negative_styles_to_prompt(native["negative_prompt"], native["prompt_styles"] or [])
             video_path, status = generate_from_preset(
-                prompt, negative_prompt, width=width, height=height,
-                frames=batch_size, guidance=guidance, steps=steps, seed=seed,
+                prompt, negative_prompt, width = width, height=height,
+                frames = batch_size, guidance=guidance, steps=steps, seed=seed,
             )
             if not video_path:
                 return gr.skip(), gr.skip(), gr.skip(), gr.skip(), plaintext_to_html(status)
@@ -214,8 +238,8 @@ def txt2img_function(id_task: str, request: gr.Request, *args, _native_seed=None
         from modules.ui_ideogram import generate_from_preset
 
         images, status = generate_from_preset(
-            prompt, width=width, height=height,
-            num_images=count * batch_size, steps=steps, guidance=guidance, seed=seed,
+            prompt, width = width, height=height,
+            num_images = count * batch_size, steps=steps, guidance=guidance, seed=seed,
         )
         if not images:
             return gr.skip(), gr.skip(), gr.skip(), gr.skip(), plaintext_to_html(status)

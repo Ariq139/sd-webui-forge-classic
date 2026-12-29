@@ -98,7 +98,7 @@ def linear_activation_lora(layer, *, allow_low_vram=False):
             return plan
     return activation_space_lora_patches(layer.weight_function, layer.bias_function,
                                          layer.in_features, layer.out_features,
-                                         allow_low_vram=allow_low_vram)
+                                         allow_low_vram = allow_low_vram)
 
 
 def native_mixed_activation_lora(layer):
@@ -169,7 +169,7 @@ def native_lora_residency_eligible(patcher):
         callbacks = ([LowVramPatch(key, patcher.patches)] if key in patcher.patches else [])
         callbacks.extend(patcher.weight_wrapper_patches.get(key, ()))
         if activation_space_lora_patches(callbacks, [], layer.in_features, layer.out_features,
-                                         allow_low_vram=True) is None:
+                                         allow_low_vram = True) is None:
             return False
     return True
 

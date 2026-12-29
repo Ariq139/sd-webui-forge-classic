@@ -101,7 +101,7 @@ def launch(x, qdata, scale, bias):
             _weight_only[(triton.cdiv(m, bm), triton.cdiv(n, bn))](
                 x, qdata, scale, bias if bias is not None else scale, out,
                 m, n, k, scale.numel() == 1, bias is not None,
-                bm, bn, bk, num_warps=4, enable_fp_fusion=False)
+                bm, bn, bk, num_warps = 4, enable_fp_fusion=False)
     except (CompilationError, OutOfResources, torch.cuda.OutOfMemoryError):
         # Optional kernel must never turn its own allocation failure into a
         # failed generation; the caller can run its ordinary native path.

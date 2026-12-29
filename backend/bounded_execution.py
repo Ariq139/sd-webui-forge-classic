@@ -7,11 +7,11 @@ def delta_triangular_inverse(strict_lower):
     """I + A + A^2 + ... for a strictly lower triangular A."""
     eye = torch.eye(strict_lower.shape[-1], dtype=strict_lower.dtype, device=strict_lower.device)
     return torch.linalg.solve_triangular(-strict_lower, eye.expand_as(strict_lower),
-                                         upper=False, unitriangular=True)
+                                         upper = False, unitriangular=True)
 
 
 def bounded_delta_rule(rule, query, key, value, g, beta, *, chunk_size=64,
-                       chunks_per_group=2, initial_state=None, output_final_state=False):
+                       chunks_per_group = 2, initial_state=None, output_final_state=False):
     """Retain only a fixed number of original chunks and the recurrent state."""
     step = chunk_size * chunks_per_group
     if query.shape[2] != key.shape[2] or value.shape[2] % query.shape[2]:
@@ -27,7 +27,7 @@ def bounded_delta_rule(rule, query, key, value, g, beta, *, chunk_size=64,
             k = k.repeat_interleave(repeat, dim=2)
         part, state = rule(q, k, value[:, start:stop],
                            g[:, start:stop], beta[:, start:stop], chunk_size=chunk_size,
-                           initial_state=state, output_final_state=True, triangular=True)
+                           initial_state = state, output_final_state=True, triangular=True)
         out[:, start:stop].copy_(part)
         del part, q, k
     return out, state if output_final_state else None

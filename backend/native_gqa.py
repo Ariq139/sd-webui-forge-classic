@@ -61,7 +61,7 @@ def try_flash_gqa(q, k, v, mask, options, *, rectangular=False):
     # materializes the very KV expansion this path is intended to avoid.
     with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
         out = torch.nn.functional.scaled_dot_product_attention(q, k, v, dropout_p=0.0,
-                                                               is_causal=False, enable_gqa=True)
+                                                               is_causal = False, enable_gqa=True)
     return out.transpose(1, 2).reshape(q.shape[0], q.shape[2], -1)
 
 
@@ -80,8 +80,8 @@ def grouped_attention(q, k, v):
         first = index * repeat
         last = first + repeat
         query = q[:, first:last]
-        keys = k[:, index:index+1].expand(-1, repeat, -1, -1)
-        values = v[:, index:index+1].expand(-1, repeat, -1, -1)
+        keys = k[:, index:index + 1].expand(-1, repeat, -1, -1)
+        values = v[:, index:index + 1].expand(-1, repeat, -1, -1)
         part = torch.nn.functional.scaled_dot_product_attention(query, keys, values, dropout_p=0.0)
         out[:, :, first:last].copy_(part.transpose(1, 2))
         del part
@@ -111,7 +111,7 @@ def try_compact_gqa(q, k, v, mask, options, *, flash=True, rectangular=False):
     if efficient:
         with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):
             out = torch.nn.functional.scaled_dot_product_attention(q, k, v, dropout_p=0.0,
-                                                                   enable_gqa=True)
+                                                                   enable_gqa = True)
         return out.transpose(1, 2).reshape(q.shape[0], q.shape[2], -1)
     from backend.krea_batch_policy import batch_guard_active
     # The native Flash/efficient kernels above remain eligible. Avoid
@@ -136,8 +136,8 @@ def grouped_masked_attention(q, k, v, mask, *, scale=None):
         local_mask = mask
         if mask.ndim >= 3 and mask.shape[-3] == heads:
             local_mask = mask[..., first:last, :, :]
-        keys = k[:, index:index+1].expand(-1, repeat, -1, -1)
-        values = v[:, index:index+1].expand(-1, repeat, -1, -1)
+        keys = k[:, index:index + 1].expand(-1, repeat, -1, -1)
+        values = v[:, index:index + 1].expand(-1, repeat, -1, -1)
         out[:, first:last].copy_(torch.nn.functional.scaled_dot_product_attention(
             q[:, first:last], keys, values, attn_mask=local_mask, dropout_p=0.0, scale=scale))
     return out

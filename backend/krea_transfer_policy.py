@@ -40,7 +40,7 @@ def phase_resident_set(loading, budget, streams, *, cold, selected=None):
     identities = [id(p) for r in loading for p in r[4].values()]
     if len(set(identities)) != len(identities):
         return None
-    scratch = [r[0] + sum(x[1] for x in loading[i+1:i+1+streams]) for i, r in enumerate(loading)]
+    scratch = [r[0] + sum(x[1] for x in loading[i + 1:i + 1 + streams]) for i, r in enumerate(loading)]
 
     def replay(forced=None):
         used = reserve = 0
@@ -58,7 +58,7 @@ def phase_resident_set(loading, budget, streams, *, cold, selected=None):
                 reserve = potential
         return actual, used, reserve
 
-    baseline = replay(None if selected is None else {i for i,r in enumerate(loading) if r[2] in selected})
+    baseline = replay(None if selected is None else {i for i, r in enumerate(loading) if r[2] in selected})
     if baseline is None:
         return None
     current, used, reserve = baseline
@@ -74,10 +74,10 @@ def phase_resident_set(loading, budget, streams, *, cold, selected=None):
     attempts = 0
     for _ in range(8):
         cold_rows = sorted((i for i in current if eligible(i, ("diffusion_model.txtfusion.", "diffusion_model.txtmlp."))),
-                           key=lambda i: loading[i][1], reverse=True)[:24]
+                           key = lambda i: loading[i][1], reverse=True)[:24]
         hot_rows = sorted((i for i in range(len(loading)) if i not in current
                            and eligible(i, ("diffusion_model.blocks.",))),
-                          key=lambda i: loading[i][1], reverse=True)[:48]
+                          key = lambda i: loading[i][1], reverse=True)[:48]
         best = None
         for src in cold_rows:
             for dst in hot_rows:

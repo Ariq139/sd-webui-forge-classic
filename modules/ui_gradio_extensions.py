@@ -73,9 +73,28 @@ def javascript_js():
     return f'''async function() {{
     {localization_js};
     const scripts = {scripts_json};
+    const preloads = new Map();
+    function preloadFollowing(index) {{
+        // Fetch a few classic scripts ahead, but execute in the exact
+        // original order, including extensions and individual retries.
+        for (let next = index + 1; next < Math.min(scripts.length, index + 5); next++) {{
+            const item = scripts[next];
+            if (item.module || preloads.has(next)) continue;
+            const link = document.createElement("link");
+            if (!link.relList?.supports?.("preload")) return;
+            link.rel = "preload";
+            link.as = "script";
+            link.href = item.src;
+            preloads.set(next, link);
+            document.head.appendChild(link);
+        }}
+    }}
     try {{
         const failed = [];
-        for (const item of scripts) {{
+        for (const [index, item] of scripts.entries()) {{
+            try {{ preloadFollowing(index); }} catch (_) {{
+                // Preloading is optional; normal script loading is authoritative.
+            }}
             const load = () => new Promise(resolve => {{
                 const script = document.createElement("script");
                 script.type = item.module ? "module" : "text/javascript";
@@ -91,6 +110,8 @@ def javascript_js():
                 failed.push(item.src);
                 console.error("Forge script download failed:", item.src);
             }}
+            preloads.get(index)?.remove();
+            preloads.delete(index);
         }}
         if (failed.length) {{
             const notice = document.createElement("div");
@@ -105,6 +126,7 @@ def javascript_js():
         }}
         {theme_js}
     }} finally {{
+        for (const link of preloads.values()) link.remove();
         window.dispatchEvent(new Event("forge-scripts-ready"));
     }}
 }}'''

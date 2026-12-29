@@ -40,7 +40,19 @@ def resident_plain(module, x, *, allow_cpu=False):
     return True
 
 
-def run_chunks(x, width, rows, operation):
+def run_chunks(x, width, rows, operation, *, split_widths=None):
+    if split_widths is not None:
+        if min(split_widths) <= 0 or sum(split_widths) != width:
+            raise ValueError("Invalid independent projection geometry")
+        outputs = tuple(x.new_empty((x.shape[0], x.shape[1], w)) for w in split_widths)
+        for start in range(0, x.shape[1], rows):
+            part = operation(x[:, start:start + rows])
+            offset = 0
+            for out, w in zip(outputs, split_widths):
+                out[:, start:start + rows].copy_(part[..., offset:offset + w])
+                offset += w
+            del part
+        return outputs
     out = x.new_empty((x.shape[0], x.shape[1], width))
     for start in range(0, x.shape[1], rows):
         part = operation(x[:, start:start + rows])
@@ -49,7 +61,7 @@ def run_chunks(x, width, rows, operation):
     return out
 
 
-def try_tokenwise(x, output_width, temporary_width, dependencies, operation):
+def try_tokenwise(x, output_width, temporary_width, dependencies, operation, *, split_widths=None):
     """Read-only optional path. Never move or repack a weight between tiles."""
     from backend.single_gpu_fastpaths import single_gpu_flag
     if (not single_gpu_flag("remaining_experiments") or type(x) is not torch.Tensor
@@ -81,11 +93,11 @@ def try_tokenwise(x, output_width, temporary_width, dependencies, operation):
 
     def run():
         with record_region("forge::bounded_tokenwise_projection"):
-            return run_chunks(x, output_width, rows, operation)
+            return run_chunks(x, output_width, rows, operation, split_widths=split_widths)
     return try_readonly_optional(run, feature="bounded_tokenwise_projection")
 
 
-def try_modulated_projection(x, norm, scale, shift, linear, options, operation):
+def try_modulated_projection(x, norm, scale, shift, linear, options, operation, *, split_widths=None):
     from backend.single_gpu_fastpaths import single_gpu_flag
     if not single_gpu_flag("remaining_experiments"):
         return None
@@ -101,11 +113,16 @@ def try_modulated_projection(x, norm, scale, shift, linear, options, operation):
             or scale.ndim != 3 or shift.ndim != 3
             or scale.shape[1] != 1 or shift.shape[1] != 1
             or scale.device != x.device or shift.device != x.device
-            or scale.dtype != x.dtype or shift.dtype != x.dtype
-            or type(linear) not in (torch.nn.Linear, ForgeOperations.Linear)):
+            or scale.dtype != x.dtype or shift.dtype != x.dtype):
         return None
     native = (_NATIVE_LAYERNORM if type(norm) is torch.nn.LayerNorm
               else ForgeOperations.LayerNorm._forge_native_forward)
     if getattr(norm.forward, "__func__", None) is not native:
         return None
-    return try_tokenwise(x, linear.out_features, 3 * x.shape[-1], (norm, linear), operation)
+    if type(linear) in (torch.nn.Linear, ForgeOperations.Linear):
+        return try_tokenwise(x, linear.out_features, 3 * x.shape[-1], (norm, linear), operation,
+                             split_widths = split_widths)
+    if split_widths is not None:
+        from backend.bounded_native_mlp import try_packed_modulated_projection
+        return try_packed_modulated_projection(x, norm, scale, shift, linear, split_widths)
+    return None

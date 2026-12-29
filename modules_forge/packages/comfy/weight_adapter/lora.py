@@ -97,7 +97,7 @@ class LoRAAdapter(WeightAdapterBase):
         intermediate_dtype=torch.float32,
         original_weight=None,
         *,
-        bounded=False,
+        bounded = False,
     ):
         v = self.weights
         mat1 = memory_management.cast_to_device(v[0], weight.device, intermediate_dtype)

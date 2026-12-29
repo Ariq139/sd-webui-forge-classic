@@ -137,12 +137,12 @@ class JointAttention(nn.Module):
                 with record_region("forge::lumina_ck_compact_gqa"):
                     output = attention_function(
                         q, k, v, self.n_local_heads, x_mask, skip_reshape=True,
-                        transformer_options=transformer_options, enable_gqa=True)
+                        transformer_options = transformer_options, enable_gqa=True)
             if output is None and attention_function is attention_pytorch:
                 flash_gqa = device_flag("native_lumina_gqa", xq.device)
                 if flash_gqa or single_gpu_flag("memory_safeguards"):
                     output = try_compact_gqa(q, k, v, x_mask, transformer_options,
-                                             flash=flash_gqa)
+                                             flash = flash_gqa)
             # Release the original compact views *before* allocating expanded
             # K/V on a declined optional route, not after the attention call.
             del q, k, v
@@ -152,8 +152,8 @@ class JointAttention(nn.Module):
                 xv = xv.unsqueeze(3).repeat(1, 1, 1, n_rep, 1).flatten(2, 3)
             output = attention_function(
                 xq.movedim(1, 2), xk.movedim(1, 2), xv.movedim(1, 2),
-                self.n_local_heads, x_mask, skip_reshape=True,
-                transformer_options=transformer_options)
+                self.n_local_heads, x_mask, skip_reshape = True,
+                transformer_options = transformer_options)
 
         del xq, xk, xv
         return self.out(output)
@@ -175,6 +175,12 @@ class FeedForward(nn.Module):
 
     def forward(self, x):
         if type(self) is FeedForward and single_gpu_flag("remaining_experiments") and native_bound_method(self._forward_silu_gating, _NATIVE_LUMINA_GATING):
+            if single_gpu_flag("krea_comfy_memory"):
+                from backend.bounded_native_mlp import try_mlp
+                bounded = try_mlp(self, x, (self.w1, self.w3), self.w2,
+                                  self._forward_silu_gating, 4 * getattr(self.w1, "out_features", 0))
+                if bounded is not None:
+                    return bounded
             from backend.operations import ForgeOperations
             from backend.tokenwise_workspace import try_tokenwise
             if all(type(layer) in (nn.Linear, ForgeOperations.Linear) for layer in (self.w1, self.w2, self.w3)):
@@ -192,7 +198,11 @@ class FeedForward(nn.Module):
                  if type(self) is FeedForward and w1.dtype == torch.bfloat16
                  and single_gpu_flag("native_int8_mlp_activation") and cache_dependencies_safe(self)
                  and native_bound_method(self._forward_silu_gating, _NATIVE_LUMINA_GATING) else None)
-        return self.w2(self._forward_silu_gating(w1, w3)) if fused is None else fused
+        if fused is not None:
+            return fused
+        hidden = self._forward_silu_gating(w1, w3)
+        del pair, w1, w3
+        return self.w2(hidden)
 
 
 _NATIVE_LUMINA_GATING = FeedForward._forward_silu_gating
@@ -237,7 +247,7 @@ class JointTransformerBlock(nn.Module):
             x = post_norm_gated_residual(
                 x, gate_msa.unsqueeze(1).tanh(), self.attention_norm2,
                 self.attention(norm_scale(self.attention_norm1, x, scale_msa),
-                               x_mask, freqs_cis, transformer_options=transformer_options))
+                               x_mask, freqs_cis, transformer_options = transformer_options))
             x = post_norm_gated_residual(
                 x, gate_mlp.unsqueeze(1).tanh(), self.ffn_norm2,
                 self.feed_forward(norm_scale(self.ffn_norm1, x, scale_mlp)))
@@ -474,7 +484,7 @@ class NextDiT(nn.Module):
             geometry = (H_tokens, W_tokens, cap_pos_ids.shape[1], self.pad_tokens_multiple,
                         tuple(self.rope_embedder.axes_dim), self.rope_embedder.theta, dtype)
             freqs_cis = cached_invariant(self.rope_embedder, "lumina_rope", position_ids, transformer_options,
-                                        compute_rope, geometry=geometry, geometry_only=True)
+                                        compute_rope, geometry = geometry, geometry_only=True)
             packed_rope_hook = getattr(self, "_forge_packed_rope_hook", None)
             if packed_rope_hook is not None and single_gpu_flag("nunchaku_rope_cache"):
                 packed_rope_hook.bind_geometry(self, freqs_cis, geometry, transformer_options)
@@ -490,7 +500,7 @@ class NextDiT(nn.Module):
         # A dynamic mask can alter the context-refiner output; do not cache it.
         if cap_mask is None and geometry is not None:
             cap_feats = cached_invariant(self, "lumina_context_refiner", cap_feats, transformer_options,
-                                         refine_context, geometry=geometry, dependencies=(self.context_refiner,))
+                                         refine_context, geometry = geometry, dependencies=(self.context_refiner,))
         else:
             cap_feats = refine_context()
 
@@ -505,6 +515,9 @@ class NextDiT(nn.Module):
         return padded_full_embed, mask, img_sizes, l_effective_cap_len, freqs_cis
 
     def forward(self, x, timesteps, context, num_tokens=None, attention_mask=None, transformer_options={}, **kwargs):
+        from backend.native_stage_graph import lumina_stage_graph_requested, try_lumina_stage_graph
+        stage_graph = lumina_stage_graph_requested(self, x, transformer_options, mask=attention_mask,
+                                                   num_tokens=num_tokens, extra=kwargs)
         t = 1.0 - timesteps
         cap_feats = context
         cap_mask = attention_mask
@@ -516,7 +529,7 @@ class NextDiT(nn.Module):
 
         cap_feats = cached_invariant(self, "lumina_text_projection", cap_feats, transformer_options,
                                      lambda: self.cap_embedder(cap_feats), geometry=(x.dtype, x.device),
-                                     dependencies=(self.cap_embedder,))
+                                     dependencies = (self.cap_embedder,))
 
         if self.clip_text_pooled_proj is not None:
             pooled = kwargs.get("clip_text_pooled", None)
@@ -529,12 +542,24 @@ class NextDiT(nn.Module):
 
         x_is_tensor = isinstance(x, torch.Tensor)
         x, mask, img_size, cap_size, freqs_cis = self.patchify_and_embed(x, cap_feats, cap_mask, t, num_tokens, transformer_options=transformer_options)
+        del cap_feats
         freqs_cis = freqs_cis.to(x.device)
 
         shard = getattr(self, "_anima_shard_devices", None)
         with weight_prefetch_scope(x.device, transformer_options, enabled=type(self) is NextDiT and not shard and not self.training,
-                                   owner=self, signature=(tuple(x.shape), x.dtype)) as prefetch:
+                                   owner = self, signature=(tuple(x.shape), x.dtype)) as prefetch:
+            if prefetch is not None and prefetch.keep_native_contents and len(self.layers):
+                width = x.shape[-1]
+                prefetch.reserve_activations(x.numel() // width, width,
+                                             self.layers[0].feed_forward.w1.out_features, x.element_size())
             for i, layer in enumerate(self.layers):
+                if stage_graph and not shard:
+                    graphed = try_lumina_stage_graph(self, layer, i, x, mask, freqs_cis, adaln_input,
+                                                    transformer_options, prefetch=prefetch)
+                    if graphed is not None:
+                        x = graphed
+                        del graphed
+                        continue
                 if prefetch is not None:
                     prefetch.stage_ahead(self.layers, i, x.dtype)
                 if shard and i == shard[2]:
@@ -568,3 +593,11 @@ class NextDiT(nn.Module):
         x = self.unpatchify(x, img_size, cap_size, return_tensor=x_is_tensor)[:, :, :h, :w]
 
         return -x
+
+
+# Preserve the audited methods for optional native stage capture.
+_NATIVE_LUMINA_FORWARD = NextDiT.forward
+_NATIVE_LUMINA_PATCHIFY = NextDiT.patchify_and_embed
+_NATIVE_LUMINA_BLOCK = JointTransformerBlock.forward
+_NATIVE_LUMINA_ATTENTION = JointAttention.forward
+_NATIVE_LUMINA_MLP = FeedForward.forward

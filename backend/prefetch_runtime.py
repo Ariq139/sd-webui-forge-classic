@@ -107,6 +107,9 @@ class PrefetchSession:
         # Sticky only for this sampler invocation, not subsequent requests.
         self.batch_acceleration_failed = False
         self.failed_optional_features = set()
+        self.demand_pin_attempts = set()
+        self.native_pressure_observation = None
+        self.native_pressure_attempts = 0
 
     def close_ordinary(self):
         ordinary, self.ordinary = self.ordinary, None
@@ -144,10 +147,11 @@ class PrefetchSession:
                 self.profile_key = timing_key(owner, state.revision, device, signature, budget, persistent)
                 restore_timing(owner, self.profile_key, self.timing, self.headroom)
             if persistent:
-                self.pool = StagingBufferPool(budget)
+                from backend.single_gpu_fastpaths import single_gpu_flag
+                self.pool = StagingBufferPool(budget, content_slots=2 if device.type == "cuda" and single_gpu_flag("krea_comfy_memory") else 1)
         return self.timing, self.pool
 
-    def trim_idle(self):
+    def trim_idle(self, *, activation_margin=0):
         if self.packed_projections.bytes:
             from backend import memory_management
             from backend.physical_vram import cuda_free_bytes
@@ -170,6 +174,14 @@ class PrefetchSession:
                     from backend.model_fit import optional_budget
                     device = self.key[1]
                     cap = optional_budget(cap, 0, cuda_free_bytes(device), self.headroom.margin)
+            if (self.pool.bytes and self.key is not None and self.key[1].type == "cuda"
+                    and self.headroom is not None and single_gpu_flag("krea_comfy_memory")):
+                from backend import memory_management
+                from backend.physical_vram import cuda_free_bytes
+                # No new cache allocation: tighten idle capacity when host
+                # or physical VRAM headroom falls, even outside Krea.
+                cap = min(cap, memory_management.runtime_prefetch_budget(cap),
+                          max(0, cuda_free_bytes(self.key[1]) - max(self.headroom.margin, activation_margin)))
             self.pool.trim(cap)
         if self.streamed_prefix is not None and self.key is not None:
             from backend.physical_vram import cuda_free_bytes
@@ -234,6 +246,7 @@ class PrefetchSession:
             self.release_weight_idle()
             self.key = self.owner = self.pool = self.timing = self.headroom = None
             self.bulk_key = self.profile_key = None
+            self.native_pressure_observation = None
             self.reset_stages()
             self.close_ordinary()
 
@@ -275,29 +288,45 @@ def remaining_workspace_budget(capacity, *charges):
     return max(0, int(capacity) - sum(max(0, int(value)) for value in charges))
 
 
-def retained_transfer_bytes():
-    """Charge all request-owned transfer storage, without double-counting pools."""
-    from backend.weight_prefetch import current_prefetch_charge
-    session = current_prefetch_session()
+def transfer_storage_bytes(session, active_bytes, active_pool, *, consumer=None):
+    """Count unique request transfer pools and live/retired bytes.
+
+    A consumer enforces its own active and idle charges locally. Exclude
+    precisely that owner, not every pool of the same kind. The other owners
+    still compete for the shared workspace, even after a phase switch.
+    """
+    if consumer not in (None, "prefetch", "ordinary"):
+        raise ValueError("Unknown transfer budget consumer")
     pools = []
-    pending = 0
+    ordinary = getattr(session, "ordinary", None)
     if session is not None:
         if session.pool is not None:
             pools.append(session.pool)
         pools.extend(session.stage_pools.values())
-        if session.ordinary is not None:
-            pools.append(session.ordinary.pool)
-            pending += session.ordinary.charged
-    active_bytes, active_pool = current_prefetch_charge()
-    if active_pool is not None and not any(p is active_pool for p in pools):
+    if ordinary is not None:
+        pools.append(ordinary.pool)
+    if active_pool is not None:
         pools.append(active_pool)
-    streamed = session.streamed_scratch if session is not None else None
+    excluded = (active_pool if consumer == "prefetch" else
+                ordinary.pool if consumer == "ordinary" and ordinary is not None else None)
+    unique = {id(pool): pool for pool in pools if pool is not excluded}
+    streamed = getattr(session, "streamed_scratch", None)
     prefix = getattr(session, "streamed_prefix", None)
-    return (pending + active_bytes + sum(p.bytes for p in pools)
+    layout = getattr(session, "small_m_layout", None)
+    return ((0 if consumer == "prefetch" else active_bytes)
+            + (ordinary.charged if ordinary is not None and consumer != "ordinary" else 0)
+            + sum(pool.bytes for pool in unique.values())
             + (streamed.bytes if streamed is not None else 0)
             + (prefix.bytes if prefix is not None else 0)
-            + (session.small_m_layout[-1] if session is not None and session.small_m_layout is not None else 0)
+            + (layout[-1] if layout is not None else 0)
             + getattr(getattr(session, "packed_projections", None), "bytes", 0))
+
+
+def retained_transfer_bytes():
+    """Charge all request-owned transfer storage, without double-counting pools."""
+    from backend.weight_prefetch import current_prefetch_charge
+    active_bytes, active_pool = current_prefetch_charge()
+    return transfer_storage_bytes(current_prefetch_session(), active_bytes, active_pool)
 
 
 def request_workspace_cap():
@@ -308,7 +337,7 @@ def request_workspace_cap():
     return memory_management.runtime_prefetch_budget(capacity)
 
 
-def transfer_budget_with_activations(budget):
+def transfer_budget_with_activations(budget, *, consumer=None):
     from backend import memory_management
     from backend.single_gpu_fastpaths import single_gpu_flag
     allowed = memory_management.runtime_prefetch_budget(budget)
@@ -319,8 +348,18 @@ def transfer_budget_with_activations(budget):
                       + (prefix.bytes if prefix is not None else 0)
                       + (session.small_m_layout[-1] if session is not None and session.small_m_layout is not None else 0)
             + getattr(getattr(session, "packed_projections", None), "bytes", 0))
-    # The ordinary prefetch pool and streamed projection storage share the cap.
-    allowed = max(0, allowed - streamed_bytes)
+    # Preserve the default path. In the experimental native policy, a
+    # transfer owner also charges every other retained transfer pool.
+    other_bytes = streamed_bytes
+    shared = consumer is not None and single_gpu_flag("krea_comfy_memory")
+    if shared:
+        from backend.weight_prefetch import current_prefetch_charge
+        active_bytes, active_pool = current_prefetch_charge()
+        other_bytes = transfer_storage_bytes(session, active_bytes, active_pool, consumer=consumer)
+    # A pool-local limit is not the whole request's capacity. Preserve the
+    # legacy streamed charge there, and apply competing pools to the shared
+    # capacity below (in particular the ordinary pool's 32 MiB limit).
+    allowed = remaining_workspace_budget(allowed, streamed_bytes)
     from backend.krea_batch_policy import batch_guard_active, batch_workspace_ready
     if batch_guard_active():
         if not batch_workspace_ready():
@@ -329,11 +368,11 @@ def transfer_budget_with_activations(budget):
         from backend.sampling.invariant_cache import retained_invariant_bytes
         return min(allowed, remaining_workspace_budget(request_workspace_cap(),
                                                        retained_activation_bytes(), retained_invariant_bytes(),
-                                                       streamed_bytes))
-    if not (single_gpu_flag("remaining_experiments") or single_gpu_flag("shared_activation_quantization")):
+                                                       other_bytes))
+    if not (shared or single_gpu_flag("remaining_experiments") or single_gpu_flag("shared_activation_quantization")):
         return allowed
     from backend.activation_quantization import retained_activation_bytes
     from backend.sampling.invariant_cache import retained_invariant_bytes
     return min(allowed, remaining_workspace_budget(request_workspace_cap(), retained_activation_bytes(),
                                                    retained_invariant_bytes(),
-                                                   streamed_bytes))
+                                                   other_bytes))

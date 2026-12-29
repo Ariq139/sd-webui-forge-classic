@@ -35,6 +35,15 @@ def adaptive_distance(copy_ms, compute_ms, wait_ms, wait_samples, *, base=3, max
     return min(maximum, max(base, ceil(copy_ms / compute_ms)))
 
 
+def pressure_lookahead(distance, deep, pressure):
+    """A host-pressure brake on optional lookahead, not ordinary movement."""
+    if pressure >= 2:
+        return 0, False
+    if pressure == 1:
+        return min(distance, 3), False
+    return distance, deep
+
+
 def eligible_targets(offloaded, index, deep, *, distance=3):
     """Ordered, bounded offload candidates. No CUDA operations or allocations."""
     if distance <= 0:

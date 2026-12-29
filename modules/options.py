@@ -1,6 +1,7 @@
 import json
 import sys
 from dataclasses import dataclass
+from threading import RLock
 
 import gradio as gr
 
@@ -91,6 +92,7 @@ def options_section(section_identifier, options_dict):
 
 
 options_builtin_fields = {"data_labels", "data", "restricted_opts", "typemap"}
+_save_lock = RLock()
 
 
 class Options:
@@ -196,8 +198,18 @@ class Options:
     def save(self, filename):
         assert not cmd_opts.freeze_settings, "saving settings is disabled"
 
-        with open(filename, "w", encoding="utf8") as file:
-            json.dump(self.data, file, indent=4, ensure_ascii=False)
+        # Serialize once, before truncating the file. Read the actual file
+        # so external edits and deletions cannot invalidate a cached revision.
+        with _save_lock:
+            content = json.dumps(self.data, indent=4, ensure_ascii=False)
+            try:
+                with open(filename, "r", encoding="utf8") as file:
+                    if file.read() == content:
+                        return
+            except (OSError, UnicodeError):
+                pass
+            with open(filename, "w", encoding="utf8") as file:
+                file.write(content)
 
     def same_type(self, x, y):
         if x is None or y is None:

@@ -471,3 +471,5 @@ _NATIVE_FLUX2_ENCODE = AutoencoderKLFlux2.encode
 _NATIVE_FLUX2_DECODE = AutoencoderKLFlux2.decode
 _NATIVE_FLUX2_PREPROCESS = AutoencoderKLFlux2.preprocess_decode
 _NATIVE_FLUX2_POSTPROCESS = AutoencoderKLFlux2.postprocess_encode
+_NATIVE_IMAGE_ENCODER_FORWARD = Encoder.forward
+_NATIVE_IMAGE_DECODER_FORWARD = Decoder.forward

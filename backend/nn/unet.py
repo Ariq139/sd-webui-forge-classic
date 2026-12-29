@@ -127,7 +127,37 @@ class FeedForward(nn.Module):
         self.net = nn.Sequential(project_in, nn.Dropout(dropout), nn.Linear(inner_dim, dim_out))
 
     def forward(self, x):
+        from backend.single_gpu_fastpaths import single_gpu_flag
+        if (type(self) is FeedForward and single_gpu_flag("krea_comfy_memory")
+                and type(self.net) is nn.Sequential and len(self.net) == 3
+                and getattr(self.net.forward, "__func__", None) is _NATIVE_UNET_SEQUENTIAL
+                and type(self.net[1]) is nn.Dropout and not self.net[1].training
+                and getattr(self.net[1].forward, "__func__", None) is _NATIVE_UNET_DROPOUT):
+            from backend.bounded_native_mlp import try_mlp
+            first = self.net[0]
+            if type(first) is GEGLU and getattr(first.forward, "__func__", None) is _NATIVE_UNET_GEGLU:
+                def activate(value):
+                    hidden, gate = value.chunk(2, dim=-1)
+                    return hidden * torch.nn.functional.gelu(gate)
+                bounded = try_mlp(self, x, (first.proj,), self.net[2], activate,
+                                  3 * getattr(first.proj, "out_features", 0), allow_last_convrot=True)
+                if bounded is not None:
+                    return bounded
+            elif (type(first) is nn.Sequential and len(first) == 2
+                  and getattr(first.forward, "__func__", None) is _NATIVE_UNET_SEQUENTIAL
+                  and type(first[1]) is nn.GELU
+                  and getattr(first[1].forward, "__func__", None) is _NATIVE_UNET_GELU):
+                bounded = try_mlp(self, x, (first[0],), self.net[2], first[1],
+                                  3 * getattr(first[0], "out_features", 0), allow_last_convrot=True)
+                if bounded is not None:
+                    return bounded
         return self.net(x)
+
+
+_NATIVE_UNET_GEGLU = GEGLU.forward
+_NATIVE_UNET_SEQUENTIAL = nn.Sequential.forward
+_NATIVE_UNET_DROPOUT = nn.Dropout.forward
+_NATIVE_UNET_GELU = nn.GELU.forward
 
 
 class CrossAttention(nn.Module):
@@ -172,8 +202,8 @@ class CrossAttention(nn.Module):
             k, v = cached_invariant(
                 self, "unet_cross_kv", context, cache_options,
                 lambda: (self.to_k(context), self.to_v(context)),
-                geometry=(self.heads, self.dim_head, context.data_ptr()), bounded=True,
-                dependencies=(self.to_k, self.to_v))
+                geometry = (self.heads, self.dim_head, context.data_ptr()), bounded=True,
+                dependencies = (self.to_k, self.to_v))
         else:
             k = self.to_k(context)
             if value is not None:
@@ -689,6 +719,20 @@ class IntegratedUNet2DConditionModel(nn.Module):
         )
 
     def forward(self, x, timesteps=None, context=None, y=None, control=None, transformer_options={}, **kwargs):
+        from backend.single_gpu_fastpaths import single_gpu_flag
+        label_cache = False
+        if (single_gpu_flag("krea_comfy_memory") and type(self) is IntegratedUNet2DConditionModel
+                and getattr(self.forward, "__func__", None) is _NATIVE_UNET_FORWARD
+                and self.num_classes == "sequential" and type(y) is torch.Tensor
+                and y.is_cuda and y.ndim == 2 and y.shape[0] == x.shape[0]
+                and y.device == x.device and y.dtype == x.dtype and control is None and not kwargs
+                and not getattr(self, "_anima_shard_devices", None)):
+            from backend.sampling.invariant_cache import invariants_enabled, cache_dependencies_safe
+            label_cache = (invariants_enabled(self, y, transformer_options)
+                           and cache_dependencies_safe(self.label_emb)
+                           and not any(getattr(m, "weight_function", None) or getattr(m, "bias_function", None)
+                                       or getattr(m, "forge_force_cast_weights", False)
+                                       for m in self.label_emb.modules()))
         transformer_options["original_shape"] = list(x.shape)
         transformer_options["transformer_index"] = 0
         transformer_patches = transformer_options.get("patches", {})
@@ -700,7 +744,16 @@ class IntegratedUNet2DConditionModel(nn.Module):
         emb = self.time_embed(t_emb)
         if self.num_classes is not None:
             assert y.shape[0] == x.shape[0]
-            emb = emb + self.label_emb(y)
+            if label_cache:
+                from backend.sampling.invariant_cache import cached_invariant
+                projected_y = cached_invariant(self, "unet_label_projection", y, {},
+                    lambda: self.label_emb(y), geometry=(x.dtype, x.device),
+                    bounded=True, dependencies=(self.label_emb,))
+                emb = emb + projected_y
+                del projected_y
+            else:
+                emb = emb + self.label_emb(y)
+        del t_emb
         h = x
         for id, module in enumerate(self.input_blocks):
             if shard and id == shard[2]:
@@ -773,3 +826,6 @@ class IntegratedUNet2DConditionModel(nn.Module):
         for block_modifier in block_modifiers:
             h = block_modifier(h, "after", transformer_options)
         return h.type(x.dtype)
+
+
+_NATIVE_UNET_FORWARD = IntegratedUNet2DConditionModel.forward

@@ -33,10 +33,14 @@ load_lora_state_dict = functools.partial(load_torch_file, safe_load=True)
 
 def get_lora_state_keys(network_on_disk):
     """Read only safetensors keys for categorization; do not load LoRA weights."""
-    if network_on_disk.lora_state_keys is not None:
-        return network_on_disk.lora_state_keys
-
     filename = network_on_disk.filename
+    try:
+        identity = file_identity(filename)
+    except OSError:
+        return ()
+    indexed_identity = getattr(network_on_disk, "_identity", None)
+    if network_on_disk.lora_state_keys is not None and (indexed_identity is None or identity == indexed_identity):
+        return network_on_disk.lora_state_keys
     if not str(filename).lower().endswith(".safetensors"):
         network_on_disk.lora_state_keys = ()
         return network_on_disk.lora_state_keys
@@ -45,10 +49,14 @@ def get_lora_state_keys(network_on_disk):
         from safetensors import safe_open
 
         with safe_open(filename, framework="pt", device="cpu") as handle:
-            network_on_disk.lora_state_keys = tuple(handle.keys())
+            keys = tuple(handle.keys())
+        if file_identity(filename) != identity:
+            return ()
     except Exception:
-        network_on_disk.lora_state_keys = ()
-    return network_on_disk.lora_state_keys
+        return ()
+    if indexed_identity is None or identity == indexed_identity:
+        network_on_disk.lora_state_keys = keys
+    return keys
 
 
 def process_anima(lora: dict[str, torch.Tensor], blocks: int) -> bool:
@@ -262,18 +270,24 @@ def load_networks(names: list[str], te_multipliers: list[float] = None, unet_mul
     return failed
 
 
-def process_network_files(names: Optional[list[str]] = None):
+def process_network_files(names: Optional[list[str]] = None, *, _previous=None):
     candidates: set[str] = set()
+    requested = set(names or ())
+    visited = set()
 
     for _dir in [shared.cmd_opts.lora_dir, *shared.cmd_opts.lora_dirs]:
+        root = os.path.abspath(_dir)
+        if root in visited:
+            continue
+        visited.add(root)
         candidates.update(shared.walk_files(_dir, allowed_extensions=[".pt", ".pth", ".bin", ".ckpt", ".safetensors"]))
 
     for filename in sorted(candidates, key=shared.natural_sort_key):
-        if os.path.isdir(filename):
-            continue
         name = os.path.splitext(os.path.basename(filename))[0]
-        # if names is provided, only load networks with names in the list
-        if names and name not in names:
+        # Avoid filesystem work for unrelated targeted lookups.
+        if requested and name not in requested:
+            continue
+        if os.path.isdir(filename):
             continue
         try:
             entry = network.NetworkOnDisk(name, filename)
@@ -281,6 +295,13 @@ def process_network_files(names: Optional[list[str]] = None):
             errors.report(f"Failed to load network {name} from {filename}", exc_info=True)
             continue
 
+        # Rebuild the public registry as before, but reuse immutable header
+        # keys when the exact file identity has not changed.
+        previous = _previous.get(name) if _previous is not None else None
+        if (previous is not None and type(previous) is type(entry) is _NATIVE_NETWORK_ON_DISK
+                and previous.filename == entry.filename and previous._identity == entry._identity
+                and type(previous.lora_state_keys) is tuple):
+            entry.lora_state_keys = previous.lora_state_keys
         available_networks[name] = entry
 
         if entry.alias in available_network_aliases:
@@ -294,7 +315,12 @@ def update_available_networks_by_names(names: list[str]):
     process_network_files(names)
 
 
+_NATIVE_PROCESS_NETWORK_FILES = process_network_files
+_NATIVE_NETWORK_ON_DISK = network.NetworkOnDisk
+
+
 def list_available_networks():
+    previous = available_networks.copy()
     failed_networks.clear()
     available_networks.clear()
     available_network_aliases.clear()
@@ -304,7 +330,10 @@ def list_available_networks():
 
     os.makedirs(shared.cmd_opts.lora_dir, exist_ok=True)
 
-    process_network_files()
+    if process_network_files is _NATIVE_PROCESS_NETWORK_FILES:
+        process_network_files(_previous=previous)
+    else:
+        process_network_files()
 
 
 re_network_name = re.compile(r"(.*)\s*\([0-9a-fA-F]+\)")

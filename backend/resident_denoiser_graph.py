@@ -53,8 +53,23 @@ def update_static(destination, values):
             destination[k].copy_(v)
 
 
+def graph_output_tensors(value):
+    # Only audited independent two-stream blocks return a flat pair.
+    if isinstance(value, torch.Tensor):
+        return (value,)
+    if type(value) is tuple and len(value) == 2 and all(type(t) is torch.Tensor for t in value):
+        return value
+    raise TypeError("Unsupported native graph output")
+
+
 def clone_graph_output(value):
-    return value.clone()
+    tensors = graph_output_tensors(value)
+    return tuple(t.clone() for t in tensors) if type(value) is tuple else tensors[0].clone()
+
+
+def record_graph_output(value, stream):
+    for tensor in graph_output_tensors(value):
+        tensor.record_stream(stream)
 
 
 class ReplaySlot:
@@ -66,10 +81,12 @@ class ReplaySlot:
         self.owner_refs = ()
         self.partial_krea = False
         self.partial_native_stage = False
+        self.conservative_warmup = False
         self.stage_mirror = None
         self.external_bytes = 0
         self.native_stage_declined = set()
         self.native_stage_block_ref = None
+        self.native_stage_span_count = 1
         self.warmup_allocation_bound = None
         self.capture_margin = _HEADROOM
 
@@ -83,6 +100,7 @@ class ReplaySlot:
             self.stage_mirror = None
             self.external_bytes = 0
             self.native_stage_block_ref = None
+            self.native_stage_span_count = 1
             self.warmup_allocation_bound = None
 
     def disable(self):
@@ -102,10 +120,19 @@ class ReplaySlot:
             self.key = key
             self.owner_refs = owners
         from backend.physical_vram import cuda_free_bytes
+        bound_warmup = self.partial_native_stage or self.conservative_warmup
+        static_plan = None
         if self.graph is None:
+            from backend.sampling.invariant_cache import drain_host_invariant_copy
+            drain_host_invariant_copy()
             static_bytes = sum(v.numel() * v.element_size() for v in values.values() if type(v) is torch.Tensor)
+            if self.partial_native_stage:
+                from backend.native_allocation_plan import graph_input_plan
+                static_plan = graph_input_plan(values, device)
+                if static_plan is not None:
+                    static_bytes = static_plan[1]
             if (static_bytes + self.external_bytes >= self.budget
-                    or self.partial_native_stage and self.stream is not None
+                    or bound_warmup and self.stream is not None
                     and (self.warmup_allocation_bound is None
                          or static_bytes + self.external_bytes + self.warmup_allocation_bound > self.budget)
                     or cuda_free_bytes(device) < self.budget - self.external_bytes + self.capture_margin):
@@ -124,7 +151,7 @@ class ReplaySlot:
                 # when a previous job has a higher global peak. Do not reset
                 # another profiler's process-wide statistics.
                 prior_total = (torch.cuda.memory_stats(device).get("allocated_bytes.all.allocated")
-                               if self.partial_native_stage else None)
+                               if bound_warmup else None)
                 self.stream.wait_stream(current)
                 with torch.cuda.stream(self.stream):
                     for value in values.values():
@@ -137,19 +164,19 @@ class ReplaySlot:
                 pass
             else:
                 current.wait_stream(self.stream)
-                result.record_stream(current)
+                record_graph_output(result, current)
                 # A process-wide high-water mark from an earlier job is not
                 # the peak of this warmup. Do not reset global profiler stats.
                 peak = torch.cuda.max_memory_allocated(device)
                 observed = max(0, torch.cuda.memory_allocated(device) - baseline,
                                torch.cuda.memory_reserved(device) - reserved_before,
                                peak - baseline if peak > prior_peak else 0)
-                if self.partial_native_stage and prior_total is not None:
+                if bound_warmup and prior_total is not None:
                     after_total = torch.cuda.memory_stats(device).get("allocated_bytes.all.allocated")
                     if after_total is not None and after_total >= prior_total:
                         self.warmup_allocation_bound = max(observed, after_total - prior_total)
                 if (observed + self.external_bytes > self.budget
-                        or self.partial_native_stage and
+                        or bound_warmup and
                         (self.warmup_allocation_bound is None
                          or self.warmup_allocation_bound + self.external_bytes + static_bytes > self.budget)):
                     self.disable()
@@ -167,7 +194,11 @@ class ReplaySlot:
                 baseline = torch.cuda.memory_allocated(device)
                 reserved = torch.cuda.memory_reserved(device)
                 try:
-                    self.inputs = static_inputs(values)
+                    if static_plan is not None:
+                        from backend.native_allocation_plan import allocate_graph_inputs
+                        self.inputs = allocate_graph_inputs(values, device, static_plan)
+                    else:
+                        self.inputs = static_inputs(values)
                     # Recheck physical headroom after the static copies, before
                     # entering capture (where eager retry is not generally safe).
                     allocated = max(0, torch.cuda.memory_allocated(device) - baseline)
@@ -214,7 +245,7 @@ class ReplaySlot:
                 result = self.output
                 over_budget = True
         current.wait_stream(self.stream)
-        result.record_stream(current)
+        record_graph_output(result, current)
         if over_budget:
             self.disable()
         return result
@@ -225,7 +256,8 @@ def sampling_graph_scope():
     from backend.args import args
     from backend.single_gpu_fastpaths import single_gpu_flag
     budget = max(0, getattr(args, "resident_denoiser_graph_mib", 0)) * 1024**2
-    slot = ReplaySlot(budget) if budget and single_gpu_flag("resident_denoiser_graph_mib") else None
+    from modules.lora_schedule import blocks_parallel
+    slot = ReplaySlot(budget) if budget and single_gpu_flag("resident_denoiser_graph_mib") and not blocks_parallel() else None
     from modules.batch_resources import current_bulk, evict_bulk_graph
     bulk = current_bulk()
     if bulk is not None and bulk.graph is not None:
@@ -245,7 +277,8 @@ def sampling_graph_scope():
         raise
     else:
         if slot is not None:
-            if bulk is not None and slot.graph is not None and not slot.disabled and not slot.partial_krea and not slot.partial_native_stage:
+            if (not blocks_parallel() and bulk is not None and slot.graph is not None and not slot.disabled
+                    and not slot.partial_krea and not slot.partial_native_stage):
                 # Recheck every weight stamp and input signature before replay.
                 # The loader evicts this dormant graph before weight mutation
                 # or a competing memory request.
@@ -265,7 +298,10 @@ def discard_resident_graph(model=None):
 
 def graph_scope_active():
     slot = _SLOT.get()
-    return slot is not None and not slot.disabled
+    if slot is None or slot.disabled:
+        return False
+    from modules.lora_schedule import blocks_parallel
+    return not blocks_parallel()
 
 
 def graph_replay_ready():
@@ -328,7 +364,7 @@ def model_stamp(model, device, *, krea=False, extra_namespaces=(), allow_cpu=Fal
         if type(value) is QuantizedTensor:
             p = value._params
             if (value._layout_cls != "TensorWiseINT8Layout" or type(p) is not TensorWiseINT8Layout.Params
-                    or not p.is_weight or p.transposed or p.orig_dtype not in (torch.float16, torch.bfloat16)
+                    or not p.is_weight or p.transposed or getattr(p,"tiled",False) or p.orig_dtype not in (torch.float16, torch.bfloat16)
                     or value._qdata.device != device or p.scale.device != device):
                 return None
             raw, scale = tensor_stamp(value._qdata, storage=True), tensor_stamp(p.scale, storage=True)
@@ -411,7 +447,7 @@ def try_resident_graph(model, x, t, context, options, extra):
         # is local to this invocation, not a mutation of process-wide flags.
         with suppress_features(_INCOMPATIBLE_FLAGS), sampling_invariant_scope(0):
             return model(inputs["x"], inputs["t"], context=inputs["context"], control=None,
-                         transformer_options=transformer_options, **kwargs)
+                         transformer_options = transformer_options, **kwargs)
 
     with record_region("forge::resident_denoiser_graph"):
         return slot.run(key, x.device, values, invoke, owners=owners)
@@ -444,7 +480,7 @@ def krea_graph_plan(model, x, options):
     from backend.prefetch_runtime import retained_transfer_bytes
     from backend import memory_management
     from backend.physical_vram import cuda_free_bytes
-    from backend.graph_span_policy import choose_span, enough_graph_memory
+    from backend.graph_span_policy import choose_span, enough_graph_memory, graph_span_limit
     coexist = experiment("krea_comfy_memory")
     budget = memory_management.runtime_prefetch_budget(feature_value(args, "weight_prefetch_mib", 0) * 1024**2)
     free = cuda_free_bytes(x.device)
@@ -459,8 +495,8 @@ def krea_graph_plan(model, x, options):
     else:
         offloaded = any(p.device != x.device for p in model.parameters())
         admitted = graph_worth_trying(offloaded=offloaded, prefetch_budget=budget,
-                                     staging_active=retained_transfer_bytes() > 0,
-                                     enough_headroom=slot.graph is not None or free >= slot.budget + _HEADROOM)
+                                     staging_active = retained_transfer_bytes() > 0,
+                                     enough_headroom = slot.graph is not None or free >= slot.budget + _HEADROOM)
     if not admitted:
         if slot.partial_krea and slot.key is not None:
             slot.disable()
@@ -479,7 +515,7 @@ def krea_graph_plan(model, x, options):
     if coexist:
         eligible = [type(block) is SingleStreamBlock and model_stamp(block, x.device, krea=True) is not None
                     for block in model.blocks]
-        return choose_span(eligible, maximum=2)
+        return choose_span(eligible, maximum=graph_span_limit(free, slot.budget, margin, budget))
     for index, block in enumerate(model.blocks):
         if type(block) is SingleStreamBlock and model_stamp(block, x.device, krea=True) is not None:
             return index, index + 1
@@ -522,6 +558,7 @@ def try_krea_span_graph(model, span, x, tvec, freqs, options):
         return None
     key = (id(model), span, weights, signature)
     slot.partial_krea = True
+    slot.conservative_warmup = len(blocks) > 2
 
     def invoke(inputs):
         transformer_options = {k: inputs["option:" + k] for k in options}
@@ -532,7 +569,7 @@ def try_krea_span_graph(model, span, x, tvec, freqs, options):
             output = inputs["x"].clone()
             for block in blocks:
                 output = block(output, inputs["tvec"], inputs["freqs"], None,
-                               transformer_options=transformer_options)
+                               transformer_options = transformer_options)
             return output
 
     with record_region("forge::krea_txt2img_partial_graph"):

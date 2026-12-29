@@ -40,7 +40,7 @@ def main():
     torch.manual_seed(100)
     # Deliberately use views of one packed projection, as in native models.
     packed = torch.randn(1, a.tokens, (a.heads + 2 * a.kv_heads) * a.dim,
-                         device=device, dtype=dtype)
+                         device = device, dtype=dtype)
     q, k, v = torch.split(packed, [a.heads * a.dim,
                                     a.kv_heads * a.dim,
                                     a.kv_heads * a.dim], dim=-1)
@@ -48,7 +48,7 @@ def main():
     k = k.view(1, a.tokens, a.kv_heads, a.dim)
     q_original, k_original = q.clone(), k.clone()
     freqs = torch.randn(1, a.tokens, 1, a.dim // 2, 2, 2,
-                        device=device, dtype=torch.float32)
+                        device = device, dtype=torch.float32)
     qw = torch.rand(a.dim, device=device)
     kw = torch.rand(a.dim, device=device)
 

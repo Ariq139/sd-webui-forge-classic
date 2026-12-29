@@ -22,7 +22,7 @@ def fit_rows(loading, budget, streams, selected=None, *, minimum_gain=MIB):
     ids = [id(p) for r in loading for p in r[4].values()]
     if len(ids) != len(set(ids)):
         return None
-    scratch = [r[0] + sum(t[1] for t in loading[i+1:i+1+streams]) for i, r in enumerate(loading)]
+    scratch = [r[0] + sum(t[1] for t in loading[i + 1:i + 1 + streams]) for i, r in enumerate(loading)]
 
     def replay(wanted=None):
         used = reserve = 0
@@ -82,7 +82,7 @@ def fit_rows(loading, budget, streams, selected=None, *, minimum_gain=MIB):
     return frozenset(names[i] for i in best[0])
 
 
-def text_fusion_chunk(batch_layers, tokens, width, hidden, element, *, cap=64*MIB):
+def text_fusion_chunk(batch_layers, tokens, width, hidden, element, *, cap=64 * MIB):
     """Bound the layerwise temporary estimate, not the full input tensor."""
     if min(batch_layers, tokens, width, hidden, element, cap) <= 0:
         return 0
@@ -97,7 +97,7 @@ def layerwise_chunks(x, blocks, chunk, invoke):
     out = x.clone(memory_format=torch.contiguous_format)
     for block in blocks:
         for start in range(0, out.shape[0], chunk):
-            part = out[start:start+chunk]
+            part = out[start:start + chunk]
             value = invoke(block, part)
             if value is not part:
                 part.copy_(value)

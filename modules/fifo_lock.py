@@ -11,7 +11,7 @@ class FIFOLock(object):
 
     def acquire(self, blocking=True):
         with self._inner_lock:
-            lock_acquired = self._lock.acquire(False)
+            lock_acquired = not self._pending_threads and self._lock.acquire(False)
             if lock_acquired:
                 return True
             elif not blocking:
@@ -20,16 +20,30 @@ class FIFOLock(object):
             release_event = threading.Event()
             self._pending_threads.append(release_event)
 
-        release_event.wait()
-        return self._lock.acquire()
+        try:
+            release_event.wait()
+        except BaseException:
+            with self._inner_lock:
+                if release_event.is_set():
+                    # The lock was handed to this waiter. Do not strand it
+                    # if the wait is interrupted before the caller enters.
+                    self._release_next()
+                else:
+                    self._pending_threads.remove(release_event)
+            raise
+        return True
+
+    def _release_next(self):
+        if self._pending_threads:
+            # Hand ownership directly to the oldest waiter. Keep the
+            # underlying lock held so a new arrival cannot overtake it.
+            self._pending_threads.popleft().set()
+        else:
+            self._lock.release()
 
     def release(self):
         with self._inner_lock:
-            if self._pending_threads:
-                release_event = self._pending_threads.popleft()
-                release_event.set()
-
-            self._lock.release()
+            self._release_next()
 
     __enter__ = acquire
 

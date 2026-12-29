@@ -56,16 +56,19 @@ class Qwen3VL4BEngine:
         cond = cond[:, :, template_end:]
         return cond.permute(0, 2, 1, 3).reshape(-1, 12, 2560)
 
-    def __call__(self, texts: list[str], images: list[torch.Tensor] = [], *, experiments=False) -> list[torch.Tensor]:
+    def __call__(self, texts: list[str], images: list[torch.Tensor] = [], *, experiments=False, token_chunks=None) -> list[torch.Tensor]:
         self.note_emphasis(texts)
         zs: list[torch.Tensor] = []
         cache: dict[str, torch.Tensor] = {}
 
-        chunks = {}
+        # Cache keys and native forward consume the same effective token rows.
+        # Never accept text-only prepared rows for an image-conditioned call.
+        chunks = {} if images or token_chunks is None else {line: token_chunks[line] for line in dict.fromkeys(texts) if line in token_chunks}
         from backend.text_processing.krea_text_experiments import pairs_enabled
         if experiments and not images and pairs_enabled():
             from backend.text_processing.krea_text_pairs import try_krea_pairs
-            chunks = {line: self._tokenize_with_weights(line, []) for line in dict.fromkeys(texts)}
+            chunks = {line: chunks[line] if line in chunks else self._tokenize_with_weights(line, [])
+                      for line in dict.fromkeys(texts)}
             for line, cond in try_krea_pairs(self.text_encoder, chunks).items():
                 cache[line] = self.format_condition(cond, chunks[line])
 

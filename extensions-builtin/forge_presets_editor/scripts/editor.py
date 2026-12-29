@@ -282,35 +282,35 @@ def editor_ui(*args, **kwargs):
         opts.save(config_filename)
 
     new_button.click(
-        fn=_new,
-        inputs=[name, new_arch],
+        fn = _new,
+        inputs = [name, new_arch],
     ).success(fn=_refresh, inputs=[name], outputs=choice)
 
     ren_button.click(
-        fn=_ren,
-        inputs=[choice, name],
+        fn = _ren,
+        inputs = [choice, name],
     ).success(fn=_refresh, inputs=[name], outputs=choice)
 
     del_button.click(
-        fn=_del,
-        inputs=[choice],
+        fn = _del,
+        inputs = [choice],
     ).success(fn=lambda: _refresh(), outputs=choice)
 
     save_button.click(
-        fn=_save,
-        inputs=[choice, arch, show_shift, *(item for param in params for item in param)],
+        fn = _save,
+        inputs = [choice, arch, show_shift, *(item for param in params for item in param)],
     )
 
     choice.change(
-        fn=on_preset,
-        inputs=[choice],
-        outputs=[arch, show_shift, *(item for param in params for item in param)],
-        show_progress=False,
+        fn = on_preset,
+        inputs = [choice],
+        outputs = [arch, show_shift, *(item for param in params for item in param)],
+        show_progress = False,
     ).then(
-        fn=lambda p: gr.update(interactive=p not in BUILTINS),
-        inputs=[choice],
-        outputs=[del_button],
-        show_progress=False,
+        fn = lambda p: gr.update(interactive=p not in BUILTINS),
+        inputs = [choice],
+        outputs = [del_button],
+        show_progress = False,
     )
 
     for comp in (

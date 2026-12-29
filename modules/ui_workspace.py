@@ -39,6 +39,8 @@ MAX_DRAFT = 256 * 1024
 def select_fields(tab, inputs):
     allowed = {f"{tab}_{key}" for key in _COMMON}
     allowed |= _TXT if tab == "txt2img" else _IMG
+    allowed |= {f"script_{tab}_prompt_randomizer_integrated_{key}" for key in
+                ("enabled-checkbox", "seed", "distribution")}
     fields = {}
     positions = []
     for index, component in enumerate(inputs):
@@ -119,7 +121,7 @@ def register_workspace(tab, inputs, dummy):
     for key, component in fields.items():
         component.change(
             fn=None, js=f"(value) => forgeWorkspaceField({json.dumps(tab)}, {json.dumps(key)}, value)",
-            inputs=[component], outputs=[], queue=False, show_progress=False, api_name=False,
+            inputs = [component], outputs=[], queue=False, show_progress=False, api_name=False,
         )
     restore = gr.Button("Restore workspace", elem_id=f"{tab}_workspace_restore",
                         elem_classes=["forge-workspace-hidden"])
@@ -135,12 +137,12 @@ def register_workspace(tab, inputs, dummy):
         return json.dumps({"nonce": nonce, "values": values})
 
     restore.click(
-        fn=validate_draft,
+        fn = validate_draft,
         js=f"() => [forgeWorkspaceDraftRequest({json.dumps(tab)})]",
-        inputs=[dummy], outputs=[validated], queue=False,
+        inputs = [dummy], outputs=[validated], queue=False,
         show_progress=False, api_name=False, trigger_mode="once",
     ).then(
         fn=None, js=f"(payload) => forgeWorkspaceApply({json.dumps(tab)}, payload, {len(fields)})",
-        inputs=[validated], outputs=list(fields.values()), queue=False, show_progress=False, api_name=False,
+        inputs = [validated], outputs=list(fields.values()), queue=False, show_progress=False, api_name=False,
     )
     return positions

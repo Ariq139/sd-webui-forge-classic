@@ -56,7 +56,7 @@ class UiPromptStyles:
         with gr.Row(elem_id=f"{tabname}_styles_row"):
             self.dropdown = gr.Dropdown(label="Styles", show_label=False, elem_id=f"{tabname}_styles", choices=shared.prompt_styles.style_names(), value=[], multiselect=True, tooltip="Styles")
             ui_components.ToolButton(value=styles_edit_symbol, elem_id=f"{tabname}_styles_edit_button", tooltip="Edit styles",
-                                     interactive=True, elem_classes=["forge-style-dialog-trigger"])
+                                     interactive = True, elem_classes=["forge-style-dialog-trigger"])
 
         # Keep this editor mounted. CSS hides it until the browser opens it;
         # opening must not depend on a queued server visibility event.
@@ -77,14 +77,14 @@ class UiPromptStyles:
                 self.save = gr.Button("Save", variant="primary", elem_id=f"{tabname}_edit_style_save", visible=False)
                 self.delete = gr.Button("Delete", variant="primary", elem_id=f"{tabname}_edit_style_delete", visible=False)
                 self.close = gr.Button("Close", variant="secondary", elem_id=f"{tabname}_edit_style_close",
-                                       interactive=True, elem_classes=["forge-style-dialog-close"])
+                                       interactive = True, elem_classes=["forge-style-dialog-close"])
 
         self.selection.change(
             fn=select_style,
             inputs=[self.selection],
             outputs=[self.prompt, self.neg_prompt, self.delete, self.save],
-            queue=False,
-            show_progress="hidden",
+            queue = False,
+            show_progress = "hidden",
         )
 
         self.save.click(
@@ -100,10 +100,10 @@ class UiPromptStyles:
 
         self.delete.click(
             fn=delete_style,
-            _js='function(name){ if(!name) return ""; return confirm("Delete style " + name + "?") ? name : ""; }',
+            _js = 'function(name){ if(!name) return ""; return confirm("Delete style " + name + "?") ? name : ""; }',
             inputs=[self.selection],
             outputs=[self.selection, self.prompt, self.neg_prompt],
-            queue=False,
+            queue = False,
             show_progress=False,
         ).then(refresh_styles, outputs=[self.dropdown, self.selection], queue=False, show_progress=False)
 
@@ -113,8 +113,8 @@ class UiPromptStyles:
             fn=lambda p, n: (p, n),
             inputs=[main_ui_prompt, main_ui_negative_prompt],
             outputs=[self.prompt, self.neg_prompt],
-            queue=False,
-            show_progress="hidden",
+            queue = False,
+            show_progress = "hidden",
         )
 
     def setup_apply_button(self, button):

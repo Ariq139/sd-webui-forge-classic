@@ -29,7 +29,7 @@ from backend.operations import (
 from backend.quant_ops import ck
 from backend.sampling.invariant_cache import (
     cached_invariant, cached_invariant_available, cached_invariant_kind_available,
-    invariants_enabled, call_native_with_options,
+    invariants_enabled, call_native_with_options, cache_dependencies_safe,
 )
 from backend.activation_quantization import shared_activation_scope
 from backend.gate_up_packing import try_packed_projection_group
@@ -148,10 +148,21 @@ class GPT2FeedForward(nn.Module):
         self.layer2 = nn.Linear(d_ff, d_model, bias=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if (type(self) is GPT2FeedForward and single_gpu_flag("krea_comfy_memory")
+                and type(self.activation) is nn.GELU
+                and getattr(self.activation.forward, "__func__", None) is _NATIVE_ANIMA_GELU):
+            from backend.bounded_native_mlp import try_mlp
+            bounded = try_mlp(self, x, (self.layer1,), self.layer2, self.activation,
+                              3 * getattr(self.layer1, "out_features", 0), allow_last_convrot=True)
+            if bounded is not None:
+                return bounded
         x = self.layer1(x)
         x = self.activation(x)
         x = self.layer2(x)
         return x
+
+
+_NATIVE_ANIMA_GELU = nn.GELU.forward
 
 
 class SelfCrossAttention(nn.Module):
@@ -240,10 +251,15 @@ class SelfCrossAttention(nn.Module):
                     k, v = project(k), project(v)
                 return self.k_norm(k), self.v_norm(v)
 
+            if (type(self) is SelfCrossAttention and getattr(self.forward, "__func__", None) is _NATIVE_ANIMA_CROSS_FORWARD
+                    and cache_dependencies_safe(self.q_proj, self.q_norm)):
+                from backend.sampling.invariant_cache import stage_cached_invariant
+                stage_cached_invariant(self, "anima_cross_kv", context, transformer_options,
+                    geometry = (x.dtype, x.device), dependencies=(self.k_proj, self.v_proj, self.k_norm, self.v_norm))
             q = self.q_norm(project(self.q_proj(x)))
             k, v = cached_invariant(self, "anima_cross_kv", context, transformer_options,
-                                    compute_kv, geometry=(x.dtype, x.device),
-                                    dependencies=(self.k_proj, self.v_proj, self.k_norm, self.v_norm))
+                                    compute_kv, geometry = (x.dtype, x.device),
+                                    dependencies = (self.k_proj, self.v_proj, self.k_norm, self.v_norm))
         else:
             q, k, v = self.compute_qkv(x, context, rope_emb=rope_emb)
         return self.compute_attention(q, k, v, transformer_options=transformer_options)
@@ -434,7 +450,9 @@ class Block(nn.Module):
             h=H,
             w=W,
         )
+        del normalized_x_B_T_H_W_D
         x_B_T_H_W_D = cast_gated_residual(x_B_T_H_W_D, gate_self_attn_B_T_1_1_D, result_B_T_H_W_D, residual_dtype)
+        del result_B_T_H_W_D
 
         # Avoid rebuilding a Python closure per block/step. Keep the native
         # norm -> cast -> attention -> reshape order (including dtype behavior).
@@ -450,9 +468,11 @@ class Block(nn.Module):
                 transformer_options=transformer_options,
             ),
             "b (t h w) d -> b t h w d",
-            t=T, h=H, w=W,
+            t = T, h=H, w=W,
         )
+        del normalized_cross
         x_B_T_H_W_D = cast_gated_residual(x_B_T_H_W_D, gate_cross_attn_B_T_1_1_D, result_B_T_H_W_D, residual_dtype)
+        del result_B_T_H_W_D
 
         normalized_x_B_T_H_W_D = _fn_compute(
             x_B_T_H_W_D,
@@ -461,6 +481,7 @@ class Block(nn.Module):
             shift_mlp_B_T_1_1_D, compute_dtype,
         )
         result_B_T_H_W_D = self.mlp(normalized_x_B_T_H_W_D)
+        del normalized_x_B_T_H_W_D
         x_B_T_H_W_D = cast_gated_residual(x_B_T_H_W_D, gate_mlp_B_T_1_1_D, result_B_T_H_W_D, residual_dtype)
         return x_B_T_H_W_D
 
@@ -486,7 +507,7 @@ def cached_cross_attention_modules(block, context, options, dtype, device):
                and layer.weight.device.type == "cpu" for layer in dependencies):
         return ()
     if not cached_invariant_available(attention, "anima_cross_kv", context, options,
-                                      geometry=(dtype, device), dependencies=dependencies):
+                                      geometry = (dtype, device), dependencies=dependencies):
         return ()
     return frozenset(dependencies)
 
@@ -589,6 +610,10 @@ class Anima(nn.Module):
 
     def forward(self, x: torch.Tensor, timesteps: torch.Tensor, context: torch.Tensor, padding_mask: Optional[torch.Tensor] = None, **kwargs):
         orig_shape = list(x.shape)
+        from backend.extended_stage_graphs import requested, try_anima_graph, run_legacy_graph
+        stage_graph = requested(self, kwargs.get("transformer_options", {}),
+                                padding_mask is None and kwargs.keys() <= {"transformer_options", "control"}
+                                and kwargs.get("control") is None)
 
         for ref in dynamic_args.ref_latents:
             if x.shape[0] == 2:  # batch_cond_uncond
@@ -602,7 +627,7 @@ class Anima(nn.Module):
 
         x_B_T_H_W_D, rope_emb_L_1_1_D, extra_pos_emb_None = call_native_with_options(
             self.prepare_embedded_sequence, _NATIVE_ANIMA_PREPARE, x_B_C_T_H_W,
-            padding_mask=padding_mask, transformer_options=kwargs.get("transformer_options", {}))
+            padding_mask = padding_mask, transformer_options=kwargs.get("transformer_options", {}))
 
         if timesteps_B_T.ndim == 1:
             timesteps_B_T = timesteps_B_T.unsqueeze(1)
@@ -627,8 +652,13 @@ class Anima(nn.Module):
         shard = getattr(self, "_anima_shard_devices", None)
 
         with weight_prefetch_scope(x_B_T_H_W_D.device, block_kwargs['transformer_options'], enabled=not shard and not self.training,
-                                   owner=self if type(self) is Anima else None,
-                                   signature=(tuple(x_B_T_H_W_D.shape), t_embedding_B_T_D.dtype)) as prefetch:
+                                   owner = self if type(self) is Anima else None,
+                                   signature = (tuple(x_B_T_H_W_D.shape), t_embedding_B_T_D.dtype)) as prefetch:
+            if prefetch is not None and prefetch.keep_native_contents and len(self.blocks):
+                width = x_B_T_H_W_D.shape[-1]
+                prefetch.reserve_activations(x_B_T_H_W_D.numel() // width, width,
+                                             self.blocks[0].mlp.layer1.out_features,
+                                             x_B_T_H_W_D.element_size())
             if (prefetch is not None and type(self) is Anima
                     and single_gpu_flag("remaining_experiments")
                     and cached_invariant_kind_available("anima_cross_kv")
@@ -649,6 +679,15 @@ class Anima(nn.Module):
 
                 prefetch.cached_module_filter = cached_modules
             for index, block in enumerate(self.blocks):
+                if stage_graph and not shard and scheduled is None:
+                    graphed = run_legacy_graph(block, x_B_T_H_W_D, prefetch, self.blocks, index,
+                        t_embedding_B_T_D.dtype, lambda: try_anima_graph(
+                            self, block, index, x_B_T_H_W_D, t_embedding_B_T_D,
+                            crossattn_emb, block_kwargs, prefetch=prefetch))
+                    if graphed is not None:
+                        x_B_T_H_W_D = graphed
+                        del graphed
+                        continue
                 if prefetch is not None:
                     prefetch.stage_ahead(self.blocks, index, t_embedding_B_T_D.dtype)
                 if shard and index == shard[2]:
@@ -847,3 +886,8 @@ _NATIVE_ANIMA_PREPARE = Anima.prepare_embedded_sequence
 _NATIVE_ANIMA_POSITION_FORWARD = VideoRopePosition3DEmb.forward
 _NATIVE_ANIMA_BLOCK_FORWARD = Block.forward
 _NATIVE_ANIMA_CROSS_FORWARD = SelfCrossAttention.forward
+_NATIVE_ANIMA_FORWARD = Anima.forward
+_NATIVE_ANIMA_MLP = GPT2FeedForward.forward
+_NATIVE_ANIMA_QKV = SelfCrossAttention.compute_qkv
+_NATIVE_ANIMA_ATTENTION = SelfCrossAttention.compute_attention
+_NATIVE_ANIMA_ATTENTION_OP = SelfCrossAttention.torch_attention_op

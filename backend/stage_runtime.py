@@ -27,22 +27,24 @@ class StageDispatch:
         if self.prefetch is not None:
             self.prefetch.close()
 
-    def try_graph(self, block, activation, attempt):
-        """A successful graph is exactly one stage in the ordinary dispatcher.
+    def try_graph(self, block, activation, attempt, *, count=1):
+        """A successful graph consumes exactly its contiguous ordinary stages.
 
         Declining leaves the stage index and fallback ownership untouched.
         Preserve prefetch for every other block, including overlap on replay.
         """
         index = self.indices.get(id(block))
         if (self.disabled or self.pipeline is not None or index != self.next_index
+                or count < 1 or index + count > len(self.blocks)
                 or self.prefetch is not None and activation.device != self.prefetch.device):
             return None
         ready = False
         if self.prefetch is not None:
+            self.prefetch.reserve_stage_activations(block, activation)
             from backend.resident_denoiser_graph import native_graph_block_ready
             ready = native_graph_block_ready(block)
             if ready:
-                self.prefetch.stage_ahead(self.blocks, index, activation.dtype)
+                self.prefetch.stage_ahead(self.blocks, index + count - 1, activation.dtype)
         if ready:
             with self.prefetch.compute_scope():
                 result = attempt(self.prefetch)
@@ -50,11 +52,12 @@ class StageDispatch:
             result = attempt(self.prefetch)
         if result is None:
             return None
-        self.next_index += 1
+        self.next_index += count
         if self.prefetch is not None:
-            self.prefetch.discard(block)
+            for consumed in self.blocks[index:index + count]:
+                self.prefetch.discard(consumed)
             if not ready:
-                self.prefetch.stage_ahead(self.blocks, index, activation.dtype)
+                self.prefetch.stage_ahead(self.blocks, index + count - 1, activation.dtype)
         return result
 
     def run(self, block, activation, *args, **kwargs):
@@ -69,6 +72,7 @@ class StageDispatch:
             return self.pipeline.run_on(index, activation.device, *args, **kwargs)
         if self.prefetch is None:
             return block(*args, **kwargs)
+        self.prefetch.reserve_stage_activations(block, activation)
         self.prefetch.stage_ahead(self.blocks, index, activation.dtype)
         with self.prefetch.compute_scope():
             result = block(*args, **kwargs)
@@ -85,16 +89,17 @@ def run_stage(block, activation, *args, **kwargs):
     return runtime.run(block, activation, *args, **kwargs)
 
 
-def try_stage_graph(block, activation, attempt):
+def try_stage_graph(block, activation, attempt, *, count=1):
     runtime = _ACTIVE.get()
     if runtime is None:
         return attempt(None)
-    return runtime.try_graph(block, activation, attempt)
+    return runtime.try_graph(block, activation, attempt, count=count)
 
 
 @contextmanager
 def native_stage_scope(model, x, options, *, enabled):
     from backend.args import args, dynamic_args
+    from backend.cross_model_invariants import inactive_native_context
     from backend.single_gpu_fastpaths import single_gpu_flag
     runtime = None
     stage_session = None
@@ -105,7 +110,7 @@ def native_stage_scope(model, x, options, *, enabled):
             and x.device.type == "cuda" and not model.training and not torch.is_grad_enabled()
             and not torch.is_autocast_enabled(x.device.type) and not torch.compiler.is_compiling()
             and not torch.cuda.is_current_stream_capturing() and _ACTIVE.get() is None
-            and not dynamic_args.ref_latents and dynamic_args.context_handler is None
+            and not dynamic_args.ref_latents and inactive_native_context(model, x)
             and type(options) is dict and options.keys() <= _SAFE_OPTIONS):
         from backend.multi_gpu.krea_stage_pipeline import StagePipeline, model_hooks_safe
         shard = getattr(model, "_anima_shard_devices", None)

@@ -92,7 +92,7 @@ def _should_use_pytorch_for_ck_int8_attention(q, k, v, heads, mask, skip_reshape
             torch.__version__, _cuda_compute_capability(q.device), batch,
             query_heads, query_length, key_length, head_dim,
             str(q.dtype).removeprefix("torch."), skip_reshape,
-            baseline_safe=safe)
+            baseline_safe = safe)
         if selected is not None:
             return selected
     return safe
@@ -236,13 +236,13 @@ if memory_management.ck_enabled():
                     q, k, v, heads, mask, skip_reshape, kwargs.get("enable_gqa", False))):
             with record_region("forge::ck_attention_semantic_fallback"):
                 return attention_pytorch(
-                    q, k, v, heads, mask=mask, attn_precision=attn_precision,
-                    skip_reshape=skip_reshape, skip_output_reshape=skip_output_reshape, **kwargs)
+                    q, k, v, heads, mask = mask, attn_precision=attn_precision,
+                    skip_reshape = skip_reshape, skip_output_reshape=skip_output_reshape, **kwargs)
         if _should_use_pytorch_for_ck_int8_attention(q, k, v, heads, mask, skip_reshape, kwargs):
             with record_region("forge::ck_attention_short_sdpa"):
                 return attention_pytorch(
-                    q, k, v, heads, mask=mask, attn_precision=attn_precision,
-                    skip_reshape=skip_reshape, skip_output_reshape=skip_output_reshape, **kwargs)
+                    q, k, v, heads, mask = mask, attn_precision=attn_precision,
+                    skip_reshape = skip_reshape, skip_output_reshape=skip_output_reshape, **kwargs)
         q, k, v, mask, b, dim_head = _comfy_kitchen_int8_inputs(
             q, k, v, heads, mask, skip_reshape, kwargs.get("enable_gqa", False))
         region = "forge::ck_attention_native_gqa" if q.shape[1] != k.shape[1] else "forge::ck_attention_int8"
@@ -640,8 +640,8 @@ def attention_sage_varlen(q, k, v, heads, mask=None, attn_precision=None, skip_r
             cu_seqlens_k,
             max_query_length,
             max_key_length,
-            is_causal=False,
-            sm_scale=kwargs.get("scale"),
+            is_causal = False,
+            sm_scale = kwargs.get("scale"),
         )
         out = _unpack_attention_output(out, q_lens, batch, query_length)
     except Exception as e:
@@ -786,13 +786,13 @@ def attention_flash_varlen(q, k, v, heads, mask=None, attn_precision=None, skip_
 
     try:
         flash_kwargs = dict(
-            cu_seqlens_q=cu_seqlens_q,
-            cu_seqlens_k=cu_seqlens_k,
-            max_seqlen_q=max_query_length,
-            max_seqlen_k=max_key_length,
+            cu_seqlens_q = cu_seqlens_q,
+            cu_seqlens_k = cu_seqlens_k,
+            max_seqlen_q = max_query_length,
+            max_seqlen_k = max_key_length,
             dropout_p=0.0,
-            softmax_scale=kwargs.get("scale"),
-            causal=False,
+            softmax_scale = kwargs.get("scale"),
+            causal = False,
         )
         try:
             out = flash_kernel(q_packed, k_packed, v_packed, **flash_kwargs)

@@ -563,7 +563,7 @@ class Llama2_(nn.Module):
                 x=x,
                 attention_mask=mask,
                 freqs_cis=freqs_cis,
-                optimized_attention=attention_impl,
+                optimized_attention = attention_impl,
                 past_key_value=None,
             )
 

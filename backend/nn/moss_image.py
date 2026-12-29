@@ -124,9 +124,18 @@ class Block(nn.Module):
         x = residual(x, self.proj["o"](out), mod, 2, ref)
         del out
         y = modulate(x, self.norm2, mod, 3, ref)
-        y = self.proj["ffn_up_gate"](y)
-        z = residual(x, linear_input_act(self.proj["ffn_down"], y, "situ"), mod, 5, ref)
-        del x, y
+        from backend.single_gpu_fastpaths import single_gpu_flag
+        bounded = None
+        if type(self) is Block and ref is None and ref_kv is None and kv_out is None and single_gpu_flag("krea_comfy_memory"):
+            from backend.bounded_native_mlp import try_mlp
+            bounded = try_mlp(self, y, (self.proj["ffn_up_gate"],), self.proj["ffn_down"],
+                              lambda value: situ(*value.chunk(2, dim=-1)),
+                              3 * getattr(self.proj["ffn_up_gate"], "out_features", 0), allow_packed_last=False)
+        if bounded is None:
+            y = self.proj["ffn_up_gate"](y)
+            bounded = linear_input_act(self.proj["ffn_down"], y, "situ")
+        z = residual(x, bounded, mod, 5, ref)
+        del x, y, bounded
         return fp16_fix(z)
 
 
@@ -160,22 +169,45 @@ class MOSSImage(nn.Module):
             n += rh * rw
         return self.pe_embedder(ids.unsqueeze(0)).transpose(1, 2).contiguous()
 
-    def preprocess_refs(self, refs, transformer_options={}):
+    def preprocess_refs(self, refs, transformer_options={}, *, _host_cache=False):
         batch = max(ref.shape[0] for ref in refs)
         x = torch.cat([self.video_embedder(resize_to_batch_size(ref, batch).flatten(2).transpose(1, 2)) for ref in refs], dim=1)
         pe = self.rope(0, 0, 0, x.device, [ref.shape[-2:] for ref in refs])
         vec = self.time_embedding(timestep_embedding(torch.zeros(1, device=x.device), 256).to(x.dtype))
         mod = self.shared_block_modulation(vec).unflatten(-1, (6, -1)).unsqueeze(2).unbind(1)
-        kv = x.new_empty((x.shape[0], len(self.layers), 2) + x.shape[1:])
+        kv = None
+        if _host_cache:
+            from backend.moss_reference_tier import allocate_host_reference
+            kv = allocate_host_reference(x, len(self.layers))
+        if kv is None:
+            kv = x.new_empty((x.shape[0], len(self.layers), 2) + x.shape[1:])
+        host = kv.device.type == "cpu" and x.is_cuda
         shard = getattr(self, "_anima_shard_devices", None)
+        page = None
+        if host and not shard and attention is _NATIVE_MOSS_ATTENTION:
+            from backend.moss_reference_tier import allocate_reference_page
+            page = allocate_reference_page(kv[:, 0], x.device)
         for i, block in enumerate(self.layers):
             if shard and i == shard[2]:
                 x, mod, pe = (_shard_to(value, shard[1]) for value in (x, mod, pe))
             with torch.cuda.device(x.device) if shard else nullcontext():
-                x = block(x, mod, pe, transformer_options, None, None, kv[:, i])
+                if host:
+                    # One writable slot on the current stream; blocking
+                    # D2H publishes each completed layer before reuse.
+                    tile = page.view(kv[:, i], x.device) if page is not None else None
+                    if tile is None:
+                        tile = x.new_empty((x.shape[0], 2, *x.shape[1:]))
+                    x = block(x, mod, pe, transformer_options, None, None, tile)
+                    kv[:, i].copy_(tile, non_blocking=False)
+                    del tile
+                else:
+                    x = block(x, mod, pe, transformer_options, None, None, kv[:, i])
         return kv
 
     def forward(self, x, timestep, context, transformer_options={}, **kwargs):
+        from backend.extended_stage_graphs import requested, try_moss_graph
+        from backend.stage_runtime import try_stage_graph
+        stage_graph = requested(self, transformer_options, kwargs.keys() <= {"control"} and kwargs.get("control") is None)
         B, _, H, W = x.shape
         dtype, device = x.dtype, x.device
         transformer_options = transformer_options.copy()
@@ -184,12 +216,28 @@ class MOSSImage(nn.Module):
         method: str = dynamic_args.moss_reference_method
         ref_latents: list[torch.Tensor] = dynamic_args.ref_latents
 
+        host_ref = False
         if ref_latents and method not in ("index", "index_timestep_zero", None):
+            from backend.moss_reference_tier import reference_stamp
+            stamp = reference_stamp(self, x, ref_latents, method, transformer_options, kwargs)
             ref_kv = dynamic_args.get("moss_ref_kv", None)
+            if ref_kv is not None:
+                old_stamp = getattr(ref_kv, "_forge_reference_stamp", None)
+                if old_stamp != stamp and (old_stamp is not None or stamp is not None):
+                    dynamic_args.moss_ref_kv = ref_kv = None
             if ref_kv is None:
-                ref_kv = self.preprocess_refs([ref.to(device=device, dtype=dtype) for ref in ref_latents])
+                sources = [ref.to(device=device, dtype=dtype) for ref in ref_latents]
+                if stamp is not None:
+                    ref_kv = self.preprocess_refs(sources, _host_cache=True)
+                    ref_kv._forge_reference_stamp = stamp
+                else:
+                    ref_kv = self.preprocess_refs(sources)
+                del sources
                 dynamic_args.moss_ref_kv = ref_kv
-            ref_kv = ref_kv.expand(B, -1, -1, -1, -1) if ref_kv.shape[0] == 1 and B > 1 else resize_to_batch_size(ref_kv, B)
+            host_ref = (stamp is not None and ref_kv.device.type == "cpu" and device.type == "cuda"
+                        and getattr(ref_kv, "_forge_reference_stamp", None) == stamp)
+            if not host_ref:
+                ref_kv = ref_kv.expand(B, -1, -1, -1, -1) if ref_kv.shape[0] == 1 and B > 1 else resize_to_batch_size(ref_kv, B)
             refs = []
         else:
             ref_kv = None
@@ -208,7 +256,19 @@ class MOSSImage(nn.Module):
             ref_vec = self.time_embedding(timestep_embedding(torch.zeros_like(timestep), 256).to(dtype))
             ref = (H * W + text_len, self.shared_block_modulation(ref_vec).unflatten(-1, (6, -1)).unsqueeze(2).unbind(1))
 
-        txt = self.text_embedder(context, pe[:, H * W : H * W + text_len], transformer_options)
+        from backend.cross_model_invariants import native_text_cache
+        from backend.single_gpu_fastpaths import single_gpu_flag
+        if (single_gpu_flag("krea_comfy_memory") and type(self) is MOSSImage
+                and getattr(self.forward, "__func__", None) is _NATIVE_MOSS_FORWARD
+                and getattr(self.rope, "__func__", None) is _NATIVE_MOSS_ROPE
+                and not ref_latents and native_text_cache(self, x, context, transformer_options, kwargs)):
+            from backend.sampling.invariant_cache import cached_invariant
+            txt = cached_invariant(self, "moss_text_features", context, transformer_options,
+                lambda: self.text_embedder(context, pe[:, H * W : H * W + text_len], transformer_options),
+                bounded = True, geometry=(H, W, text_len, f_offset, tuple(self.pe_embedder.axes_dim), self.pe_embedder.theta),
+                dependencies = (self.text_embedder, self.pe_embedder))
+        else:
+            txt = self.text_embedder(context, pe[:, H * W : H * W + text_len], transformer_options)
         x = torch.cat([self.video_embedder(x.flatten(2).transpose(1, 2)), txt] + [self.video_embedder(r.flatten(2).transpose(1, 2)) for r in refs], dim=1)
         del txt, refs
 
@@ -216,11 +276,26 @@ class MOSSImage(nn.Module):
         transformer_options["total_blocks"] = len(self.layers)
         transformer_options["block_type"] = "single"
         shard = getattr(self, "_anima_shard_devices", None)
+        page = None
+        if host_ref and not shard and not blocks_replace and attention is _NATIVE_MOSS_ATTENTION:
+            from backend.moss_reference_tier import allocate_reference_page
+            page = allocate_reference_page(ref_kv[:, 0], x.device)
         for i, block in enumerate(self.layers):
             if shard and i == shard[2]:
                 x, mod, pe, ref, vec = (_shard_to(value, shard[1]) for value in (x, mod, pe, ref, vec))
             transformer_options["block_index"] = i
-            ref_kv_i = None if ref_kv is None else ref_kv[:, i].to(x.device) if shard else ref_kv[:, i]
+            if stage_graph and ref is None and ref_kv is None:
+                graphed = try_stage_graph(block, x, lambda prefetch:
+                    try_moss_graph(self, block, i, x, mod, pe, transformer_options, prefetch=prefetch))
+                if graphed is not None:
+                    x = graphed
+                    del graphed
+                    continue
+            if host_ref:
+                from backend.moss_reference_tier import reference_block
+                ref_kv_i = reference_block(ref_kv, i, B, x.device, page)
+            else:
+                ref_kv_i = None if ref_kv is None else ref_kv[:, i].to(x.device) if shard else ref_kv[:, i]
             if ("single_block", i) in blocks_replace:
 
                 def block_wrap(args):
@@ -230,8 +305,16 @@ class MOSSImage(nn.Module):
             else:
                 with torch.cuda.device(x.device) if shard else nullcontext():
                     x = run_stage(block, x, x, mod, pe, transformer_options, ref, ref_kv_i)
+            del ref_kv_i
 
         if shard:
             x = x.to(shard[0])
         out = self.final_linear_video(modulated_rms_norm(x[:, : H * W], self.final_norm_video, head_scale, head_shift))
         return out.transpose(1, 2).reshape(B, self.latent_channels, H, W)
+
+
+_NATIVE_MOSS_FORWARD = MOSSImage.forward
+_NATIVE_MOSS_ROPE = MOSSImage.rope
+_NATIVE_MOSS_PREPROCESS = MOSSImage.preprocess_refs
+_NATIVE_MOSS_BLOCK = Block.forward
+_NATIVE_MOSS_ATTENTION = attention

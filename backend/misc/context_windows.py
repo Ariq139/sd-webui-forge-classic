@@ -258,3 +258,6 @@ def _resize_cond_for_context_window(model: "KModel", cond_value: torch.Tensor, w
 
     idx = tuple([slice(None)] * dim + [lq_indices])
     return cond_value[idx].to(device)
+
+
+_NATIVE_SHOULD_USE_CONTEXT = IndexListContextHandler.should_use_context

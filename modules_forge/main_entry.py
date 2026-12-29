@@ -90,7 +90,7 @@ def module_choices() -> list[tuple[str, str]]:
         (f"{category} / {name}", name)
         for name, category in sorted(
             ((name, module_categories.get(name, "VAE")) for name in module_list),
-            key=lambda item: (category_order.get(item[1], 99), shared.natural_sort_key(item[0])),
+            key = lambda item: (category_order.get(item[1], 99), shared.natural_sort_key(item[0])),
         )
     ]
 
@@ -217,30 +217,30 @@ def make_checkpoint_manager_ui():
         module_multiselect = False
 
     ui_forge_preset = gr.Dropdown(
-        label="UI Preset",
-        value=selected_preset_name(),
-        choices=sorted(allowed_presets) if shared.cmd_opts.sort_preset else allowed_presets,
-        elem_id="forge_ui_preset",
+        label = "UI Preset",
+        value = selected_preset_name(),
+        choices = sorted(allowed_presets) if shared.cmd_opts.sort_preset else allowed_presets,
+        elem_id = "forge_ui_preset",
     )
 
     ui_checkpoint = gr.Dropdown(
-        label=checkpoint_label(preset),
-        value=checkpoint_value,
-        choices=ckpt_list,
-        elem_id="setting_sd_model_checkpoint",
-        elem_classes=["model_selection"],
-        interactive=bool(ckpt_list),
+        label = checkpoint_label(preset),
+        value = checkpoint_value,
+        choices = ckpt_list,
+        elem_id = "setting_sd_model_checkpoint",
+        elem_classes = ["model_selection"],
+        interactive = bool(ckpt_list),
     )
 
     ui_vae = gr.Dropdown(
-        label=module_label,
-        value=module_value,
-        choices=module_choices_value,
-        multiselect=module_multiselect,
-        visible=module_visible,
-        elem_id="setting_sd_modules",
-        elem_classes=["model_selection"],
-        interactive=bool(module_choices_value),
+        label = module_label,
+        value = module_value,
+        choices = module_choices_value,
+        multiselect = module_multiselect,
+        visible = module_visible,
+        elem_id = "setting_sd_modules",
+        elem_classes = ["model_selection"],
+        interactive = bool(module_choices_value),
     )
 
     def refresh_model_list():
@@ -256,20 +256,20 @@ def make_checkpoint_manager_ui():
     _event_refresh = refresh_button.click(fn=refresh_model_list, outputs=[ui_checkpoint, ui_vae], queue=False)
 
     ui_forge_unet_dtype = gr.Dropdown(
-        label="Diffusion in Low Bits",
-        value=None,
-        choices=list(forge_unet_storage_dtype_options.keys()),
-        visible=preset not in NATIVE_PIPELINE_PRESETS,
-        elem_id="forge_ui_dtype",
+        label = "Diffusion in Low Bits",
+        value = None,
+        choices = list(forge_unet_storage_dtype_options.keys()),
+        visible = preset not in NATIVE_PIPELINE_PRESETS,
+        elem_id = "forge_ui_dtype",
     )
 
     initial_vram_mode = memory_management.commandline_vram_mode() or memory_management.normalize_vram_mode(getattr(shared.opts, "forge_vram_mode", "Automatic"))
     ui_forge_vram_mode = gr.Dropdown(
-        label="VRAM Mode",
-        value=initial_vram_mode,
-        choices=memory_management.vram_mode_choices(),
-        interactive=memory_management.commandline_vram_mode() is None,
-        elem_id="forge_vram_mode",
+        label = "VRAM Mode",
+        value = initial_vram_mode,
+        choices = memory_management.vram_mode_choices(),
+        interactive = memory_management.commandline_vram_mode() is None,
+        elem_id = "forge_vram_mode",
     )
     if memory_management.commandline_vram_mode() is None:
         memory_management.set_vram_mode(initial_vram_mode)
@@ -296,13 +296,14 @@ def module_dropdown_update(preset: str):
     if preset == PresetArch.ltx2.name:
         from modules import ui_ltx2_video
 
+        choices = ui_ltx2_video._prunavaed_choices()
         return gr.update(
-            value=ui_ltx2_video._prunavaed_value(),
-            choices=ui_ltx2_video._prunavaed_choices(),
-            label="VAE / Decoder",
-            multiselect=False,
-            visible=True,
-            interactive=bool(ui_ltx2_video._prunavaed_choices()),
+            value = ui_ltx2_video._prunavaed_value(),
+            choices = choices,
+            label = "VAE / Decoder",
+            multiselect = False,
+            visible = True,
+            interactive = bool(choices),
         )
 
     choices = module_choices()
@@ -310,12 +311,12 @@ def module_dropdown_update(preset: str):
         preset_model_setting(preset, "modules", "forge_additional_modules", []), choices
     )
     return gr.update(
-        value=value,
-        choices=choices,
-        label="VAE / Text Encoder",
-        multiselect=True,
-        visible=preset not in NATIVE_PIPELINE_PRESETS,
-        interactive=bool(choices) and preset not in NATIVE_PIPELINE_PRESETS,
+        value = value,
+        choices = choices,
+        label = "VAE / Text Encoder",
+        multiselect = True,
+        visible = preset not in NATIVE_PIPELINE_PRESETS,
+        interactive = bool(choices) and preset not in NATIVE_PIPELINE_PRESETS,
     )
 
 
@@ -541,7 +542,7 @@ def dtype_change(dtype: str, preset: str, save=True, refresh=True) -> bool:
     return True
 
 
-def restore_standard_preset(preset: str):
+def restore_standard_preset(preset: str, *, save=True):
     """Restore saved normal-model state instead of stale native-page inputs."""
     shared_items.refresh_checkpoints()
     choices = checkpoint_choices(
@@ -566,7 +567,8 @@ def restore_standard_preset(preset: str):
     if checkpoint:
         shared.opts.set("sd_model_checkpoint", checkpoint)
         save_preset_model_setting("checkpoint", checkpoint)
-    shared.opts.save(shared.config_filename)
+    if save:
+        shared.opts.save(shared.config_filename)
     refresh_model_loading_parameters(refresh=bool(checkpoint))
 
 
@@ -575,6 +577,18 @@ def get_a1111_ui_component(tab: str, label: str) -> gr.components.Component:
     for f in fields:
         if f.label == label or f.api == label:
             return f.component
+
+
+def preset_value_delta(updates, current_values):
+    """Suppress equal scalar value-only updates; keep schema changes explicit."""
+    for index, current in current_values.items():
+        update = updates[index]
+        if (type(update) is dict and update.get("__type__") == "update"
+                and set(update) == {"__type__", "value"} and update["value"] == current
+                and type(current) is type(update["value"])
+                and type(current) in (str, int, float, bool)):
+            updates[index] = gr.skip()
+    return updates
 
 
 def forge_main_entry():
@@ -673,17 +687,29 @@ def forge_main_entry():
         updates.append(f'<span data-forge-architecture="{html.escape(preset, quote=True)}"></span>')
         return updates
 
+    # Only compare scalar controls whose updates need no schema changes.
+    # Values come from this browser, not from a shared server-side UI cache.
+    delta_components = [ui_txt2img_steps, *hires_preset_fields.values()]
+    delta_indices = [index for index, component in enumerate(output_targets)
+                     if component is not None and any(component is field for field in delta_components)]
+
     # Commit preset and model state together, under the generation queue lock.
-    def apply_preset(name):
+    def apply_preset(name, *current_values):
         if name not in _presets:
             return [gr.skip() for _ in output_targets]
         preset = preset_architecture(name)
         if name != selected_preset_name():
             shared.opts.set("forge_preset_name", name)
             shared.opts.set("forge_preset", preset)
-            shared.opts.save(shared.config_filename)
-            _load_presets(None, None, None, preset)
-        return preset_updates(preset)
+            if _load_presets is _NATIVE_LOAD_PRESETS and restore_standard_preset is _NATIVE_RESTORE_PRESET:
+                try:
+                    _load_presets(None, None, None, preset, save=False)
+                finally:
+                    shared.opts.save(shared.config_filename)
+            else:
+                shared.opts.save(shared.config_filename)
+                _load_presets(None, None, None, preset)
+        return preset_value_delta(preset_updates(preset), dict(zip(delta_indices, current_values)))
 
     def checkpoint_update(preset, checkpoint, t2i_cfg, hr_cfg, i2i_cfg):
         if preset != selected_preset_name():
@@ -693,13 +719,13 @@ def forge_main_entry():
     # Only user input may commit a preset or reset generation fields.
     # A freshly connected browser must not enqueue a model change or wait
     # for an hours-long generation before its workspace can hydrate.
-    ui_forge_preset.input(wrap_queued_call(apply_preset), inputs=[ui_forge_preset], outputs=output_targets, queue=False, show_progress=False).then(js="clickLoraRefresh", fn=None, queue=False, show_progress=False)
+    ui_forge_preset.input(wrap_queued_call(apply_preset), inputs=[ui_forge_preset, *[output_targets[index] for index in delta_indices]], outputs=output_targets, queue=False, show_progress=False).then(js="clickLoraRefresh", fn=None, queue=False, show_progress=False)
     ui_checkpoint.input(wrap_queued_call(checkpoint_update),
-                        inputs=[ui_forge_preset, ui_checkpoint, ui_txt2img_cfg, ui_txt2img_hr_cfg, ui_img2img_cfg],
-                        outputs=output_targets, queue=False, show_progress=False)
+                        inputs = [ui_forge_preset, ui_checkpoint, ui_txt2img_cfg, ui_txt2img_hr_cfg, ui_img2img_cfg],
+                        outputs = output_targets, queue=False, show_progress=False)
     preset_hydrated = gr.HTML("", elem_id="forge_preset_hydrated", elem_classes=["forge-workspace-hidden"])
     preset_initialize = gr.Button("Initialize preset", elem_id="forge_preset_initialize",
-                                  elem_classes=["forge-workspace-hidden"])
+                                  elem_classes = ["forge-workspace-hidden"])
 
     def hydrate_preset(browser_preset):
         # Use the existing model list and initialize only this browser's
@@ -726,20 +752,20 @@ def forge_main_entry():
     # Let Gradio run first-session hydration after its client is mounted. Keep
     # the explicit event for an in-document remount after the initial load.
     preset_initialize.click(hydrate_preset, inputs=[ui_forge_preset], outputs=[ui_forge_preset, *output_targets, preset_hydrated],
-                            queue=False, show_progress=False, api_name="forge_initialize_preset", trigger_mode="once")
+                            queue = False, show_progress=False, api_name="forge_initialize_preset", trigger_mode="once")
     Context.root_block.load(hydrate_preset, inputs=[ui_forge_preset], outputs=[ui_forge_preset, *output_targets, preset_hydrated],
-                            queue=False, show_progress=False, api_name=False)
+                            queue = False, show_progress=False, api_name=False)
 
     for tab_id in PRESET_TAB_IDS:
         tab = native_tabs.get(tab_id)
         if tab is None:
             continue
         ui_forge_preset.change(
-            fn=lambda preset, tab_id=tab_id: gr.update(visible=preset_tab_visible(tab_id, preset_architecture(preset))),
-            inputs=[ui_forge_preset],
-            outputs=[tab],
-            queue=False,
-            show_progress=False,
+            fn = lambda preset, tab_id=tab_id: gr.update(visible=preset_tab_visible(tab_id, preset_architecture(preset))),
+            inputs = [ui_forge_preset],
+            outputs = [tab],
+            queue = False,
+            show_progress = False,
         )
 
     from modules import ui_ltx2_video
@@ -752,7 +778,7 @@ def forge_main_entry():
         refresh_model_loading_parameters()
 
 
-def _load_presets(ui_checkpoint: str, ui_vae: list[str], ui_forge_unet_dtype: str, ui_forge_preset: str):
+def _load_presets(ui_checkpoint: str, ui_vae: list[str], ui_forge_unet_dtype: str, ui_forge_preset: str, *, save=True):
     from modules import ui_ideogram, ui_ltx2_video
 
     ui_ltx2_video.unload()
@@ -768,10 +794,17 @@ def _load_presets(ui_checkpoint: str, ui_vae: list[str], ui_forge_unet_dtype: st
             logger.debug("No Forge image model needed unloading before native pipeline", exc_info=True)
         native_checkpoint = native_model_value(ui_forge_preset)
         if native_checkpoint:
-            checkpoint_change(native_checkpoint, ui_forge_preset, save=True, refresh=False)
+            checkpoint_change(native_checkpoint, ui_forge_preset, save=save, refresh=False)
         return
 
-    restore_standard_preset(ui_forge_preset)
+    if save:
+        restore_standard_preset(ui_forge_preset)
+    else:
+        restore_standard_preset(ui_forge_preset, save=False)
+
+
+_NATIVE_LOAD_PRESETS = _load_presets
+_NATIVE_RESTORE_PRESET = restore_standard_preset
 
 
 def on_preset_change(preset: str, checkpoint_override: str | None = None, *, apply_global=True, current_cfg=None):
@@ -866,10 +899,10 @@ def on_preset_change(preset: str, checkpoint_override: str | None = None, *, app
     return [
         # ui_checkpoint, ui_vae, ui_forge_unet_dtype, ui_forge_vram_mode
         gr.skip() if checkpoint_override is not None else gr.update(
-            value=checkpoint_value_for_preset(preset, checkpoint_list),
-            choices=checkpoint_list,
-            label=checkpoint_label(preset),
-            interactive=bool(checkpoint_list),
+            value = checkpoint_value_for_preset(preset, checkpoint_list),
+            choices = checkpoint_list,
+            label = checkpoint_label(preset),
+            interactive = bool(checkpoint_list),
         ),
         module_dropdown_update(preset),
         gr.update(value=preset_model_setting(preset, "dtype", "forge_unet_storage_dtype", "Automatic"), visible=not native_pipeline, interactive=not native_pipeline),

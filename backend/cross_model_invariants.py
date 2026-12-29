@@ -34,8 +34,8 @@ def native_text_cache(model, latent, context, options, extra):
 
 
 @contextmanager
-def wan_context_scope(context, options):
-    token = _WAN_CONTEXT.set((context, options))
+def wan_context_scope(context, options, vision_stamp=None):
+    token = _WAN_CONTEXT.set((context, options, vision_stamp))
     try:
         yield
     finally:
@@ -45,3 +45,27 @@ def wan_context_scope(context, options):
 def wan_context_options(context):
     state = _WAN_CONTEXT.get()
     return state[1] if state is not None and state[0] is context else None
+
+
+def wan_vision_options(context):
+    state = _WAN_CONTEXT.get()
+    return (state[1], state[2]) if state is not None and state[0] is context and state[2] is not None else (None, None)
+
+
+def inactive_native_context(model, x):
+    """Admit PiD only when its original window handler will not split x."""
+    from backend.args import dynamic_args
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    handler = dynamic_args.context_handler
+    if handler is None:
+        return True
+    if (not single_gpu_flag("krea_comfy_memory") or type(x) is not torch.Tensor
+            or x.ndim != 4 or type(model).__module__ != "backend.nn.pixeldit.pid"):
+        return False
+    from backend.nn.pixeldit.pid import PidNet
+    from backend.misc.context_windows import IndexListContextHandler, _NATIVE_SHOULD_USE_CONTEXT
+    return (type(model) is PidNet and type(handler) is IndexListContextHandler
+            and getattr(handler.should_use_context, "__func__", None) is _NATIVE_SHOULD_USE_CONTEXT
+            and type(handler.dim) is int and 0 <= handler.dim < x.ndim
+            and type(handler.context_length) is int and handler.context_length > 0
+            and x.shape[handler.dim] <= handler.context_length)

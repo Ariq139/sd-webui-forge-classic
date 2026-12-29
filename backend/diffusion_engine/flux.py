@@ -59,9 +59,10 @@ class Flux(ForgeDiffusionEngine):
 
     @torch.inference_mode()
     def get_learned_conditioning(self, prompt: "SdConditioning"):
-        memory_management.load_model_gpu(self.forge_objects.clip.patcher)
-        _, pooled_l = self.text_processing_engine_l(prompt)
-        cond_t5 = self.text_processing_engine_t5(prompt)
+        from backend.text_processing.embedding_residency import text_encoder_scope
+        with text_encoder_scope(self.forge_objects.clip.patcher, self.text_processing_engine_t5.text_encoder, "t5xxl"):
+            _, pooled_l = self.text_processing_engine_l(prompt)
+            cond_t5 = self.text_processing_engine_t5(prompt)
         cond = dict(crossattn=cond_t5, vector=pooled_l)
 
         if self.use_distilled_cfg_scale:

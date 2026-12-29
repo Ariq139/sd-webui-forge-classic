@@ -50,7 +50,11 @@ def run_prefix_block(block, x, pe, attn_fn, prefix, options, context_info, compu
     # Kernel-affecting modes are not covered by parameter versions alone.
     stamp = (stamp, tuple((getattr(layer, "quant_format", None),
                            getattr(layer, "_full_precision_mm", None)) for layer in block.modules()))
-    entry = cache.entries.get(key)
+    entry = cache.get_tiered(key, x.device)
+    if entry is None and cache.host_tier is not None and key in cache.host_tier.entries:
+        # The exact CPU owner is valid but restoration did not fit today.
+        # Do not recapture a second copy on every temporary admission failure.
+        return ordinary()
     if entry is not None:
         old_stamp, old_owners, prefix_k, prefix_v, prefix_out = entry
         if old_stamp != stamp or any(owner() is None for owner in old_owners):
@@ -73,8 +77,8 @@ def run_prefix_block(block, x, pe, attn_fn, prefix, options, context_info, compu
                     keys = torch.cat((prefix_k, k), dim=1)
                     values = torch.cat((prefix_v, v), dim=1)
                     return attention_function(q.flatten(2), keys.flatten(2), values.flatten(2), heads,
-                        mask=None, causal=False, transformer_options=options,
-                        preferred_attention=preferred_attention)
+                        mask = None, causal=False, transformer_options=options,
+                        preferred_attention = preferred_attention)
 
                 return compute(target, pe[:, prefix:].contiguous(), attend, 0, True)
 
@@ -101,7 +105,7 @@ def run_prefix_block(block, x, pe, attn_fn, prefix, options, context_info, compu
         if captured is None and optional_invariant_room(cache, x.device, size):
             captured = try_readonly_optional(
                 lambda: (k[:, :prefix].contiguous().clone(), v[:, :prefix].contiguous().clone()),
-                feature=_FEATURE)
+                feature = _FEATURE)
         return result
 
     result = compute(x, pe, capture, prefix, True)

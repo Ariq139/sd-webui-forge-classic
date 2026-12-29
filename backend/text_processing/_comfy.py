@@ -29,6 +29,10 @@ def gen_empty_tokens(special_tokens: dict[str, int], length: int) -> list[int]:
 
 class ClipTokenWeightEncoder:
     def encode_token_weights(self: "SDClipModel", token_weight_pairs: TOKEN_WEIGHTS):
+        from backend.text_processing.token_cache import lookup, remember
+        ticket, cached = lookup(self, token_weight_pairs)
+        if cached is not None:
+            return cached
         to_encode = []
         max_token_len = 0
         has_weights = False
@@ -79,6 +83,7 @@ class ClipTokenWeightEncoder:
                 extra[k] = v
 
             r = r + (extra,)
+        remember(self, ticket, r)
         return r
 
 
@@ -135,7 +140,11 @@ class SDClipModel(torch.nn.Module, ClipTokenWeightEncoder):
         attention_masks = []
         num_tokens = []
 
-        for x in tokens:
+        from backend.text_processing.embedding_residency import active_binding, lookup_rows, rectangular_tokens
+        scoped = active_binding(self) is not None
+        shared_embeds = lookup_rows(self, tokens, device) if scoped and rectangular_tokens(tokens) else None
+
+        for row_index, x in enumerate(tokens):
             attention_mask = []
             tokens_temp = []
             other_embeds = []
@@ -163,8 +172,13 @@ class SDClipModel(torch.nn.Module, ClipTokenWeightEncoder):
                     other_embeds.append((index, y))
                 index += 1
 
-            tokens_embed = torch.tensor([tokens_temp], device=device, dtype=torch.long)
-            tokens_embed = self.transformer.get_input_embeddings()(tokens_embed).to(dtype=torch.float32)
+            if shared_embeds is not None:
+                tokens_embed = shared_embeds[row_index:row_index + 1]
+            elif scoped:
+                tokens_embed = lookup_rows(self, [tokens_temp], device)
+            else:
+                tokens_embed = torch.tensor([tokens_temp], device=device, dtype=torch.long)
+                tokens_embed = self.transformer.get_input_embeddings()(tokens_embed).to(dtype=torch.float32)
             index = 0
             pad_extra = 0
             embeds_info = []
@@ -201,7 +215,10 @@ class SDClipModel(torch.nn.Module, ClipTokenWeightEncoder):
                     memory_management.logger.warning("Shape mismatch when applying embedding, embedding will be ignored ({} != {})".format(emb.shape[-1], tokens_embed.shape[-1]))
 
             if pad_extra > 0:
-                padd_embed = self.transformer.get_input_embeddings()(torch.tensor([[self.special_tokens["pad"]] * pad_extra], device=device, dtype=torch.long)).to(dtype=torch.float32)
+                if scoped:
+                    padd_embed = lookup_rows(self, [[self.special_tokens["pad"]] * pad_extra], device)
+                else:
+                    padd_embed = self.transformer.get_input_embeddings()(torch.tensor([[self.special_tokens["pad"]] * pad_extra], device=device, dtype=torch.long)).to(dtype=torch.float32)
                 tokens_embed = torch.cat([tokens_embed, padd_embed], dim=1)
                 attention_mask = attention_mask + [0] * pad_extra
 
@@ -209,10 +226,12 @@ class SDClipModel(torch.nn.Module, ClipTokenWeightEncoder):
             attention_masks.append(attention_mask)
             num_tokens.append(sum(attention_mask))
 
-        return torch.cat(embeds_out), torch.tensor(attention_masks, device=device, dtype=torch.long), num_tokens, embeds_info
+        embeds = shared_embeds if shared_embeds is not None else torch.cat(embeds_out)
+        return embeds, torch.tensor(attention_masks, device=device, dtype=torch.long), num_tokens, embeds_info
 
     def forward(self, tokens):
-        device = self.transformer.get_input_embeddings().weight.device
+        from backend.text_processing.embedding_residency import execution_device
+        device = execution_device(self)
 
         embeds, attention_mask, num_tokens, embeds_info = self.process_tokens(tokens, device)
 

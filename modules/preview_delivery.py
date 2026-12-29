@@ -23,17 +23,28 @@ class PreviewCache:
             self.task = task
             self.epoch += 1
 
-    def encode(self, task, frame, image, fmt, side=None):
+    def encode(self, task, frame, image, fmt, side=None, *, wait=True):
         # The caller captured the image and frame ID together. Keep only
         # encoded bytes, not PIL images or GPU tensors.
         key = (frame, fmt, side)
-        # Serialize encoders, not task transitions. Clearing a finished
-        # task must not wait for a potentially expensive PIL encode.
-        with self.encode_lock:
+        # Cached responses must not wait for a different preview to encode.
+        with self.lock:
+            if self.task != task:
+                return None
+            epoch = self.epoch
+            value = self.entries.get(key)
+            if value is not None:
+                self.entries.move_to_end(key)
+                return value
+
+        # Serialize only cache misses. A task transition may occur while
+        # waiting, including reuse of a legacy task ID.
+        if not self.encode_lock.acquire(blocking=wait):
+            return None
+        try:
             with self.lock:
-                if self.task != task:
+                if self.task != task or self.epoch != epoch:
                     return None
-                epoch = self.epoch
                 value = self.entries.get(key)
                 if value is not None:
                     self.entries.move_to_end(key)
@@ -71,6 +82,8 @@ class PreviewCache:
                     self.entries[key] = value
                     self.used += size
                 return value
+        finally:
+            self.encode_lock.release()
 
 
 previews = PreviewCache()

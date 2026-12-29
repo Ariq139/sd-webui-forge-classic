@@ -47,6 +47,31 @@ def torch_gc(force=True):
     memory_management.soft_empty_cache(force=force)
 
 
+_NATIVE_TORCH_GC = torch_gc
+
+
+def can_reuse_job_allocator():
+    """Conservative admission for skipping a duplicate UI-job allocator trim."""
+    if torch_gc is not _NATIVE_TORCH_GC or not torch.cuda.is_initialized():
+        return False
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    from modules.batch_resources import keep_idle_allocator
+
+    if (not single_gpu_flag("memory_safeguards") or device.type != "cuda"
+            or torch.version.hip is not None or memory_management.DISABLE_SMART_MEMORY
+            or memory_management.signal_empty_cache):
+        return False
+    try:
+        if torch.cuda.device_count() != 1 or memory_management.host_pressure_level(force=True):
+            return False
+        free, _ = torch.cuda.mem_get_info(device)
+        stats = torch.cuda.memory_stats(device)
+        cached = stats["reserved_bytes.all.current"] - stats["active_bytes.all.current"]
+        return cached >= 0 and keep_idle_allocator(free, memory_management.minimum_inference_memory(), cached)
+    except (RuntimeError, OSError, KeyError, ValueError):
+        return False
+
+
 def autocast(*args, **kwargs):
     return contextlib.nullcontext()
 

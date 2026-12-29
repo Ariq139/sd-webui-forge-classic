@@ -160,6 +160,10 @@ class IntegratedChromaTransformer2DModel(nn.Module):
         attn_mask: torch.Tensor = None,
     ) -> torch.Tensor:
         patches_replace = transformer_options.get("patches_replace", {})
+        from backend.extended_stage_graphs import requested, try_flux_single_graph
+        from backend.stage_runtime import try_stage_graph
+        stage_graph = requested(self, transformer_options, not patches_replace and control is None
+                                and attn_mask is None and not self.skip_mmdit and not self.skip_dit)
 
         img = self.img_in(img)
 
@@ -174,7 +178,17 @@ class IntegratedChromaTransformer2DModel(nn.Module):
 
         mod_vectors = self.distilled_guidance_layer(input_vec)
 
-        txt = self.txt_in(txt)
+        from backend.cross_model_invariants import native_text_cache
+        from backend.single_gpu_fastpaths import single_gpu_flag
+        if (single_gpu_flag("krea_comfy_memory") and type(self) is IntegratedChromaTransformer2DModel
+                and getattr(self.forward_orig, "__func__", None) is _NATIVE_CHROMA_FORWARD_ORIG
+                and attn_mask is None and native_text_cache(self, img, txt, transformer_options, {"control": control})):
+            from backend.sampling.invariant_cache import cached_invariant
+            txt = cached_invariant(self, "chroma_text_projection", txt, transformer_options,
+                                   lambda: self.txt_in(txt), clone=True, bounded=True,
+                                   geometry = (img.dtype, img.device), dependencies=(self.txt_in,))
+        else:
+            txt = self.txt_in(txt)
 
         ids = torch.cat((txt_ids, img_ids), dim=1)
         pe = self.pe_embedder(ids)
@@ -214,7 +228,10 @@ class IntegratedChromaTransformer2DModel(nn.Module):
                             img += add.to(img.device) if shard else add
 
         img = fp16_fix(img)
+        text_tokens = txt.shape[1]
         img = torch.cat((txt, img), 1)
+        if not shard:
+            del txt
 
         transformer_options["total_blocks"] = len(self.single_blocks)
         transformer_options["block_type"] = "single"
@@ -224,6 +241,13 @@ class IntegratedChromaTransformer2DModel(nn.Module):
             transformer_options["block_index"] = i
             if i not in self.skip_dit:
                 single_mod = self.get_modulations(mod_vectors, "single", idx=i)
+                if stage_graph:
+                    graphed = try_stage_graph(block, img, lambda prefetch:
+                        try_flux_single_graph(self, block, i, img, single_mod, pe, transformer_options, prefetch=prefetch))
+                    if graphed is not None:
+                        img = graphed
+                        del graphed
+                        continue
                 if ("single_block", i) in blocks_replace:
 
                     def block_wrap(args):
@@ -242,9 +266,9 @@ class IntegratedChromaTransformer2DModel(nn.Module):
                     if i < len(control_o):
                         add = control_o[i]
                         if add is not None:
-                            img[:, txt.shape[1] :, ...] += add.to(img.device) if shard else add
+                            img[:, text_tokens :, ...] += add.to(img.device) if shard else add
 
-        img = img[:, txt.shape[1] :, ...]
+        img = img[:, text_tokens :, ...]
         if hasattr(self, "final_layer"):
             if shard:
                 img, mod_vectors = img.to(shard[0]), mod_vectors.to(shard[0])
@@ -272,3 +296,8 @@ class IntegratedChromaTransformer2DModel(nn.Module):
         txt_ids = torch.zeros((bs, context.shape[1], 3), device=x.device, dtype=x.dtype)
         out = self.forward_orig(img, img_ids, context, txt_ids, timestep, guidance or torch.zeros_like(timestep), control, transformer_options, attn_mask=kwargs.get("attention_mask", None))
         return rearrange(out, "b (h w) (c ph pw) -> b c (h ph) (w pw)", h=h_len, w=w_len, ph=self.patch_size, pw=self.patch_size)[:, :, :h, :w]
+
+
+_NATIVE_CHROMA_FORWARD_ORIG = IntegratedChromaTransformer2DModel.forward_orig
+
+_NATIVE_CHROMA_FORWARD = IntegratedChromaTransformer2DModel.forward

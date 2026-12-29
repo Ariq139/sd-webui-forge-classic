@@ -690,9 +690,9 @@ function renderMobilePager(tab, record, restoring) {
     if (bar.children[2].disabled !== nextDisabled) bar.children[2].disabled = nextDisabled;
 }
 
-function observeGenerationReceipts() {
+function observeGenerationReceipts(tabs = ["txt2img", "img2img"]) {
     if (!recoveryScriptsReady || typeof forgeWorkspaceStore !== "function") return;
-    for (const tab of ["txt2img", "img2img"]) {
+    for (const tab of tabs) {
         const log = gradioApp().getElementById("html_log_" + tab);
         const marker = log?.querySelector("[data-forge-result]");
         if (marker) {
@@ -818,8 +818,10 @@ function restoreProgressAfterPageResume(reload = false) {
 }
 
 function reconcileRecoveryMounts() {
-    forgeSyncStartupIndicator();
-    if (!recoveryScriptsReady || typeof forgeWorkspaceStore !== "function") return;
+    if (!recoveryScriptsReady || typeof forgeWorkspaceStore !== "function") {
+        forgeSyncStartupIndicator();
+        return;
+    }
     forgeEnsurePresetHydration();
     forgeSyncStartupIndicator();
     if (!recoveryOptionsReady || recoveryMountTimer !== null) return;
@@ -833,7 +835,23 @@ function reconcileRecoveryMounts() {
 
 onUiUpdate(reconcileRecoveryMounts);
 onUiTabChange(forgeSyncStartupIndicator);
-onAfterUiUpdate(observeGenerationReceipts);
+// Reconcile only generation panels touched by a DOM update. Full scans
+// still run at startup, recovery, and explicit option changes.
+const forgeReceiptTabs = new Set();
+let forgeReceiptTimer = null;
+onUiUpdate(records => {
+    for (const tab of ["txt2img", "img2img"]) {
+        if (forgeUiMutationTouches(records, `#html_log_${tab}, #${tab}_gallery_container, #${tab}_gallery, #image_buttons_${tab}`))
+            forgeReceiptTabs.add(tab);
+    }
+    if (!forgeReceiptTabs.size || forgeReceiptTimer !== null) return;
+    forgeReceiptTimer = setTimeout(() => {
+        forgeReceiptTimer = null;
+        const tabs = Array.from(forgeReceiptTabs);
+        forgeReceiptTabs.clear();
+        observeGenerationReceipts(tabs);
+    }, 0);
+});
 onOptionsChanged(() => {
     for (const tab of ["txt2img", "img2img"]) {
         const gallery = completedGalleries[tab];
@@ -958,7 +976,9 @@ function forgeScheduleScrollableTabs() {
 
 window.addEventListener("resize", forgeScheduleScrollableTabs);
 window.addEventListener("forge-scripts-ready", forgeScheduleScrollableTabs);
-if (typeof onUiUpdate === "function") onUiUpdate(forgeScheduleScrollableTabs);
+if (typeof onUiUpdate === "function") onUiUpdate(records => {
+    if (forgeUiMutationTouches(records, ".tab-wrapper, #forge_preset_architecture")) forgeScheduleScrollableTabs();
+});
 if (typeof onUiLoaded === "function") onUiLoaded(forgeScheduleScrollableTabs);
 if (typeof onUiTabChange === "function") onUiTabChange(forgeScheduleScrollableTabs);
 document.addEventListener("click", event => {
@@ -1063,6 +1083,7 @@ let forgeSettingsRetry = null;
 function load_webui_settings() {
     const json_elem = gradioApp().getElementById("settings_json");
     const textarea = json_elem?.querySelector("textarea");
+    if (textarea && forgeSettingsTextarea === textarea) return;
     let values = null;
     try { values = JSON.parse(textarea?.value || "null"); } catch (_) {}
     if (!textarea || !values || typeof values !== "object" || Array.isArray(values) || !Object.keys(values).length) {
@@ -1072,7 +1093,6 @@ function load_webui_settings() {
         }, 100);
         return;
     }
-    if (forgeSettingsTextarea === textarea) return;
     forgeSettingsTextarea = textarea;
     opts = values;
 

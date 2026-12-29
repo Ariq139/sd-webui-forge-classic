@@ -147,3 +147,32 @@ def try_native_cutlass(source, weight, scale, bias, convrot, cache, cuda, *, des
     if out is None:
         cache.pop(row_key(source, convrot, stream), None)
     return out
+
+
+def eager_int8_epilogue(acc, row_scale, weight_scale, bias, dtype):
+    combined = row_scale.to(device=acc.device, dtype=torch.float32) * weight_scale
+    output = (acc.float() * combined).to(dtype)
+    if bias is not None:
+        output = output + bias.to(device=output.device, dtype=dtype).reshape(1, -1)
+    return output
+
+
+def bounded_int8_row_chunks(m, n, max_bytes=32 * 1024**2):
+    """Keep GEMM row alignment and avoid a very short final CUDA tile."""
+    if m < 64 or m % 8 or n <= 0 or m * n * 4 <= max_bytes:
+        return None
+    limit = min(m, max_bytes // (n * 4))
+    limit -= limit % 8
+    if limit < 32:
+        return None
+    chunks = []
+    start = 0
+    while start < m:
+        end = min(m, start + limit)
+        if 0 < m - end < 32:
+            end = m - 32
+        if end - start < 32:
+            return None
+        chunks.append((start, end))
+        start = end
+    return chunks if len(chunks) > 1 else None

@@ -246,7 +246,7 @@ from backend.performance_profile import configure_performance, detect_hardware, 
 
 primary_device = get_torch_device()
 hardware = detect_hardware(torch, ck, primary_device,
-                           vram_bytes=int(total_vram * 1024**2), ram_bytes=int(total_ram * 1024**2))
+                           vram_bytes = int(total_vram * 1024**2), ram_bytes=int(total_ram * 1024**2))
 additional_devices = {}
 if not args.disable_auto_performance and not args.deterministic and primary_device.type in ("cuda", "xpu"):
     # Probe only the devices selected for this job, never enlist an idle GPU.
@@ -264,7 +264,7 @@ if not args.disable_auto_performance and not args.deterministic and primary_devi
             if device == primary_device or str(device) in additional_devices or not 0 <= device.index < api.device_count():
                 continue
             additional_devices[str(device)] = detect_hardware(
-                torch, ck, device, vram_bytes=get_total_memory(device), ram_bytes=int(total_ram * 1024**2))
+                torch, ck, device, vram_bytes = get_total_memory(device), ram_bytes=int(total_ram * 1024**2))
         except (RuntimeError, AttributeError, TypeError, ValueError, AssertionError):
             logger.warning("Performance capability probe unavailable for %s; retaining baseline on that device", value)
 profile = configure_performance(args, **hardware, device_key=str(primary_device), additional_devices=additional_devices)
@@ -532,6 +532,14 @@ def bake_gguf_model(model, *, defer_cpu=False):
                 and not getattr(module, "bias_function", None)}
     else:
         lazy = set()
+    # A scoped, preserved GGUF token table is decoded from selected CPU
+    # rows. Do not bake the complete table after its storage was budgeted.
+    for name, _ in applied_scope(model):
+        if name.endswith((".model.embed_tokens", ".transformer.shared")):
+            layer = model.get_submodule(name)
+            weight = getattr(layer, "weight", None)
+            if weight is not None and getattr(weight, "_forge_preserved_embedding_fp16", False):
+                lazy.add(id(weight))
     for p in model.parameters():
         gguf_cls = getattr(p, "gguf_cls", None)
         if gguf_cls is not None:
@@ -662,10 +670,11 @@ class LoadedModel:
 
     def model_unload(self, memory_to_free=None, unpatch_weights=True):
         self._resident_state = None
-        # At severe host pressure, an inactive immutable text encoder can
-        # become pageable file-backed storage rather than anonymous RAM.
-        spill_encoder = unpatch_weights and host_pressure_level() >= 2 and encoder_spill_eligible(self.model)
-        if spill_encoder:
+        # At severe host pressure, inactive auxiliary weights may become
+        # pageable file-backed storage rather than anonymous RAM. Only the
+        # existing text-encoder policy may force a full unload.
+        spill_idle = unpatch_weights and host_pressure_level() >= 2 and idle_spill_eligible(self.model)
+        if spill_idle and encoder_spill_eligible(self.model):
             memory_to_free = None
         if hasattr(self.model, "resident_devices"):
             memory_to_free = None
@@ -675,8 +684,8 @@ class LoadedModel:
                 if freed >= memory_to_free:
                     return False
         self.model.detach(unpatch_weights)
-        if spill_encoder:
-            spill_text_encoder(self.model)
+        if spill_idle:
+            spill_idle_weights(self.model)
         if self.model_finalizer is not None:
             self.model_finalizer.detach()
         self.model_finalizer = None
@@ -763,7 +772,7 @@ def reconcile_placement_scope(patcher, *, force_full_load=False):
         patcher.detach()
     root._forge_placement_scope = desired
     if desired:
-        logger.info("Scoped placement: %.0f MiB of unused weights remain on CPU",
+        logger.info("Scoped placement: %.0f MiB of weights excluded from GPU placement remain on CPU",
                     sum(size for _, size in desired) / 1024**2)
 
 
@@ -864,7 +873,7 @@ def load_models_gpu(models: list["ModelPatcher"], memory_required: float = 0, fo
         for loaded in list(current_loaded_models):
             patcher = loaded.model
             if (patcher is not None and id(patcher.model) not in target_models
-                    and encoder_spill_eligible(patcher)
+                    and idle_spill_eligible(patcher)
                     and all(p.device.type == "cpu" for p in patcher.model.parameters())):
                 if loaded.model_unload():
                     current_loaded_models.remove(loaded)
@@ -908,9 +917,9 @@ def load_models_gpu(models: list["ModelPatcher"], memory_required: float = 0, fo
                 if model_to_unload.model_finalizer is not None:
                     model_to_unload.model_finalizer.detach()
 
-    # Repeated positive/negative conditioning often requests an already
-    # fully resident encoder. Skip redundant eviction/allocator passes only
-    # when driver-free memory alone meets the complete original reserve.
+    # Repeated conditioning or native VAE phase calls may request an already
+    # fully resident active scope. Skip redundant eviction/allocator passes
+    # only when driver-free memory alone meets the complete original reserve.
     if (len(models_to_load) == 1 and not force_patch_weights and not force_full_load
             and not DISABLE_SMART_MEMORY and not signal_empty_cache):
         loaded = models_to_load[0]
@@ -918,7 +927,9 @@ def load_models_gpu(models: list["ModelPatcher"], memory_required: float = 0, fo
             from backend.patcher.clip import JointTextEncoder
             from backend.patcher.base import ModelPatcher
             from modules.batch_resources import current_bulk
-            if (type(loaded.model) is ModelPatcher and type(loaded.model.model) is JointTextEncoder
+            from backend.vae_phase_placement import vae_placement_plan
+            if (type(loaded.model) is ModelPatcher
+                    and (type(loaded.model.model) is JointTextEncoder or vae_placement_plan(loaded.model) is not None)
                     and current_bulk() is None and not loaded.model.patches
                     and not loaded.model.force_cast_weights and loaded.resident_unchanged()
                     and loaded.model_memory_required(loaded.device) == 0
@@ -1863,11 +1874,68 @@ def encoder_spill_eligible(patcher):
                    for m in patcher.model.modules())
 
 
-def spill_text_encoder(patcher):
+def idle_denoiser_spill_eligible(patcher):
+    """Only inactive exact native denoisers, never force a full unload."""
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    if not single_gpu_flag("krea_comfy_memory"):
+        return False
+    from backend.patcher.base import ModelPatcher
+    from backend.patcher.unet import UnetPatcher
+    from backend.modules.k_model import KModel
+    from backend.stage_architectures import stage_roots
+    from backend.args import dynamic_args
+    from backend.sampling.invariant_cache import cache_dependencies_safe
+    if (type(patcher) not in (ModelPatcher, UnetPatcher) or type(patcher.model) is not KModel
+            or not stage_roots(patcher.model.diffusion_model)
+            or patcher.offload_device.type != "cpu" or patcher.patches or patcher.backup
+            or patcher.weight_wrapper_patches or patcher.object_patches or patcher.object_patches_backup
+            or patcher.force_cast_weights or patcher.weight_inplace_update
+            or patcher.model_options != {"transformer_options": {}}
+            or getattr(patcher, "extra_model_patchers_during_sampling", None)
+            or getattr(patcher, "controlnet_linked_list", None)
+            or getattr(patcher, "extra_concat_condition", None) is not None
+            or getattr(patcher.model.diffusion_model, "_anima_shard_devices", None)
+            or dynamic_args.ref_latents or dynamic_args.is_referencing or dynamic_args.context_handler is not None
+            or any(getattr(torch.nn.modules.module, name, {}) for name in
+                   ("_global_parameter_registration_hooks", "_global_module_registration_hooks",
+                    "_global_buffer_registration_hooks"))):
+        return False
+    return cache_dependencies_safe(patcher.model) and not any(
+        getattr(m, "weight_function", None) or getattr(m, "bias_function", None)
+        or getattr(m, "forge_force_cast_weights", False) for m in patcher.model.modules())
+
+
+def idle_spill_eligible(patcher):
+    if encoder_spill_eligible(patcher) or idle_denoiser_spill_eligible(patcher):
+        return True
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    from backend.patcher.base import ModelPatcher
+    from backend.vae_phase_policy import phase_kind
+    if (not single_gpu_flag("krea_comfy_memory") or type(patcher) is not ModelPatcher
+            or phase_kind(patcher.model) != "auxiliary" or patcher.offload_device.type != "cpu"
+            or patcher.model.training or patcher.patches or patcher.weight_wrapper_patches
+            or patcher.backup or patcher.object_patches or patcher.object_patches_backup
+            or patcher.force_cast_weights or patcher.weight_inplace_update
+            or patcher.model_options != {"transformer_options": {}}
+            or getattr(patcher, "extra_model_patchers_during_sampling", None)):
+        return False
+    from backend.patcher.clip import JointTextEncoder
+    if type(patcher.model) is JointTextEncoder:
+        return False  # preserve the original encoder admission contract
+    from backend.sampling.invariant_cache import cache_dependencies_safe
+    return cache_dependencies_safe(patcher.model) and not any(
+        getattr(torch.nn.modules.module, name, {}) for name in
+        ("_global_parameter_registration_hooks", "_global_module_registration_hooks",
+         "_global_buffer_registration_hooks"))
+
+
+def spill_idle_weights(patcher):
     from backend.file_backed_weights import eligible_raw, plain_description, spill_weights
     from backend.operations_gguf import ParameterGGUF
     from backend.quantized_storage import packed_storage
-    if not encoder_spill_eligible(patcher) or patcher.pinned:
+    encoder = encoder_spill_eligible(patcher)
+    denoiser = not encoder and idle_denoiser_spill_eligible(patcher)
+    if not idle_spill_eligible(patcher) or patcher.pinned:
         return
     device = get_torch_device()
     if is_device_cuda(device):
@@ -1876,6 +1944,9 @@ def spill_text_encoder(patcher):
         torch.cuda.synchronize(device)
 
     def describe(parameter):
+        if not encoder and not denoiser:
+            # Only exact dense VAE parameters; no packed wrapper rebuilds.
+            return plain_description(parameter)
         if type(parameter) is ParameterGGUF:
             # Keep original GGUF mmap-backed weights rather than copying them.
             if parameter.baked and eligible_raw(parameter.data):
@@ -1889,7 +1960,14 @@ def spill_text_encoder(patcher):
 
     size = spill_weights(patcher.model, describe=describe)
     if size:
-        logger.info("Host memory pressure: file-backed %.0f MiB of inactive text encoder weights", size / 1024**2)
+        logger.info("Host memory pressure: file-backed %.0f MiB of inactive %s weights",
+                    size / 1024**2, "text encoder" if encoder else "denoiser" if denoiser else "VAE")
+
+
+def spill_text_encoder(patcher):
+    # Preserve the existing encoder-only entrypoint for external callers.
+    if encoder_spill_eligible(patcher):
+        spill_idle_weights(patcher)
 
 
 _PIN_DRAINED_DEVICES = ContextVar("forge_pin_drained_devices", default=frozenset())
@@ -1942,9 +2020,11 @@ def reclaim_host_pins():
     if trim_optional and pressure:
         from backend.text_processing.krea_text_cache import reclaim_prompt_caches
         from backend.krea_txt2img_cache import clear_persistent_krea_outputs
+        from backend.sampling.persistent_invariants import clear_persistent_invariants
         from modules.batch_resources import current_bulk, evict_bulk_graph
         reclaim_prompt_caches()
         clear_persistent_krea_outputs()
+        clear_persistent_invariants()
         bulk = current_bulk()
         if bulk is not None:
             bulk.conditions.clear()
@@ -2215,6 +2295,12 @@ def _pin_raw_memory_locked(tensor):
     if tensor.is_pinned():
         return False
 
+    from backend.file_backed_weights import is_file_backed
+    if is_file_backed(tensor):
+        # Keep private mapped pages pageable; pinning the entire file
+        # defeats its purpose and competes with bounded transfer staging.
+        return False
+
     if not tensor.is_contiguous():
         return False
 
@@ -2229,8 +2315,13 @@ def _pin_raw_memory_locked(tensor):
     # Skip pinning when host memory is low.
     virtual_memory = psutil.virtual_memory()
     ram_headroom = max(2 * 1024 * 1024 * 1024, int(virtual_memory.total * 0.05))
-    if virtual_memory.available - size < ram_headroom:
-        logger.debug("Skipping pinned-memory registration because host RAM is under pressure")
+    available = virtual_memory.available
+    from backend.memory_pressure import windows_commit_headroom
+    commit = windows_commit_headroom()
+    if commit is not None:
+        available = min(available, commit)
+    if available - size < ram_headroom:
+        logger.debug("Skipping pinned-memory registration because host RAM/commit is under pressure")
         return False
 
     ptr = tensor.data_ptr()

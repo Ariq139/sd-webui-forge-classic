@@ -44,6 +44,8 @@ def api_generation_task(task_id, job, *, allow_native=False):
         if not allow_native and opts.forge_preset in ("ltx2", "ideogram"):
             raise HTTPException(status_code=422, detail="This native preset is not supported by the standard image generation API. Use its native API endpoint or WebUI page.")
         yield
+    except scripts.ScriptInputError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     finally:
         try:
             if started:
@@ -730,12 +732,12 @@ class Api:
             current_image = encode_pil_to_base64(shared.state.current_image)
 
         response = models.ProgressResponse(
-            progress=progress,
-            eta_relative=eta_relative,
-            state=shared.state.dict(),
-            current_image=current_image,
-            textinfo=textinfo,
-            current_task=generation_progress.current_task,
+            progress = progress,
+            eta_relative = eta_relative,
+            state = shared.state.dict(),
+            current_image = current_image,
+            textinfo = textinfo,
+            current_task = generation_progress.current_task,
         )
         return redacted if generation_progress.private_state or generation_progress.task_epoch != epoch else response
 

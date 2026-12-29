@@ -219,7 +219,8 @@ def placement_evidence(model, device, revision):
         return {name: max(values) * 1.25 for name, values in entry[1].items() if len(values) >= 2}
 
 
-def adaptive_resident_set(loading, evidence, budget, streams, prefixes=("blocks.",), *, placement=None):
+def adaptive_resident_set(loading, evidence, budget, streams, prefixes=("blocks.",), *, placement=None, group_swaps=False,
+                          root_prefix="diffusion_model."):
     """Try measured swaps without increasing the baseline bytes or scratch reserve.
 
     Replay ModelPatcher.load's admission arithmetic in its original order.
@@ -258,9 +259,9 @@ def adaptive_resident_set(loading, evidence, budget, streams, prefixes=("blocks.
     scores = {}
     observed = set()
     for i, row in enumerate(loading):
-        if (row[2].startswith("diffusion_model.") and row[2].removeprefix("diffusion_model.").startswith(prefixes)
+        if (row[2].startswith(root_prefix) and row[2].removeprefix(root_prefix).startswith(prefixes)
                 and hasattr(row[3], "parameters_manual_cast")):
-            name = row[2].removeprefix("diffusion_model.")
+            name = row[2].removeprefix(root_prefix)
             score = evidence.get(name)
             if type(score) in (float, int) and isfinite(score) and score > 0:
                 scores[i] = score
@@ -289,6 +290,29 @@ def adaptive_resident_set(loading, evidence, budget, streams, prefixes=("blocks.
                 if (result is not None and result[1] <= used and result[2] <= reserve
                         and result[1] + result[2] < budget):
                     best = gain, proposal
+        # Try a bounded two-for-one exchange only if the original search stalls.
+        if best is None and group_swaps:
+            from itertools import combinations
+
+            def consider(destinations, sources):
+                nonlocal best
+                saved = sum(scores[i] for i in destinations)
+                cost = sum(scores[i] for i in sources)
+                gain = saved - cost
+                if not isfinite(gain) or saved < 1.15 * cost or (best is not None and gain <= best[0]):
+                    return
+                proposal = (selected - set(sources)) | set(destinations)
+                result = replay(proposal)
+                if (result is not None and result[1] <= used and result[2] <= reserve
+                        and result[1] + result[2] < budget):
+                    best = gain, proposal
+
+            for dst in incoming[:4]:
+                for sources in combinations(outgoing[:4], 2):
+                    consider((dst,), sources)
+            for src in outgoing[:4]:
+                for destinations in combinations(incoming[:4], 2):
+                    consider(destinations, (src,))
         if best is None:
             break
         selected = best[1]

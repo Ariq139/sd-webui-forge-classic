@@ -9,6 +9,7 @@ from backend import memory_management
 from backend.args import args as forge_args
 from backend.vae_tile_policy import fit_tiles, tile_memory, video_tile_memory, retry_tiles
 from backend.patcher.base import ModelPatcher
+from backend.vae_phase_placement import vae_residency_request
 
 
 def _quantize_fp8_vae_weights(model: torch.nn.Module, storage_dtype: torch.dtype) -> int:
@@ -129,7 +130,7 @@ def tiled_scale_multidim(samples, function, tile=(64, 64), overlap=8, upscale_am
                 output[b : b + 1] = decoded
             continue
 
-        stripe = StripeAccumulator(output[b:b+1], add=accumulate_into is not None) if stripes else None
+        stripe = StripeAccumulator(output[b:b + 1], add=accumulate_into is not None) if stripes else None
         if stripe is None:
             # Original full accumulation for 3D and unsupported geometry.
             out = output[b : b + 1].zero_() if compact_blending else torch.zeros(
@@ -190,7 +191,7 @@ def tiled_scale_multidim(samples, function, tile=(64, 64), overlap=8, upscale_am
 
                 if stripe is not None:
                     stripe.blend(ps, mask, upscaled[0], upscaled[1],
-                                 fused=single_gpu_flag("remaining_experiments"))
+                                 fused = single_gpu_flag("remaining_experiments"))
                     continue
                 o = out
                 o_d = out_div
@@ -315,30 +316,31 @@ class VAE:
         return n
 
     def _load_for_phase(self, samples, memory_used, *, encode):
-        from backend.single_gpu_fastpaths import single_gpu_flag
-        if (self.device.type != "cuda" or self.is_wan and encode
-                or not self.is_wan and not single_gpu_flag("vae_phase_residency")):
+        if self.device.type != "cuda":
             memory_management.load_models_gpu([self.patcher], memory_required=memory_used)
             return
         from backend.placement_scope import placement_scope
-        if self.is_wan:
-            from backend.wan_decode_transfer import requested_decoder_scope
-            scope = requested_decoder_scope(self, samples)
-        else:
-            from backend.vae_phase_placement import requested_2d_phase
-            scope = requested_2d_phase(self, samples, encode=encode)
-        with placement_scope(self.patcher.model, scope):
+        from backend.vae_phase_placement import requested_vae_phase, vae_placement_request
+        scope = requested_vae_phase(self, samples, encode=encode)
+        with placement_scope(self.patcher.model, scope), vae_placement_request(self, scope, encode=encode):
             memory_management.load_models_gpu([self.patcher], memory_required=memory_used)
 
     def _load_for_decode(self, samples, memory_used):
         self._load_for_phase(samples, memory_used, encode=False)
 
     def _decode_model(self, samples):
-        if not self.is_wan:
-            return self.first_stage_model.decode(samples)
-        from backend.wan_decode_transfer import single_frame_decode
-        with single_frame_decode(self, samples):
-            return self.first_stage_model.decode(samples)
+        from backend.vae_phase_placement import vae_stage_capture
+        with vae_stage_capture(self, samples, encode=False):
+            if not self.is_wan:
+                return self.first_stage_model.decode(samples)
+            from backend.wan_decode_transfer import single_frame_decode
+            with single_frame_decode(self, samples):
+                return self.first_stage_model.decode(samples)
+
+    def _encode_model(self, samples):
+        from backend.vae_phase_placement import vae_stage_capture
+        with vae_stage_capture(self, samples, encode=True):
+            return self.first_stage_model.encode(samples)
 
     def _tile_estimate(self, samples, output_device, *, encode, tile_t=None):
         if (self.device.type not in ("cuda", "xpu")
@@ -354,8 +356,8 @@ class VAE:
                 return None
             return lambda x, y: video_tile_memory(
                 samples.shape, tile_t, x, y, estimate, self.vae_dtype,
-                output_scale=ratio, output_channels=self.latent_channels if encode else self.output_channels,
-                output_on_device=same_device, downscale=encode)
+                output_scale = ratio, output_channels=self.latent_channels if encode else self.output_channels,
+                output_on_device = same_device, downscale=encode)
         if samples.ndim != 4 or not isinstance(ratio, (int, float)) or ratio <= 0:
             return None
         from backend.vae_stripes import stripe_execution_supported
@@ -363,9 +365,9 @@ class VAE:
         stripes = stripe_execution_supported(samples, (scale,), (scale,))
         return lambda x, y: tile_memory(
             samples.shape, x, y, estimate, self.vae_dtype,
-            output_scale=scale,
-            output_channels=self.latent_channels if encode else self.output_channels,
-            output_on_device=same_device, stripes=stripes)
+            output_scale = scale,
+            output_channels = self.latent_channels if encode else self.output_channels,
+            output_on_device = same_device, stripes=stripes)
 
     def _adaptive_tile_retry(self):
         from backend.single_gpu_fastpaths import single_gpu_flag
@@ -378,14 +380,16 @@ class VAE:
         transfer_enabled = single_gpu_flag("vae_host_tile_transfer")
         tiles = ((tile_y * 2, tile_x // 2), (tile_y // 2, tile_x * 2), (tile_y, tile_x))
         staged = stage_decode_tiles(samples, self.device, self.vae_dtype, tiles,
-                                    self.memory_used_decode, output_device, enabled=transfer_enabled)
+                                    self.memory_used_decode, output_device, enabled = transfer_enabled)
         reused = staged is not samples
         samples = staged
 
         def decode_fn(a):
             value = a.to(self.vae_dtype).to(self.device)
             value = own_staged_tile(value, reused)
-            return float_tile(self.first_stage_model.decode(value), output_device, enabled=transfer_enabled)
+            from backend.vae_phase_placement import vae_stage_capture
+            with vae_stage_capture(self, value, encode=False):
+                return float_tile(self.first_stage_model.decode(value), output_device, enabled=transfer_enabled)
 
         allow_pair = None
         if single_gpu_flag("remaining_experiments") and samples.ndim == 4 and self.device.type == "cuda":
@@ -402,7 +406,7 @@ class VAE:
                     estimated = 2 * self.memory_used_decode(tile.shape, self.vae_dtype)
                     return torch.cuda.mem_get_info(self.device)[0] >= 512 * 1024**2 + estimated
         common = dict(upscale_amount=self.upscale_ratio, out_channels=self.output_channels,
-                      output_device=output_device, allow_pair=allow_pair)
+                      output_device = output_device, allow_pair=allow_pair)
         first = tiled_scale(samples, decode_fn, tile_x // 2, tile_y * 2, overlap, **common)
         if single_gpu_flag("memory_safeguards"):
             from backend.vae_stripes import stripe_execution_supported, same_output_device
@@ -424,7 +428,7 @@ class VAE:
         from backend.vae_tile_transfer import float_tile, own_staged_tile, stage_decode_tiles
         transfer_enabled = single_gpu_flag("vae_host_tile_transfer")
         staged = stage_decode_tiles(samples, self.device, self.vae_dtype, ((tile_t, tile_y, tile_x),),
-                                    self.memory_used_decode, output_device, enabled=transfer_enabled)
+                                    self.memory_used_decode, output_device, enabled = transfer_enabled)
         reused = staged is not samples
         samples = staged
 
@@ -442,7 +446,7 @@ class VAE:
         transfer_enabled = single_gpu_flag("vae_host_tile_transfer")
 
         def encode_fn(a):
-            value = self.first_stage_model.encode(self.process_input(a).to(self.vae_dtype).to(self.device))
+            value = self._encode_model(self.process_input(a).to(self.vae_dtype).to(self.device))
             return float_tile(value, output_device, enabled=transfer_enabled)
 
         scale = 1 / self.downscale_ratio
@@ -465,11 +469,12 @@ class VAE:
         transfer_enabled = single_gpu_flag("vae_host_tile_transfer")
 
         def encode_fn(a):
-            value = self.first_stage_model.encode(self.process_input(a).to(self.vae_dtype).to(self.device))
+            value = self._encode_model(self.process_input(a).to(self.vae_dtype).to(self.device))
             return float_tile(value, output_device, enabled=transfer_enabled)
 
         return tiled_scale_multidim(samples, encode_fn, tile=(tile_t, tile_x, tile_y), overlap=overlap, upscale_amount=self.downscale_ratio, out_channels=self.latent_channels, downscale=True, index_formulas=self.downscale_index_formula, output_device=output_device)
 
+    @vae_residency_request
     def decode(self, samples_in: torch.Tensor, output_device=None, *, legacy_dtype=None):
         output_device = self.output_device if output_device is None else output_device
         from backend.image_postprocessing import legacy_pixel_storage
@@ -481,7 +486,11 @@ class VAE:
             return finish(self.decode_tiled(samples_in, output_device=output_device, _adaptive=self._adaptive_tile_retry()))
 
         pixel_samples = None
+        completed = 0
+        batch_number = 1
         _tile = False
+        from backend.vae_chunk_recovery import eligible as chunk_recovery_eligible, can_resume, finish_remaining
+        resume = chunk_recovery_eligible(self, samples_in, output_device)
 
         try:
             memory_used = self.memory_used_decode(samples_in.shape, self.vae_dtype)
@@ -500,28 +509,22 @@ class VAE:
                        and getattr(self, "process_output", None) is VAE.process_output
                        and getattr(self._decode_model, "__func__", None) is _NATIVE_VAE_DECODE_MODEL)
 
-            if enabled and self.is_wan:
-                # The native temporal decoder owns a fresh concatenated output
-                # and local feature maps per call. No cross-chunk temporal state.
-                # Admit only the existing exact unpatched Wan contract.
-                from backend.wan_decode_transfer import native_wan_decode
-                enabled = native_wan_decode(self, samples_in, "remaining_experiments", single_frame=False)
-            elif enabled:
-                from backend.sampling.invariant_cache import cache_dependencies_safe
-                decode_impl = getattr(self.first_stage_model.decode, "__func__", None)
-                enabled = (getattr(decode_impl, "__module__", "").startswith("backend.nn.")
-                           and cache_dependencies_safe(self.first_stage_model))
+            if enabled:
+                from backend.vae_phase_placement import native_vae_kind
+                enabled = native_vae_kind(self, samples_in, "vae_host_tile_transfer") is not None
 
             if enabled:
                 def store(index, raw):
-                    nonlocal pixel_samples
+                    nonlocal pixel_samples, completed
                     out = finish(self.process_output(raw))
                     if pixel_samples is None:
                         if out.shape[0] == samples_in.shape[0]:
                             pixel_samples = out
+                            completed = out.shape[0]
                             return
                         pixel_samples = torch.empty((samples_in.shape[0],) + tuple(out.shape[1:]), device=output_device, dtype=out.dtype)
                     pixel_samples[index : index + out.shape[0]] = out
+                    completed = index + out.shape[0]
     
                 def decode_chunk(index):
                     # A failed decode unwinds its input and intermediate
@@ -576,20 +579,53 @@ class VAE:
                             break
                         pixel_samples = torch.empty((samples_in.shape[0],) + tuple(out.shape[1:]), device=output_device, dtype=out.dtype)
                     pixel_samples[x : x + out.shape[0]] = out
+                    completed = x + out.shape[0]
+                    del out, samples
         except Exception as e:
             if not memory_management.is_oom(e):
                 raise e
+            resume = resume and isinstance(e, torch.cuda.OutOfMemoryError)
             memory_management.logger.warning("Encountered Out of Memory during VAE decoding; Retrying with Tiled VAE Decoding...")
             _tile = True
 
         if _tile:
-            pixel_samples = None
             samples = None
             out = None
             # A failed optional copy may leave the current decode output in
             # this frame even after the transfer context drains its owners.
             raw = previous = None
+            resume = resume and chunk_recovery_eligible(self, samples_in, output_device)
+            keep = resume and can_resume(pixel_samples, completed, samples_in.shape[0])
+            if not keep:
+                pixel_samples, completed = None, 0
             memory_management.soft_empty_cache(force=True)
+            if resume and min(batch_number, samples_in.shape[0] - completed) > 1:
+                from backend.vae_batch_retry import retry_native_batches
+
+                def retry_chunk(chunk):
+                    value = chunk.to(device=self.device, dtype=self.vae_dtype)
+                    return finish(self.process_output(self._decode_model(value).to(device=output_device, dtype=torch.float32)))
+
+                pixel_samples, completed, batch_number = retry_native_batches(
+                    pixel_samples, completed, samples_in, batch_number, retry_chunk,
+                    lambda: memory_management.soft_empty_cache(force=True))
+                if completed == samples_in.shape[0]:
+                    return pixel_samples.movedim(1, -1)
+                keep = can_resume(pixel_samples, completed, samples_in.shape[0])
+            if keep:
+                memory_management.logger.info("VAE: retaining %d completed images; tiling remaining decode chunks", completed)
+                def recover(chunk):
+                    return finish(self.decode_tiled(chunk, output_device=output_device,
+                                  _adaptive = self._adaptive_tile_retry())).movedim(-1, 1)
+                try:
+                    recovered = finish_remaining(pixel_samples, completed, samples_in, recover, batch_number)
+                except torch.cuda.OutOfMemoryError:
+                    recovered = None
+                if recovered is not None:
+                    return recovered.movedim(1, -1)
+                pixel_samples = None
+                memory_management.soft_empty_cache(force=True)
+            pixel_samples = None
             if self._adaptive_tile_retry():
                 return finish(self.decode_tiled(samples_in, output_device=output_device, _adaptive=True))
             return finish(self.decode_tiled(samples_in, output_device=output_device))
@@ -597,6 +633,7 @@ class VAE:
         pixel_samples = pixel_samples.movedim(1, -1)
         return pixel_samples
 
+    @vae_residency_request
     def decode_tiled(self, samples: torch.Tensor, tile_x: int = 64, tile_y: int = 64, overlap: int = 16, output_device=None, *, _adaptive=False):
         output_device = self.output_device if output_device is None else output_device
         estimate = self._tile_estimate(samples, output_device, encode=False, tile_t=999 if self.is_wan else None)
@@ -616,6 +653,7 @@ class VAE:
                              lambda: memory_management.soft_empty_cache(force=True), prepare=prepare)
         return output.movedim(1, -1)
 
+    @vae_residency_request
     def encode(self, pixel_samples: torch.Tensor, output_device=None):
         output_device = self.output_device if output_device is None else output_device
         if memory_management.VAE_ALWAYS_TILED:
@@ -624,6 +662,11 @@ class VAE:
         _samples = pixel_samples.movedim(-1, 1)
         if self.is_wan and _samples.ndim < 5:
             _samples = _samples.movedim(1, 0).unsqueeze(0)
+        from backend.vae_chunk_recovery import eligible as chunk_recovery_eligible, can_resume, finish_remaining
+        resume = (not self.is_wan or pixel_samples.ndim == 5) and chunk_recovery_eligible(self, _samples, output_device, encode=True)
+        completed = 0
+        batch_number = 1
+        samples = None
 
         try:
             memory_used = self.memory_used_encode(_samples.shape, self.vae_dtype)
@@ -634,31 +677,64 @@ class VAE:
             samples = None
             for x in range(0, _samples.shape[0], batch_number):
                 pixels_in = self.process_input(_samples[x : x + batch_number]).to(self.vae_dtype).to(self.device)
-                out = self.first_stage_model.encode(pixels_in).to(device=output_device, dtype=torch.float32)
+                out = self._encode_model(pixels_in).to(device=output_device, dtype=torch.float32)
                 if samples is None:
                     if out.shape[0] == _samples.shape[0]:
                         samples = out
                         break
                     samples = torch.empty((_samples.shape[0],) + tuple(out.shape[1:]), device=output_device, dtype=out.dtype)
                 samples[x : x + out.shape[0]] = out
+                completed = x + out.shape[0]
+                del out, pixels_in
             _tile = False
         except Exception as e:
             if not memory_management.is_oom(e):
                 raise e
+            resume = resume and isinstance(e, torch.cuda.OutOfMemoryError)
             memory_management.logger.warning("Encountered Out of Memory during VAE Encoding; Retrying with Tiled VAE Encoding...")
             _tile = True
 
         if _tile:
-            samples = None
             pixels_in = None
             out = None
+            resume = resume and chunk_recovery_eligible(self, _samples, output_device, encode=True)
+            keep = resume and can_resume(samples, completed, pixel_samples.shape[0])
+            if not keep:
+                samples, completed = None, 0
             memory_management.soft_empty_cache(force=True)
+            if resume and min(batch_number, _samples.shape[0] - completed) > 1:
+                from backend.vae_batch_retry import retry_native_batches
+
+                def retry_chunk(chunk):
+                    value = self.process_input(chunk).to(self.vae_dtype).to(self.device)
+                    return self._encode_model(value).to(device=output_device, dtype=torch.float32)
+
+                samples, completed, batch_number = retry_native_batches(
+                    samples, completed, _samples, batch_number, retry_chunk,
+                    lambda: memory_management.soft_empty_cache(force=True))
+                if completed == _samples.shape[0]:
+                    return samples
+                keep = can_resume(samples, completed, _samples.shape[0])
+            if keep:
+                memory_management.logger.info("VAE: retaining %d completed images; tiling remaining encode chunks", completed)
+                try:
+                    recovered = finish_remaining(samples, completed, pixel_samples,
+                        lambda chunk: self.encode_tiled(chunk, output_device=output_device,
+                                                        _adaptive = self._adaptive_tile_retry()), batch_number)
+                except torch.cuda.OutOfMemoryError:
+                    recovered = None
+                if recovered is not None:
+                    return recovered
+                samples = None
+                memory_management.soft_empty_cache(force=True)
+            samples = None
             if self._adaptive_tile_retry():
                 return self.encode_tiled(pixel_samples, output_device=output_device, _adaptive=True)
             return self.encode_tiled(pixel_samples, output_device=output_device)
 
         return samples
 
+    @vae_residency_request
     def encode_tiled(self, pixel_samples: torch.Tensor, tile_x: int = 512, tile_y: int = 512, overlap: int = 64, output_device=None, *, _adaptive=False):
         output_device = self.output_device if output_device is None else output_device
         pixel_samples = pixel_samples.movedim(-1, 1)
@@ -688,7 +764,7 @@ class VAE:
         return retry_tiles(run, tile_x, tile_y, overlap, estimate if _adaptive else None,
                            available, memory_management.is_oom,
                            lambda: memory_management.soft_empty_cache(force=True),
-                           alignment=alignment, minimum=64, prepare=prepare)
+                           alignment = alignment, minimum=64, prepare=prepare)
 
     @staticmethod
     def process_input(image: torch.Tensor):
@@ -701,3 +777,11 @@ class VAE:
 
 # Do not replay a replaced decode method after a speculative transfer OOM.
 _NATIVE_VAE_DECODE_MODEL = VAE._decode_model
+_NATIVE_VAE_PHASE_METHODS = tuple((name, getattr(VAE, name)) for name in
+    ("encode", "decode", "_load_for_phase", "_load_for_decode", "_encode_model", "_decode_model"))
+_NATIVE_VAE_TILED_METHODS = tuple((name, getattr(VAE, name)) for name in
+    ("decode_tiled", "decode_tiled_", "encode_tiled", "encode_tiled_"))
+_NATIVE_VAE_VIDEO_TILED_METHODS = tuple((name, getattr(VAE, name)) for name in
+    ("decode_tiled_3d", "encode_tiled_3d"))
+_NATIVE_VAE_PROCESS_INPUT = VAE.process_input
+_NATIVE_VAE_PROCESS_OUTPUT = VAE.process_output

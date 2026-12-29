@@ -279,7 +279,7 @@ def try_bounded_swiglu(module, x):
     def project(name, source, tile, consume):
         layer = getattr(module, name)
         weight, bias, signal = weights_manual_cast(layer, x=None, dtype=layer.weight.dtype,
-                                                   device=source.device, bias_dtype=source.dtype)
+                                                   device = source.device, bias_dtype=source.dtype)
         weight = weight.to(dtype=source.dtype)
         with main_stream_worker(weight, bias, signal):
             if not isinstance(weight, QuantizedTensor):
@@ -361,8 +361,8 @@ def query_tiled_gqa(q, k, v, rows):
     out = q.new_empty((b, length, heads, v.shape[-1]))
     for g in range(groups):
         first, last = g * repeat, (g + 1) * repeat
-        keys = k[:, g:g+1].expand(-1, repeat, -1, -1)
-        values = v[:, g:g+1].expand(-1, repeat, -1, -1)
+        keys = k[:, g:g + 1].expand(-1, repeat, -1, -1)
+        values = v[:, g:g + 1].expand(-1, repeat, -1, -1)
         for start in range(0, length, rows):
             stop = min(start + rows, length)
             part = F.scaled_dot_product_attention(q[:, first:last, start:stop], keys, values, dropout_p=0.0)

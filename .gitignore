@@ -36,3 +36,8 @@ notification.mp3
 /.codex/
 /.codex-task-input/
 /AGENTS.md
+
+# Local validation files
+/tests/
+/.pytest_cache/
+/.ruff_cache/
