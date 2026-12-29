@@ -623,6 +623,7 @@ class LoadedModel:
             and model.current_device == self.device
             and model.loaded_size() >= placement_size(model)
             and not model.model.model_lowvram
+            and not getattr(model.model, "_forge_placement_incomplete", False)
             and model.model.current_weight_patches_uuid == model.patches_uuid
             and not model.object_patches and not model.weight_wrapper_patches
             and model.model_options == {"transformer_options": {}}
@@ -633,6 +634,7 @@ class LoadedModel:
         if not force_patch_weights and not force_full_load and lowvram_model_memory >= 0 and self.resident_unchanged():
             return model.model
 
+        self._resident_state = None
         with torch.cuda.device(self.device) if is_device_cuda(self.device) else nullcontext():
             self.model.model_patches_to(self.device)
             self.model.model_patches_to(self.model.model_dtype())
@@ -676,7 +678,7 @@ class LoadedModel:
         spill_idle = unpatch_weights and host_pressure_level() >= 2 and idle_spill_eligible(self.model)
         if spill_idle and encoder_spill_eligible(self.model):
             memory_to_free = None
-        if hasattr(self.model, "resident_devices"):
+        if hasattr(self.model, "resident_devices") or getattr(self.model.model, "_forge_placement_incomplete", False):
             memory_to_free = None
         if memory_to_free is not None:
             if memory_to_free < self.model.loaded_size():
@@ -768,7 +770,7 @@ def reconcile_placement_scope(patcher, *, force_full_load=False):
             if not loaded.model_unload():
                 raise RuntimeError("Could not release previous scoped model placement")
             current_loaded_models.remove(loaded)
-    if getattr(root, "model_loaded_weight_memory", 0):
+    if getattr(root, "model_loaded_weight_memory", 0) or getattr(root, "_forge_placement_incomplete", False):
         patcher.detach()
     root._forge_placement_scope = desired
     if desired:
@@ -792,9 +794,9 @@ def free_memory(memory_required: float, device: torch.device, keep_loaded: list[
         if DISABLE_SMART_MEMORY or get_free_memory(device) < memory_required + 512 * 1024**2:
             evict_bulk_graph()
     cleanup_models_gc()
-    unloaded_model = []
     can_unload = []
     unloaded_models = []
+    from backend.placement_recovery import remove_record
     synchronized = False
     from backend.single_gpu_fastpaths import single_gpu_flag
     from backend.vae_phase_policy import phase_kind, phase_eviction_rank
@@ -811,11 +813,15 @@ def free_memory(memory_required: float, device: torch.device, keep_loaded: list[
         if owner is not None and shift_model.uses_device(device):
             if shift_model not in keep_loaded:
                 rank = phase_eviction_rank(owner.model, phase_priority) if phase_priority else 0
-                can_unload.append((rank, -shift_model.model_offloaded_memory(), sys.getrefcount(owner), shift_model.model_memory(), i))
+                can_unload.append((rank, -shift_model.model_offloaded_memory(), sys.getrefcount(owner),
+                                   shift_model.model_memory(), i, shift_model, owner))
                 shift_model.currently_used = False
 
-    for x in sorted(can_unload):
-        i = x[-1]
+    for *_, record, owner in sorted(can_unload, key=lambda row: row[:5]):
+        # Finalizers may change registry indices during detach; snapshots
+        # keep the actual patcher alive until this eviction pass finishes.
+        if not any(item is record for item in current_loaded_models):
+            continue
         memory_to_free = None
         if not DISABLE_SMART_MEMORY:
             free_mem = get_free_memory(device)
@@ -828,14 +834,12 @@ def free_memory(memory_required: float, device: torch.device, keep_loaded: list[
             elif device.type == "xpu":
                 torch.xpu.synchronize(device)
             synchronized = True
-        logger.debug(f"Unloading {current_loaded_models[i].model.model.__class__.__name__}")
-        if current_loaded_models[i].model_unload(memory_to_free):
-            unloaded_model.append(i)
+        logger.debug(f"Unloading {owner.model.__class__.__name__}")
+        if record.model_unload(memory_to_free):
+            remove_record(current_loaded_models, record)
+            unloaded_models.append(record)
 
-    for i in sorted(unloaded_model, reverse=True):
-        unloaded_models.append(current_loaded_models.pop(i))
-
-    if len(unloaded_model) > 0:
+    if unloaded_models:
         soft_empty_cache(force=True)
     else:
         if vram_state is not VRAMState.HIGH_VRAM:
@@ -849,7 +853,7 @@ def free_memory(memory_required: float, device: torch.device, keep_loaded: list[
 
 
 @timed("placement/models")
-def load_models_gpu(models: list["ModelPatcher"], memory_required: float = 0, force_patch_weights: bool = False, minimum_memory_required: float = None, force_full_load: bool = False):
+def load_models_gpu(models: list["ModelPatcher"], memory_required: float = 0, force_patch_weights: bool = False, minimum_memory_required: float = None, force_full_load: bool = False, *, strict_minimum_memory=False):
     execution_start_time = time.perf_counter()
     reclaim_host_pins()
     cleanup_models_gc(target=models)
@@ -906,13 +910,16 @@ def load_models_gpu(models: list["ModelPatcher"], memory_required: float = 0, fo
                 logger.info(f"Requested to load {x.model.__class__.__name__}")
             models_to_load.append(loaded_model)
 
+    from backend.placement_recovery import remove_record
     for loaded_model in models_to_load:
         to_unload = []
-        for i in range(len(current_loaded_models)):
-            if loaded_model.model is not current_loaded_models[i].model and loaded_model.model.is_clone(current_loaded_models[i].model):
-                to_unload = [i] + to_unload
-        for i in to_unload:
-            model_to_unload = current_loaded_models[i]
+        for candidate in reversed(current_loaded_models):
+            owner = candidate.model
+            if owner is not None and loaded_model.model is not owner and loaded_model.model.is_clone(owner):
+                to_unload.append((candidate, owner))
+        for model_to_unload, old_owner in to_unload:
+            if not any(item is model_to_unload for item in current_loaded_models):
+                continue
             if hasattr(loaded_model.model, "resident_devices") and hasattr(model_to_unload.model, "resident_devices"):
                 # The clone shares the still-resident model. Keep it tracked
                 # even if planning or patching the replacement later fails.
@@ -920,12 +927,15 @@ def load_models_gpu(models: list["ModelPatcher"], memory_required: float = 0, fo
                 loaded_model.real_model = model_to_unload.real_model
                 loaded_model.model_finalizer = model_to_unload.model_finalizer
                 model_to_unload.model_finalizer = None
+                i = next(i for i, item in enumerate(current_loaded_models) if item is model_to_unload)
                 current_loaded_models[i] = loaded_model
             else:
-                current_loaded_models.pop(i)
-                model_to_unload.model.detach(unpatch_all=False)
+                # Do not remove the old owner if moving extension callbacks
+                # to its offload device fails during clone replacement.
+                old_owner.detach(unpatch_all=False)
                 if model_to_unload.model_finalizer is not None:
                     model_to_unload.model_finalizer.detach()
+                remove_record(current_loaded_models, model_to_unload)
 
     # Repeated conditioning or native VAE phase calls may request an already
     # fully resident active scope. Skip redundant eviction/allocator passes
@@ -1016,7 +1026,11 @@ def load_models_gpu(models: list["ModelPatcher"], memory_required: float = 0, fo
             current_free_mem = get_free_memory(torch_dev) + loaded_memory
 
             from backend.krea_batch_policy import batch_guard_active
-            if batch_guard_active():
+            if strict_minimum_memory:
+                from backend.placement_recovery import strict_resident_delta
+                lowvram_model_memory = strict_resident_delta(current_free_mem - loaded_memory, loaded_memory,
+                                                            minimum_memory_required) + loaded_memory
+            elif batch_guard_active():
                 # The legacy minimum resident-weight ratio must not consume
                 # the incremental activation headroom reserved for Krea.
                 lowvram_model_memory = max(0, current_free_mem - minimum_memory_required)
@@ -1033,6 +1047,36 @@ def load_models_gpu(models: list["ModelPatcher"], memory_required: float = 0, fo
         try:
             loaded_model.model_load(lowvram_model_memory, force_patch_weights=force_patch_weights, force_full_load=force_full_load)
         except BaseException as error:
+            from backend.patcher.base import ModelPatcher
+            from backend.vae_phase_policy import phase_kind
+            if (type(model) is ModelPatcher and phase_kind(model.model) == "auxiliary"
+                    and torch_dev.type == "cuda" and model.offload_device.type == "cpu"
+                    and isinstance(error, Exception)
+                    and (getattr(model.model, "_forge_placement_incomplete", False)
+                         or isinstance(error, torch.cuda.OutOfMemoryError) and "cuda" in str(error).lower())):
+                from traceback import clear_frames
+                from backend.placement_recovery import rollback_placement
+                clear_frames(error.__traceback__)
+
+                def track():
+                    # Fresh load failures were not previously registered.
+                    # A failed cleanup must remain visible to explicit unload.
+                    loaded_model._resident_state = None
+                    model.model._forge_placement_incomplete = True
+                    loaded_model.real_model = weakref.ref(model.model)
+                    if loaded_model.model_finalizer is None:
+                        loaded_model.model_finalizer = weakref.finalize(model.model, cleanup_models)
+                        loaded_model.model_finalizer.atexit = False
+                    if not any(item is loaded_model for item in current_loaded_models):
+                        current_loaded_models.insert(0, loaded_model)
+
+                try:
+                    rollback_placement(loaded_model, current_loaded_models, track,
+                                       lambda: soft_empty_cache(force=True))
+                except Exception as cleanup_error:
+                    logger.exception("Failed to roll back native auxiliary placement")
+                    raise RuntimeError("Native auxiliary placement rollback failed; retry aborted") from cleanup_error
+                raise
             if hasattr(model, "resident_devices") and isinstance(error, Exception) and is_oom(error) and getattr(model.model, "_anima_shard", None):
                 try:
                     model.detach()
@@ -1090,7 +1134,7 @@ def cleanup_models_gc(*, target: list["ModelPatcher"] = []):
             continue
         if any(mdl.model is cur.real_model() for mdl in target):
             _del.append(i)
-            break
+            continue
 
         logger.info("Potential memory leak detected with model {}...".format(cur.real_model().__class__.__name__))
         _gc = True

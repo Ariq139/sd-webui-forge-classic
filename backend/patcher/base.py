@@ -627,6 +627,9 @@ class ModelPatcher:
         evict_bulk_graph(self.model)
         from backend.resident_denoiser_graph import discard_resident_graph
         discard_resident_graph(self.model)
+        # A failed load may have changed callbacks/manual-cast flags before
+        # model_lowvram or the resident byte count has been published.
+        self.model._forge_placement_incomplete = True
         mem_counter = 0
         patch_counter = 0
         lowvram_counter = 0
@@ -892,6 +895,7 @@ class ModelPatcher:
         self.model.model_loaded_weight_memory = mem_counter
         self.model.model_offload_buffer_memory = offload_buffer
         self.model.current_weight_patches_uuid = self.patches_uuid
+        self.model._forge_placement_incomplete = False
 
     def patch_model(self, device_to=None, lowvram_model_memory=0, load_weights=True, force_patch_weights=False):
         for k in self.object_patches:
@@ -917,7 +921,7 @@ class ModelPatcher:
             from backend.resident_placement import restore_all_shadows
             restore_all_shadows(self, device_to)
             self.unpin_all_weights()
-            if self.model.model_lowvram:
+            if self.model.model_lowvram or getattr(self.model, "_forge_placement_incomplete", False):
                 for m in self.model.modules():
                     wipe_lowvram_weight(m)
 
@@ -951,6 +955,8 @@ class ModelPatcher:
             utils.set_attr_raw(self.model, k, self.object_patches_backup[k])
 
         self.object_patches_backup.clear()
+        if unpatch_weights:
+            self.model._forge_placement_incomplete = False
 
     def partially_unload(self, device_to, memory_to_free=0, force_patch_weights=False, *, shadow_names=None):
         from modules.batch_resources import evict_bulk_graph
@@ -1056,7 +1062,9 @@ class ModelPatcher:
         return memory_freed
 
     def partially_load(self, device_to, extra_memory=0, force_patch_weights=False):
-        unpatch_weights = self.model.current_weight_patches_uuid is not None and (self.model.current_weight_patches_uuid != self.patches_uuid or force_patch_weights)
+        unpatch_weights = (getattr(self.model, "_forge_placement_incomplete", False)
+                           or self.model.current_weight_patches_uuid is not None
+                           and (self.model.current_weight_patches_uuid != self.patches_uuid or force_patch_weights))
 
         used = self.model.model_loaded_weight_memory
         self.unpatch_model(self.offload_device, unpatch_weights=unpatch_weights)
@@ -1077,8 +1085,13 @@ class ModelPatcher:
         try:
             self.load(device_to, lowvram_model_memory=current_used + extra_memory, force_patch_weights=force_patch_weights, full_load=full_load)
         except Exception as e:
+            if isinstance(e, torch.cuda.OutOfMemoryError) and getattr(device_to, "type", None) == "cuda" and "cuda" in str(e).lower():
+                # Drop temporary tensors in unwound frames before trying to
+                # restore CPU placement. Keep the original traceback locations.
+                from traceback import clear_frames
+                clear_frames(e.__traceback__)
             self.detach()
-            raise e
+            raise
 
         return self.model.model_loaded_weight_memory - current_used
 

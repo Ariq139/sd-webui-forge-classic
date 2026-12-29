@@ -63,10 +63,23 @@ class Krea2(ForgeDiffusionEngine):
         except Exception as error:
             if not memory_management.is_oom(error):
                 raise
+            typed_cuda_oom = isinstance(error, torch.cuda.OutOfMemoryError) and "cuda" in str(error).lower()
         # Release the failed call's traceback before freeing memory and retrying.
         self.ini_latent = initial_latent
         dynamic_args.ref_latents = list(reference_latents)
         clip_patcher = self.forge_objects.clip.patcher
+        from backend.text_processing.krea_text_cache import native_text_path
+        # The ordinary extension/reference fallback keeps its old call shape.
+        # Only the exact native text path uses the stricter second attempt.
+        strict_retry = (typed_cuda_oom and type(self) is Krea2 and initial_latent is None
+                        and not self.ref_latents and not reference_latents
+                        and clip_patcher.load_device.type == "cuda"
+                        and clip_patcher.offload_device.type == "cpu"
+                        and memory_management.vram_state in (
+                            memory_management.VRAMState.NORMAL_VRAM, memory_management.VRAMState.LOW_VRAM)
+                        and getattr(self._get_learned_conditioning, "__func__", None) is _NATIVE_GET_CONDITIONING
+                        and getattr(self._encode_conditioning, "__func__", None) is _NATIVE_ENCODE_CONDITIONING
+                        and native_text_path(self.text_processing_engine_qwen, clip_patcher))
         devices = {clip_patcher.load_device}
         unet = self.forge_objects.unet
         if hasattr(unet, "secondary_device"):
@@ -74,7 +87,7 @@ class Krea2(ForgeDiffusionEngine):
         cleanup_errors = []
         for device in devices:
             try:
-                memory_management.unload_models_except([clip_patcher], device=device)
+                memory_management.unload_models_except([] if strict_retry else [clip_patcher], device=device)
             except Exception as error:
                 cleanup_errors.append(error)
                 memory_management.logger.exception("Failed to release models on %s before Krea conditioning retry", device)
@@ -86,13 +99,19 @@ class Krea2(ForgeDiffusionEngine):
         if cleanup_errors:
             raise RuntimeError("Krea conditioning retry aborted because memory cleanup failed") from cleanup_errors[0]
         try:
-            result = self._get_learned_conditioning(prompt, conservative=True)
+            if strict_retry:
+                result = self._get_learned_conditioning(prompt, conservative=True, strict_retry=True)
+            else:
+                result = self._get_learned_conditioning(prompt, conservative=True)
             memory_management.logger.info("Krea conditioning completed after OOM retry in %.2fs", perf_counter() - started)
             return result
         except Exception as error:
             self.ini_latent = initial_latent
             dynamic_args.ref_latents = list(reference_latents)
             if memory_management.is_oom(error):
+                if strict_retry and isinstance(error, torch.cuda.OutOfMemoryError):
+                    from traceback import clear_frames
+                    clear_frames(error.__traceback__)
                 # No further retry is possible. Release the encoder too so a
                 # failed conditioning pass does not occupy both devices.
                 for device in devices:
@@ -106,7 +125,7 @@ class Krea2(ForgeDiffusionEngine):
                     memory_management.logger.exception("Failed to clear the cache after Krea conditioning OOM")
             raise
 
-    def _get_learned_conditioning(self, prompt: "SdConditioning", *, conservative=False):
+    def _get_learned_conditioning(self, prompt: "SdConditioning", *, conservative=False, strict_retry=False):
         clip_patcher = self.forge_objects.clip.patcher
         has_image_conditioning = self.ini_latent is not None or bool(self.ref_latents)
         from backend.placement_scope import placement_scope
@@ -161,7 +180,8 @@ class Krea2(ForgeDiffusionEngine):
                                   and native_text_path(engine, clip_patcher), experiments=not conservative):
                 result = self._encode_conditioning(prompt, missing, has_image_conditioning, conservative,
                                                    experiments = not conservative and not has_image_conditioning
-                                                   and native_text_path(engine, clip_patcher), token_chunks=token_chunks)
+                                                   and native_text_path(engine, clip_patcher), token_chunks=token_chunks,
+                                                   **({"strict_retry": True} if strict_retry else {}))
         if signature is None:
             return result
         if planned_scope is not None and signature != cache_signature(
@@ -181,7 +201,7 @@ class Krea2(ForgeDiffusionEngine):
             engine.prompt_cache.clear()
         return [hits[line] for line in prompt]
 
-    def _encode_conditioning(self, prompt, missing, has_image_conditioning, conservative, *, experiments=False, token_chunks=None):
+    def _encode_conditioning(self, prompt, missing, has_image_conditioning, conservative, *, experiments=False, token_chunks=None, strict_retry=False):
         clip_patcher = self.forge_objects.clip.patcher
         device = clip_patcher.load_device
         from backend.single_gpu_fastpaths import single_gpu_flag
@@ -191,7 +211,17 @@ class Krea2(ForgeDiffusionEngine):
                                                      - memory_management.extra_reserved_memory()))
                    if not conservative and not has_image_conditioning and device.type == "cuda"
                    and single_gpu_flag("memory_safeguards") else None)
-        if reserve is not None:
+        if strict_retry:
+            # The old conservative branch used 4 GiB only to decide whether
+            # to evict OTHER models, then allowed the encoder to reclaim it.
+            # Reserve that same total headroom in actual weight placement.
+            total = max(4 * 1024**3, memory_management.minimum_inference_memory())
+            retry_reserve = max(0, total - memory_management.extra_reserved_memory())
+            memory_management.logger.info("Krea conditioning retry: reserving %.0f MiB before native encoder placement",
+                                          total / 1024**2)
+            memory_management.load_models_gpu([clip_patcher], memory_required=retry_reserve,
+                minimum_memory_required=retry_reserve, strict_minimum_memory=True)
+        elif reserve is not None:
             # Let the shared loader free only the required capacity; it can
             # partially unload the denoiser instead of discarding all weights.
             memory_management.load_models_gpu([clip_patcher], memory_required=reserve,
@@ -258,3 +288,6 @@ class Krea2(ForgeDiffusionEngine):
 
         if not dynamic_args.is_referencing:
             return super().encode_first_stage(x)
+
+_NATIVE_GET_CONDITIONING = Krea2._get_learned_conditioning
+_NATIVE_ENCODE_CONDITIONING = Krea2._encode_conditioning
