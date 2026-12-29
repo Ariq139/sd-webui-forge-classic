@@ -117,6 +117,12 @@ def shared_activation_scope(source, modules=(), *, allow_lora=False):
     patched = tuple(m for m in modules if getattr(m, "weight_function", None))
     plans = {}
     if enabled and patched:
+        from modules.lora_schedule import blocks_parallel
+        # Scheduled strengths are mutable without a patcher UUID change.
+        # Ordinary activation-space LoRA reads the current factors/strength.
+        if blocks_parallel():
+            enabled = False
+    if enabled and patched:
         from backend.operations_mixed_precision import is_native_mixed_linear
         from backend.operations_lora import mixed_int8_activation_lora
         if allow_lora and all(is_native_mixed_linear(m) for m in patched):
@@ -165,7 +171,10 @@ def shared_activation_scope(source, modules=(), *, allow_lora=False):
 def active_lora_plan(layer):
     active = _ACTIVE.get()
     plans = active[1].get(_LORA_PLANS, {}) if active is not None else {}
-    return (True, plans[layer]) if layer in plans else (False, None)
+    if layer not in plans:
+        return False, None
+    from modules.lora_schedule import blocks_parallel
+    return (False, None) if blocks_parallel() else (True, plans[layer])
 
 
 def lora_down_is_shared(inputs, down):

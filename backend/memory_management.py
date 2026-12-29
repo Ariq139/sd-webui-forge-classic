@@ -805,10 +805,13 @@ def free_memory(memory_required: float, device: torch.device, keep_loaded: list[
 
     for i in range(len(current_loaded_models) - 1, -1, -1):
         shift_model = current_loaded_models[i]
-        if shift_model.uses_device(device):
-            if shift_model not in keep_loaded and not shift_model.is_dead():
-                rank = phase_eviction_rank(shift_model.model.model, phase_priority) if phase_priority else 0
-                can_unload.append((rank, -shift_model.model_offloaded_memory(), sys.getrefcount(shift_model.model), shift_model.model_memory(), i))
+        owner = shift_model.model
+        # A dead weak patcher cannot be asked to unpatch or move its model.
+        # cleanup_models_gc reports surviving real-model owners.
+        if owner is not None and shift_model.uses_device(device):
+            if shift_model not in keep_loaded:
+                rank = phase_eviction_rank(owner.model, phase_priority) if phase_priority else 0
+                can_unload.append((rank, -shift_model.model_offloaded_memory(), sys.getrefcount(owner), shift_model.model_memory(), i))
                 shift_model.currently_used = False
 
     for x in sorted(can_unload):
@@ -865,6 +868,13 @@ def load_models_gpu(models: list["ModelPatcher"], memory_required: float = 0, fo
             models_temp.add(mm)
 
     models = models_temp
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    if single_gpu_flag("krea_comfy_memory") and models:
+        from backend.vae_phase_policy import phase_kind
+        if all(phase_kind(m.model) == "auxiliary" and m.load_device.type == "cuda" for m in models):
+            from backend.pipeline_transition import drain_auxiliary_transfers
+            drain_auxiliary_transfers()
+
     for model in models:
         reconcile_placement_scope(model, force_full_load=force_full_load or force_patch_weights)
 
@@ -1129,7 +1139,9 @@ def unet_initial_load_device(parameters: int, dtype: torch.dtype) -> torch.devic
         return torch_dev
 
     cpu_dev = torch.device("cpu")
-    if DISABLE_SMART_MEMORY or vram_state is VRAMState.NO_VRAM:
+    from modules.model_reload_lifecycle import cpu_initial_reload_requested
+    if (DISABLE_SMART_MEMORY or vram_state is VRAMState.NO_VRAM
+            or cpu_initial_reload_requested() and vram_state in (VRAMState.NORMAL_VRAM, VRAMState.LOW_VRAM)):
         return cpu_dev
 
     model_size = dtype_size(dtype) * parameters

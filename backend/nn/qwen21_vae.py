@@ -598,6 +598,8 @@ class Wan22VAE(nn.Module, ProcessLatent, ConfigMixin):
                     feat_idx=conv_idx,
                 )
                 out = torch.cat([out, out_], 2)
+                del out_
+        del feat_map, x
         mu, log_var = self.conv1(out).chunk(2, dim=1)
         return mu
 
@@ -626,6 +628,8 @@ class Wan22VAE(nn.Module, ProcessLatent, ConfigMixin):
                     feat_idx=conv_idx,
                 )
                 out = torch.cat([out, out_], 2)
+                del out_
+        del feat_map, x
         out = unpatchify(out, patch_size=self.patch_size)
         return out
 

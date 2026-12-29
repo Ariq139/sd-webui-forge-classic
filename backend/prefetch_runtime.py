@@ -112,9 +112,12 @@ class PrefetchSession:
         self.native_pressure_attempts = 0
 
     def close_ordinary(self):
-        ordinary, self.ordinary = self.ordinary, None
+        ordinary = self.ordinary
         if ordinary is not None:
+            if ordinary.borrowed_bytes:
+                raise RuntimeError("Cannot close transfer storage while it is borrowed")
             ordinary.close()
+            self.ordinary = None
 
     def acquire(self, owner, device, signature, budget, persistent):
         self.close_ordinary()

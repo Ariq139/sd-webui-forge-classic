@@ -68,11 +68,22 @@ class _Request:
     def clear(self):
         # Shallow patcher clones and the activation cache may share the
         # mutable lists. Restore the exact original strength on every exit.
-        for patch, baseline, _ in self.bindings:
-            patch.patch[0][0] = baseline
-        self.bindings.clear()
-        self.schedules.clear()
-        self.patcher = None
+        failure = None
+        try:
+            for patch, baseline, _ in self.bindings:
+                try:
+                    patch.patch[0][0] = baseline
+                except Exception as error:
+                    # Restore the remaining wrappers even if an extension
+                    # replaced one of the mutable patch records.
+                    if failure is None:
+                        failure = error
+        finally:
+            self.bindings.clear()
+            self.schedules.clear()
+            self.patcher = None
+        if failure is not None:
+            raise failure
 
 
 def _state(p):
@@ -104,6 +115,21 @@ def request_scope(p):
 def blocks_parallel():
     state = _current.get()
     return bool(state is not None and (state.planned or state.bindings))
+
+
+def retire_model_bindings(engine):
+    """Restore the retired model before dropping its patcher owner.
+
+    Keep the request's planned flag: the next pass/refiner still performs
+    its normal scheduled activation and binds the new model.
+    """
+    state = _current.get()
+    objects = getattr(engine, "forge_objects", None)
+    unet = getattr(objects, "unet", None)
+    model = getattr(unet, "model", None)
+    if (state is not None and state.patcher is not None and model is not None
+            and getattr(state.patcher, "model", None) is model):
+        state.clear()
 
 
 def _require_support(state, online, nunchaku):
@@ -171,7 +197,10 @@ def _matching_patches(patcher, schedules, patch_type):
             name = getattr(patch, "name", None)
             if name not in schedules:
                 continue
-            if type(patch) is not patch_type or len(patch.patch) != 1 or not isinstance(patch.patch[0], list):
+            if (type(patch) is not patch_type or len(patch.patch) != 1
+                    or not isinstance(patch.patch[0], list) or len(patch.patch[0]) != 5
+                    or not isinstance(patch.patch[0][0], (int, float))
+                    or not math.isfinite(patch.patch[0][0])):
                 fail(f"unsupported online patch representation for {name!r}")
             found.add(name)
             if id(patch) not in seen:

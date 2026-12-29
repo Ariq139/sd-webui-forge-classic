@@ -246,10 +246,8 @@ class StableDiffusionProcessing:
     pixels_after_sampling = []
 
     def clear_prompt_cache(self):
-        self.cached_c = [None, None, None]
-        self.cached_uc = [None, None, None]
-        StableDiffusionProcessing.cached_c = [None, None, None]
-        StableDiffusionProcessing.cached_uc = [None, None, None]
+        from modules.model_reload_lifecycle import clear_conditioning_lists
+        clear_conditioning_lists(self, StableDiffusionProcessing, StableDiffusionProcessingTxt2Img)
         clear_raw = getattr(sd_models.model_data.sd_model, "clear_raw_conditioning_cache", None)
         if callable(clear_raw):
             clear_raw()
@@ -425,6 +423,8 @@ class StableDiffusionProcessing:
     def cached_params(self, required_prompts: list[str], steps: int, extra_network_data: dict, hires_steps: int | None):
         """Returns parameters that invalidate the cond cache if changed"""
 
+        from modules.model_reload_lifecycle import conditioning_revision
+
         return (
             forge_prompt_metadata.conditioning_signature(required_prompts),
             steps,
@@ -434,7 +434,7 @@ class StableDiffusionProcessing:
             self.height,
             self.distilled_cfg_scale,
             getattr(self, "hr_distilled_cfg", None),
-            str(sd_models.model_data.forge_loading_parameters),
+            conditioning_revision(sd_models.model_data),
             opts.CLIP_stop_at_last_layers,
             opts.sdxl_crop_left,
             opts.sdxl_crop_top,
@@ -2402,8 +2402,8 @@ class StableDiffusionProcessingTxt2Img(StableDiffusionProcessing):
         self.hr_c = None
         self.hr_uc = None
         if not opts.persistent_cond_cache:
-            StableDiffusionProcessingTxt2Img.cached_hr_uc = [None, None]
-            StableDiffusionProcessingTxt2Img.cached_hr_c = [None, None]
+            from modules.model_reload_lifecycle import clear_conditioning_lists
+            clear_conditioning_lists(self, StableDiffusionProcessingTxt2Img)
 
     def setup_prompts(self):
         super().setup_prompts()

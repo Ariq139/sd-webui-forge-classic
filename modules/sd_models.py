@@ -297,30 +297,54 @@ class SdModelData:
         self.sd_model = FakeInitialModel()
         self.forge_loading_parameters = {}
         self.forge_hash = ""
+        self.model_generation = 0
 
     def get_sd_model(self):
         return self.sd_model
 
     def set_sd_model(self, v):
+        if v is not self.sd_model:
+            self.model_generation += 1
         self.sd_model = v
 
 
 model_data = SdModelData()
 
 
+def _retire_forge_model(*, reset_references=False):
+    from backend.pipeline_transition import clear_model_transition
+    from modules.model_reload_lifecycle import clear_conditioning_lists, retire_engine
+
+    # Cache/schedule cleanup can itself release the last strong reference
+    # to a clone. Keep every currently tracked patcher through offload.
+    owners = [p for p in (loaded.model for loaded in memory_management.current_loaded_models)
+              if p is not None]
+    primary = memory_management.get_torch_device()
+    devices = {p.load_device for p in owners if p.load_device.type != "cpu"}
+
+    def clear():
+        clear_conditioning_lists(getattr(processing, "StableDiffusionProcessing", None),
+                                 getattr(processing, "StableDiffusionProcessingTxt2Img", None))
+        clear_model_transition(model_data.sd_model)
+
+    def unload():
+        memory_management.unload_all_models()
+        for device in sorted(devices - {primary}, key=str):
+            memory_management.unload_models_except([], device=device)
+        if reset_references:
+            dynamic_args.reset()  # Refiner deliberately preserves live inputs.
+        owners.clear()
+
+    retire_engine(model_data, clear, unload, gc.collect,
+                  lambda: memory_management.soft_empty_cache(force=True))
+
+
 def unload_model_weights(*args, include_native=True, **kwargs):
     from modules_forge.native_runtime import unload_native_pipelines
 
     failures = unload_native_pipelines(sys.modules) if include_native else []
-    memory_management.unload_all_models()
-
-    del model_data.sd_model
-
-    model_data.sd_model = FakeInitialModel()
-    model_data.forge_hash = ""
-
-    memory_management.soft_empty_cache(force=True)
-    gc.collect()
+    _retire_forge_model()
+    model_data.set_sd_model(FakeInitialModel())
     if failures:
         raise RuntimeError("Native pipeline cleanup failed: " + "; ".join(failures))
 
@@ -380,16 +404,19 @@ def forge_model_reload():
     # maintain the end_image so that FirstLastFrame is not broken
     # when reloading Wan 2.2 models via Refiner
 
-    if model_data.sd_model is not None:
-        if getattr(model_data.sd_model, "end_image", None) is not None:
-            _last_frame = model_data.sd_model.end_image.clone()
+    replacing = not isinstance(model_data.sd_model, FakeInitialModel) and model_data.sd_model is not None
+    if getattr(model_data.sd_model, "end_image", None) is not None:
+        _last_frame = model_data.sd_model.end_image.clone()
 
-        model_data.sd_model = None
-        model_data.forge_hash = ""
-        memory_management.unload_all_models()
-        memory_management.soft_empty_cache(force=True)
-        gc.collect()
-
+    _retire_forge_model(reset_references=True)
+    if replacing and torch.cuda.is_initialized():
+        device = memory_management.get_torch_device()
+        if device.type == "cuda":
+            free, total = torch.cuda.mem_get_info(device)
+            memory_management.logger.info(
+                "Model switch: %.0f/%.0f MiB driver free, %.0f MiB PyTorch allocated, %.0f MiB reserved after teardown",
+                free / 1024**2, total / 1024**2,
+                torch.cuda.memory_allocated(device) / 1024**2, torch.cuda.memory_reserved(device) / 1024**2)
     timer.record("unload existing model")
 
     try:
@@ -404,10 +431,31 @@ def forge_model_reload():
     dynamic_args.forge_unet_storage_dtype = model_data.forge_loading_parameters.get("unet_storage_dtype", None)
     dynamic_args.embedding_dir = cmd_opts.embeddings_dir
 
+    from modules.model_reload_lifecycle import load_with_cuda_retry
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    from backend.args import args as forge_args
+
+    def retry_eligible():
+        mm = memory_management
+        return (replacing and single_gpu_flag("memory_safeguards")
+                and mm.get_torch_device().type == "cuda"
+                and mm.vram_state in (mm.VRAMState.NORMAL_VRAM, mm.VRAMState.LOW_VRAM)
+                and not forge_args.gpu_only and not dynamic_args.loading_refiner
+                and not dynamic_args.nunchaku)
+
+    def retry_cleanup():
+        memory_management.logger.warning("Model replacement ran out of CUDA memory; retrying once with CPU initial denoiser placement")
+        memory_management.unload_all_models()
+        gc.collect()
+        memory_management.soft_empty_cache(force=True)
+
     try:
-        sd_model = forge_loader(state_dict, additional_state_dicts=additional_state_dicts)
+        sd_model = load_with_cuda_retry(
+            lambda: forge_loader(state_dict, additional_state_dicts=additional_state_dicts),
+            retry_eligible, retry_cleanup,
+            lambda error: isinstance(error, torch.cuda.OutOfMemoryError) and "cuda" in str(error).lower())
     except Exception:
-        model_data.sd_model = FakeInitialModel()
+        model_data.set_sd_model(FakeInitialModel())
         model_data.forge_hash = ""
         raise
     else:

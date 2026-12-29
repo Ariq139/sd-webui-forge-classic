@@ -346,7 +346,10 @@ class WanVAE(nn.Module, ProcessLatent, ConfigMixin):
                 if out_ is None:
                     continue
                 out = torch.cat([out, out_], 2)
+                del out_
 
+        # No subsequent operation consumes the causal feature history.
+        del feat_map, x
         mu, _ = self.conv1(out).chunk(2, dim=1)
         return mu
 
@@ -363,6 +366,8 @@ class WanVAE(nn.Module, ProcessLatent, ConfigMixin):
             else:
                 out_ = self.decoder(x[:, :, 1 + 2 * (i - 1) : 1 + 2 * i, :, :], feat_cache=feat_map, feat_idx=conv_idx)
                 out += out_
+                del out_
+        del feat_map, x
         return torch.cat(out, 2)
 
 

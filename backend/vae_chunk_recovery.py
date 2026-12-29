@@ -18,7 +18,7 @@ def eligible(vae, samples, output_device, *, encode=False):
 
 def can_resume(output, completed, total):
     return (type(output) is torch.Tensor and output.device.type == "cpu"
-            and 0 < completed < total and output.shape[0] == total)
+            and output.ndim > 0 and 0 < completed < total and output.shape[0] == total)
 
 
 def finish_remaining(output, completed, source, run, batch):
@@ -28,7 +28,8 @@ def finish_remaining(output, completed, source, run, batch):
     for start in range(completed, source.shape[0], batch):
         stop = min(start + batch, source.shape[0])
         part = run(source[start:stop])
-        if part.shape != output[start:stop].shape or part.dtype != output.dtype or part.device != output.device:
+        if (type(part) is not torch.Tensor or part.shape != output[start:stop].shape
+                or part.dtype != output.dtype or part.device != output.device):
             return None  # the caller can still take the ordinary full tiled fallback
         output[start:stop].copy_(part)
         del part
