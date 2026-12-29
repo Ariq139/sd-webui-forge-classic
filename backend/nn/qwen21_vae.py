@@ -640,3 +640,11 @@ class Wan22VAE(nn.Module, ProcessLatent, ConfigMixin):
             return mu
         std = torch.exp(0.5 * log_var.clamp(-30.0, 20.0))
         return mu + std * torch.randn_like(std)
+
+
+_NATIVE_WAN22_ENCODE = Wan22VAE.encode
+_NATIVE_WAN22_DECODE = Wan22VAE.decode
+_NATIVE_WAN22_PATCHIFY = patchify
+_NATIVE_WAN22_UNPATCHIFY = unpatchify
+_NATIVE_WAN22_ENCODER_FORWARD = Encoder3d.forward
+_NATIVE_WAN22_DECODER_FORWARD = Decoder3d.forward

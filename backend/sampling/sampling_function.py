@@ -853,7 +853,10 @@ def sampling_function(self, denoiser_params, cond_scale, cond_composition, extra
                     or (diffusion_type is MOSSImage and single_gpu_flag("krea_comfy_memory")
                         and dynamic_args.moss_reference_method not in ("index", "index_timestep_zero", None))):
                 ref_signature = reference_signature(dynamic_args.ref_latents)
-        if (getattr(args, "invariant_cache_mib", 0) > 0 and condition_cache is not None
+        # Scheduled online wrappers mutate strength without changing patches_uuid.
+        # A cached projection/KV may depend on that strength even when its text
+        # conditioning is identical. Adapter factor casts have separate stamps.
+        if (not scheduled and getattr(args, "invariant_cache_mib", 0) > 0 and condition_cache is not None
                 and cond_cache_key is not None and (uncond is None or math.isclose(cond_scale, 1.0) or uncond_cache_key is not None)
                 and parallel_cfg is None and control is None and extra_concat_condition is None
                 and not unet_patcher.object_patches and not unet_patcher.extra_model_patchers_during_sampling
@@ -897,7 +900,7 @@ def sampling_function(self, denoiser_params, cond_scale, cond_composition, extra
             evict_at_boundary(unet_patcher, x.device, revision)
         residency_capture = contextlib.nullcontext()
         lora_residency = getattr(unet_patcher, "_forge_lora_residency_revision", None) == unet_patcher.patches_uuid
-        if ((single_gpu_flag("memory_safeguards") or getattr(args, "experimental_performance", False))
+        if (not scheduled and (single_gpu_flag("memory_safeguards") or getattr(args, "experimental_performance", False))
                 and single_gpu_flag("krea_hot_residency") and x.device.type == "cuda"
                 and not dynamic_args.ref_latents and not torch.is_grad_enabled()
                 and not torch.is_autocast_enabled(x.device.type) and not torch.compiler.is_compiling()

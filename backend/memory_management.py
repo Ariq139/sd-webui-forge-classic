@@ -917,9 +917,9 @@ def load_models_gpu(models: list["ModelPatcher"], memory_required: float = 0, fo
                 if model_to_unload.model_finalizer is not None:
                     model_to_unload.model_finalizer.detach()
 
-    # Repeated positive/negative conditioning often requests an already
-    # fully resident encoder. Skip redundant eviction/allocator passes only
-    # when driver-free memory alone meets the complete original reserve.
+    # Repeated conditioning or native VAE phase calls may request an already
+    # fully resident active scope. Skip redundant eviction/allocator passes
+    # only when driver-free memory alone meets the complete original reserve.
     if (len(models_to_load) == 1 and not force_patch_weights and not force_full_load
             and not DISABLE_SMART_MEMORY and not signal_empty_cache):
         loaded = models_to_load[0]
@@ -927,7 +927,9 @@ def load_models_gpu(models: list["ModelPatcher"], memory_required: float = 0, fo
             from backend.patcher.clip import JointTextEncoder
             from backend.patcher.base import ModelPatcher
             from modules.batch_resources import current_bulk
-            if (type(loaded.model) is ModelPatcher and type(loaded.model.model) is JointTextEncoder
+            from backend.vae_phase_placement import vae_placement_plan
+            if (type(loaded.model) is ModelPatcher
+                    and (type(loaded.model.model) is JointTextEncoder or vae_placement_plan(loaded.model) is not None)
                     and current_bulk() is None and not loaded.model.patches
                     and not loaded.model.force_cast_weights and loaded.resident_unchanged()
                     and loaded.model_memory_required(loaded.device) == 0

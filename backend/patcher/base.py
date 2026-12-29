@@ -640,6 +640,7 @@ class ModelPatcher:
         runtime_resident = None
         placement_owner = None
         placement_prefixes = ()
+        placement_root_prefix = "diffusion_model."
         placement_samples = []
         # Fresh, single-device loads only. Standard additive native patches
         # may use revision-specific evidence, with unchanged scratch reserves.
@@ -706,6 +707,23 @@ class ModelPatcher:
                 if [item[2] for item in ordered] != [item[2] for item in loading]:
                     logger.info("Applying %s residency priority within equal-size groups", "measured" if evidence else "Krea frequency")
                     loading = ordered
+        # VAE evidence belongs only to the currently proved encoder or decoder.
+        # Use the same fresh-placement budget replay, never a new reserve.
+        if (not full_load and not force_patch_weights and getattr(device_to, "type", None) == "cuda"
+                and single_gpu_flag("krea_comfy_memory")):
+            from backend.vae_phase_placement import vae_placement_plan
+            phase_plan = vae_placement_plan(self)
+            if phase_plan is not None:
+                from backend.runtime_residency import adaptive_resident_set, runtime_evidence, placement_evidence
+                placement_owner, placement_root_prefix = phase_plan
+                placement_prefixes = ("",)
+                runtime_resident = adaptive_resident_set(
+                    loading, runtime_evidence(placement_owner, device_to, self.patches_uuid),
+                    lowvram_model_memory, memory_management.NUM_STREAMS, placement_prefixes,
+                    placement=placement_evidence(placement_owner, device_to, self.patches_uuid),
+                    group_swaps=True, root_prefix=placement_root_prefix)
+                if runtime_resident is not None:
+                    logger.info("Applying measured VAE %s residency within the original reserve", placement_root_prefix)
         for i, x in enumerate(loading):
             module_offload_mem, module_mem, n, m, params = x
 
@@ -813,9 +831,9 @@ class ModelPatcher:
                 self, device_to, full_load = full_load, force_patch_weights=force_patch_weights) as transfer:
             for x in load_completely:
                 _, name, module, params = x
-                relative = name.removeprefix("diffusion_model.")
+                relative = name.removeprefix(placement_root_prefix)
                 measure = (placement_owner is not None and len(placement_samples) < 128
-                           and name.startswith("diffusion_model.") and relative.startswith(placement_prefixes)
+                           and name.startswith(placement_root_prefix) and relative.startswith(placement_prefixes)
                            and hasattr(module, "parameters_manual_cast") and bool(params)
                            and all(type(p) is torch.nn.Parameter and p.device.type == "cpu"
                                    and p.dtype in (torch.float16, torch.bfloat16, torch.float32)

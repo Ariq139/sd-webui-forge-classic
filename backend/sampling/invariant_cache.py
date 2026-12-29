@@ -238,14 +238,18 @@ def sampling_invariant_scope(max_bytes, *, adapter_reserve=0, adaptive_adapters=
     try:
         yield cache
     finally:
-        if cache is not None:
-            if cache.adaptive_adapters and (cache.adapter_hits or cache.adapter_misses or cache.adapter_bypasses):
-                print(f"LoRA sampling cache: {cache.adapter_hits} hits, {cache.adapter_misses} misses, "
-                      f"{cache.adapter_bypasses} unversioned bypasses, "
-                      f"{cache.peak_adapter_bytes / 1024**2:.1f} MiB peak retained, "
-                      f"{cache.adapter_reclaims} transfer-priority reclaims", flush=True)
-            cache.clear()
-        _CACHE.reset(token)
+        try:
+            if cache is not None:
+                if cache.adaptive_adapters and (cache.adapter_hits or cache.adapter_misses or cache.adapter_bypasses):
+                    print(f"LoRA sampling cache: {cache.adapter_hits} hits, {cache.adapter_misses} misses, "
+                          f"{cache.adapter_bypasses} unversioned bypasses, "
+                          f"{cache.peak_adapter_bytes / 1024**2:.1f} MiB peak retained, "
+                          f"{cache.adapter_reclaims} transfer-priority reclaims", flush=True)
+                cache.clear()
+        finally:
+            # A failed event drain is fatal to this call, not ownership of
+            # the next generation's request-local cache.
+            _CACHE.reset(token)
 
 
 @contextmanager

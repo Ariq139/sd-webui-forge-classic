@@ -37,5 +37,6 @@ def decoder_scope(root, size_of, temporal_prefixes=()):
 
 def scope_sources_on_cpu(root, scope):
     modules = dict(root.named_modules())
-    return all(t.device.type == "cpu" for name, _ in scope
-               for t in (*modules[name].parameters(), *modules[name].buffers()))
+    return all(name in modules for name, _ in scope) and all(
+        t.device.type == "cpu" for name, _ in scope
+        for t in (*modules[name].parameters(), *modules[name].buffers()))
