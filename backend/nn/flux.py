@@ -773,6 +773,7 @@ class IntegratedFluxTransformer2DModel(nn.Module):
                                                       lambda: self.guidance_in(timestep_embedding(guidance, 256).to(img.dtype)),
                                                       geometry = (img.dtype, img.device), dependencies=(self.guidance_in,))
                 vec = vec + projected_guidance
+                del projected_guidance
 
         if hasattr(self, "vec_in_dim"):
             if y is None:
@@ -781,6 +782,7 @@ class IntegratedFluxTransformer2DModel(nn.Module):
                                             lambda: self.vector_in(y[:, : self.vec_in_dim]),
                                             geometry = (self.vec_in_dim, img.dtype, img.device), dependencies=(self.vector_in,))
             vec = vec + projected_y
+            del projected_y
 
         def project_text():
             features = self.txt_norm(txt) if self.txt_norm is not None else txt
@@ -861,7 +863,11 @@ class IntegratedFluxTransformer2DModel(nn.Module):
             if not bridge_prefetch:
                 prefetch_stack.close()
             img = fp16_fix(img)
+            text_tokens = txt.shape[1]
             img = torch.cat((txt, img), 1)
+            # The single stream only needs the text length, not the old
+            # double-stream allocation (including any projection clone).
+            del txt
 
             if self.global_modulation:
                 vec, _ = self.single_stream_modulation(vec_orig)
@@ -901,11 +907,11 @@ class IntegratedFluxTransformer2DModel(nn.Module):
                     if i < len(control_o):
                         add = control_o[i]
                         if add is not None:
-                            img[:, txt.shape[1] : txt.shape[1] + add.shape[1], ...] += add.to(img.device) if shard else add
+                            img[:, text_tokens : text_tokens + add.shape[1], ...] += add.to(img.device) if shard else add
                 if prefetch is not None:
                     prefetch.discard(block)
 
-        img = img[:, txt.shape[1] :, ...]
+        img = img[:, text_tokens :, ...]
 
         if shard:
             img = img.to(shard[0])

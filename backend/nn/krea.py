@@ -633,6 +633,9 @@ class SingleStreamDiT(nn.Module):
         else:
             reflen = 0
             combined = torch.cat((context, img), dim=1)
+            # The joined sequence owns its storage; the old text/image
+            # projections are no longer needed by any subsequent block.
+            del context, img
 
         device = combined.device
         freqs = krea_position_frequencies(self.pe_embedder, txtlen, h_, w_, ref_grids if _edit else (), device)

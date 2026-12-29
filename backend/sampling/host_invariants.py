@@ -86,6 +86,7 @@ class HostInvariantTier:
         self.entries = {}
         self.bytes = 0
         self.pending = None
+        self.pending_consumed = False
         self.stream = None
         self.failed = set()
 
@@ -93,10 +94,16 @@ class HostInvariantTier:
     def staged_bytes(self):
         return self.pending[1].bytes if self.pending is not None else 0
 
+    def _retire_consumed(self):
+        if self.pending_consumed and self.pending is not None and self.pending[3].query():
+            self.pending = None
+            self.pending_consumed = False
+
     def drop_pending(self):
         if self.pending is not None:
             self.pending[3].synchronize()
             self.pending = None
+        self.pending_consumed = False
 
     def drop(self, key):
         if self.pending is not None and self.pending[0] == key:
@@ -189,22 +196,26 @@ class HostInvariantTier:
 
     def available(self, key, device, gpu_bytes, margin):
         entry = self.entries.get(key)
-        return (entry is not None and enabled(device)
-                and (self.pending is not None and self.pending[0] == key
-                     or self._admitted(entry, device, gpu_bytes + self.staged_bytes, margin)))
+        if entry is None or entry.device != device or not enabled(device):
+            return False
+        if self.pending is not None and self.pending[0] == key:
+            return not self.pending_consumed
+        return self._admitted(entry, device, gpu_bytes + self.staged_bytes, margin)
 
     def stage(self, key, device, gpu_bytes, margin):
         if not enabled(device):
             return False
         self.trim_pressure()
+        self._retire_consumed()
         if self.pending is not None:
             if self.pending[0] == key:
-                return True
+                return self.pending[1].device == device and not self.pending_consumed
             # A changed condition may leave a speculative restore unused.
             # Retire it before admitting a new one; never accumulate copies.
             if not self.pending[3].query():
                 return False
             self.pending = None
+            self.pending_consumed = False
         entry = self.entries.get(key)
         if (entry is None or not all(t.is_pinned() for t in entry.tensors)
                 or not self._admitted(entry, device, gpu_bytes, margin)):
@@ -217,6 +228,7 @@ class HostInvariantTier:
                 event = torch.cuda.Event()
                 event.record(self.stream)
             self.pending = (key, entry, values, event)
+            self.pending_consumed = False
         except (torch.OutOfMemoryError, MemoryError):
             if self.stream is not None:
                 self.stream.synchronize()
@@ -231,19 +243,23 @@ class HostInvariantTier:
         if not enabled(device):
             return None
         self.trim_pressure()
+        self._retire_consumed()
         entry = self.entries.get(key)
         if entry is None or entry.device != device:
             return None
         if self.pending is not None and self.pending[0] == key:
+            if self.pending_consumed:
+                return None
             _, owner, values, event = self.pending
             current = torch.cuda.current_stream(device)
             current.wait_event(event)
             for value in values:
                 value.record_stream(current)
-            # CPU source remains owned until the copy has completed. A
-            # subsequent pressure clear cannot free an in-flight host buffer.
-            event.synchronize()
-            self.pending = None
+            # The consumer stream owns the destination. Keep the pinned
+            # source and its charge until the H2D event actually completes;
+            # do not block the CPU merely to transfer ownership.
+            self.pending_consumed = True
+            self._retire_consumed()
             return owner.rebuild(values)
         if not self._admitted(entry, device, gpu_bytes + self.staged_bytes, margin):
             return None

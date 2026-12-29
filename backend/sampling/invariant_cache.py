@@ -12,11 +12,26 @@ _CONDITION = ContextVar("forge_invariant_condition", default=None)
 _SAFE_OPTIONS = frozenset({"cond_or_uncond", "sigmas", "cond_mark", "cond_indices", "uncond_indices", "sampling_sigmas"})
 
 
-def _bytes(value):
+def _bytes(value, seen=None):
     if isinstance(value, torch.Tensor):
-        return value.untyped_storage().nbytes() if value.device.type != "meta" else 0
+        if value.device.type == "meta":
+            return 0
+        storage = value.untyped_storage()
+        size = storage.nbytes()
+        if not size:
+            return 0
+        # Deduplicate only ordinary backing storage within one cache entry.
+        # Separate entries and opaque tensor subclasses remain conservative.
+        if seen is not None and type(value) in (torch.Tensor, torch.nn.Parameter):
+            key = (value.device, storage.data_ptr())
+            if key in seen:
+                return 0
+            seen.add(key)
+        return size
     if isinstance(value, tuple):
-        return sum(_bytes(item) for item in value)
+        if seen is None:
+            seen = set()
+        return sum(_bytes(item, seen) for item in value)
     return 0
 
 

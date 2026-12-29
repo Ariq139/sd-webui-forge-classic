@@ -515,6 +515,9 @@ class NextDiT(nn.Module):
         return padded_full_embed, mask, img_sizes, l_effective_cap_len, freqs_cis
 
     def forward(self, x, timesteps, context, num_tokens=None, attention_mask=None, transformer_options={}, **kwargs):
+        from backend.native_stage_graph import lumina_stage_graph_requested, try_lumina_stage_graph
+        stage_graph = lumina_stage_graph_requested(self, x, transformer_options, mask=attention_mask,
+                                                   num_tokens=num_tokens, extra=kwargs)
         t = 1.0 - timesteps
         cap_feats = context
         cap_mask = attention_mask
@@ -539,6 +542,7 @@ class NextDiT(nn.Module):
 
         x_is_tensor = isinstance(x, torch.Tensor)
         x, mask, img_size, cap_size, freqs_cis = self.patchify_and_embed(x, cap_feats, cap_mask, t, num_tokens, transformer_options=transformer_options)
+        del cap_feats
         freqs_cis = freqs_cis.to(x.device)
 
         shard = getattr(self, "_anima_shard_devices", None)
@@ -549,6 +553,13 @@ class NextDiT(nn.Module):
                 prefetch.reserve_activations(x.numel() // width, width,
                                              self.layers[0].feed_forward.w1.out_features, x.element_size())
             for i, layer in enumerate(self.layers):
+                if stage_graph and not shard:
+                    graphed = try_lumina_stage_graph(self, layer, i, x, mask, freqs_cis, adaln_input,
+                                                    transformer_options, prefetch=prefetch)
+                    if graphed is not None:
+                        x = graphed
+                        del graphed
+                        continue
                 if prefetch is not None:
                     prefetch.stage_ahead(self.layers, i, x.dtype)
                 if shard and i == shard[2]:
@@ -582,3 +593,11 @@ class NextDiT(nn.Module):
         x = self.unpatchify(x, img_size, cap_size, return_tensor=x_is_tensor)[:, :, :h, :w]
 
         return -x
+
+
+# Preserve the audited methods for optional native stage capture.
+_NATIVE_LUMINA_FORWARD = NextDiT.forward
+_NATIVE_LUMINA_PATCHIFY = NextDiT.patchify_and_embed
+_NATIVE_LUMINA_BLOCK = JointTransformerBlock.forward
+_NATIVE_LUMINA_ATTENTION = JointAttention.forward
+_NATIVE_LUMINA_MLP = FeedForward.forward

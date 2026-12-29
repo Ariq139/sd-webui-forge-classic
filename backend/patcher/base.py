@@ -680,7 +680,8 @@ class ModelPatcher:
                                 placement_prefixes = prefixes
                                 placement = placement_evidence(placement_owner, device_to, self.patches_uuid)
                             runtime_resident = adaptive_resident_set(ordered, measured, lowvram_model_memory,
-                                                                     memory_management.NUM_STREAMS, prefixes, placement = placement)
+                                                                     memory_management.NUM_STREAMS, prefixes, placement=placement,
+                                                                     group_swaps=single_gpu_flag("krea_comfy_memory"))
                             if runtime_resident is not None:
                                 logger.info("Applying runtime-measured %s residency within the original memory budget",
                                             type(self.model.diffusion_model).__name__)

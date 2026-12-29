@@ -17,6 +17,14 @@ def enabled():
             and single_gpu_flag("remaining_experiments"))
 
 
+def _lumina_partial_candidate(model, x):
+    from backend.nn.lumina import NextDiT, _NATIVE_LUMINA_FORWARD, _NATIVE_LUMINA_PATCHIFY
+    return (type(model) is NextDiT and x.ndim == 4 and model.clip_text_pooled_proj is None
+            and getattr(model.forward, "__func__", None) is _NATIVE_LUMINA_FORWARD
+            and getattr(model.patchify_and_embed, "__func__", None) is _NATIVE_LUMINA_PATCHIFY
+            and any(p.device.type == "cpu" for p in model.layers.parameters()))
+
+
 def native_stage_graph_inputs(model, x, options, extra):
     if not enabled() or extra:
         return False
@@ -26,7 +34,8 @@ def native_stage_graph_inputs(model, x, options, extra):
     from backend.resident_denoiser_graph import _SAFE_OPTIONS
     native = (type(model) is WanModel and model.model_type == "t2v" and x.ndim == 5
               and x.shape[1] == model.in_dim
-              or type(model) is QwenImage21Transformer2DModel and x.ndim == 4)
+              or type(model) is QwenImage21Transformer2DModel and x.ndim == 4
+              or _lumina_partial_candidate(model, x))
     return (native and x.is_cuda and x.shape[0] == 1
             and not getattr(model, "_anima_shard_devices", None)
             and not dynamic_args.ref_latents and not dynamic_args.image_slots
@@ -89,7 +98,8 @@ def resident_span_count(model, blocks, index, x, *, block_type, native_forward):
     return 1
 
 
-def _run(model, block, index, x, options, prepare, invoke, geometry, prefetch=None, *, blocks=None):
+def _run(model, block, index, x, options, prepare, invoke, geometry, prefetch=None, *, blocks=None,
+         resident_only=False):
     from backend import attention
     from backend.performance import profiler_enabled, record_region
     from backend.resident_denoiser_graph import (_SLOT, _CANDIDATE, _SAFE_OPTIONS,
@@ -140,6 +150,8 @@ def _run(model, block, index, x, options, prepare, invoke, geometry, prefetch=No
         if not all(resident_plain(member, x) for member in blocks):
             return decline()
     elif not resident_plain(block, x):
+        if resident_only:
+            return decline()
         from backend.staged_weight_graph import stage_plan
         plan = stage_plan(block, x, slot.budget)
         if plan is None:
@@ -288,3 +300,59 @@ def try_qwen21_stage_graph(model, block, index, x, mod, pe, segments, prefix, op
             or getattr(member.forward, "__func__", None) is not _NATIVE_BLOCK_FORWARD for member in members):
         return None
     return _run(model, block, index, x, options, prepare, invoke, ("qwen21", prefix, x.shape[1]), prefetch, blocks=members)
+
+
+def lumina_stage_graph_requested(model, x, options, *, mask, num_tokens, extra):
+    """Reserve the existing graph slot only for an ordinary partly offloaded NextDiT."""
+    if not enabled() or mask is not None or num_tokens is not None or extra.keys() - {"control"} or extra.get("control") is not None:
+        return False
+    from backend.resident_denoiser_graph import _SLOT, _CANDIDATE
+    from backend.nn.lumina import NextDiT
+    slot = _SLOT.get()
+    return (slot is not None and not slot.disabled and _CANDIDATE.get()
+            and type(model) is NextDiT and native_stage_graph_inputs(model, x, options, {}))
+
+
+def try_lumina_stage_graph(model, block, index, x, mask, freqs, adaln, options, *, prefetch=None):
+    """One fully resident dense main block; no weight mirror or final-stage capture."""
+    from contextlib import nullcontext
+    from backend.resident_denoiser_graph import _SLOT, _CANDIDATE, native_graph_block_ready
+    from backend.nn.lumina import (NextDiT, JointTransformerBlock, JointAttention, FeedForward,
+        _NATIVE_LUMINA_BLOCK, _NATIVE_LUMINA_ATTENTION, _NATIVE_LUMINA_MLP, _NATIVE_LUMINA_GATING)
+    slot = _SLOT.get()
+    if slot is None or slot.disabled or not _CANDIDATE.get() or not enabled():
+        return None
+    if slot.key is not None and (not slot.partial_native_stage or slot.key[:2] != (id(model), index)):
+        return None
+    if (type(model) is not NextDiT or index >= len(model.layers) - 1
+            or mask is not None or type(block) is not JointTransformerBlock
+            or getattr(block.forward, "__func__", None) is not _NATIVE_LUMINA_BLOCK
+            or type(block.attention) is not JointAttention
+            or getattr(block.attention.forward, "__func__", None) is not _NATIVE_LUMINA_ATTENTION
+            or type(block.feed_forward) is not FeedForward
+            or getattr(block.feed_forward.forward, "__func__", None) is not _NATIVE_LUMINA_MLP
+            or getattr(block.feed_forward._forward_silu_gating, "__func__", None) is not _NATIVE_LUMINA_GATING):
+        if slot.key is not None:
+            slot.disable()
+        return None
+    # Skip CPU blocks without exhausting the bounded graph-decline scan.
+    # Recheck an already selected block in _run even if its placement changed.
+    if slot.key is None and any(p.device != x.device for p in block.parameters()):
+        return None
+
+    def prepare():
+        return {"freqs": freqs, "adaln": adaln}
+
+    def invoke(inputs, current_options, call):
+        return call(inputs["x"].clone(), None, inputs["freqs"], inputs["adaln"],
+                    transformer_options=current_options)
+
+    ready = native_graph_block_ready(block)
+    if ready and prefetch is not None:
+        prefetch.stage_ahead(model.layers, index, x.dtype)
+    with prefetch.compute_scope() if ready and prefetch is not None else nullcontext():
+        result = _run(model, block, index, x, options, prepare, invoke, ("lumina",),
+                      prefetch, resident_only=True)
+    if result is not None and prefetch is not None:
+        prefetch.discard(block)
+    return result
