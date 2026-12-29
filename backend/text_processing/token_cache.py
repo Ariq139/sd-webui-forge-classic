@@ -131,7 +131,8 @@ def tensor_stamp(t):
 def signature(patcher, encoder, component):
     from backend import memory_management as mm
     from backend.args import args
-    from backend.text_processing.embedding_residency import patcher_safe, clean_encoder, t5_contract
+    from backend.text_processing.embedding_residency import patcher_safe, clean_encoder, t5_contract, execution_device
+    from backend.placement_scope import applied_scope
     from backend.text_processing.prefix_reuse import prefix_arithmetic_safe
     from backend.single_gpu_fastpaths import single_gpu_flag, device_flag
     from modules.shared import opts
@@ -163,7 +164,8 @@ def signature(patcher, encoder, component):
     if None in stamps:
         return None
     layer = tuple(encoder.layer) if type(encoder.layer) is list else encoder.layer
-    return (ref(encoder, _owner_gone), id(model), patcher.patches_uuid, patcher.load_device, stamps, repr(cfg),
+    return (ref(encoder, _owner_gone), id(model), patcher.patches_uuid, patcher.load_device,
+            execution_device(encoder), applied_scope(patcher.model), stamps, repr(cfg),
             id(native.attention_function), layer, encoder.layer_idx, tuple(sorted(encoder.special_tokens.items())),
             encoder.layer_norm_hidden_state, encoder.enable_attention_masks, encoder.zero_out_masked,
             encoder.return_projected_pooled, encoder.return_attention_masks, getattr(encoder, "intermediate_only", False),

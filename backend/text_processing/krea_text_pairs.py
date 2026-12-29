@@ -64,7 +64,9 @@ def try_krea_pairs(encoder, chunks):
     if type(wrapper) is not Qwen3VL or type(wrapper.model) is not Llama2_:
         return {}
     model, cfg = wrapper.model, wrapper.model.config
-    from backend.text_processing.embedding_residency import execution_device, active_binding, lookup_rows
+    from backend.text_processing.embedding_residency import active_binding, execution_device, lookup_rows
+    from backend.text_processing.prefix_reuse import prefix_arithmetic_safe
+    binding = active_binding(encoder)
     device = execution_device(encoder)
     if (type(cfg) is not Qwen3VL_4BConfig or model.normalize_in
             or encoder.layer != list(range(2, 36, 3)) or encoder.layer_norm_hidden_state
@@ -109,8 +111,12 @@ def try_krea_pairs(encoder, chunks):
     # Shared-prefix execution makes several calls per block. Only use it
     # when all *executed* language weights are resident; vision and the
     # unused last layer do not need to be on the GPU.
-    resident = (active_binding(encoder) is not None or all(
-        p.device == device for p in model.embed_tokens.parameters())) and all(
+    table_resident = all(p.device == device for p in model.embed_tokens.parameters())
+    if binding is not None:
+        # Only the dense arithmetic contract may extend divergent replay
+        # to a scoped CPU table. Ordinary pairs still use native forward.
+        table_resident = prefix_arithmetic_safe(wrapper)
+    resident = table_resident and all(
         p.device == device for layer in model.layers[:35] for p in layer.parameters())
     if resident and attention_function is attention_pytorch:
         for a, b, count in common_prefix_pairs(tokens):

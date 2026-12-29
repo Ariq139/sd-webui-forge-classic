@@ -146,7 +146,7 @@ def text_placement(engine, patcher, *, prompts=None, conservative=False):
     return scope or (build_scope(patcher.model, prefixes[:1], mm.module_size) if len(prefixes) > 1 else ())
 
 
-def cache_signature(engine, patcher, *, image_conditioning=False, conservative=False):
+def cache_signature(engine, patcher, *, image_conditioning=False, conservative=False, scope=None):
     from backend import memory_management as mm
     from backend.args import args
     from modules.shared import opts
@@ -160,7 +160,7 @@ def cache_signature(engine, patcher, *, image_conditioning=False, conservative=F
         return None
     # Standard model swaps construct a new engine; patcher revisions identify
     # the immutable native encoder state. Never reuse through a text LoRA/hook.
-    return (patcher.patches_uuid, patcher.load_device, id(engine.text_encoder.transformer),
+    signature = (patcher.patches_uuid, patcher.load_device, id(engine.text_encoder.transformer),
             repr(engine.text_encoder.transformer.model.config), id(engine.tokenizer.tokenizer), engine.llama_template,
             tuple(engine.text_encoder.layer), torch.get_float32_matmul_precision(),
             single_gpu_flag("krea_comfy_memory"), device_flag("qwen_intermediate_only", patcher.load_device),
@@ -170,3 +170,14 @@ def cache_signature(engine, patcher, *, image_conditioning=False, conservative=F
             bool(getattr(args, "experimental_performance", False)),
             bool(getattr(args, "krea_text_weight_only_triton", False)),
             bool(getattr(args, "krea_text_pairs", False)))
+    if scope is None:
+        return signature
+    # Distinguish the experimental table/vision/ordinary placement paths
+    # while retaining the original immutable native patch-revision contract.
+    if patcher.weight_inplace_update:
+        return None
+    return signature + (id(patcher.model), tuple(scope),
+                        device_flag("qwen_intermediate_only", torch.device("cpu")),
+                        torch.get_default_dtype(), torch.are_deterministic_algorithms_enabled(),
+                        tuple(f() for f in (torch.backends.cuda.flash_sdp_enabled,
+                            torch.backends.cuda.math_sdp_enabled, torch.backends.cuda.mem_efficient_sdp_enabled)))
