@@ -8,6 +8,8 @@ import torch
 from huggingface_guess import model_list
 
 from backend import memory_management
+from backend.cuda_oom_recovery import (managed_conditioning, is_cuda_allocation_oom,
+                                       retry_environment, retry_reserve)
 from backend.args import dynamic_args
 from backend.single_gpu_fastpaths import version_reference_latents
 from backend.diffusion_engine.base import ForgeDiffusionEngine, ForgeObjects
@@ -51,6 +53,7 @@ class Krea2(ForgeDiffusionEngine):
         from backend.krea_txt2img_cache import clear_persistent_krea_outputs
         clear_persistent_krea_outputs(self.forge_objects.unet.model.diffusion_model)
 
+    @managed_conditioning
     @torch.inference_mode()
     def get_learned_conditioning(self, prompt: "SdConditioning"):
         initial_latent = self.ini_latent
@@ -63,7 +66,7 @@ class Krea2(ForgeDiffusionEngine):
         except Exception as error:
             if not memory_management.is_oom(error):
                 raise
-            typed_cuda_oom = isinstance(error, torch.cuda.OutOfMemoryError) and "cuda" in str(error).lower()
+            typed_cuda_oom = is_cuda_allocation_oom(error)
         # Release the failed call's traceback before freeing memory and retrying.
         self.ini_latent = initial_latent
         dynamic_args.ref_latents = list(reference_latents)
@@ -75,6 +78,7 @@ class Krea2(ForgeDiffusionEngine):
                         and not self.ref_latents and not reference_latents
                         and clip_patcher.load_device.type == "cuda"
                         and clip_patcher.offload_device.type == "cpu"
+                        and retry_environment(clip_patcher.load_device)
                         and memory_management.vram_state in (
                             memory_management.VRAMState.NORMAL_VRAM, memory_management.VRAMState.LOW_VRAM)
                         and getattr(self._get_learned_conditioning, "__func__", None) is _NATIVE_GET_CONDITIONING
@@ -216,11 +220,12 @@ class Krea2(ForgeDiffusionEngine):
             # to evict OTHER models, then allowed the encoder to reclaim it.
             # Reserve that same total headroom in actual weight placement.
             total = max(4 * 1024**3, memory_management.minimum_inference_memory())
-            retry_reserve = max(0, total - memory_management.extra_reserved_memory())
+            reserve_bytes = retry_reserve(0, 0, memory_management.extra_reserved_memory(), text=True)
+            reserve_bytes = max(reserve_bytes, total - memory_management.extra_reserved_memory())
             memory_management.logger.info("Krea conditioning retry: reserving %.0f MiB before native encoder placement",
                                           total / 1024**2)
-            memory_management.load_models_gpu([clip_patcher], memory_required=retry_reserve,
-                minimum_memory_required=retry_reserve, strict_minimum_memory=True)
+            memory_management.load_models_gpu([clip_patcher], memory_required=reserve_bytes,
+                minimum_memory_required=reserve_bytes, strict_minimum_memory=True)
         elif reserve is not None:
             # Let the shared loader free only the required capacity; it can
             # partially unload the denoiser instead of discarding all weights.

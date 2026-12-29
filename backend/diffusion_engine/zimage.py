@@ -2,6 +2,7 @@ import torch
 from huggingface_guess import model_list
 
 from backend import memory_management
+from backend.cuda_oom_recovery import native_text_oom_retry
 from backend.diffusion_engine.base import ForgeDiffusionEngine, ForgeObjects
 from backend.patcher.clip import CLIP
 from backend.patcher.unet import UnetPatcher
@@ -34,6 +35,7 @@ class ZImage(ForgeDiffusionEngine):
 
         self.use_shift = True
 
+    @native_text_oom_retry
     @torch.inference_mode()
     def get_learned_conditioning(self, prompt: list[str]):
         from backend.text_processing.embedding_residency import text_encoder_scope

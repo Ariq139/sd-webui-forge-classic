@@ -432,19 +432,20 @@ def forge_model_reload():
     dynamic_args.embedding_dir = cmd_opts.embeddings_dir
 
     from modules.model_reload_lifecycle import load_with_cuda_retry
+    from backend.cuda_oom_recovery import is_cuda_allocation_oom
     from backend.single_gpu_fastpaths import single_gpu_flag
     from backend.args import args as forge_args
 
     def retry_eligible():
         mm = memory_management
-        return (replacing and single_gpu_flag("memory_safeguards")
+        return (single_gpu_flag("memory_safeguards")
                 and mm.get_torch_device().type == "cuda"
                 and mm.vram_state in (mm.VRAMState.NORMAL_VRAM, mm.VRAMState.LOW_VRAM)
                 and not forge_args.gpu_only and not dynamic_args.loading_refiner
                 and not dynamic_args.nunchaku)
 
     def retry_cleanup():
-        memory_management.logger.warning("Model replacement ran out of CUDA memory; retrying once with CPU initial denoiser placement")
+        memory_management.logger.warning("Checkpoint loading ran out of CUDA memory; retrying once with CPU initial denoiser placement")
         memory_management.unload_all_models()
         gc.collect()
         memory_management.soft_empty_cache(force=True)
@@ -453,7 +454,7 @@ def forge_model_reload():
         sd_model = load_with_cuda_retry(
             lambda: forge_loader(state_dict, additional_state_dicts=additional_state_dicts),
             retry_eligible, retry_cleanup,
-            lambda error: isinstance(error, torch.cuda.OutOfMemoryError) and "cuda" in str(error).lower())
+            is_cuda_allocation_oom)
     except Exception:
         model_data.set_sd_model(FakeInitialModel())
         model_data.forge_hash = ""

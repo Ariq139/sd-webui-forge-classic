@@ -854,6 +854,41 @@ def free_memory(memory_required: float, device: torch.device, keep_loaded: list[
 
 @timed("placement/models")
 def load_models_gpu(models: list["ModelPatcher"], memory_required: float = 0, force_patch_weights: bool = False, minimum_memory_required: float = None, force_full_load: bool = False, *, strict_minimum_memory=False):
+    from backend.cuda_oom_recovery import (conservative_kind, conservative_placement, placement_retry_eligible,
+        reclaim_cuda, retry_once, retry_reserve, text_encoder_owner)
+
+    models = list(models)
+
+    def load(memory, minimum, strict):
+        return _load_models_gpu_once(models, memory, force_patch_weights, minimum, force_full_load,
+                                     strict_minimum_memory=strict)
+
+    # A text-forward retry requests the same reserve through every native
+    # encoder load entry point (including embedding-residency scopes).
+    if conservative_kind() == "text" and len(models) == 1 and text_encoder_owner(models[0]):
+        reserve = retry_reserve(memory_required, minimum_memory_required, extra_reserved_memory(), text=True)
+        return load(reserve, reserve, True)
+
+    def eligible(error):
+        return placement_retry_eligible(models, error, strict=strict_minimum_memory,
+                                        forced=force_patch_weights or force_full_load)
+
+    def cleanup():
+        logger.warning("CUDA OOM during native model placement; reclaiming models before one conservative retry")
+        reclaim_cuda(models[0].load_device)
+
+    def retry():
+        reserve = retry_reserve(memory_required, minimum_memory_required, extra_reserved_memory(),
+                                text=text_encoder_owner(models[0]))
+        with conservative_placement("placement"):
+            return load(reserve, reserve, True)
+
+    return retry_once(lambda: load(memory_required, minimum_memory_required, strict_minimum_memory),
+                      eligible, cleanup, retry)
+
+
+def _load_models_gpu_once(models, memory_required=0, force_patch_weights=False, minimum_memory_required=None,
+                          force_full_load=False, *, strict_minimum_memory=False):
     execution_start_time = time.perf_counter()
     reclaim_host_pins()
     cleanup_models_gc(target=models)
@@ -1047,13 +1082,12 @@ def load_models_gpu(models: list["ModelPatcher"], memory_required: float = 0, fo
         try:
             loaded_model.model_load(lowvram_model_memory, force_patch_weights=force_patch_weights, force_full_load=force_full_load)
         except BaseException as error:
-            from backend.patcher.base import ModelPatcher
-            from backend.vae_phase_policy import phase_kind
-            if (type(model) is ModelPatcher and phase_kind(model.model) == "auxiliary"
+            from backend.cuda_oom_recovery import native_placement_owner, is_cuda_allocation_oom
+            if (native_placement_owner(model)
                     and torch_dev.type == "cuda" and model.offload_device.type == "cpu"
                     and isinstance(error, Exception)
                     and (getattr(model.model, "_forge_placement_incomplete", False)
-                         or isinstance(error, torch.cuda.OutOfMemoryError) and "cuda" in str(error).lower())):
+                         or is_cuda_allocation_oom(error))):
                 from traceback import clear_frames
                 from backend.placement_recovery import rollback_placement
                 clear_frames(error.__traceback__)
@@ -1074,8 +1108,11 @@ def load_models_gpu(models: list["ModelPatcher"], memory_required: float = 0, fo
                     rollback_placement(loaded_model, current_loaded_models, track,
                                        lambda: soft_empty_cache(force=True))
                 except Exception as cleanup_error:
-                    logger.exception("Failed to roll back native auxiliary placement")
-                    raise RuntimeError("Native auxiliary placement rollback failed; retry aborted") from cleanup_error
+                    logger.exception("Failed to roll back native model placement")
+                    raise RuntimeError("Native model placement rollback failed; retry aborted") from cleanup_error
+                # Only a successfully rolled-back native placement failure
+                # may authorize the outer loader to make another attempt.
+                error._forge_placement_rolled_back = True
                 raise
             if hasattr(model, "resident_devices") and isinstance(error, Exception) and is_oom(error) and getattr(model.model, "_anima_shard", None):
                 try:

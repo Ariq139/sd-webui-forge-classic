@@ -4,6 +4,7 @@ import torch
 from huggingface_guess import model_list
 
 from backend import memory_management
+from backend.cuda_oom_recovery import native_text_oom_retry
 from backend.args import dynamic_args
 from backend.diffusion_engine.base import ForgeDiffusionEngine, ForgeObjects
 from backend.nn.unet import Timestep
@@ -74,6 +75,7 @@ class StableDiffusionXL(ForgeDiffusionEngine):
         self.text_processing_engine_l.clip_skip = clip_skip
         self.text_processing_engine_g.clip_skip = clip_skip
 
+    @native_text_oom_retry
     @torch.inference_mode()
     def get_learned_conditioning(self, prompt: list[str]):
         memory_management.load_model_gpu(self.forge_objects.clip.patcher)
@@ -158,6 +160,7 @@ class StableDiffusionXLRefiner(ForgeDiffusionEngine):
     def set_clip_skip(self, clip_skip):
         self.text_processing_engine_g.clip_skip = clip_skip
 
+    @native_text_oom_retry
     @torch.inference_mode()
     def get_learned_conditioning(self, prompt: list[str]):
         memory_management.load_model_gpu(self.forge_objects.clip.patcher)

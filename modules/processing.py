@@ -28,6 +28,7 @@ from backend import args, memory_management
 from backend.logging import setup_logger
 from backend.performance import record_region
 from backend.preparation_timing import phase, preparation_request
+from backend.cuda_oom_recovery import recover_failed_generation
 from backend.image_postprocessing import can_decode_direct_pixels, chw_to_uint8
 from backend.modules.k_prediction import rescale_zero_terminal_snr_sigmas
 from backend.utils import hash_tensor
@@ -1057,6 +1058,7 @@ def apply_model_capabilities(p: StableDiffusionProcessing):
 _overridden_modules: Optional[list[str]] = None
 
 
+@recover_failed_generation
 @preparation_request
 def process_images(p: StableDiffusionProcessing) -> Processed:
     """applies settings overrides (if any) before processing images, then restores settings as applicable."""
@@ -1064,6 +1066,7 @@ def process_images(p: StableDiffusionProcessing) -> Processed:
         p.scripts.before_process(p)
 
     stored_opts = {k: opts.data[k] if k in opts.data else opts.get_default(k) for k in p.override_settings.keys() if k in opts.data}
+    _vae_override = None
 
     try:
         # if no checkpoint override or the override checkpoint can't be found, remove override entry and load opts checkpoint

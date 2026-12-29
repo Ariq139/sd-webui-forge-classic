@@ -2,6 +2,7 @@ import torch
 from huggingface_guess import model_list
 
 from backend import memory_management
+from backend.cuda_oom_recovery import native_text_oom_retry
 from backend.args import dynamic_args
 from backend.diffusion_engine.base import ForgeDiffusionEngine, ForgeObjects
 from backend.misc.image_resize import adaptive_resize, resize_reference
@@ -68,6 +69,7 @@ class Wan(ForgeDiffusionEngine):
         self.end_image = None
         memory_management.soft_empty_cache(force=True)
 
+    @native_text_oom_retry
     @torch.inference_mode()
     def get_learned_conditioning(self, prompt: list[str]):
         memory_management.load_model_gpu(self.forge_objects.clip.patcher)

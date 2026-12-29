@@ -7,6 +7,7 @@ import torch
 from huggingface_guess import model_list
 
 from backend import memory_management
+from backend.cuda_oom_recovery import native_text_oom_retry
 from backend.args import dynamic_args
 from backend.diffusion_engine.base import ForgeDiffusionEngine, ForgeObjects
 from backend.misc.image_resize import resize_reference
@@ -51,6 +52,7 @@ class MOSSImage(ForgeDiffusionEngine):
     def has_vision(self) -> bool:
         return self.text_processing_engine_qwen.text_encoder.transformer.visual is not None
 
+    @native_text_oom_retry
     @torch.inference_mode()
     def get_learned_conditioning(self, prompt: "SdConditioning"):
         memory_management.load_model_gpu(self.forge_objects.clip.patcher)
