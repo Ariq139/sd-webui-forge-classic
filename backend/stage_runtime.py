@@ -40,6 +40,7 @@ class StageDispatch:
             return None
         ready = False
         if self.prefetch is not None:
+            self.prefetch.reserve_stage_activations(block, activation)
             from backend.resident_denoiser_graph import native_graph_block_ready
             ready = native_graph_block_ready(block)
             if ready:
@@ -71,6 +72,7 @@ class StageDispatch:
             return self.pipeline.run_on(index, activation.device, *args, **kwargs)
         if self.prefetch is None:
             return block(*args, **kwargs)
+        self.prefetch.reserve_stage_activations(block, activation)
         self.prefetch.stage_ahead(self.blocks, index, activation.dtype)
         with self.prefetch.compute_scope():
             result = block(*args, **kwargs)
@@ -97,6 +99,7 @@ def try_stage_graph(block, activation, attempt, *, count=1):
 @contextmanager
 def native_stage_scope(model, x, options, *, enabled):
     from backend.args import args, dynamic_args
+    from backend.cross_model_invariants import inactive_native_context
     from backend.single_gpu_fastpaths import single_gpu_flag
     runtime = None
     stage_session = None
@@ -107,7 +110,7 @@ def native_stage_scope(model, x, options, *, enabled):
             and x.device.type == "cuda" and not model.training and not torch.is_grad_enabled()
             and not torch.is_autocast_enabled(x.device.type) and not torch.compiler.is_compiling()
             and not torch.cuda.is_current_stream_capturing() and _ACTIVE.get() is None
-            and not dynamic_args.ref_latents and dynamic_args.context_handler is None
+            and not dynamic_args.ref_latents and inactive_native_context(model, x)
             and type(options) is dict and options.keys() <= _SAFE_OPTIONS):
         from backend.multi_gpu.krea_stage_pipeline import StagePipeline, model_hooks_safe
         shard = getattr(model, "_anima_shard_devices", None)

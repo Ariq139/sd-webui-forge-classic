@@ -15,7 +15,7 @@ MAX_ENTRY = 16 * MIB
 MAX_SOURCE = 8 * MIB
 KINDS = frozenset(("flux_text_projection", "lumina_text_projection",
                    "wan_text_projection", "qwen21_text_projection",
-                   "qwen_text_projection", "chroma_text_projection"))
+                   "qwen_text_projection", "chroma_text_projection", "unet_label_projection"))
 
 
 class PersistentProjections:

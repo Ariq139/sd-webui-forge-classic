@@ -433,6 +433,9 @@ class QwenImageTransformer2DModel(nn.Module):
         return hidden_states, repeat(img_ids, "h w c -> b (h w) c", b=bs), orig_shape
 
     def forward(self, x, timesteps, context, attention_mask=None, guidance: torch.Tensor = None, transformer_options={}, control=None, **kwargs):
+        from backend.extended_stage_graphs import requested, try_qwen_graph
+        from backend.stage_runtime import try_stage_graph
+        stage_graph = requested(self, transformer_options, attention_mask is None and control is None and not kwargs)
         timestep = timesteps
         encoder_hidden_states = context
         encoder_hidden_states_mask = attention_mask
@@ -500,6 +503,14 @@ class QwenImageTransformer2DModel(nn.Module):
 
         shard = getattr(self, "_anima_shard_devices", None)
         for i, block in enumerate(self.transformer_blocks):
+            if stage_graph:
+                graphed = try_stage_graph(block, hidden_states, lambda prefetch:
+                    try_qwen_graph(self, block, i, hidden_states, encoder_hidden_states, temb,
+                                   image_rotary_emb, transformer_options, prefetch=prefetch))
+                if graphed is not None:
+                    encoder_hidden_states, hidden_states = graphed
+                    del graphed
+                    continue
             if shard and i == shard[2]:
                 hidden_states, encoder_hidden_states, encoder_hidden_states_mask, temb, image_rotary_emb = (
                     _shard_to(value, shard[1]) for value in (hidden_states, encoder_hidden_states, encoder_hidden_states_mask, temb, image_rotary_emb)
@@ -537,6 +548,7 @@ class QwenImageTransformer2DModel(nn.Module):
                     if add is not None:
                         hidden_states[:, : add.shape[1]] += add.to(hidden_states.device) if shard else add
 
+        del encoder_hidden_states, image_rotary_emb
         if shard:
             hidden_states, temb = hidden_states.to(shard[0]), temb.to(shard[0])
         hidden_states = self.norm_out(hidden_states, temb)
@@ -548,3 +560,10 @@ class QwenImageTransformer2DModel(nn.Module):
 
 
 _NATIVE_QWEN_FORWARD = QwenImageTransformer2DModel.forward
+
+_NATIVE_QWEN_PROCESS_IMG = QwenImageTransformer2DModel.process_img
+
+_NATIVE_QWEN_BLOCK = QwenImageTransformerBlock.forward
+_NATIVE_QWEN_MODULATE = QwenImageTransformerBlock._modulate
+_NATIVE_QWEN_ATTENTION = Attention.forward
+_NATIVE_QWEN_MLP = FeedForward.forward

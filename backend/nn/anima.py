@@ -610,6 +610,10 @@ class Anima(nn.Module):
 
     def forward(self, x: torch.Tensor, timesteps: torch.Tensor, context: torch.Tensor, padding_mask: Optional[torch.Tensor] = None, **kwargs):
         orig_shape = list(x.shape)
+        from backend.extended_stage_graphs import requested, try_anima_graph, run_legacy_graph
+        stage_graph = requested(self, kwargs.get("transformer_options", {}),
+                                padding_mask is None and kwargs.keys() <= {"transformer_options", "control"}
+                                and kwargs.get("control") is None)
 
         for ref in dynamic_args.ref_latents:
             if x.shape[0] == 2:  # batch_cond_uncond
@@ -675,6 +679,15 @@ class Anima(nn.Module):
 
                 prefetch.cached_module_filter = cached_modules
             for index, block in enumerate(self.blocks):
+                if stage_graph and not shard and scheduled is None:
+                    graphed = run_legacy_graph(block, x_B_T_H_W_D, prefetch, self.blocks, index,
+                        t_embedding_B_T_D.dtype, lambda: try_anima_graph(
+                            self, block, index, x_B_T_H_W_D, t_embedding_B_T_D,
+                            crossattn_emb, block_kwargs, prefetch=prefetch))
+                    if graphed is not None:
+                        x_B_T_H_W_D = graphed
+                        del graphed
+                        continue
                 if prefetch is not None:
                     prefetch.stage_ahead(self.blocks, index, t_embedding_B_T_D.dtype)
                 if shard and index == shard[2]:
@@ -873,3 +886,8 @@ _NATIVE_ANIMA_PREPARE = Anima.prepare_embedded_sequence
 _NATIVE_ANIMA_POSITION_FORWARD = VideoRopePosition3DEmb.forward
 _NATIVE_ANIMA_BLOCK_FORWARD = Block.forward
 _NATIVE_ANIMA_CROSS_FORWARD = SelfCrossAttention.forward
+_NATIVE_ANIMA_FORWARD = Anima.forward
+_NATIVE_ANIMA_MLP = GPT2FeedForward.forward
+_NATIVE_ANIMA_QKV = SelfCrossAttention.compute_qkv
+_NATIVE_ANIMA_ATTENTION = SelfCrossAttention.compute_attention
+_NATIVE_ANIMA_ATTENTION_OP = SelfCrossAttention.torch_attention_op

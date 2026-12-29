@@ -26,16 +26,18 @@ def _lumina_partial_candidate(model, x):
 
 
 def native_stage_graph_inputs(model, x, options, extra):
-    if not enabled() or extra:
+    if not enabled() or type(x) is not torch.Tensor:
         return False
     from backend.args import dynamic_args
     from backend.nn.wan import WanModel
     from backend.nn.qwen21 import QwenImage21Transformer2DModel
     from backend.resident_denoiser_graph import _SAFE_OPTIONS
-    native = (type(model) is WanModel and model.model_type == "t2v" and x.ndim == 5
-              and x.shape[1] == model.in_dim
+    from backend.extended_stage_graphs import extended_candidate
+    native = ((not extra and (type(model) is WanModel and model.model_type == "t2v"
+              and x.ndim == 5 and x.shape[1] == model.in_dim
               or type(model) is QwenImage21Transformer2DModel and x.ndim == 4
-              or _lumina_partial_candidate(model, x))
+              or _lumina_partial_candidate(model, x)))
+              or extended_candidate(model, x, extra))
     return (native and x.is_cuda and x.shape[0] == 1
             and not getattr(model, "_anima_shard_devices", None)
             and not dynamic_args.ref_latents and not dynamic_args.image_slots
@@ -99,7 +101,7 @@ def resident_span_count(model, blocks, index, x, *, block_type, native_forward):
 
 
 def _run(model, block, index, x, options, prepare, invoke, geometry, prefetch=None, *, blocks=None,
-         resident_only=False):
+         resident_only=False, compute_like=None, activation_rank=3, extra_namespaces=()):
     from backend import attention
     from backend.performance import profiler_enabled, record_region
     from backend.resident_denoiser_graph import (_SLOT, _CANDIDATE, _SAFE_OPTIONS,
@@ -134,11 +136,17 @@ def _run(model, block, index, x, options, prepare, invoke, geometry, prefetch=No
             return None
     from backend.weight_prefetch import active_weight_prefetch, suspend_weight_prefetch
     from backend.tokenwise_workspace import resident_plain
+    compute_like = x if compute_like is None else compute_like
     if (active_weight_prefetch() is not prefetch
             or prefetch is not None and prefetch.device != x.device
             or type(x) is not torch.Tensor or not x.is_cuda
-            or x.ndim != 3 or x.shape[0] != 1 or not x.is_contiguous()
-            or x.dtype not in (torch.float16, torch.bfloat16) or torch.is_grad_enabled()
+            or x.ndim != activation_rank or x.shape[0] != 1 or not x.is_contiguous()
+            or type(compute_like) is not torch.Tensor or compute_like.device != x.device
+            or compute_like.dtype not in (torch.float16, torch.bfloat16)
+            or (x.dtype != compute_like.dtype and not
+                (resident_only and activation_rank == 5 and x.dtype == torch.float32
+                 and compute_like.dtype == torch.float16))
+            or torch.is_grad_enabled()
             or torch.compiler.is_compiling() or torch.is_autocast_enabled(x.device.type)
             or torch.cuda.is_current_stream_capturing() or torch.version.hip
             or torch.cuda.get_device_capability(x.device) < (8, 0) or profiler_enabled()
@@ -147,9 +155,9 @@ def _run(model, block, index, x, options, prepare, invoke, geometry, prefetch=No
         return decline()
     plan = None
     if count == 2:
-        if not all(resident_plain(member, x) for member in blocks):
+        if not all(resident_plain(member, compute_like) for member in blocks):
             return decline()
-    elif not resident_plain(block, x):
+    elif not resident_plain(block, compute_like):
         if resident_only:
             return decline()
         from backend.staged_weight_graph import stage_plan
@@ -157,14 +165,14 @@ def _run(model, block, index, x, options, prepare, invoke, geometry, prefetch=No
         if plan is None:
             return decline()
     snapshots = tuple(model_stamp(member, x.device, allow_cpu=plan is not None,
-                          extra_namespaces=("backend.nn.wan", "backend.nn.qwen21")) for member in blocks)
+                          extra_namespaces=("backend.nn.wan", "backend.nn.qwen21", *extra_namespaces)) for member in blocks)
     if any(snapshot is None for snapshot in snapshots):
         return decline()
     weights = snapshots[0] if count == 1 else (tuple(item[0] for item in snapshots),
                                              tuple(owner for item in snapshots for owner in item[1]))
     from backend.physical_vram import cuda_free_bytes
     from backend.prefetch_runtime import retained_transfer_bytes
-    slot.capture_margin = _HEADROOM + retained_transfer_bytes()
+    slot.capture_margin = max(_HEADROOM, getattr(prefetch, "krea_live_margin", 0)) + retained_transfer_bytes()
     if slot.graph is None:
         if cuda_free_bytes(x.device) < slot.budget - slot.external_bytes + slot.capture_margin:
             return decline()
@@ -241,7 +249,7 @@ def _run(model, block, index, x, options, prepare, invoke, geometry, prefetch=No
         from backend.cross_model_invariants import wan_context_scope
         current_options = dict(metadata)
         current_options.update({name[7:]: value for name, value in inputs.items() if name.startswith("option:")})
-        with (suppress_features((*_INCOMPATIBLE_FLAGS, "memory_safeguards", "krea_comfy_memory")),
+        with (suppress_features((*_INCOMPATIBLE_FLAGS, "memory_safeguards", "krea_comfy_memory", "anima_shared_modulation")),
               sampling_invariant_scope(0), suspend_weight_prefetch(), wan_context_scope(None, None)):
             # Qwen's block updates residuals in place. Warmup/capture and
             # recoverable allocation failures must not mutate caller storage.

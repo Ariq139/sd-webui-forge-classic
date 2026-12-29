@@ -12,7 +12,8 @@ SINGLE = frozenset({"flux_text_projection", "flux_guidance_projection",
                     "flux_pooled_projection", "lumina_text_projection",
                     "lumina_context_refiner", "wan_text_projection",
                     "qwen21_text_projection", "qwen_text_projection",
-                    "chroma_text_projection", "moss_text_features", "krea_text_features"})
+                    "chroma_text_projection", "moss_text_features", "krea_text_features",
+                    "pid_text_projection", "unet_label_projection"})
 
 
 def payload(key, value, device):

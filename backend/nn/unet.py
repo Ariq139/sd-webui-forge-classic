@@ -719,6 +719,20 @@ class IntegratedUNet2DConditionModel(nn.Module):
         )
 
     def forward(self, x, timesteps=None, context=None, y=None, control=None, transformer_options={}, **kwargs):
+        from backend.single_gpu_fastpaths import single_gpu_flag
+        label_cache = False
+        if (single_gpu_flag("krea_comfy_memory") and type(self) is IntegratedUNet2DConditionModel
+                and getattr(self.forward, "__func__", None) is _NATIVE_UNET_FORWARD
+                and self.num_classes == "sequential" and type(y) is torch.Tensor
+                and y.is_cuda and y.ndim == 2 and y.shape[0] == x.shape[0]
+                and y.device == x.device and y.dtype == x.dtype and control is None and not kwargs
+                and not getattr(self, "_anima_shard_devices", None)):
+            from backend.sampling.invariant_cache import invariants_enabled, cache_dependencies_safe
+            label_cache = (invariants_enabled(self, y, transformer_options)
+                           and cache_dependencies_safe(self.label_emb)
+                           and not any(getattr(m, "weight_function", None) or getattr(m, "bias_function", None)
+                                       or getattr(m, "forge_force_cast_weights", False)
+                                       for m in self.label_emb.modules()))
         transformer_options["original_shape"] = list(x.shape)
         transformer_options["transformer_index"] = 0
         transformer_patches = transformer_options.get("patches", {})
@@ -730,7 +744,16 @@ class IntegratedUNet2DConditionModel(nn.Module):
         emb = self.time_embed(t_emb)
         if self.num_classes is not None:
             assert y.shape[0] == x.shape[0]
-            emb = emb + self.label_emb(y)
+            if label_cache:
+                from backend.sampling.invariant_cache import cached_invariant
+                projected_y = cached_invariant(self, "unet_label_projection", y, {},
+                    lambda: self.label_emb(y), geometry=(x.dtype, x.device),
+                    bounded=True, dependencies=(self.label_emb,))
+                emb = emb + projected_y
+                del projected_y
+            else:
+                emb = emb + self.label_emb(y)
+        del t_emb
         h = x
         for id, module in enumerate(self.input_blocks):
             if shard and id == shard[2]:
@@ -803,3 +826,6 @@ class IntegratedUNet2DConditionModel(nn.Module):
         for block_modifier in block_modifiers:
             h = block_modifier(h, "after", transformer_options)
         return h.type(x.dtype)
+
+
+_NATIVE_UNET_FORWARD = IntegratedUNet2DConditionModel.forward

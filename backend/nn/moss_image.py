@@ -205,6 +205,9 @@ class MOSSImage(nn.Module):
         return kv
 
     def forward(self, x, timestep, context, transformer_options={}, **kwargs):
+        from backend.extended_stage_graphs import requested, try_moss_graph
+        from backend.stage_runtime import try_stage_graph
+        stage_graph = requested(self, transformer_options, kwargs.keys() <= {"control"} and kwargs.get("control") is None)
         B, _, H, W = x.shape
         dtype, device = x.dtype, x.device
         transformer_options = transformer_options.copy()
@@ -281,6 +284,13 @@ class MOSSImage(nn.Module):
             if shard and i == shard[2]:
                 x, mod, pe, ref, vec = (_shard_to(value, shard[1]) for value in (x, mod, pe, ref, vec))
             transformer_options["block_index"] = i
+            if stage_graph and ref is None and ref_kv is None:
+                graphed = try_stage_graph(block, x, lambda prefetch:
+                    try_moss_graph(self, block, i, x, mod, pe, transformer_options, prefetch=prefetch))
+                if graphed is not None:
+                    x = graphed
+                    del graphed
+                    continue
             if host_ref:
                 from backend.moss_reference_tier import reference_block
                 ref_kv_i = reference_block(ref_kv, i, B, x.device, page)

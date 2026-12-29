@@ -839,6 +839,8 @@ def sampling_function(self, denoiser_params, cond_scale, cond_composition, extra
         parallel_cfg = _load_parallel_cfg(unet_patcher, cond, uncond, model_options, x, batch_mode=batch_mode)
     try:
         revision = (id(unet_patcher), unet_patcher.patches_uuid)
+        from backend.cross_model_invariants import inactive_native_context
+        context_inactive = inactive_native_context(getattr(model, "diffusion_model", None), x)
         invariant_revision_key = None
         ref_signature = None
         if dynamic_args.ref_latents:
@@ -858,7 +860,7 @@ def sampling_function(self, denoiser_params, cond_scale, cond_composition, extra
                 and not getattr(unet_patcher, "weight_wrapper_patches", None)
                 and set(model_options) <= {"transformer_options"}
                 and not getattr(getattr(model, "diffusion_model", None), "_anima_shard_devices", None)
-                and (not dynamic_args.ref_latents or ref_signature is not None) and dynamic_args.context_handler is None):
+                and (not dynamic_args.ref_latents or ref_signature is not None) and context_inactive):
             from modules import script_callbacks
             from backend.nn.anima import Anima
             from backend.nn.flux import IntegratedFluxTransformer2DModel
@@ -876,8 +878,9 @@ def sampling_function(self, denoiser_params, cond_scale, cond_composition, extra
                     from backend.nn.chroma import IntegratedChromaTransformer2DModel
                     from backend.nn.qwen import QwenImageTransformer2DModel
                     from backend.nn.moss_image import MOSSImage
+                    from backend.nn.pixeldit.pid import PidNet
                     native = type(diffusion) in (IntegratedChromaTransformer2DModel,
-                                                QwenImageTransformer2DModel, MOSSImage)
+                                                QwenImageTransformer2DModel, MOSSImage, PidNet)
             packed_rope_only = False
             if (not native and single_gpu_flag("nunchaku_rope_cache")
                     and type(diffusion).__module__ == "backend.nn.svdq"):
@@ -903,7 +906,7 @@ def sampling_function(self, denoiser_params, cond_scale, cond_composition, extra
                 and not unet_patcher.force_cast_weights and not unet_patcher.object_patches
                 and not unet_patcher.extra_model_patchers_during_sampling
                 and (not unet_patcher.backup or lora_residency and unet_patcher.backup.keys() <= unet_patcher.patches.keys())
-                and parallel_cfg is None and dynamic_args.context_handler is None
+                and parallel_cfg is None and context_inactive
                 and model_options.keys() <= {"transformer_options"}
                 and model_options.get("transformer_options", {}).keys() <= {
                     "cond_or_uncond", "sigmas", "cond_mark", "cond_indices", "uncond_indices", "sampling_sigmas"}):

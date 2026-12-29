@@ -53,8 +53,23 @@ def update_static(destination, values):
             destination[k].copy_(v)
 
 
+def graph_output_tensors(value):
+    # Only audited independent two-stream blocks return a flat pair.
+    if isinstance(value, torch.Tensor):
+        return (value,)
+    if type(value) is tuple and len(value) == 2 and all(type(t) is torch.Tensor for t in value):
+        return value
+    raise TypeError("Unsupported native graph output")
+
+
 def clone_graph_output(value):
-    return value.clone()
+    tensors = graph_output_tensors(value)
+    return tuple(t.clone() for t in tensors) if type(value) is tuple else tensors[0].clone()
+
+
+def record_graph_output(value, stream):
+    for tensor in graph_output_tensors(value):
+        tensor.record_stream(stream)
 
 
 class ReplaySlot:
@@ -149,7 +164,7 @@ class ReplaySlot:
                 pass
             else:
                 current.wait_stream(self.stream)
-                result.record_stream(current)
+                record_graph_output(result, current)
                 # A process-wide high-water mark from an earlier job is not
                 # the peak of this warmup. Do not reset global profiler stats.
                 peak = torch.cuda.max_memory_allocated(device)
@@ -230,7 +245,7 @@ class ReplaySlot:
                 result = self.output
                 over_budget = True
         current.wait_stream(self.stream)
-        result.record_stream(current)
+        record_graph_output(result, current)
         if over_budget:
             self.disable()
         return result

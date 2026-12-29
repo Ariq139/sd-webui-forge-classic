@@ -760,6 +760,9 @@ class IntegratedFluxTransformer2DModel(nn.Module):
         patches = transformer_options.get("patches", {})
         patches_replace = transformer_options.get("patches_replace", {})
         shard = getattr(self, "_anima_shard_devices", None)
+        from backend.extended_stage_graphs import requested, try_flux_single_graph, run_legacy_graph
+        stage_graph = requested(self, transformer_options, not patches and not patches_replace
+                                and control is None and attn_mask is None and not shard)
         if img.ndim != 3 or txt.ndim != 3:
             raise ValueError("Input img and txt tensors must have 3 dimensions.")
 
@@ -882,6 +885,17 @@ class IntegratedFluxTransformer2DModel(nn.Module):
                 prefetch.reserve_activations(img.numel() // self.hidden_size, self.hidden_size,
                                              self._forge_prefetch_hidden, img.element_size())
             for i, block in enumerate(self.single_blocks):
+                transformer_options["block_index"] = i
+                if stage_graph:
+                    graphed = run_legacy_graph(block, img, prefetch,
+                        prefetch_blocks if bridge_prefetch else self.single_blocks,
+                        len(self.double_blocks) + i if bridge_prefetch else i, img.dtype,
+                        lambda: try_flux_single_graph(self, block, i, img, vec, pe,
+                                                      transformer_options, prefetch=prefetch))
+                    if graphed is not None:
+                        img = graphed
+                        del graphed
+                        continue
                 if prefetch is not None:
                     prefetch.stage_ahead(prefetch_blocks if bridge_prefetch else self.single_blocks,
                                          len(self.double_blocks) + i if bridge_prefetch else i, img.dtype)
@@ -1055,3 +1069,8 @@ _NATIVE_FORWARD_ORIG = IntegratedFluxTransformer2DModel.forward_orig
 _NATIVE_PROCESS_IMG = IntegratedFluxTransformer2DModel.process_img
 
 _NATIVE_SILU_ACTIVATION_FORWARD = SiLUActivation.forward
+_NATIVE_FLUX_FORWARD = IntegratedFluxTransformer2DModel.forward
+_NATIVE_FLUX_SINGLE_FORWARD = SingleStreamBlock.forward
+_NATIVE_FLUX_MODULATION_FORWARD = Modulation.forward
+_NATIVE_FLUX_QK_ROPE = QKNorm.try_fused_rope
+_NATIVE_FLUX_ATTENTION = attention

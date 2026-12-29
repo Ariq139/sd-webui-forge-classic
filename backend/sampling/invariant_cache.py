@@ -35,6 +35,20 @@ def _bytes(value, seen=None):
     return 0
 
 
+def _entry_devices(value):
+    """Inspect nested tensor payloads, including tuples with leading metadata."""
+    if isinstance(value, torch.Tensor):
+        return {value.device}
+    if type(value) is tuple:
+        return set().union(*(_entry_devices(item) for item in value))
+    return set()
+
+
+def _shared_entry_limit(local_limit, capacity, transfer, activation):
+    # Staged host restores are counted by put's final admission, not again here.
+    return min(local_limit, max(0, capacity - transfer - activation))
+
+
 class InvariantCache:
     def __init__(self, max_bytes, *, adapter_reserve=0, adaptive_adapters=False):
         self.max_bytes = max(0, int(max_bytes))
@@ -64,9 +78,31 @@ class InvariantCache:
                 self.max_bytes - self.adapter_reserve,
                 self.invariant_limit if self.invariant_limit is not None else self.max_bytes):
             return False
+        from backend.single_gpu_fastpaths import single_gpu_flag
+        shared = bool(single_gpu_flag("krea_comfy_memory"))
         sample = value[0] if isinstance(value, tuple) and value else value
+        device = sample.device if isinstance(sample, torch.Tensor) and sample.is_cuda else None
         limit = self.max_bytes
-        if isinstance(sample, torch.Tensor) and sample.is_cuda:
+        if shared:
+            devices = _entry_devices(value)
+            cuda_devices = {d for d in devices if d.type == "cuda"}
+            if cuda_devices:
+                if len(devices) != 1:
+                    return False
+                device = next(iter(cuda_devices))
+        if device is not None and shared:
+            from backend.prefetch_runtime import request_workspace_cap, retained_transfer_bytes
+            from backend.activation_quantization import retained_activation_bytes
+            from backend.krea_batch_policy import batch_guard_active, batch_optional_allowance
+            from backend.physical_vram import cuda_free_bytes
+            capacity = request_workspace_cap()
+            if self.adaptive_adapters:
+                limit = capacity if adapter else self.adapter_bytes + self.max_bytes - self.adapter_reserve
+            limit = _shared_entry_limit(limit, capacity, retained_transfer_bytes(), retained_activation_bytes())
+            if (batch_guard_active() and batch_optional_allowance(device, size) < size
+                    or cuda_free_bytes(device) < (384 if adapter else 256) * 1024**2 + size):
+                return False
+        elif device is not None:
             # A bigger adapter cache borrows from the existing request
             # workspace, not from the model placement/activation reserve.
             if self.adaptive_adapters:
@@ -482,7 +518,9 @@ def cached_invariant(module, kind, tensor, options, compute, *, geometry=(), clo
     value = cache.get_tiered(key, tensor.device)
     if value is not None:
         with record_region("forge::invariant_cache_hit::" + kind):
-            return value.clone() if clone else value
+            # A host-tier take returns an independently owned device copy.
+            # Only resident cache hits need a defensive copy for mutation.
+            return value.clone() if clone and key in cache.entries else value
     with record_region("forge::invariant_cache_miss::" + kind):
         if not geometry_only:
             from backend.sampling.persistent_invariants import maybe_persistent_projection

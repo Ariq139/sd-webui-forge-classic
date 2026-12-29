@@ -105,6 +105,27 @@ class WeightPrefetch:
         if margin is not None:
             self.krea_live_margin = max(self.krea_live_margin, margin)
 
+    def reserve_stage_activations(self, block, activation):
+        """Conservative token-workspace estimate for registered nonlegacy stages.
+
+        Only ordinary 3-D token streams and declared linear geometry are
+        considered; convolutional and PiD pixel-block workspaces retain their
+        original admission. This changes speculative copies, not placement.
+        """
+        if (not self.keep_native_contents or type(activation) is not torch.Tensor
+                or activation.ndim != 3 or activation.shape[-1] <= 0
+                or type(block).__module__ not in ("backend.nn.wan", "backend.nn.qwen",
+                    "backend.nn.qwen21", "backend.nn.moss_image", "backend.nn.flux",
+                    "backend.nn.pixeldit.model")):
+            return
+        widths = [child.out_features for child in self._modules(block)
+                  if isinstance(child, torch.nn.Linear)
+                  and type(child.out_features) is int and child.out_features > 0]
+        if widths:
+            width = activation.shape[-1]
+            self.reserve_activations(activation.numel() // width, width, max(width, *widths),
+                                     activation.element_size())
+
     def _modules(self, block):
         cached = self._module_snapshots.get(block)
         if cached is None:

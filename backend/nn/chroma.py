@@ -160,6 +160,10 @@ class IntegratedChromaTransformer2DModel(nn.Module):
         attn_mask: torch.Tensor = None,
     ) -> torch.Tensor:
         patches_replace = transformer_options.get("patches_replace", {})
+        from backend.extended_stage_graphs import requested, try_flux_single_graph
+        from backend.stage_runtime import try_stage_graph
+        stage_graph = requested(self, transformer_options, not patches_replace and control is None
+                                and attn_mask is None and not self.skip_mmdit and not self.skip_dit)
 
         img = self.img_in(img)
 
@@ -224,7 +228,10 @@ class IntegratedChromaTransformer2DModel(nn.Module):
                             img += add.to(img.device) if shard else add
 
         img = fp16_fix(img)
+        text_tokens = txt.shape[1]
         img = torch.cat((txt, img), 1)
+        if not shard:
+            del txt
 
         transformer_options["total_blocks"] = len(self.single_blocks)
         transformer_options["block_type"] = "single"
@@ -234,6 +241,13 @@ class IntegratedChromaTransformer2DModel(nn.Module):
             transformer_options["block_index"] = i
             if i not in self.skip_dit:
                 single_mod = self.get_modulations(mod_vectors, "single", idx=i)
+                if stage_graph:
+                    graphed = try_stage_graph(block, img, lambda prefetch:
+                        try_flux_single_graph(self, block, i, img, single_mod, pe, transformer_options, prefetch=prefetch))
+                    if graphed is not None:
+                        img = graphed
+                        del graphed
+                        continue
                 if ("single_block", i) in blocks_replace:
 
                     def block_wrap(args):
@@ -252,9 +266,9 @@ class IntegratedChromaTransformer2DModel(nn.Module):
                     if i < len(control_o):
                         add = control_o[i]
                         if add is not None:
-                            img[:, txt.shape[1] :, ...] += add.to(img.device) if shard else add
+                            img[:, text_tokens :, ...] += add.to(img.device) if shard else add
 
-        img = img[:, txt.shape[1] :, ...]
+        img = img[:, text_tokens :, ...]
         if hasattr(self, "final_layer"):
             if shard:
                 img, mod_vectors = img.to(shard[0]), mod_vectors.to(shard[0])
@@ -285,3 +299,5 @@ class IntegratedChromaTransformer2DModel(nn.Module):
 
 
 _NATIVE_CHROMA_FORWARD_ORIG = IntegratedChromaTransformer2DModel.forward_orig
+
+_NATIVE_CHROMA_FORWARD = IntegratedChromaTransformer2DModel.forward

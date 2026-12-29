@@ -155,6 +155,7 @@ class PiTBlock(nn.Module):
         attn_exp = attn_flat.view(BL, P2, self.pixel_dim)
         x = torch.addcmul(x, gate_msa, attn_exp)
         del msa_params, shift_msa, scale_msa, gate_msa
+        del x_norm, x_flat, x_comp, pos_comp, attn_out, attn_flat, attn_exp
 
         mlp_params = self.adaLN_modulation_mlp(s_cond).view(BL, P2, 3 * self.pixel_dim)
         shift_mlp, scale_mlp, gate_mlp = mlp_params.chunk(3, dim=-1)

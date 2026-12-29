@@ -630,6 +630,7 @@ class SingleStreamDiT(nn.Module):
         if _edit:
             reflen = sum(ref.shape[1] for ref in refs)
             combined = torch.cat((context, *refs, img), dim=1)
+            del context, refs, img
         else:
             reflen = 0
             combined = torch.cat((context, img), dim=1)

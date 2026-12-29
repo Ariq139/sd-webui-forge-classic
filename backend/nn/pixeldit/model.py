@@ -205,17 +205,38 @@ class PixDiT_T2I(nn.Module):
             raise ValueError("PixDiT_T2I requires context (text embeddings) of shape [B, L, D]")
         Ltxt = min(context.shape[1], self.txt_max_length)
         y = context[:, :Ltxt, :]
-        y_emb = self.y_embedder(y).view(B, Ltxt, self.hidden_size)
+        from backend.single_gpu_fastpaths import single_gpu_flag
+        from backend.cross_model_invariants import native_text_cache
+        from backend.nn.pixeldit.pid import PidNet, _NATIVE_PID_FORWARD
+        if (single_gpu_flag("krea_comfy_memory") and type(self) is PidNet
+                and getattr(self.forward, "__func__", None) is _NATIVE_PID_FORWARD
+                and PixDiT_T2I.forward is _NATIVE_PIXDIT_FORWARD
+                and type(self.y_embedder) is PatchTokenEmbedder
+                and getattr(self.y_embedder.forward, "__func__", None) is _NATIVE_PATCH_TOKEN_FORWARD
+                and attention_mask is None
+                and kwargs.keys() <= {"pid_lq_features", "pid_pit_lq_feature", "pid_degrade_sigma", "control"}
+                and kwargs.get("control") is None
+                and native_text_cache(self, x, context, transformer_options, {})):
+            from backend.sampling.invariant_cache import cached_invariant
+            y_emb = cached_invariant(self, "pid_text_projection", context, transformer_options,
+                lambda: self.y_embedder(y).view(B, Ltxt, self.hidden_size),
+                geometry=(B, Ltxt, self.hidden_size), bounded=True, dependencies=(self.y_embedder,))
+        else:
+            y_emb = self.y_embedder(y).view(B, Ltxt, self.hidden_size)
+        # The learned positional parameter is deliberately not cached. The
+        # addition creates the independent stream consumed by the joint blocks.
         y_emb = y_emb + self.y_pos_embedding[:, :Ltxt, :].to(y_emb)
 
         condition = F.silu(t_emb)
         pos_txt = self._fetch_text_pos(Ltxt, x.device, x.dtype) if self.use_text_rope else None
 
         s = self.s_embedder(x_patches)
+        del x_patches
         for i, blk in enumerate(self.patch_blocks):
             s = self._pre_patch_block(s, i, **kwargs)
             s, y_emb = run_stage(blk, s, s, y_emb, condition, pos_img, pos_txt, None, transformer_options=transformer_options)
         s = F.silu(t_emb + s)
+        del y_emb, y, pos_img, pos_txt, condition, t_emb
 
         s = self._pre_pixel_blocks(s, **kwargs)
         s_cond = s.view(B * L, self.hidden_size)
@@ -236,3 +257,7 @@ class PixDiT_T2I(nn.Module):
         out = F.fold(x_pixels, (H, W), kernel_size=self.patch_size, stride=self.patch_size)
 
         return out[:, :, :H_orig, :W_orig]
+
+
+_NATIVE_PIXDIT_FORWARD = PixDiT_T2I.forward
+_NATIVE_PATCH_TOKEN_FORWARD = PatchTokenEmbedder.forward

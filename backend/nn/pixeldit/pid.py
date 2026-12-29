@@ -239,3 +239,6 @@ class PidNet(PixDiT_T2I):
             pid_degrade_sigma=degrade_sigma,
             **kwargs,
         )
+
+
+_NATIVE_PID_FORWARD = PidNet.forward
