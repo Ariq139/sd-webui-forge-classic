@@ -16,10 +16,11 @@ ALIASES = {'modules.batch_gallery': 'modules.generation.batch.batch_gallery', 'm
 
 
 class _AliasLoader(importlib.abc.Loader):
-    __slots__ = ("canonical",)
+    __slots__ = ("canonical", "_module")
 
     def __init__(self, canonical):
         self.canonical = canonical
+        self._module = None
 
     def create_module(self, spec):
         # Reentrant import of a partially initialized canonical module must
@@ -34,10 +35,16 @@ class _AliasLoader(importlib.abc.Loader):
                     f"cannot import name from partially initialized module "
                     f"{self.canonical!r} (most likely due to a circular import)"
                 )
-        return importlib.import_module(self.canonical)
+        # Resolve the real module before registering the legacy name, as
+        # before. Return None so importlib creates a temporary alias module:
+        # its initialization must not overwrite the real module's __spec__.
+        self._module = importlib.import_module(self.canonical)
+        return None
 
     def exec_module(self, module):
-        return None
+        # importlib returns the final sys.modules entry, not necessarily
+        # this temporary module. Keep the canonical metadata and identity.
+        sys.modules[module.__spec__.name] = self._module
 
 
 class _AliasFinder(importlib.abc.MetaPathFinder):

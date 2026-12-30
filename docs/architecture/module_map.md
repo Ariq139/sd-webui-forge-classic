@@ -511,3 +511,20 @@ python tools/maintenance/audit_imports.py
 python -m compileall -q backend modules modules_forge
 python tools/diagnostics/aimdo_probe.py --device 0   # optional GPU probe
 ```
+
+## Follow-up: canonical import metadata
+
+The three lazy legacy alias loaders now resolve the canonical module in
+`create_module`, but return `None` so Python initializes a temporary module
+under the legacy spec. `exec_module` replaces only the legacy entry in
+`sys.modules` with the resolved canonical object. This avoids importlib
+overwriting the canonical module's `__spec__` with an alias spec. Canonical
+name, loader, package and module identity remain authoritative for reload
+and introspection. Existing reentrant-import guards, alias mappings and
+torch-free startup are retained; no upstream-owned file is moved or edited.
+
+Validation: source inspection of the importlib module creation/loading
+contract and the three matching loader changes. CPU regression tests and
+full startup/import-order validation remain unrun per the existing scope.
+The preceding agent's reported audit counts apply to the earlier commit,
+not to a new independent runtime verification.
