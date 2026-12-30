@@ -22,11 +22,17 @@ def allocation_error():
 
 
 class RetryTests(unittest.TestCase):
-    def test_reserve_respects_requested_workspace_and_overhead(self):
-        self.assertEqual(oom.retry_reserve(0, None, 600*MIB, text=True), 3496*MIB)
-        self.assertEqual(oom.retry_reserve(5000*MIB, 4096*MIB, 600*MIB, text=True), 5000*MIB)
-        self.assertEqual(oom.retry_reserve(0, None, 5000*MIB, text=True), 0)
-        self.assertEqual(oom.retry_reserve(1000*MIB, 1200*MIB, 400*MIB), 1712*MIB)
+    def test_adaptive_reserve_scope_and_caller_floor(self):
+        from backend.adaptive_oom_budget import FailureMemory
+        signal = FailureMemory(128*MIB, 32*MIB)
+        target = object()
+        with patch("backend.adaptive_oom_budget.adaptive_reserve", return_value=2*1024*MIB) as plan:
+            with oom.conservative_placement("text", failure=signal):
+                self.assertEqual(oom.conservative_text_reserve(target, 0, None), 2*1024*MIB)
+                self.assertEqual(oom.conservative_text_reserve(target, 3*1024*MIB, None), 3*1024*MIB)
+                self.assertEqual(oom.conservative_text_reserve(target, 0, None), 3*1024*MIB)
+                plan.assert_called_once_with(target, 0, None, text=True, failure=signal)
+        self.assertIsNone(oom.conservative_kind())
 
     def test_retry_runs_outside_failed_frame(self):
         events = []

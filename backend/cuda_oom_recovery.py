@@ -3,14 +3,15 @@
 Only typed CUDA allocation failures may trigger a retry. A failed generation
 is never replayed. Native loader and text-only retry ownership are separate.
 """
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from functools import wraps
 from traceback import clear_frames
 import gc
 
-_MIB = 1024**2
-_CONSERVATIVE = ContextVar("forge_conservative_cuda_placement", default=None)
+from backend.adaptive_oom_budget import RetryBudget, failure_memory, observe_text, output_count
+
+_CONSERVATIVE = ContextVar("forge_conservative_cuda_placement", default=(None, None))
 _CONDITIONING = ContextVar("forge_conditioning_owns_retry", default=False)
 _JOB = ContextVar("forge_cuda_recovery_job", default=False)
 
@@ -20,15 +21,9 @@ def is_cuda_allocation_oom(error):
     return isinstance(error, torch.cuda.OutOfMemoryError) and "cuda" in str(error).lower()
 
 
-def retry_reserve(memory, minimum, overhead, *, text=False):
-    """Incremental reserve, before the loader adds its configured overhead."""
-    requested = max(0, memory, minimum if minimum is not None else 0)
-    return max(requested, 4096 * _MIB - overhead) if text else requested + 512 * _MIB
-
-
 @contextmanager
-def conservative_placement(kind):
-    token = _CONSERVATIVE.set(kind)
+def conservative_placement(kind, *, failure=None):
+    token = _CONSERVATIVE.set((kind, RetryBudget(failure)))
     try:
         yield
     finally:
@@ -36,7 +31,11 @@ def conservative_placement(kind):
 
 
 def conservative_kind():
-    return _CONSERVATIVE.get()
+    return _CONSERVATIVE.get()[0]
+
+
+def conservative_text_reserve(patcher, memory, minimum):
+    return _CONSERVATIVE.get()[1].text_reserve(patcher, memory, minimum)
 
 
 def conditioning_owns_retry():
@@ -49,7 +48,15 @@ def managed_conditioning(function):
     def run(*args, **kwargs):
         token = _CONDITIONING.set(True)
         try:
-            return function(*args, **kwargs)
+            observation = nullcontext()
+            if args and hasattr(args[0], "forge_objects"):
+                from backend.args import dynamic_args
+                if _reference_free(args[0], dynamic_args):
+                    patcher = args[0].forge_objects.clip.patcher
+                    observation = observe_text(patcher, args[1] if len(args) > 1 else kwargs.get("prompt"),
+                                               output_count(args[0]))
+            with observation:
+                return function(*args, **kwargs)
         finally:
             _CONDITIONING.reset(token)
     return run
@@ -230,32 +237,34 @@ def native_text_oom_retry(function):
         if patcher.load_device.type != "cuda" or patcher.offload_device.type != "cpu":
             return function(engine, prompt, *args, **kwargs)
         metadata = dict(dynamic_args.last_extra_generation_params)
-        token = _CONDITIONING.set(True)
-        try:
+        with observe_text(patcher, prompt, output_count(engine)):
+            token = _CONDITIONING.set(True)
             try:
-                return function(engine, prompt, *args, **kwargs)
-            except Exception as error:
-                if (not is_cuda_allocation_oom(error) or patcher.offload_device.type != "cpu"
-                        or not retry_environment(patcher.load_device)
-                        or not _reference_free(engine, dynamic_args)
-                        or not _native_text_safe(engine, patcher)):
-                    raise
-            # No reference inputs or mutable patches were consumed. Restore
-            # metadata before replaying only this native conditioning call.
-            dynamic_args.last_extra_generation_params.clear()
-            dynamic_args.last_extra_generation_params.update(metadata)
-            mm.logger.warning("CUDA OOM in %s conditioning; retrying once with a strict text workspace reserve",
-                              type(engine).__name__)
-            reclaim_cuda(patcher.load_device, engine=engine)
-            with conservative_placement("text"):
                 try:
                     return function(engine, prompt, *args, **kwargs)
                 except Exception as error:
-                    if is_cuda_allocation_oom(error):
-                        cleanup_terminal_oom(patcher.load_device, error, engine=engine)
-                    raise
-        finally:
-            _CONDITIONING.reset(token)
+                    if (not is_cuda_allocation_oom(error) or patcher.offload_device.type != "cpu"
+                            or not retry_environment(patcher.load_device)
+                            or not _reference_free(engine, dynamic_args)
+                            or not _native_text_safe(engine, patcher)):
+                        raise
+                    failure = failure_memory(error)
+                # No reference inputs or mutable patches were consumed. Restore
+                # metadata before replaying only this native conditioning call.
+                dynamic_args.last_extra_generation_params.clear()
+                dynamic_args.last_extra_generation_params.update(metadata)
+                mm.logger.warning("CUDA OOM in %s conditioning; retrying once with an adaptive text workspace reserve",
+                                  type(engine).__name__)
+                reclaim_cuda(patcher.load_device, engine=engine)
+                with conservative_placement("text", failure=failure):
+                    try:
+                        return function(engine, prompt, *args, **kwargs)
+                    except Exception as error:
+                        if is_cuda_allocation_oom(error):
+                            cleanup_terminal_oom(patcher.load_device, error, engine=engine)
+                        raise
+            finally:
+                _CONDITIONING.reset(token)
     return run
 
 

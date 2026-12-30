@@ -9,7 +9,8 @@ from huggingface_guess import model_list
 
 from backend import memory_management
 from backend.cuda_oom_recovery import (managed_conditioning, is_cuda_allocation_oom,
-                                       retry_environment, retry_reserve)
+                                       retry_environment, conservative_placement)
+from backend.adaptive_oom_budget import adaptive_reserve, failure_memory
 from backend.args import dynamic_args
 from backend.single_gpu_fastpaths import version_reference_latents
 from backend.diffusion_engine.base import ForgeDiffusionEngine, ForgeObjects
@@ -67,6 +68,7 @@ class Krea2(ForgeDiffusionEngine):
             if not memory_management.is_oom(error):
                 raise
             typed_cuda_oom = is_cuda_allocation_oom(error)
+            failure = failure_memory(error) if typed_cuda_oom else None
         # Release the failed call's traceback before freeing memory and retrying.
         self.ini_latent = initial_latent
         dynamic_args.ref_latents = list(reference_latents)
@@ -104,7 +106,8 @@ class Krea2(ForgeDiffusionEngine):
             raise RuntimeError("Krea conditioning retry aborted because memory cleanup failed") from cleanup_errors[0]
         try:
             if strict_retry:
-                result = self._get_learned_conditioning(prompt, conservative=True, strict_retry=True)
+                with conservative_placement("text", failure=failure):
+                    result = self._get_learned_conditioning(prompt, conservative=True, strict_retry=True)
             else:
                 result = self._get_learned_conditioning(prompt, conservative=True)
             memory_management.logger.info("Krea conditioning completed after OOM retry in %.2fs", perf_counter() - started)
@@ -216,16 +219,9 @@ class Krea2(ForgeDiffusionEngine):
                    if not conservative and not has_image_conditioning and device.type == "cuda"
                    and single_gpu_flag("memory_safeguards") else None)
         if strict_retry:
-            # The old conservative branch used 4 GiB only to decide whether
-            # to evict OTHER models, then allowed the encoder to reclaim it.
-            # Reserve that same total headroom in actual weight placement.
-            total = max(4 * 1024**3, memory_management.minimum_inference_memory())
-            reserve_bytes = retry_reserve(0, 0, memory_management.extra_reserved_memory(), text=True)
-            reserve_bytes = max(reserve_bytes, total - memory_management.extra_reserved_memory())
-            memory_management.logger.info("Krea conditioning retry: reserving %.0f MiB before native encoder placement",
-                                          total / 1024**2)
-            memory_management.load_models_gpu([clip_patcher], memory_required=reserve_bytes,
-                minimum_memory_required=reserve_bytes, strict_minimum_memory=True)
+            # The shared loader plans an adaptive reserve from this retry's
+            # failure evidence, native geometry and reclaimed device capacity.
+            memory_management.load_models_gpu([clip_patcher], strict_minimum_memory=True)
         elif reserve is not None:
             # Let the shared loader free only the required capacity; it can
             # partially unload the denoiser instead of discarding all weights.
@@ -233,7 +229,15 @@ class Krea2(ForgeDiffusionEngine):
                                                minimum_memory_required = reserve)
         else:
             active_bytes = clip_patcher.model_size() - sum(size for _, size in requested_scope(clip_patcher.model))
-            headroom = active_bytes + max(4 * 1024**3, memory_management.minimum_inference_memory())
+            # Keep the old reference/custom-path eviction guard. It is not
+            # the strict recovery reservation and has no native geometry proof.
+            workspace = max(4 * 1024**3, memory_management.minimum_inference_memory())
+            from backend.text_processing.krea_text_cache import native_text_path
+            if (not has_image_conditioning and device.type == "cuda"
+                    and native_text_path(self.text_processing_engine_qwen, clip_patcher)):
+                workspace = adaptive_reserve(clip_patcher, text=True, prompt=missing, retry=False)
+                workspace += memory_management.extra_reserved_memory()
+            headroom = active_bytes + workspace
             if any(model is not clip_patcher for model in memory_management.loaded_models()) and (
                 has_image_conditioning or memory_management.get_free_memory(device) < headroom
             ):

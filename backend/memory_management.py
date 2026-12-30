@@ -854,32 +854,42 @@ def free_memory(memory_required: float, device: torch.device, keep_loaded: list[
 
 @timed("placement/models")
 def load_models_gpu(models: list["ModelPatcher"], memory_required: float = 0, force_patch_weights: bool = False, minimum_memory_required: float = None, force_full_load: bool = False, *, strict_minimum_memory=False):
-    from backend.cuda_oom_recovery import (conservative_kind, conservative_placement, placement_retry_eligible,
-        reclaim_cuda, retry_once, retry_reserve, text_encoder_owner)
+    from backend.cuda_oom_recovery import (conservative_kind, conservative_text_reserve, conservative_placement,
+        placement_retry_eligible, reclaim_cuda, retry_once, text_encoder_owner)
+    from backend.adaptive_oom_budget import adaptive_reserve, failure_memory, record_text_load
 
     models = list(models)
 
     def load(memory, minimum, strict):
-        return _load_models_gpu_once(models, memory, force_patch_weights, minimum, force_full_load,
-                                     strict_minimum_memory=strict)
+        result = _load_models_gpu_once(models, memory, force_patch_weights, minimum, force_full_load,
+                                       strict_minimum_memory=strict)
+        if len(models) == 1:
+            record_text_load(models[0], memory, minimum)
+        return result
 
     # A text-forward retry requests the same reserve through every native
     # encoder load entry point (including embedding-residency scopes).
     if conservative_kind() == "text" and len(models) == 1 and text_encoder_owner(models[0]):
-        reserve = retry_reserve(memory_required, minimum_memory_required, extra_reserved_memory(), text=True)
+        reserve = conservative_text_reserve(models[0], memory_required, minimum_memory_required)
         return load(reserve, reserve, True)
 
+    failure = None
+
     def eligible(error):
-        return placement_retry_eligible(models, error, strict=strict_minimum_memory,
-                                        forced=force_patch_weights or force_full_load)
+        nonlocal failure
+        if placement_retry_eligible(models, error, strict=strict_minimum_memory,
+                                    forced=force_patch_weights or force_full_load):
+            failure = failure_memory(error)
+            return True
+        return False
 
     def cleanup():
         logger.warning("CUDA OOM during native model placement; reclaiming models before one conservative retry")
         reclaim_cuda(models[0].load_device)
 
     def retry():
-        reserve = retry_reserve(memory_required, minimum_memory_required, extra_reserved_memory(),
-                                text=text_encoder_owner(models[0]))
+        reserve = adaptive_reserve(models[0], memory_required, minimum_memory_required,
+                                   text=text_encoder_owner(models[0]), failure=failure)
         with conservative_placement("placement"):
             return load(reserve, reserve, True)
 
