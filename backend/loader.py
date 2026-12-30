@@ -419,6 +419,8 @@ def load_huggingface_component(guess, component_name, lib_name, cls_name, repo_p
 
         # region Text Encoder
 
+        load_text_encoder = partial(load_state_dict, preserve_embedding_dtype=not backend.args.args.fp32_text_enc)
+
         if component_name.startswith("text_encoder") and cls_name in ["CLIPTextModel", "CLIPTextModelWithProjection"]:
             assert isinstance(state_dict, dict) and len(state_dict) > 16, "You do not have CLIP state dict!"
 
@@ -432,7 +434,7 @@ def load_huggingface_component(guess, component_name, lib_name, cls_name, repo_p
                 with using_forge_operations(device=memory_management.cpu, dtype=memory_management.text_encoder_dtype(weight_dtype=state_dict_dtype), manual_cast_enabled=True, sd_dtype=state_dict_dtype):
                     model = IntegratedCLIP(CLIPTextModel, config, add_text_projection=True)
 
-            load_state_dict(model, state_dict, ignore_errors=["transformer.text_projection.weight", "transformer.text_model.embeddings.position_ids", "logit_scale"], log_name=cls_name, consume=True)
+            load_text_encoder(model, state_dict, ignore_errors=["transformer.text_projection.weight", "transformer.text_model.embeddings.position_ids", "logit_scale"], log_name=cls_name, consume=True)
             return model
         if cls_name == "Qwen2_5_VLForConditionalGeneration":
             assert isinstance(state_dict, dict) and len(state_dict) > 16, "You do not have Qwen 2.5 state dict!"
@@ -453,7 +455,7 @@ def load_huggingface_component(guess, component_name, lib_name, cls_name, repo_p
                     with using_forge_operations(device=memory_management.cpu, dtype=storage_dtype, manual_cast_enabled=True, sd_dtype=state_dict_dtype, extra_dtype=quant_config):
                         model = Qwen25_7BVLI(config)
 
-            load_state_dict(model, state_dict, log_name=cls_name, ignore_start="lm_head.", consume=True)
+            load_text_encoder(model, state_dict, log_name=cls_name, ignore_start="lm_head.", consume=True)
             return model
         if cls_name == "Gemma2Model":
             assert isinstance(state_dict, dict) and len(state_dict) > 16, "You do not have Gemma2 state dict!"
@@ -474,7 +476,7 @@ def load_huggingface_component(guess, component_name, lib_name, cls_name, repo_p
                     with using_forge_operations(device=memory_management.cpu, dtype=storage_dtype, manual_cast_enabled=True, sd_dtype=state_dict_dtype, extra_dtype=quant_config):
                         model = Gemma2_2B(config)
 
-            load_state_dict(model, state_dict, log_name=cls_name, ignore_start="lm_head.", consume=True)
+            load_text_encoder(model, state_dict, log_name=cls_name, ignore_start="lm_head.", consume=True)
             return model
         if cls_name in ["Qwen3Model", "Qwen3ForCausalLM", "Qwen3VLModel", "Qwen3VLForConditionalGeneration"]:
             assert isinstance(state_dict, dict) and len(state_dict) > 16, "You do not have Qwen3 state dict!"
@@ -518,7 +520,7 @@ def load_huggingface_component(guess, component_name, lib_name, cls_name, repo_p
                     },
                 )
 
-            load_state_dict(model, state_dict, log_name=cls_name, ignore_start="lm_head.", consume=True)
+            load_text_encoder(model, state_dict, log_name=cls_name, ignore_start="lm_head.", consume=True)
             return model
         if cls_name == "Qwen3_5Model":
             assert isinstance(state_dict, dict) and len(state_dict) > 16, "You do not have Qwen3.5 state dict!"
@@ -548,7 +550,7 @@ def load_huggingface_component(guess, component_name, lib_name, cls_name, repo_p
                 },
             )
 
-            load_state_dict(model, state_dict, log_name=cls_name, ignore_start=["mtp", "model.lm_head"], consume=True)
+            load_text_encoder(model, state_dict, log_name=cls_name, ignore_start=["mtp", "model.lm_head"], consume=True)
             return model
         if cls_name in ["T5EncoderModel", "UMT5EncoderModel"]:
             assert isinstance(state_dict, dict) and len(state_dict) > 16, "You do not have T5 state dict!"
@@ -579,7 +581,7 @@ def load_huggingface_component(guess, component_name, lib_name, cls_name, repo_p
                     with using_forge_operations(device=memory_management.cpu, dtype=storage_dtype, manual_cast_enabled=True, sd_dtype=state_dict_dtype, extra_dtype=quant_config):
                         model = IntegratedT5(config)
 
-            load_state_dict(model, state_dict, log_name=cls_name, ignore_errors=["transformer.encoder.embed_tokens.weight", "logit_scale"], consume=True)
+            load_text_encoder(model, state_dict, log_name=cls_name, ignore_errors=["transformer.encoder.embed_tokens.weight", "logit_scale"], consume=True)
             return model
 
         # region UNet / DiT

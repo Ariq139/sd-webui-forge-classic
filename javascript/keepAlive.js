@@ -10,24 +10,18 @@
         window.requestAnimationFrame = function (cb) {
             if (!document.hidden) return _raf(cb);
             const id = bgId--;
-            const ch = new MessageChannel();
-            ch.port1.onmessage = () => {
+            const timer = setTimeout(() => {
                 if (!bgPending.delete(id)) return;
-                ch.port1.close();
-                ch.port2.close();
                 cb(performance.now());
-            };
-            bgPending.set(id, ch);
-            ch.port2.postMessage(null);
+            }, 16);
+            bgPending.set(id, timer);
             return id;
         };
 
         window.cancelAnimationFrame = function (id) {
-            const ch = bgPending.get(id);
-            if (!ch) { if (id >= 0) _caf(id); return; }
+            if (!bgPending.has(id)) { if (id >= 0) _caf(id); return; }
+            clearTimeout(bgPending.get(id));
             bgPending.delete(id);
-            ch.port1.close();
-            ch.port2.close();
         };
     }
 

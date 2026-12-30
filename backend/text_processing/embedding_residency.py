@@ -160,7 +160,7 @@ def dense_scope_storage_safe(root, prefixes):
     return True
 
 
-def gather_rows(weight, rows, device):
+def gather_rows(weight, rows, device, out_dtype=None):
     """Exact FP32 result as SDClipModel's ordinary embedding + float cast.
 
     Deduplicate across the rectangular token rows in each bounded chunk.
@@ -176,7 +176,7 @@ def gather_rows(weight, rows, device):
     for offset in range(0, flat.numel(), chunk):
         part = flat[offset:offset + chunk]
         unique, inverse = torch.unique(part, sorted=True, return_inverse=True)
-        selected = weight.index_select(0, unique).to(device=device)
+        selected = weight.index_select(0, unique).to(device=device, dtype=out_dtype)
         result[offset:offset + part.numel()].copy_(selected.index_select(0, inverse.to(device=device)))
     return result.reshape(*ids.shape, width)
 
@@ -453,7 +453,7 @@ def lookup_rows(encoder, rows, device):
         if table_kind(layer) == "packed":
             with torch.cuda.device(device):
                 return gather_packed_rows(layer, rows, device)
-        return gather_rows(layer.weight, rows, device)
+        return gather_rows(layer.weight, rows, device, getattr(layer, "out_dtype", None))
 
 
 def fully_resident_except_table(encoder, device):

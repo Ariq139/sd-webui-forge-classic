@@ -3,7 +3,7 @@ import json
 import torch
 
 
-def load_state_dict(model: torch.nn.Module, sd: dict[str, torch.Tensor], ignore_errors: list[str] = [], log_name: str = None, ignore_start: str | list[str] = None, *, consume=False):
+def load_state_dict(model: torch.nn.Module, sd: dict[str, torch.Tensor], ignore_errors: list[str] = [], log_name: str = None, ignore_start: str | list[str] = None, *, consume=False, preserve_embedding_dtype: bool = True):
     from backend.loading.checkpoint.consuming_loader import can_consume, consume_state_dict
     from backend.single_gpu_fastpaths import single_gpu_flag
 
@@ -18,6 +18,25 @@ def load_state_dict(model: torch.nn.Module, sd: dict[str, torch.Tensor], ignore_
     if deferred and not consume:
         # Hooks and custom non-leaf loaders keep their original eager contract.
         materialize_component(sd)
+    # Prepare the destination dtype from metadata without eagerly reading
+    # DeferredTensor payloads. The consuming loader still owns materialization.
+    from backend.operations import ForgeOperations
+    for name, module in model.named_modules():
+        if (not isinstance(module, ForgeOperations.Embedding) or not module.parameters_manual_cast
+                or module.weight is None):
+            continue
+        prefix = f"{name}." if name else ""
+        entry = sd.get(prefix + "weight")
+        if (entry is None or entry.shape != module.weight.shape
+                or prefix + "comfy_quant" in sd or getattr(entry, "gguf_cls", None) is not None):
+            continue
+        out_dtype = getattr(module, "out_dtype", None) or module.weight.dtype
+        storage_dtype = entry.dtype if preserve_embedding_dtype and entry.dtype in (torch.float16, torch.bfloat16) else out_dtype
+        if storage_dtype != module.weight.dtype:
+            module.weight = torch.nn.Parameter(torch.empty_like(module.weight, dtype=storage_dtype),
+                                                requires_grad=module.weight.requires_grad)
+        module.out_dtype = out_dtype if storage_dtype != out_dtype else None
+
     target_dtypes = {name: value.dtype for name, value in model.named_parameters()}
     target_dtypes.update((name, value.dtype) for name, value in model.named_buffers())
     gguf_keys = {name for name, tensor in sd.items()

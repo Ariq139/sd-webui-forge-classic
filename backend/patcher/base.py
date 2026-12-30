@@ -91,6 +91,9 @@ def wipe_lowvram_weight(m: "ForgeWeights"):
         m.bias_function = []
 
 
+WeightBackup = collections.namedtuple("WeightBackup", ["weight", "inplace_update"])
+
+
 class LowVramPatch:
     def __init__(self, key, patches):
         self.key = key
@@ -489,7 +492,7 @@ class ModelPatcher:
             if set_func is None and convert_func is None:
                 from backend.adapters.merging.tiled_weight_merge import maybe_back_backup
                 backup = maybe_back_backup(weight, backup, independent=inplace_update or weight.device != backup.device)
-            self.backup[key] = collections.namedtuple("Dimension", ["weight", "inplace_update"])(backup, inplace_update)
+            self.backup[key] = WeightBackup(backup, inplace_update)
             del backup
 
         temp_dtype = memory_management.lora_compute_dtype(device_to) if key in self.patches else None
@@ -811,6 +814,15 @@ class ModelPatcher:
             if bias_key in self.weight_wrapper_patches:
                 m.bias_function.extend(self.weight_wrapper_patches[bias_key])
 
+        offload_to_cpu = memory_management.is_device_cpu(self.offload_device) and device_to is not None and not memory_management.is_device_cpu(device_to)
+        # The upstream backup registry would disable Neo's audited resident
+        # shadow/AIMDO contracts. Use mmap backups only on ordinary placement.
+        keep_weights = (lowvram_counter > 0 and not utils.DISABLE_MMAP and offload_to_cpu
+                        and not single_gpu_flag("krea_resident_transfers")
+                        and not single_gpu_flag("krea_comfy_memory")
+                        and not aimdo_runtime.enabled(device_to))
+        weight_uses = None
+
         load_completely.sort(reverse=True)
         if any(not getattr(row[2], "forge_patched_weights", False) for row in load_completely):
             # Newly resident weights must not compete with our old VBAR
@@ -830,10 +842,23 @@ class ModelPatcher:
                 if m.forge_patched_weights == True:
                     continue
 
-            for param in params.keys():
+            for param, weight in params.items():
                 key = key_param_name_to_key(n, param)
                 self.unpin_weight(key)
                 self.patch_weight_to_device(key, device_to=device_to)
+                if (keep_weights and hasattr(m, "parameters_manual_cast") and key not in self.backup
+                        and weight.device.type == "cpu" and not self.weight_inplace_update):
+                    data = weight._qdata if isinstance(weight, QuantizedTensor) else weight
+                    if not getattr(data.untyped_storage(), "_forge_mmap", False):
+                        continue
+
+                    from backend.memory.transfer.storage_identity import root_storage_inventory, storage_keys
+                    if weight_uses is None:
+                        weight_uses = root_storage_inventory(self.model) or ({}, {})
+                    counts, identities = weight_uses
+                    keys = storage_keys(weight)
+                    if keys and identities.get(id(weight), 0) == 1 and all(counts.get(k, 0) == 1 for k in keys):
+                        self.backup[key] = WeightBackup(weight.detach(), False)
 
             logger.debug("lowvram: loaded module regularly {} {}".format(n, m))
             m.forge_patched_weights = True

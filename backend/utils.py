@@ -89,6 +89,10 @@ def load_torch_file(ckpt: str, *, safe_load=True, device=None, return_metadata=F
                         sd = read_ordered(f)
                 else:
                     sd = {key: f.get_tensor(key) for key in f.keys()}
+                if backend == "mmap":
+                    for tensor in sd.values():
+                        if tensor.is_cpu and tensor.layout == torch.strided:
+                            tensor.untyped_storage()._forge_mmap = True
                 if return_metadata:
                     metadata = f.metadata()
         except Exception as e:
@@ -120,6 +124,11 @@ def load_torch_file(ckpt: str, *, safe_load=True, device=None, return_metadata=F
                     sd = pl_sd
             else:
                 sd = pl_sd
+
+        if MMAP_TORCH_FILES:
+            for tensor in sd.values():
+                if isinstance(tensor, torch.Tensor) and tensor.is_cpu and tensor.layout == torch.strided:
+                    tensor.untyped_storage()._forge_mmap = True
 
     return (sd, metadata) if return_metadata else sd
 

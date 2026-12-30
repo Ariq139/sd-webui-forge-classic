@@ -1,12 +1,29 @@
 import copy
 import shlex
+from itertools import groupby
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from modules.processing import StableDiffusionProcessing
 
 import gradio as gr
 
 import modules.scripts as scripts
-from modules import errors, sd_models, sd_samplers
-from modules.processing import Processed, fix_seed, process_images
-from modules.shared import state
+from modules import (
+    conditioning_batch,
+    errors,
+    sd_models,
+    sd_samplers,
+    sd_schedulers,
+    sd_vae,
+)
+from modules.processing import (
+    Processed,
+    StableDiffusionProcessingTxt2Img,
+    fix_seed,
+    process_images,
+)
+from modules.shared import state, total_tqdm
 
 
 def process_model_tag(tag):
@@ -15,8 +32,12 @@ def process_model_tag(tag):
     return info.name
 
 
+def process_vae_tag(tag):
+    return sd_vae.vae_dict.get(tag, tag)
+
+
 def process_string_tag(tag):
-    return tag
+    return str(tag)
 
 
 def process_int_tag(tag):
@@ -28,11 +49,12 @@ def process_float_tag(tag):
 
 
 def process_boolean_tag(tag):
-    return True if (tag == "true") else False
+    return True if tag.lower() in ("1", "t", "true") else False
 
 
 prompt_tags = {
     "sd_model": process_model_tag,
+    "sd_vae": process_vae_tag,
     "outpath_samples": process_string_tag,
     "outpath_grids": process_string_tag,
     "prompt_for_display": process_string_tag,
@@ -40,22 +62,39 @@ prompt_tags = {
     "negative_prompt": process_string_tag,
     "styles": process_string_tag,
     "seed": process_int_tag,
-    "subseed_strength": process_float_tag,
     "subseed": process_int_tag,
-    "seed_resize_from_h": process_int_tag,
+    "subseed_strength": process_float_tag,
     "seed_resize_from_w": process_int_tag,
+    "seed_resize_from_h": process_int_tag,
     "sampler_index": process_int_tag,
     "sampler_name": process_string_tag,
+    "scheduler": process_string_tag,
     "batch_size": process_int_tag,
     "n_iter": process_int_tag,
     "steps": process_int_tag,
     "cfg_scale": process_float_tag,
+    "shift": process_float_tag,
     "width": process_int_tag,
     "height": process_int_tag,
     "restore_faces": process_boolean_tag,
     "tiling": process_boolean_tag,
     "do_not_save_samples": process_boolean_tag,
     "do_not_save_grid": process_boolean_tag,
+    "denoising_strength": process_float_tag,
+    "enable_hr": process_boolean_tag,
+    "hr_sampler_name": process_string_tag,
+    "hr_scheduler": process_string_tag,
+    "hr_second_pass_steps": process_int_tag,
+    "hr_cfg": process_float_tag,
+    "hr_shift": process_float_tag,
+    "hr_scale": process_float_tag,
+    "hr_upscaler": process_string_tag,
+    "hr_resize_x": process_int_tag,
+    "hr_resize_y": process_int_tag,
+    "hr_prompt": process_string_tag,
+    "hr_negative_prompt": process_string_tag,
+    "clip_skip": process_int_tag,
+    "filename_pattern": process_string_tag,
 }
 
 
@@ -72,7 +111,7 @@ def cmdargs(line):
 
         tag = arg[2:]
 
-        if tag == "prompt" or tag == "negative_prompt":
+        if tag in ("prompt", "negative_prompt", "hr_prompt", "hr_negative_prompt"):
             pos += 1
             prompt = args[pos]
             pos += 1
@@ -86,11 +125,22 @@ def cmdargs(line):
         func = prompt_tags.get(tag, None)
         assert func, f"unknown commandline option: {arg}"
 
-        val = args[pos + 1]
-        if tag == "sampler_name":
-            val = sd_samplers.samplers_map.get(val.lower(), None)
+        val: str = args[pos + 1]
 
-        res[tag] = func(val)
+        if tag in ("sampler_name", "hr_sampler_name"):
+            if tag == "hr_sampler_name" and val == "Use same sampler":
+                val = None
+            else:
+                val = sd_samplers.samplers_map.get(val.lower(), val)
+        elif tag in ("scheduler", "hr_scheduler"):
+            if tag == "hr_scheduler" and val == "Use same scheduler":
+                val = None
+            else:
+                val = sd_schedulers.schedulers_map.get(val.lower(), val)
+                val = val.label if isinstance(val, sd_schedulers.Scheduler) else val
+
+        field = {"shift": "distilled_cfg_scale", "hr_shift": "hr_distilled_cfg"}.get(tag, tag)
+        res[field] = func(val)
 
         pos += 2
 
@@ -122,12 +172,13 @@ class PromptsFromTexts(scripts.Script):
 
         return [checkbox_iterate, checkbox_iterate_batch, prompt_position, prompt_txt]
 
-    def run(self, p, checkbox_iterate: bool, checkbox_iterate_batch: bool, prompt_position: str, prompt_txt: str):
+    def run(self, p: "StableDiffusionProcessing", checkbox_iterate: bool, checkbox_iterate_batch: bool, prompt_position: str, prompt_txt: str):
         lines = [x for x in (x.strip() for x in prompt_txt.splitlines()) if x]
 
         p.do_not_save_grid = True
 
-        job_count = 0
+        job_count = hires_jobs = total_steps = 0
+        txt2img = isinstance(p, StableDiffusionProcessingTxt2Img)
         jobs = []
 
         for line in lines:
@@ -140,7 +191,17 @@ class PromptsFromTexts(scripts.Script):
             else:
                 args = {"prompt": line}
 
-            job_count += args.get("n_iter", p.n_iter)
+            n_iter = args.get("n_iter", p.n_iter)
+            job_count += n_iter
+            if txt2img:
+                args.setdefault("enable_hr", p.enable_hr or any(tag.startswith("hr_") for tag in args))
+                steps = args.get("steps", p.steps)
+                total_steps += steps * n_iter
+                if args["enable_hr"]:
+                    hires_jobs += n_iter
+                    total_steps += (args.get("hr_second_pass_steps", p.hr_second_pass_steps) or steps) * n_iter
+            else:
+                args = {tag: value for tag, value in args.items() if tag != "enable_hr" and not tag.startswith("hr_")}
 
             jobs.append(args)
 
@@ -148,21 +209,25 @@ class PromptsFromTexts(scripts.Script):
         if (checkbox_iterate or checkbox_iterate_batch) and p.seed == -1:
             fix_seed(p)
 
-        state.job_count = job_count
+        state.job_count = job_count + hires_jobs
+        if hires_jobs:
+            state.processing_has_refined_job_count = True
+            total_tqdm.updateTotal(total_steps)
 
-        images = []
-        all_prompts = []
-        all_negative_prompts = []
-        all_seeds = []
-        all_subseeds = []
-        infotexts = []
-        for args in jobs:
-            state.job = f"{state.job_no + 1} out of {state.job_count}"
+        def prepare_job(args):
+            copy_p: "StableDiffusionProcessing" = copy.copy(p)
+            copy_p.override_settings = p.override_settings.copy()
+            copy_p.extra_generation_params = p.extra_generation_params.copy()
 
-            copy_p = copy.copy(p)
             for k, v in args.items():
                 if k == "sd_model":
                     copy_p.override_settings["sd_model_checkpoint"] = v
+                elif k == "clip_skip":
+                    copy_p.override_settings["CLIP_stop_at_last_layers"] = v
+                elif k == "sd_vae":
+                    copy_p.override_settings["sd_vae"] = v
+                elif k == "filename_pattern":
+                    copy_p.override_settings["samples_filename_pattern"] = v
                 else:
                     setattr(copy_p, k, v)
 
@@ -178,11 +243,33 @@ class PromptsFromTexts(scripts.Script):
                 else:
                     copy_p.negative_prompt = f'{p.negative_prompt} {args.get("negative_prompt")}'
 
-            proc = process_images(copy_p)
+            return copy_p
+
+        def grouped_jobs():
+            size = conditioning_batch.group_size(p)
+            for (hires, _, _), compatible in groupby(jobs, key=lambda args: (args.get("enable_hr"), args.get("sd_model"), args.get("clip_skip"))):
+                yield from conditioning_batch.grouped_jobs(compatible, 1 if hires else size, prepare_job)
+
+        images = []
+        all_prompts = []
+        all_negative_prompts = []
+        all_seeds = []
+        all_subseeds = []
+        infotexts = []
+        for args, group in grouped_jobs():
+            if state.interrupted or state.stopping_generation:
+                break
+
+            state.job = f"{state.job_no + 1} out of {state.job_count}"
+            job = prepare_job(args)
+            proc = process_images(job, conditioning_group=group) if group is not None else process_images(job)
             images += proc.images
 
             if checkbox_iterate:
                 p.seed = p.seed + (p.batch_size * p.n_iter)
+
+            if not proc.images:
+                continue
 
             all_prompts += proc.all_prompts
             all_negative_prompts += proc.all_negative_prompts

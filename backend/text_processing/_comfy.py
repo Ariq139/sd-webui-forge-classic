@@ -1,6 +1,7 @@
 # https://github.com/Comfy-Org/ComfyUI/blob/v0.36.0/comfy/sd1_clip.py
 
 import numbers
+from contextlib import nullcontext
 from typing import Final, TypeAlias
 
 import torch
@@ -233,36 +234,39 @@ class SDClipModel(torch.nn.Module, ClipTokenWeightEncoder):
         from backend.text_processing.embedding_residency import execution_device
         device = execution_device(self)
 
-        embeds, attention_mask, num_tokens, embeds_info = self.process_tokens(tokens, device)
+        # DLPack kernels must execute on the encoder's actual execution
+        # device, which may differ from its CPU-resident embedding table.
+        with torch.cuda.device(device) if device.type == "cuda" else nullcontext():
+            embeds, attention_mask, num_tokens, embeds_info = self.process_tokens(tokens, device)
 
-        attention_mask_model = None
-        if self.enable_attention_masks:
-            attention_mask_model = attention_mask
+            attention_mask_model = None
+            if self.enable_attention_masks:
+                attention_mask_model = attention_mask
 
-        if isinstance(self.layer, list):
-            intermediate_output = self.layer
-        elif self.layer == "all":
-            intermediate_output = "all"
-        else:
-            intermediate_output = self.layer_idx
+            if isinstance(self.layer, list):
+                intermediate_output = self.layer
+            elif self.layer == "all":
+                intermediate_output = "all"
+            else:
+                intermediate_output = self.layer_idx
 
-        extra_options = {}
-        from backend.single_gpu_fastpaths import single_gpu_flag
-        if (type(self) is SDClipModel and single_gpu_flag("remaining_experiments")
-                and not embeds_info and all(isinstance(t, numbers.Integral) for row in tokens for t in row)
-                and len(num_tokens) == embeds.shape[0] and all(n == embeds.shape[1] for n in num_tokens)
-                and getattr(self.process_tokens, "__func__", None) is SDClipModel.process_tokens
-                and not self._forward_hooks and not self._forward_pre_hooks):
-            from backend.nn.llm.llama import Qwen3_06B, Qwen3_4B, Qwen3_8B, Qwen35_9B
-            if type(self.transformer) in (Qwen3_06B, Qwen3_4B, Qwen3_8B, Qwen35_9B):
-                extra_options["_forge_unpadded_causal"] = True
-        if (getattr(self, "intermediate_only", False) and self.layer != "last"
-                and not self.layer_norm_hidden_state and device_flag("qwen_intermediate_only", embeds.device)):
-            from backend.nn.llm.llama import Qwen3_4B, Qwen3_8B, Qwen3VL
-            from backend.sampling.invariant_cache import cache_dependencies_safe
-            if type(self.transformer) in (Qwen3_4B, Qwen3_8B, Qwen3VL) and cache_dependencies_safe(self.transformer):
-                extra_options["intermediate_only"] = True
-        outputs = self.transformer(None, attention_mask_model, embeds=embeds, num_tokens=num_tokens, intermediate_output=intermediate_output, final_layer_norm_intermediate=self.layer_norm_hidden_state, dtype=torch.float32, embeds_info=embeds_info, **extra_options)
+            extra_options = {}
+            from backend.single_gpu_fastpaths import single_gpu_flag
+            if (type(self) is SDClipModel and single_gpu_flag("remaining_experiments")
+                    and not embeds_info and all(isinstance(t, numbers.Integral) for row in tokens for t in row)
+                    and len(num_tokens) == embeds.shape[0] and all(n == embeds.shape[1] for n in num_tokens)
+                    and getattr(self.process_tokens, "__func__", None) is SDClipModel.process_tokens
+                    and not self._forward_hooks and not self._forward_pre_hooks):
+                from backend.nn.llm.llama import Qwen3_06B, Qwen3_4B, Qwen3_8B, Qwen35_9B
+                if type(self.transformer) in (Qwen3_06B, Qwen3_4B, Qwen3_8B, Qwen35_9B):
+                    extra_options["_forge_unpadded_causal"] = True
+            if (getattr(self, "intermediate_only", False) and self.layer != "last"
+                    and not self.layer_norm_hidden_state and device_flag("qwen_intermediate_only", embeds.device)):
+                from backend.nn.llm.llama import Qwen3_4B, Qwen3_8B, Qwen3VL
+                from backend.sampling.invariant_cache import cache_dependencies_safe
+                if type(self.transformer) in (Qwen3_4B, Qwen3_8B, Qwen3VL) and cache_dependencies_safe(self.transformer):
+                    extra_options["intermediate_only"] = True
+            outputs = self.transformer(None, attention_mask_model, embeds=embeds, num_tokens=num_tokens, intermediate_output=intermediate_output, final_layer_norm_intermediate=self.layer_norm_hidden_state, dtype=torch.float32, embeds_info=embeds_info, **extra_options)
 
         if self.layer == "last":
             z = outputs[0].float()

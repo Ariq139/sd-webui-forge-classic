@@ -100,6 +100,8 @@ class PromptMatrix(scripts.Script):
         p.seed = [p.seed + (i if different_seeds else 0) for i in range(len(all_prompts))]
 
         processed = process_images(p)
+        if len(processed.images) < combination_count:
+            return processed
 
         grid = None
         if opts.return_grid or opts.grid_save:
