@@ -116,6 +116,8 @@ class AimdoWeightRegion:
         self._freed_bytes = 0
         self._last_freed = 0
         self._needs_prioritize = False
+        if plan.total_size > int(vbar.get_nr_pages()) * VBAR_PAGE_SIZE:
+            raise MemoryError("VBAR plan exceeds actual native address range")
         self._allocation = vbar.alloc(plan.total_size)
         if not self._allocation or len(self._allocation) < 3:
             raise MemoryError("VBAR allocation failed")
@@ -148,10 +150,10 @@ class AimdoWeightRegion:
 
     def unpin(self, slot: SlotPlacement):
         with self._lock:
-            if self._closed:
-                return
+            self._check_open()
             self._unpin_calls += 1
-            self._vbar.unpin(self._ptr(slot), slot.size)
+            if self._vbar.unpin(self._ptr(slot), slot.size) is False:
+                raise RuntimeError("AIMDO native unpin failed")
 
     def prioritize(self):
         with self._lock:
@@ -231,17 +233,10 @@ class AimdoWeightRegion:
         with self._lock:
             if self._closed:
                 return
+            # Publish closure only after the native call succeeds. A failed
+            # close is retained by the poisoned manager, never retried blindly.
+            if self._vbar.close() is False:
+                raise RuntimeError("AIMDO native close failed")
             self._closed = True
-            vbar = self._vbar
-            self._vbar = None
             self._allocation = None
-            if vbar is not None:
-                close = getattr(vbar, "close", None)
-                if close is not None:
-                    close()
-
-    def __del__(self):
-        try:
-            self.close()
-        except Exception:
-            pass
+            self._vbar = None

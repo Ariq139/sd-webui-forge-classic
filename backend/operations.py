@@ -212,7 +212,8 @@ def weights_manual_cast(
             and not weight_has_function and not bias_has_function
             and not getattr(layer, "weight_function", None)
             and not getattr(layer, "bias_function", None)
-            and (not torch.is_grad_enabled() or not getattr(layer.weight, "requires_grad", True))
+            and not torch.is_grad_enabled()
+            and (x is None or not x.requires_grad)
             and getattr(layer, "_aimdo_entry", None) is not None
             and weight_args.get("dtype") in (None, layer.weight.dtype)
             and (layer.bias is None or bias_args.get("dtype") in (None, layer.bias.dtype))):
@@ -227,6 +228,19 @@ def weights_manual_cast(
         weight is None and layer.weight is not None and layer.weight.device != target_device
         or layer.bias is not None and layer.bias.device != target_device
     )
+    if (needs_offload_transfer and target_device.type == "cuda" and getattr(args, "aimdo", False)
+            and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
+            and not torch.cuda.is_current_stream_capturing()):
+        from backend import aimdo_runtime
+        if aimdo_runtime.enabled(target_device):
+            from backend.native_pressure import required_bytes
+            required = sum(required_bytes(source, cast_args.get("dtype"))
+                           for source, cast_args, mapped in ((layer.weight, weight_args, weight),
+                                                            (layer.bias, bias_args, bias))
+                           if source is not None and mapped is None and source.device != target_device)
+            deficit = required - memory_management.get_free_memory(target_device)
+            if deficit > 0:
+                aimdo_runtime.reclaim(target_device, deficit)
     if (needs_offload_transfer and target_device.type == "cuda" and getattr(args, "krea_comfy_memory", False)
             and weight is None and layer.weight is not None and layer.weight.device.type == "cpu"
             and not weight_has_function and not bias_has_function):
@@ -341,13 +355,9 @@ def _main_stream_worker_offload(weight, bias, offload_stream):
                     stream.wait_stream(memory_management.current_stream(source.device))
         if lease is not None:
             from backend import aimdo_runtime
-            release_stream = None
-            if getattr(lease.device, "type", None) == "cuda":
-                try:
-                    release_stream = torch.cuda.current_stream(lease.device)
-                except Exception:
-                    release_stream = None
-            aimdo_runtime.release(lease, release_stream)
+            # A failed stream lookup must not turn into an immediate unpin.
+            # The lease manager establishes completion or poisons the owner.
+            aimdo_runtime.release(lease)
 
 
 current_device: torch.device = None
@@ -938,7 +948,8 @@ class ForgeOperationsFP8(ForgeOperations):
             try:
                 out = fp8_linear(self, x) if loras is None else fp8_linear(self, x, skip_weight_functions=True)
             except Exception as e:
-                if memory_management.is_oom(e):
+                from backend.aimdo_safety import AimdoOwnershipError
+                if isinstance(e, AimdoOwnershipError) or memory_management.is_oom(e):
                     raise
                 memory_management.logger.error(f"Error during fp8_fast: {e}")
             else:
@@ -1137,3 +1148,38 @@ def automatic_memory_management():
     end = time.perf_counter()
 
     memory_management.logger.debug(f"Automatic Memory Management: {len(module_list)} Modules in {(end - start):.2f} seconds")
+
+# Only these native forward implementations consume a VBAR view entirely
+# inside main_stream_worker. Do not admit arbitrary backend.* subclasses.
+_AIMDO_NATIVE_FORWARDS = {
+    cls: (cls.forward, getattr(cls, "_conv_forward", None))
+    for cls in (ForgeOperations.Linear, ForgeOperations.Conv1d, ForgeOperations.Conv2d,
+                ForgeOperations.Conv3d, ForgeOperations.GroupNorm, ForgeOperations.LayerNorm,
+                ForgeOperations.RMSNorm, ForgeOperations.Embedding, ForgeOperationsFP8.Linear)
+}
+_AIMDO_NATIVE_KERNELS = {
+    name: getattr(torch.nn.functional, name) for name in
+    ("linear", "conv1d", "conv2d", "conv3d", "group_norm", "layer_norm", "rms_norm", "embedding")
+}
+_AIMDO_NATIVE_WORKER = main_stream_worker
+
+
+def native_aimdo_consumer(layer):
+    from backend.sampling.invariant_cache import cache_dependencies_safe
+    if (not cache_dependencies_safe(layer) or weights_manual_cast is not _NATIVE_WEIGHTS_MANUAL_CAST
+            or main_stream_worker is not _AIMDO_NATIVE_WORKER
+            or any(getattr(torch.nn.functional, name) is not original
+                   for name, original in _AIMDO_NATIVE_KERNELS.items())
+            or any(name in vars(layer) for name in ("_conv_forward", "_slow_forward"))):
+        return False
+    cls = type(layer)
+    if cls in _AIMDO_NATIVE_FORWARDS:
+        forward, conv = _AIMDO_NATIVE_FORWARDS[cls]
+        return (getattr(layer.forward, "__func__", None) is forward
+                and getattr(cls, "_conv_forward", None) is conv
+                and not (cls is ForgeOperations.Embedding and
+                         (layer.max_norm is not None or layer.sparse)))
+    # Packed kernels are admitted through the existing exact native mixed
+    # linear method contract. Mixed embedding and GGUF remain ordinary.
+    from backend.operations_mixed_precision import is_native_mixed_linear
+    return is_native_mixed_linear(layer)

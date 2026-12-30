@@ -18,6 +18,7 @@ import sys
 from collections import deque
 
 from backend import aimdo_policy as policy
+from backend.aimdo_safety import AimdoOwnershipError
 
 logger = logging.getLogger("aimdo")
 
@@ -29,6 +30,7 @@ _EARLY_VERSION = None
 _CONTROL = None
 _RUNTIME = None
 _LAST_FAILURE = None
+_FAILED_PROBES = []
 _PACKAGE_NAME = "comfy-aimdo"
 _REQUIRED_FEATURE = (0, 6, 2)
 _SUPPORTED_SERIES = (0, 6)
@@ -184,13 +186,22 @@ def _probe_device(device, model_vbar, aimdo_torch, signature_compare):
             if not result["ok"]:
                 result["error"] = "AIMDO self-test did not complete every residency transition"
         finally:
-            raw = raw2 = mapped2 = source = None
-            vbar.close()
-            torch.cuda.synchronize(device)
+            # A failed probe can have submitted a partial copy. Retain its
+            # allocation and abort startup if completion/close is uncertain.
+            try:
+                torch.cuda.synchronize(device)
+                raw = raw2 = mapped2 = source = None
+                if vbar.close() is False:
+                    raise RuntimeError("Probe VBAR close failed")
+            except BaseException as error:
+                _FAILED_PROBES.append((vbar, raw, raw2, mapped2, source))
+                raise AimdoOwnershipError("AIMDO probe cleanup failed; restart required") from error
             free_after = int(torch.cuda.mem_get_info(device)[0])
             result["free_after_bytes"] = free_after
             if free_before is not None:
                 result["net_probe_bytes"] = max(0, free_before - free_after)
+    except AimdoOwnershipError:
+        raise
     except Exception as error:
         result["error"] = f"{type(error).__name__}: {error}"
         result["ok"] = False
@@ -316,6 +327,9 @@ def initialize_device(device=None):
         logger.info("AIMDO device %s passed allocate/map/evict/remap feasibility; VBAR residency enabled",
                     device)
         return True
+    except AimdoOwnershipError as error:
+        _LAST_FAILURE = str(error)
+        raise
     except Exception as error:
         _LAST_FAILURE = f"AIMDO device initialization failed: {type(error).__name__}: {error}"
         logger.warning("%s; AIMDO disabled", _LAST_FAILURE)
@@ -331,6 +345,7 @@ def initialize_device(device=None):
 def enabled(device=None):
     if _RUNTIME is None or _RUNTIME.closed:
         return False
+    _RUNTIME.manager.ensure_healthy()
     if device is not None:
         try:
             import torch
@@ -359,47 +374,40 @@ def status():
 
 
 def is_managed(module):
+    if _RUNTIME is None:
+        return False
+    _RUNTIME.manager.ensure_healthy()
     entry = getattr(module, "_aimdo_entry", None)
     if entry is None or entry.closed or entry.disabled:
         return False
     owner = entry.owner
-    return owner is not None and not owner.closed
+    # Cheap hint for optional transfer paths. Full dtype, source and
+    # consumer checks are repeated at acquire, before exposing a pointer.
+    return (owner is not None and not owner.closed and owner.budget is not None
+            and not getattr(module, "weight_function", None)
+            and not getattr(module, "bias_function", None))
+
+
+def before_placement(patcher, *, invalidate=False):
+    if _RUNTIME is not None:
+        _RUNTIME.manager.before_placement(patcher, invalidate=invalidate)
 
 
 def prepare_patcher(patcher, device, modules):
     if _RUNTIME is None or not enabled(device):
         return 0
-    try:
-        count = _RUNTIME.manager.prepare_patcher(patcher, device, modules)
-        if count:
-            logger.debug("AIMDO prepared %d mapped module(s) for %s", count, type(patcher.model).__name__)
-        return count
-    except Exception as error:
-        logger.warning("AIMDO preparation declined; keeping native fallback: %s", error)
-        return 0
+    return _RUNTIME.manager.prepare_patcher(patcher, device, modules)
 
 
 def close_patcher(patcher):
-    owner = getattr(patcher, "_aimdo_owner", None)
-    if owner is not None:
-        try:
-            setattr(patcher, "_aimdo_owner", None)
-        except Exception:
-            pass
-        try:
-            owner.close()
-        except Exception as error:
-            logger.warning("AIMDO close failed; native fallback remains safe: %s", error)
+    if _RUNTIME is not None:
+        _RUNTIME.manager.close_patcher(patcher)
 
 
-def activate_patcher(patcher, device=None):
+def activate_patcher(patcher, device=None, *, reserve=None):
     if _RUNTIME is None or not enabled(device):
         return False
-    try:
-        return _RUNTIME.manager.activate_patcher(patcher, device)
-    except Exception as error:
-        logger.warning("AIMDO activation failed: %s", error)
-        return False
+    return _RUNTIME.manager.activate_patcher(patcher, device, reserve=reserve)
 
 
 def acquire(module, device, dtype=None, bias_dtype=None):
@@ -409,30 +417,23 @@ def acquire(module, device, dtype=None, bias_dtype=None):
 
 
 def release(lease, stream=None):
-    if lease is None or _RUNTIME is None:
+    if lease is None:
         return
+    if _RUNTIME is None:
+        raise AimdoOwnershipError("AIMDO runtime disappeared with a live lease")
     _RUNTIME.manager.release(lease, stream)
 
 
 def reclaim(device, requested, keep=()):
     if _RUNTIME is None or not enabled(device):
         return 0
-    try:
-        return int(_RUNTIME.manager.reclaim(device, requested, keep=keep))
-    except Exception as error:
-        logger.warning("AIMDO reclaim failed: %s", error)
-        return 0
+    return int(_RUNTIME.manager.reclaim(device, requested, keep=keep))
 
 
 def reclaimable_bytes(device=None):
-    if _RUNTIME is None:
+    if _RUNTIME is None or (device is not None and not enabled(device)):
         return 0
-    try:
-        if device is not None and not enabled(device):
-            return 0
-        return int(_RUNTIME.manager.reclaimable_bytes(device))
-    except Exception:
-        return 0
+    return int(_RUNTIME.manager.reclaimable_bytes(device))
 
 
 def resident_bytes(device=None):
@@ -458,6 +459,8 @@ def telemetry(device=None):
 
 def is_fatal_cuda_context_error(error):
     """Classify context/driver failures that must not be treated as recoverable."""
+    if isinstance(error, AimdoOwnershipError):
+        return True
     message = str(error).lower()
     markers = ("cuda error", "device context", "invalid device", "illegal memory",
                "context is destroyed", "unmapped", "cuda driver", "allocation not found")
@@ -467,10 +470,10 @@ def is_fatal_cuda_context_error(error):
 def shutdown():
     """Release runtime-owned VBAR regions (used by diagnostics and tests)."""
     global _RUNTIME
-    runtime, _RUNTIME = _RUNTIME, None
+    runtime = _RUNTIME
     if runtime is None:
         return
-    try:
-        runtime.manager.close_all()
-    finally:
-        runtime.closed = True
+    # Keep the runtime (and its native owners) alive if shutdown fails.
+    runtime.manager.close_all()
+    runtime.closed = True
+    _RUNTIME = None

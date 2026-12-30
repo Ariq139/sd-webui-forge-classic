@@ -121,8 +121,9 @@ def quantized_decline(source):
 
 def decline_reason(module):
     """Static admission check for one native module owned by ModelPatcher."""
-    if not type(module).__module__.startswith("backend."):
-        return "custom module class is outside the native backend"
+    from backend.operations import native_aimdo_consumer
+    if not native_aimdo_consumer(module):
+        return "module is not an audited native lease consumer"
     if getattr(module, "parameters_manual_cast", False) is not True:
         return "module is not using manual-cast offload"
     if not hasattr(module, "weight_function") or not hasattr(module, "bias_function"):
@@ -156,12 +157,18 @@ def decline_reason(module):
 
 def execution_decline(module, device, dtype=None, bias_dtype=None):
     """Per-forward checks for a registered module."""
-    if graph_capture_declined():
-        return "CUDA graph capture or compilation is active"
+    import torch
+    if torch.is_grad_enabled() or graph_capture_declined():
+        return "gradient execution, CUDA graph capture or compilation is active"
+    if getattr(module, "training", True):
+        return "training mode"
+    if torch.is_autocast_enabled("cuda"):
+        return "autocast changes the native execution contract"
     if getattr(device, "type", None) != "cuda":
         return "target device is not CUDA"
-    if not type(module).__module__.startswith("backend."):
-        return "custom module class is outside the native backend"
+    reason = decline_reason(module)
+    if reason is not None:
+        return reason
     if not hasattr(module, "weight_function") or not hasattr(module, "bias_function"):
         return "module no longer uses Forge's manual weight path"
     if getattr(module, "weight_function", None) or getattr(module, "bias_function", None):

@@ -290,6 +290,9 @@ ACCELERATOR_ERROR = getattr(torch, "AcceleratorError", None)
 
 
 def is_oom(e: Exception) -> bool:
+    from backend.aimdo_safety import AimdoOwnershipError
+    if isinstance(e, AimdoOwnershipError):
+        return False
     if OOM_EXCEPTION is not None and isinstance(e, OOM_EXCEPTION):
         return True
     if "out of memory" in str(e).lower():
@@ -786,12 +789,9 @@ def free_memory(memory_required: float, device: torch.device, keep_loaded: list[
     if device.type == "cuda":
         from backend import aimdo_runtime
         if aimdo_runtime.enabled(device):
-            try:
-                deficit = memory_required - get_free_memory(device)
-                if deficit > 0:
-                    aimdo_runtime.reclaim(device, deficit, keep=tuple(keep_loaded or ()))
-            except Exception as error:
-                logger.warning("AIMDO reclaim before model placement failed: %s", error)
+            deficit = memory_required - get_free_memory(device)
+            if deficit > 0:
+                aimdo_runtime.reclaim(device, deficit, keep=tuple(keep_loaded or ()))
     reclaim_host_pins()
     bulk = current_bulk()
     if device.type == "cuda":
@@ -1013,7 +1013,8 @@ def _load_models_gpu_once(models, memory_required=0, force_patch_weights=False, 
                 if torch.cuda.mem_get_info(loaded.device)[0] > max(extra_mem, minimum_memory_required):
                     from backend import aimdo_runtime
                     if aimdo_runtime.enabled(loaded.device):
-                        aimdo_runtime.activate_patcher(loaded.model, loaded.device)
+                        aimdo_runtime.activate_patcher(loaded.model, loaded.device,
+                                                       reserve=max(extra_mem, minimum_memory_required))
                     current_loaded_models.remove(loaded)
                     current_loaded_models.insert(0, loaded)
                     return
@@ -1101,11 +1102,6 @@ def _load_models_gpu_once(models, memory_required=0, force_patch_weights=False, 
         if vram_set_state is VRAMState.NO_VRAM or (UNET_ALWAYS_OFFLOAD and type(loaded_model.model).__name__.startswith("Unet")):
             lowvram_model_memory = 0.1
 
-        if getattr(torch_dev, "type", None) == "cuda":
-            from backend import aimdo_runtime
-            if aimdo_runtime.enabled(torch_dev):
-                aimdo_runtime.activate_patcher(model, torch_dev)
-
         try:
             loaded_model.model_load(lowvram_model_memory, force_patch_weights=force_patch_weights, force_full_load=force_full_load)
         except BaseException as error:
@@ -1170,6 +1166,15 @@ def _load_models_gpu_once(models, memory_required=0, force_patch_weights=False, 
         if loaded_model in current_loaded_models:
             current_loaded_models.remove(loaded_model)
         current_loaded_models.insert(0, loaded_model)
+
+    # Establish the baseline only after ALL requested models have been
+    # placed: another model's resident weights must not spend workspace.
+    from backend import aimdo_runtime
+    for loaded in models_to_load:
+        patcher = loaded.model
+        if patcher is not None and aimdo_runtime.enabled(patcher.load_device):
+            aimdo_runtime.activate_patcher(patcher, patcher.load_device,
+                                           reserve=max(extra_mem, minimum_memory_required))
 
     if (moving_time := time.perf_counter() - execution_start_time) > 0.1:
         logger.info(f"Moving model(s) has taken {moving_time:.2f} seconds")

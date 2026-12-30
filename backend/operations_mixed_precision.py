@@ -508,7 +508,11 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                             weight = weight.dequantize()
                         output = None
                         from backend.performance_profile import feature_value
-                        if (weight_only_quant and feature_value(cli_args, "shared_activation_quantization")
+                        # The audited native linear consumes mapped storage
+                        # within this lease. Optional caching/chunking paths
+                        # may retain weight aliases beyond the call.
+                        mapped_lease = isinstance(signal, tuple) and len(signal) > 3 and signal[3] is not None
+                        if (not mapped_lease and weight_only_quant and feature_value(cli_args, "shared_activation_quantization")
                                 and isinstance(weight, QuantizedTensor) and weight._layout_cls == "TensorWiseINT8Layout"
                                 and not getattr(weight._params, "tiled", False)
                                 and getattr(weight._params, "is_weight", True)
@@ -517,7 +521,7 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                             output = try_shared_int8_linear(input, raw_weight, scale, bias,
                                                             convrot = getattr(weight._params, "convrot", False),
                                                             transposed = getattr(weight._params, "transposed", False), module=self)
-                        if (output is None and weight_only_quant and activation_loras is None
+                        if (not mapped_lease and output is None and weight_only_quant and activation_loras is None
                                 and feature_value(cli_args, "remaining_experiments")):
                             from backend.chunked_int8_projection import try_chunked_int8
                             output = try_chunked_int8(self, input, weight, bias)

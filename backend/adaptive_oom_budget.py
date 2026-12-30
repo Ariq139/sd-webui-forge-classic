@@ -138,15 +138,14 @@ def _sample(device):
         allocated = stats["allocated_bytes.all.current"]
         peak = stats["allocated_bytes.all.peak"]
         reusable = max(0, stats["reserved_bytes.all.current"] - stats["active_bytes.all.current"])
-        reclaimable = 0
-        try:
-            from backend import aimdo_runtime
-            reclaimable = max(0, int(aimdo_runtime.reclaimable_bytes(device)))
-        except Exception:
-            reclaimable = 0
+        from backend import aimdo_runtime
+        reclaimable = max(0, int(aimdo_runtime.reclaimable_bytes(device)))
         return MemorySample(min(total, clamp_physical_free(free, device) + reusable + reclaimable),
                             total, allocated, peak, reclaimable)
-    except (RuntimeError, AssertionError, KeyError, AttributeError):
+    except (RuntimeError, AssertionError, KeyError, AttributeError) as error:
+        from backend.aimdo_safety import AimdoOwnershipError
+        if isinstance(error, AimdoOwnershipError):
+            raise
         return None
 
 

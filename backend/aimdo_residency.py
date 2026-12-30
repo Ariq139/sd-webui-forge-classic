@@ -3,7 +3,7 @@
 The manager keeps the canonical CPU source tensors in the patcher and maps
 eligible weights into a model-owned VBAR region. A valid mapped page is reused
 without copying again; evicted or changed pages are repopulated before use.
-Fallback to Neo's ordinary transfer path is always available.
+Ordinary transfer remains available for safe admission declines, not uncertain native ownership.
 """
 import logging
 import threading
@@ -14,7 +14,10 @@ from dataclasses import dataclass
 import torch
 
 from backend import aimdo_policy as policy
-from backend.aimdo_allocator import AimdoWeightRegion, PartSpec, plan_region
+from backend.aimdo_allocator import AimdoWeightRegion, PartSpec, plan_region, VBAR_PAGE_SIZE
+from backend.aimdo_safety import (AimdoOwnershipError, complete_pending, finish_failed_copy,
+                                  kept_owner, missing_page_bytes, workspace_admits,
+                                  same_layout, page_capacity)
 
 logger = logging.getLogger("aimdo")
 MIB = 1024**2
@@ -33,7 +36,7 @@ def _nbytes(tensor):
 
 
 class DenseSnapshot:
-    __slots__ = ("source", "version", "dtype", "shape", "nbytes", "layout_key")
+    __slots__ = ("source", "version", "dtype", "shape", "nbytes", "layout_key", "pointer", "stride")
 
     def __init__(self, source):
         self.source = source
@@ -41,7 +44,9 @@ class DenseSnapshot:
         self.dtype = source.dtype
         self.shape = tuple(source.shape)
         self.nbytes = _nbytes(source)
-        self.layout_key = (self.dtype, self.shape, self.nbytes)
+        self.pointer = source.data_ptr()
+        self.stride = tuple(source.stride())
+        self.layout_key = (self.dtype, self.shape, self.nbytes, self.stride)
 
     @classmethod
     def capture(cls, source):
@@ -55,7 +60,8 @@ class DenseSnapshot:
     def matches(self, source):
         return (source is self.source and _version(source) == self.version
                 and source.dtype == self.dtype and tuple(source.shape) == self.shape
-                and source.device.type == "cpu" and source.is_contiguous())
+                and source.device.type == "cpu" and source.is_contiguous()
+                and source.data_ptr() == self.pointer and tuple(source.stride()) == self.stride)
 
 
 class PackedSnapshot:
@@ -68,6 +74,7 @@ class PackedSnapshot:
             getattr(storage, "layout", "TensorWiseINT8Layout"),
             tuple((part.dtype, tuple(part.shape), _nbytes(part)) for part in storage.parts),
             getattr(storage, "metadata", None),
+            getattr(storage, "params_type", None), getattr(storage, "field_names", None),
         )
 
     @classmethod
@@ -150,14 +157,15 @@ def _view_raw(raw, info):
 
 
 class AimdoLease:
-    __slots__ = ("entry", "owner", "weight", "bias", "device", "released")
+    __slots__ = ("entry", "owner", "weight", "bias", "device", "stream", "released")
 
-    def __init__(self, entry, owner, weight, bias, device):
+    def __init__(self, entry, owner, weight, bias, device, stream=None):
         self.entry = entry
         self.owner = owner
         self.weight = weight
         self.bias = bias
         self.device = device
+        self.stream = stream
         self.released = False
 
 
@@ -196,6 +204,17 @@ class AimdoEntry:
             logger.debug("AIMDO disabled mapping for %s: %s", self.name, reason)
         self.disabled = True
         self.signature = None
+
+    def needs_refresh(self):
+        module = self.module_ref()
+        if module is None:
+            return True
+        weight = getattr(module, "weight", None)
+        bias = getattr(module, "bias", None)
+        return (weight is None or self.weight_snapshot is None
+                or not self.weight_snapshot.matches(weight)
+                or (bias is None) != (self.bias_snapshot is None)
+                or bias is not None and not self.bias_snapshot.matches(bias))
 
     def refresh(self):
         """Validate source identities/versions and refresh changed CPU values.
@@ -278,29 +297,22 @@ class AimdoEntry:
         bias = mapped_parts[count] if self.has_bias else None
         return weight, bias
 
-    def _fault(self, region):
-        signature = region.fault(self.slot)
-        if signature is not None:
-            return signature
-        # An explicit reclaim from this region invalidates the page mapping and
-        # needs one prioritize before pages can be faulted back. Ordinary VBAR
-        # watermark failures (another model took priority) are left to the
-        # native fallback, matching AIMDO's anti-thrash watermark behavior; the
-        # model's next load/activation calls prioritize().
-        if region.needs_prioritize:
-            region.prioritize()
-            return region.fault(self.slot)
-        return None
-
-    def materialize(self, device):
+    def materialize(self, device, stream=None):
         owner = self.owner
         if owner is None or owner.closed or self.disabled:
             return None
         region = owner.region
+        # The acquisition resolves the stream before entering the native API.
         try:
-            signature = self._fault(region)
+            # Reopen the native watermark after explicit reclamation only
+            # after the shared workspace check has admitted this fault.
+            if region.needs_prioritize:
+                region.prioritize()
+            signature = region.fault(self.slot)
         except MemoryError:
             return None
+        except Exception as error:
+            owner.fail(error, "VBAR fault failed")
         if signature is None:
             return None
         self.pin_count += 1
@@ -315,32 +327,37 @@ class AimdoEntry:
                     raise RuntimeError("AIMDO source and mapped part counts differ")
                 for dst, src in zip(mapped, sources):
                     dst.copy_(src, non_blocking=True)
-                if device.type == "cuda":
+                if stream is not None:
                     try:
                         event = torch.cuda.Event()
-                        event.record(torch.cuda.current_stream(device))
+                        event.record(stream)
                         self.ready_event = event
                     except Exception:
-                        # Keep correctness if event creation/recording fails:
-                        # wait for the queued copies before publishing reuse.
-                        torch.cuda.current_stream(device).synchronize()
+                        try:
+                            stream.synchronize()
+                        except BaseException as error:
+                            owner.fail(error, "Could not synchronize VBAR copy")
                         self.ready_event = None
                 self.signature = signature
                 self.copy_count += 1
             else:
-                if self.ready_event is not None and device.type == "cuda":
-                    torch.cuda.current_stream(device).wait_event(self.ready_event)
+                if self.ready_event is not None and stream is not None:
+                    stream.wait_event(self.ready_event)
                 self.reuse_count += 1
             return self._build_weight_bias(mapped)
+        except AimdoOwnershipError:
+            # Completion is uncertain; keep the native pin and source owner.
+            raise
         except BaseException:
             self.signature = None
             self.ready_event = None
+            # Partial submissions may still be writing to these pages. Never
+            # unpin until the exact copy/consumer stream has finished.
             try:
-                region.unpin(self.slot)
-            except Exception:
-                pass
-            finally:
-                self.pin_count = max(0, self.pin_count - 1)
+                finish_failed_copy(stream, region.unpin, self.slot)
+            except BaseException as cleanup_error:
+                owner.fail(cleanup_error, "Failed materialization could not retire its pin")
+            self.pin_count -= 1
             raise
 
     def clear_sources(self):
@@ -366,6 +383,30 @@ class AimdoRegionOwner:
         self.last_used = time.monotonic_ns()
         self.use_counter = 0
         self.close_errors = 0
+        self.failed = False
+        self.revision = getattr(patcher, "patches_uuid", None)
+        self.scope = tuple(getattr(patcher.model, "_forge_placement_scope", ()))
+        self.budget = None
+
+    def fail(self, error, message):
+        self.failed = True
+        manager = self.manager_ref()
+        failure = AimdoOwnershipError(message + ": " + str(error))
+        if manager is not None:
+            manager._failure = str(failure)
+        raise failure from error
+
+    def quiesce(self):
+        if self.failed:
+            raise AimdoOwnershipError("AIMDO owner is poisoned; restart the process")
+        if self.active_leases:
+            raise AimdoOwnershipError("Cannot mutate or close a VBAR with live leases")
+        try:
+            complete_pending(self.pending, self.region.unpin, synchronize=True)
+        except BaseException as error:
+            self.fail(error, "Could not drain VBAR consumers")
+        if any(entry.pin_count for entry in self.entries):
+            self.fail(RuntimeError("unretired native pin"), "VBAR pin accounting mismatch")
 
     def touch(self):
         self.last_used = time.monotonic_ns()
@@ -375,44 +416,18 @@ class AimdoRegionOwner:
         with self.lock:
             if self.closed:
                 return
-            errors = []
-            for entry, event in list(self.pending):
-                try:
-                    event.synchronize()
-                except Exception as error:
-                    errors.append(error)
-                try:
-                    self.region.unpin(entry.slot)
-                except Exception as error:
-                    errors.append(error)
-                entry.pin_count = max(0, entry.pin_count - 1)
-            self.pending.clear()
-            if self.active_leases and self.device.type == "cuda":
-                try:
-                    torch.cuda.synchronize(self.device)
-                except Exception as error:
-                    errors.append(error)
+            self.quiesce()
+            try:
+                self.region.close()
+            except BaseException as error:
+                self.fail(error, "Could not close VBAR region")
             for entry in self.entries:
                 module = entry.module_ref()
                 if module is not None and getattr(module, "_aimdo_entry", None) is entry:
-                    try:
-                        delattr(module, "_aimdo_entry")
-                    except AttributeError:
-                        pass
+                    delattr(module, "_aimdo_entry")
                 entry.closed = True
-                entry.pin_count = 0
-                entry.lease_count = 0
                 entry.clear_sources()
             self.closed = True
-            self.active_leases = 0
-            try:
-                self.region.close()
-            except Exception as error:
-                errors.append(error)
-            self.close_errors = len(errors)
-            if errors:
-                logger.warning("AIMDO VBAR close encountered %d cleanup error(s): %s",
-                               len(errors), errors[0])
 
 
 class AimdoResidencyManager:
@@ -428,25 +443,77 @@ class AimdoResidencyManager:
         self._reclaim_calls = 0
         self._reclaimed_bytes = 0
         self._owner_counter = 0
+        self._failure = None
+        self._failed_reservations = []
+
+    def _fail_reservation(self, vbar, error):
+        if vbar is not None:
+            self._failed_reservations.append(vbar)
+        self._failure = "VBAR reservation/cleanup failed: " + str(error)
+        raise AimdoOwnershipError(self._failure) from error
+
+    def ensure_healthy(self):
+        if self._failure is not None:
+            raise AimdoOwnershipError("AIMDO requires process restart: " + self._failure)
 
     def _prune(self):
-        self._owners = [ref for ref in self._owners if (owner := ref()) is not None and not owner.closed]
+        self._owners = [owner for owner in self._owners if not owner.closed]
 
     def _live_owners(self):
-        result = []
         with self._lock:
             self._prune()
-            for ref in self._owners:
-                owner = ref()
-                if owner is not None and not owner.closed:
-                    result.append(owner)
-        return result
+            return list(self._owners)
+
+    def before_placement(self, patcher, *, invalidate=False):
+        self.ensure_healthy()
+        owner = getattr(patcher, "_aimdo_owner", None)
+        if owner is None:
+            return
+        with owner.lock:
+            owner.quiesce()
+            owner.budget = None
+            if (invalidate or owner.patcher_ref() is not patcher
+                    or owner.revision != getattr(patcher, "patches_uuid", None)
+                    or owner.scope != tuple(getattr(patcher.model, "_forge_placement_scope", ()))):
+                self.close_patcher(patcher)
+
+    @staticmethod
+    def _memory(device):
+        from backend.physical_vram import clamp_physical_free
+        try:
+            free, _ = torch.cuda.mem_get_info(device)
+            stats = torch.cuda.memory_stats(device)
+            reusable = max(0, stats["reserved_bytes.all.current"] - stats["active_bytes.all.current"])
+            return clamp_physical_free(free, device), reusable, stats["allocated_bytes.all.current"]
+        except (AssertionError, KeyError, AttributeError):
+            return None
+
+    def _admit(self, owner, entry):
+        if owner.budget is None:
+            return False
+        reserve, scratch, baseline = owner.budget
+        try:
+            missing = missing_page_bytes(entry.slot.offset, entry.slot.size,
+                                         owner.region.get_residency(), VBAR_PAGE_SIZE)
+        except Exception as error:
+            owner.fail(error, "VBAR residency query failed")
+        if missing == 0:
+            return True
+        try:
+            sample = self._memory(owner.device)
+        except RuntimeError as error:
+            owner.fail(error, "CUDA workspace query failed")
+        return (sample is not None and workspace_admits(
+            missing, *sample, baseline, reserve, scratch))
 
     def prepare_patcher(self, patcher, device, modules):
         device = torch.device(device)
         if device.type != self._device_type:
             return 0
-        self.close_patcher(patcher)
+        if device.type == "cuda" and device.index is None:
+            device = torch.device("cuda", torch.cuda.current_device())
+        self.before_placement(patcher)
+        old = getattr(patcher, "_aimdo_owner", None)
         raw = []
         names = {}
         for item in modules:
@@ -470,7 +537,14 @@ class AimdoResidencyManager:
                 continue
             plans.append(plan)
         if not plans:
+            self.close_patcher(patcher)
             return 0
+        if old is not None and old.device == device:
+            prefix = page_capacity(plans, old.region.max_size,
+                                   lambda plan: plan_region(((0, tuple(p.spec() for p in plan.parts)),)).total_size)
+            if same_layout(old.entries, prefix):
+                return len(old.entries)
+        self.close_patcher(patcher)
         slot_specs = [(index, tuple(part.spec() for part in plan.parts))
                       for index, plan in enumerate(plans)]
         device_index = device.index
@@ -484,28 +558,38 @@ class AimdoResidencyManager:
         try:
             layout = plan_region(slot_specs)
             vbar = self._vbar_factory(layout.total_size, int(device_index))
+            # Some native builds cap virtual ranges at device capacity. Never
+            # construct a slot past the actual range, even if alloc accepts it.
+            capacity = int(vbar.get_nr_pages()) * VBAR_PAGE_SIZE
+            plans = page_capacity(plans, capacity,
+                                  lambda plan: plan_region(((0, tuple(p.spec() for p in plan.parts)),)).total_size)
+            if not plans:
+                if vbar.close() is False:
+                    raise RuntimeError("Empty VBAR close failed")
+                return 0
+            layout = plan_region(slot_specs[:len(plans)])
             region = AimdoWeightRegion(vbar, layout, self._tensor_factory,
                                        self._signature_compare, device=owner_device)
         except MemoryError:
             if vbar is not None:
                 try:
-                    vbar.close()
-                except Exception:
-                    pass
-            logger.info("AIMDO VBAR reservation declined for %.1f MiB",
-                        sum(part.nbytes for plan in plans for part in plan.parts) / MIB)
+                    if vbar.close() is False:
+                        raise RuntimeError("VBAR reservation close failed")
+                except BaseException as error:
+                    self._fail_reservation(vbar, error)
+            logger.info("AIMDO VBAR reservation declined; keeping ordinary transfer")
             return 0
-        except Exception as error:
-            if vbar is not None:
-                try:
-                    vbar.close()
-                except Exception:
-                    pass
-            logger.warning("AIMDO VBAR creation failed; keeping native fallback: %s", error)
-            return 0
+        except BaseException as error:
+            self._fail_reservation(vbar, error)
         owner = AimdoRegionOwner(self, patcher, owner_device, region)
+        # Strong registration precedes publication. Losing the last patcher
+        # reference cannot run a native destructor with pending consumers.
+        with self._lock:
+            self._owner_counter += 1
+            self._owners.append(owner)
         try:
             entries = []
+            owner.entries = entries
             for index, plan in enumerate(plans):
                 entry = AimdoEntry(owner, plan.module, plan.name, plan.kind,
                                    plan.weight_snapshot, plan.bias_snapshot,
@@ -518,33 +602,29 @@ class AimdoResidencyManager:
                     previous_owner = previous.owner
                     if previous_owner is not None and previous_owner is not owner and not previous_owner.closed:
                         raise RuntimeError("module already owns an active AIMDO mapping")
-                module._aimdo_entry = entry
                 entries.append(entry)
+                module._aimdo_entry = entry
             owner.entries = tuple(entries)
             setattr(patcher, "_aimdo_owner", owner)
-            with self._lock:
-                self._owner_counter += 1
-                self._owners.append(weakref.ref(owner))
             logger.info("AIMDO VBAR: %.1f MiB virtual address space, %d offloaded module(s) on %s",
                         layout.total_size / MIB, len(entries), device)
             return len(entries)
-        except Exception as error:
-            logger.warning("AIMDO region publication failed; keeping native fallback: %s", error)
+        except BaseException:
             owner.close()
-            return 0
+            with self._lock:
+                self._prune()
+            raise
 
     def close_patcher(self, patcher):
         owner = getattr(patcher, "_aimdo_owner", None)
         if owner is not None:
-            try:
-                setattr(patcher, "_aimdo_owner", None)
-            except Exception:
-                pass
             owner.close()
+            setattr(patcher, "_aimdo_owner", None)
         with self._lock:
             self._prune()
 
-    def activate_patcher(self, patcher, device=None):
+    def activate_patcher(self, patcher, device=None, *, reserve=None):
+        self.ensure_healthy()
         owner = getattr(patcher, "_aimdo_owner", None)
         if owner is None or owner.closed:
             return False
@@ -559,50 +639,55 @@ class AimdoResidencyManager:
         with owner.lock:
             if owner.closed:
                 return False
+            owner.quiesce()
             owner.touch()
+            if reserve is not None:
+                try:
+                    sample = self._memory(owner.device)
+                except RuntimeError as error:
+                    owner.fail(error, "CUDA activation budget query failed")
+                scratch = max(0, getattr(patcher.model, "model_offload_buffer_memory", 0))
+                reserve = max(0, reserve)
+                # Warm mappings also compete with a new, possibly larger
+                # adaptive reserve. Release completed pages before the next
+                # forward, not just when its next page fault happens.
+                if sample is not None:
+                    deficit = max(0, reserve + scratch - sample[0] - sample[1])
+                    if deficit:
+                        try:
+                            self._reclaimed_bytes += owner.region.free_memory(deficit)
+                            sample = self._memory(owner.device)
+                        except Exception as error:
+                            owner.fail(error, "Could not establish warm workspace headroom")
+                owner.budget = (reserve, scratch, sample[2]) if sample is not None else None
             try:
                 owner.region.prioritize()
             except Exception as error:
-                logger.warning("AIMDO prioritize failed: %s", error)
-                return False
+                owner.fail(error, "VBAR activation failed")
             return True
 
     def _flush_owner(self, owner, *, synchronize=False):
         with owner.lock:
-            if owner.closed or not owner.pending:
+            if owner.closed:
                 return 0
-            remaining = []
-            completed = 0
-            for entry, event in owner.pending:
-                done = synchronize
-                if not done:
-                    try:
-                        done = bool(event.query())
-                    except Exception:
-                        raise
-                if not done:
-                    remaining.append((entry, event))
-                    continue
-                if synchronize:
-                    event.synchronize()
-                owner.region.unpin(entry.slot)
-                entry.pin_count = max(0, entry.pin_count - 1)
-                completed += 1
-            owner.pending = remaining
-            return completed
+            if owner.failed:
+                self.ensure_healthy()
+            try:
+                return complete_pending(owner.pending, owner.region.unpin, synchronize=synchronize)
+            except BaseException as error:
+                owner.fail(error, "Deferred VBAR unpin failed")
 
     def flush(self, device=None, *, synchronize=False):
+        self.ensure_healthy()
         completed = 0
         target = None if device is None else torch.device(device)
         for owner in self._live_owners():
             if target is not None and (target.type != owner.device.type
                                        or target.index is not None and target.index != owner.device.index):
                 continue
-            try:
-                completed += self._flush_owner(owner, synchronize=synchronize)
-            except Exception as error:
-                logger.warning("AIMDO deferred unpin failed on %s: %s", owner.device, error)
-                raise
+            completed += self._flush_owner(owner, synchronize=synchronize)
+            if owner.patcher_ref() is None and not owner.active_leases:
+                owner.close()
         return completed
 
     @staticmethod
@@ -612,102 +697,108 @@ class AimdoResidencyManager:
             if isinstance(item, AimdoRegionOwner):
                 result.add(id(item))
             else:
-                owner = getattr(item, "_aimdo_owner", None)
+                owner = kept_owner(item)
                 if owner is not None:
                     result.add(id(owner))
         return result
 
     def acquire(self, module, device, dtype=None, bias_dtype=None):
+        self.ensure_healthy()
         entry = getattr(module, "_aimdo_entry", None)
         if entry is None or entry.closed or entry.disabled:
             return None
         owner = entry.owner
         if owner is None or owner.closed:
             return None
-        try:
-            device = torch.device(device)
-        except (RuntimeError, TypeError):
+        device = torch.device(device)
+        if (device.type != self._device_type or owner.device.type != self._device_type
+                or device.index is not None and device.index != owner.device.index
+                or policy.execution_decline(module, device, dtype, bias_dtype) is not None):
             return None
-        if owner.device.type != self._device_type or device.type != self._device_type:
-            return None
-        if device.index is not None and owner.device.index is not None and device.index != owner.device.index:
-            return None
-        if policy.execution_decline(module, device, dtype, bias_dtype) is not None:
-            return None
-        result = None
         for attempt in range(2):
             with owner.lock:
                 if owner.closed or entry.closed or entry.disabled:
                     return None
-                try:
-                    self._flush_owner(owner)
-                except Exception as error:
-                    logger.warning("AIMDO deferred unpin failed while acquiring %s: %s",
-                                   entry.name, error)
-                    raise
-                if not entry.refresh():
+                self._flush_owner(owner)
+                # A changed source may overwrite the same address. Drain its
+                # prior consumers first, and decline if a lease is still live.
+                if entry.needs_refresh():
+                    if owner.active_leases:
+                        return None
+                    owner.quiesce()
+                # Never overwrite an invalidated slot with prior consumers
+                # still using it (including a failed reuse/wait on a stream).
+                if entry.signature is None and entry.pin_count:
+                    return None
+                if not entry.refresh() or not self._admit(owner, entry):
                     return None
                 owner.touch()
                 try:
-                    result = entry.materialize(device)
-                except torch.cuda.OutOfMemoryError:
-                    result = "oom"
-                except MemoryError:
-                    result = None
-            if result != "oom":
-                break
-            if attempt == 0:
-                try:
-                    self.reclaim(owner.device, entry.slot.size, keep=(owner,), exclude=owner)
+                    consumer_stream = torch.cuda.current_stream(device) if device.type == "cuda" else None
                 except Exception as error:
-                    logger.warning("AIMDO pressure reclaim before materialization retry failed: %s", error)
-                continue
-            result = None
-        if result is None or result == "oom":
-            return None
-        weight, bias = result
-        lease = AimdoLease(entry, owner, weight, bias, owner.device)
-        with owner.lock:
-            if owner.closed or entry.closed:
+                    owner.fail(error, "Could not establish VBAR consumer stream")
                 try:
-                    owner.region.unpin(entry.slot)
-                except Exception:
-                    pass
-                entry.pin_count = max(0, entry.pin_count - 1)
-                lease.released = True
+                    result = entry.materialize(device, consumer_stream)
+                except torch.cuda.OutOfMemoryError:
+                    result = None
+                    failed_copy = True
+                else:
+                    failed_copy = False
+                if result is not None:
+                    weight, bias = result
+                    # Pin and lease publication are atomic under the owner lock.
+                    try:
+                        lease = AimdoLease(entry, owner, weight, bias, owner.device, consumer_stream)
+                    except BaseException:
+                        try:
+                            finish_failed_copy(consumer_stream, owner.region.unpin, entry.slot)
+                        except BaseException as error:
+                            owner.fail(error, "Could not retire an unpublished VBAR lease")
+                        entry.pin_count -= 1
+                        raise
+                    entry.lease_count += 1
+                    owner.active_leases += 1
+                    return lease
+            if not failed_copy or attempt:
                 return None
-            entry.lease_count += 1
-            owner.active_leases += 1
-        return lease
+            self.reclaim(owner.device, entry.slot.size, keep=(owner,))
+        return None
 
     def release(self, lease, stream=None):
         if lease is None or lease.released:
             return
-        lease.released = True
         entry, owner = lease.entry, lease.owner
         with owner.lock:
-            if owner.closed or entry.closed:
-                entry.lease_count = max(0, entry.lease_count - 1)
-                entry.pin_count = max(0, entry.pin_count - 1)
+            if lease.released:
                 return
-            entry.lease_count = max(0, entry.lease_count - 1)
-            owner.active_leases = max(0, owner.active_leases - 1)
-            if stream is None or owner.device.type != "cuda":
-                owner.region.unpin(entry.slot)
-                entry.pin_count = max(0, entry.pin_count - 1)
-                return
+            if owner.closed or entry.closed or owner.failed:
+                self.ensure_healthy()
+                raise AimdoOwnershipError("Lease owner is no longer valid")
             try:
-                event = torch.cuda.Event()
-                event.record(stream)
-            except Exception:
-                # Do not unpin a page whose consuming kernel may still be
-                # running. If the stream cannot be synchronized, the CUDA
-                # context failure must surface rather than be hidden.
-                stream.synchronize()
-                owner.region.unpin(entry.slot)
-                entry.pin_count = max(0, entry.pin_count - 1)
-                return
-            owner.pending.append((entry, event))
+                if owner.device.type == "cuda":
+                    if stream is None:
+                        stream = torch.cuda.current_stream(owner.device)
+                    if lease.stream is not None and stream != lease.stream:
+                        # Unusual stream handoff: both copy and consuming
+                        # streams must finish before the pin may be retired.
+                        lease.stream.synchronize()
+                    try:
+                        event = torch.cuda.Event()
+                        event.record(stream)
+                    except Exception:
+                        stream.synchronize()
+                        owner.region.unpin(entry.slot)
+                        entry.pin_count -= 1
+                    else:
+                        owner.pending.append((entry, event))
+                else:
+                    owner.region.unpin(entry.slot)
+                    entry.pin_count -= 1
+            except BaseException as error:
+                owner.fail(error, "Could not establish lease completion")
+            lease.released = True
+            entry.lease_count -= 1
+            owner.active_leases -= 1
 
     def reclaim(self, device, requested, keep=(), exclude=None):
         try:
@@ -725,10 +816,7 @@ class AimdoResidencyManager:
                 if owner is not None:
                     keep_ids.add(id(owner))
         self._reclaim_calls += 1
-        try:
-            self.flush(device)
-        except Exception:
-            pass
+        self.flush(device)
         owners = [owner for owner in self._live_owners()
                   if owner.device.type == device.type
                   and (device.index is None or owner.device.index == device.index)
@@ -739,10 +827,7 @@ class AimdoResidencyManager:
         # pages can be returned to the ordinary allocator.
         for owner in owners:
             if owner.active_leases == 0 and owner.pending:
-                try:
-                    self._flush_owner(owner, synchronize=True)
-                except Exception as error:
-                    logger.warning("AIMDO pending unpin synchronization failed during reclaim: %s", error)
+                self._flush_owner(owner, synchronize=True)
         try:
             needed = int(requested) if requested != float("inf") else (1 << 62)
         except (TypeError, ValueError, OverflowError):
@@ -754,7 +839,7 @@ class AimdoResidencyManager:
             if needed - total <= 0:
                 break
             with owner.lock:
-                if owner.closed or owner.active_leases or owner.pending:
+                if owner.closed or owner.active_leases or owner.pending or any(e.pin_count for e in owner.entries):
                     continue
                 try:
                     loaded = owner.region.loaded_size()
@@ -762,8 +847,7 @@ class AimdoResidencyManager:
                         continue
                     freed = owner.region.free_memory(min(needed - total, loaded))
                 except Exception as error:
-                    logger.warning("AIMDO VBAR reclaim failed on %s: %s", owner.device, error)
-                    continue
+                    owner.fail(error, "VBAR reclaim failed")
                 if freed > 0:
                     total += freed
         self._reclaimed_bytes += total
@@ -775,22 +859,21 @@ class AimdoResidencyManager:
         target = None if device is None else torch.device(device)
         keep_ids = self._kept_owner_ids(keep)
         total = 0
-        try:
-            self.flush(device)
-        except Exception:
-            return 0
+        self.flush(device)
         for owner in self._live_owners():
             if target is not None and (target.type != owner.device.type
                                        or target.index is not None and target.index != owner.device.index):
                 continue
-            if id(owner) in keep_ids or owner.active_leases or owner.pending:
-                continue
             with owner.lock:
-                if not owner.closed:
-                    try:
-                        total += owner.region.loaded_size()
-                    except Exception:
-                        pass
+                if (owner.closed or id(owner) in keep_ids or owner.active_leases
+                        or owner.pending or any(e.pin_count for e in owner.entries)):
+                    continue
+                try:
+                    # Count only actually mapped, unpinned pages. Virtual
+                    # capacity and protected native pins are not reclaimable.
+                    total += sum((flag & 3) == 1 for flag in owner.region.get_residency()) * VBAR_PAGE_SIZE
+                except Exception as error:
+                    owner.fail(error, "VBAR reclaimable memory query failed")
         return total
 
     def resident_bytes(self, device=None):
@@ -843,13 +926,12 @@ class AimdoResidencyManager:
             "reclaim_calls": self._reclaim_calls,
             "reclaimed_bytes": self._reclaimed_bytes,
             "owner_counter": self._owner_counter,
+            "ownership_failure": self._failure,
         }
 
     def close_all(self):
+        self.ensure_healthy()
         for owner in self._live_owners():
-            try:
-                owner.close()
-            except Exception as error:
-                logger.warning("AIMDO region close failed: %s", error)
+            owner.close()
         with self._lock:
-            self._owners.clear()
+            self._prune()

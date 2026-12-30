@@ -628,7 +628,7 @@ class ModelPatcher:
         from backend.resident_denoiser_graph import discard_resident_graph
         discard_resident_graph(self.model)
         from backend import aimdo_runtime
-        aimdo_runtime.close_patcher(self)
+        aimdo_runtime.before_placement(self, invalidate=force_patch_weights or full_load)
         # A failed load may have changed callbacks/manual-cast flags before
         # model_lowvram or the resident byte count has been published.
         self.model._forge_placement_incomplete = True
@@ -809,6 +809,10 @@ class ModelPatcher:
                 m.bias_function.extend(self.weight_wrapper_patches[bias_key])
 
         load_completely.sort(reverse=True)
+        if any(not getattr(row[2], "forge_patched_weights", False) for row in load_completely):
+            # Newly resident weights must not compete with our old VBAR
+            # mapping. Quiescence was established before any mutations.
+            aimdo_runtime.close_patcher(self)
         if self.pinned and any(
                 key_param_name_to_key(n, param) in self.pinned
                 for _, n, m, params in load_completely
@@ -885,15 +889,16 @@ class ModelPatcher:
             from backend import aimdo_runtime
             if aimdo_runtime.enabled(device_to):
                 candidates = []
-                for name, module in self.model.named_modules():
+                # The scoped, measured placement order is authoritative.
+                # named_modules() would discard residency priority evidence.
+                for _, _, name, module, _ in loading:
                     weight = getattr(module, "weight", None)
                     if (weight is not None and getattr(weight, "device", None) is not None
                             and weight.device.type == "cpu"
                             and hasattr(module, "weight_function")
                             and hasattr(module, "bias_function")):
                         candidates.append((name, module))
-                if candidates:
-                    aimdo_runtime.prepare_patcher(self, device_to, candidates)
+                aimdo_runtime.prepare_patcher(self, device_to, candidates)
 
         # Patching copies and kernels run on the caller's current stream. Finish
         # them once before publishing residency, including transfers above.
@@ -934,7 +939,7 @@ class ModelPatcher:
         from backend.resident_denoiser_graph import discard_resident_graph
         discard_resident_graph(self.model)
         from backend import aimdo_runtime
-        aimdo_runtime.close_patcher(self)
+        aimdo_runtime.before_placement(self, invalidate=unpatch_weights)
         if unpatch_weights:
             from backend.resident_placement import restore_all_shadows
             restore_all_shadows(self, device_to)
@@ -981,6 +986,8 @@ class ModelPatcher:
         evict_bulk_graph(self.model)
         from backend.resident_denoiser_graph import discard_resident_graph
         discard_resident_graph(self.model)
+        from backend import aimdo_runtime
+        aimdo_runtime.close_patcher(self)
         memory_freed = 0
         shadow_freed = 0
         patch_counter = 0
@@ -1116,6 +1123,8 @@ class ModelPatcher:
     def detach(self, unpatch_all=True):
         from modules.batch_resources import evict_bulk_graph
         evict_bulk_graph(self.model)
+        from backend import aimdo_runtime
+        aimdo_runtime.close_patcher(self)
         self.model_patches_to(self.offload_device)
         if unpatch_all:
             self.unpatch_model(self.offload_device, unpatch_weights=unpatch_all)
@@ -1127,5 +1136,7 @@ class ModelPatcher:
             self.model.current_patcher = None
 
     def __del__(self):
+        from backend import aimdo_runtime
+        aimdo_runtime.close_patcher(self)
         self.unpin_all_weights()
         self.detach(unpatch_all=False)
