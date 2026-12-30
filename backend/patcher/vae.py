@@ -7,6 +7,8 @@ import torch
 
 from backend import memory_management
 from backend.args import args as forge_args
+from backend.cuda_oom_recovery import release_retry_memory
+from backend.memory_errors import is_cuda_allocation_oom, is_device_allocation_oom
 from backend.vae_tile_policy import fit_tiles, tile_memory, video_tile_memory, retry_tiles
 from backend.patcher.base import ModelPatcher
 from backend.vae_phase_placement import vae_residency_request
@@ -491,10 +493,12 @@ class VAE:
         _tile = False
         from backend.vae_chunk_recovery import eligible as chunk_recovery_eligible, can_resume, finish_remaining
         resume = chunk_recovery_eligible(self, samples_in, output_device)
+        placement_ready = False
 
         try:
             memory_used = self.memory_used_decode(samples_in.shape, self.vae_dtype)
             self._load_for_decode(samples_in, memory_used)
+            placement_ready = True
             free_memory = memory_management.get_free_memory(self.device)
             batch_number = int(free_memory / memory_used)
             batch_number = max(1, batch_number)
@@ -543,8 +547,8 @@ class VAE:
                         retry = False
                         try:
                             raw = decode_chunk(x)
-                        except torch.cuda.OutOfMemoryError:
-                            if transfer.pending is None:
+                        except torch.cuda.OutOfMemoryError as error:
+                            if not is_cuda_allocation_oom(error) or transfer.pending is None:
                                 raise
                             # The preceding image already completed decoding.
                             # Drain its output and retry only this chunk, not
@@ -556,7 +560,7 @@ class VAE:
                             if previous is not None:
                                 store(*previous)
                             del previous
-                            memory_management.soft_empty_cache(force=True)
+                            release_retry_memory(self.device)
                             raw = decode_chunk(x)
                         previous = transfer.take()
                         if previous is not None:
@@ -582,9 +586,9 @@ class VAE:
                     completed = x + out.shape[0]
                     del out, samples
         except Exception as e:
-            if not memory_management.is_oom(e):
+            if not is_device_allocation_oom(e, self.device):
                 raise e
-            resume = resume and isinstance(e, torch.cuda.OutOfMemoryError)
+            resume = resume and placement_ready and is_cuda_allocation_oom(e)
             memory_management.logger.warning("Encountered Out of Memory during VAE decoding; Retrying with Tiled VAE Decoding...")
             _tile = True
 
@@ -598,7 +602,7 @@ class VAE:
             keep = resume and can_resume(pixel_samples, completed, samples_in.shape[0])
             if not keep:
                 pixel_samples, completed = None, 0
-            memory_management.soft_empty_cache(force=True)
+            release_retry_memory(self.device)
             if resume and min(batch_number, samples_in.shape[0] - completed) > 1:
                 from backend.vae_batch_retry import retry_native_batches
 
@@ -608,7 +612,7 @@ class VAE:
 
                 pixel_samples, completed, batch_number = retry_native_batches(
                     pixel_samples, completed, samples_in, batch_number, retry_chunk,
-                    lambda: memory_management.soft_empty_cache(force=True))
+                    lambda: release_retry_memory(self.device))
                 if completed == samples_in.shape[0]:
                     return pixel_samples.movedim(1, -1)
                 keep = can_resume(pixel_samples, completed, samples_in.shape[0])
@@ -619,12 +623,14 @@ class VAE:
                                   _adaptive = self._adaptive_tile_retry())).movedim(-1, 1)
                 try:
                     recovered = finish_remaining(pixel_samples, completed, samples_in, recover, batch_number)
-                except torch.cuda.OutOfMemoryError:
+                except torch.cuda.OutOfMemoryError as error:
+                    if not is_cuda_allocation_oom(error):
+                        raise
                     recovered = None
                 if recovered is not None:
                     return recovered.movedim(1, -1)
                 pixel_samples = None
-                memory_management.soft_empty_cache(force=True)
+                release_retry_memory(self.device)
             pixel_samples = None
             if self._adaptive_tile_retry():
                 return finish(self.decode_tiled(samples_in, output_device=output_device, _adaptive=True))
@@ -649,8 +655,8 @@ class VAE:
             return self.decode_tiled_3d(samples, tile_x=x, tile_y=y, overlap=(1, o, o), output_device=output_device)
 
         output = retry_tiles(run, tile_x, tile_y, overlap, estimate if _adaptive else None,
-                             available, memory_management.is_oom,
-                             lambda: memory_management.soft_empty_cache(force=True), prepare=prepare)
+                             available, lambda error: is_device_allocation_oom(error, self.device),
+                             lambda: release_retry_memory(self.device), prepare=prepare)
         return output.movedim(1, -1)
 
     @vae_residency_request
@@ -667,10 +673,12 @@ class VAE:
         completed = 0
         batch_number = 1
         samples = None
+        placement_ready = False
 
         try:
             memory_used = self.memory_used_encode(_samples.shape, self.vae_dtype)
             self._load_for_phase(_samples, memory_used, encode=True)
+            placement_ready = True
             free_memory = memory_management.get_free_memory(self.device)
             batch_number = int(free_memory / max(1, memory_used))
             batch_number = max(1, batch_number)
@@ -688,9 +696,9 @@ class VAE:
                 del out, pixels_in
             _tile = False
         except Exception as e:
-            if not memory_management.is_oom(e):
+            if not is_device_allocation_oom(e, self.device):
                 raise e
-            resume = resume and isinstance(e, torch.cuda.OutOfMemoryError)
+            resume = resume and placement_ready and is_cuda_allocation_oom(e)
             memory_management.logger.warning("Encountered Out of Memory during VAE Encoding; Retrying with Tiled VAE Encoding...")
             _tile = True
 
@@ -701,7 +709,7 @@ class VAE:
             keep = resume and can_resume(samples, completed, pixel_samples.shape[0])
             if not keep:
                 samples, completed = None, 0
-            memory_management.soft_empty_cache(force=True)
+            release_retry_memory(self.device)
             if resume and min(batch_number, _samples.shape[0] - completed) > 1:
                 from backend.vae_batch_retry import retry_native_batches
 
@@ -711,7 +719,7 @@ class VAE:
 
                 samples, completed, batch_number = retry_native_batches(
                     samples, completed, _samples, batch_number, retry_chunk,
-                    lambda: memory_management.soft_empty_cache(force=True))
+                    lambda: release_retry_memory(self.device))
                 if completed == _samples.shape[0]:
                     return samples
                 keep = can_resume(samples, completed, _samples.shape[0])
@@ -721,12 +729,14 @@ class VAE:
                     recovered = finish_remaining(samples, completed, pixel_samples,
                         lambda chunk: self.encode_tiled(chunk, output_device=output_device,
                                                         _adaptive = self._adaptive_tile_retry()), batch_number)
-                except torch.cuda.OutOfMemoryError:
+                except torch.cuda.OutOfMemoryError as error:
+                    if not is_cuda_allocation_oom(error):
+                        raise
                     recovered = None
                 if recovered is not None:
                     return recovered
                 samples = None
-                memory_management.soft_empty_cache(force=True)
+                release_retry_memory(self.device)
             samples = None
             if self._adaptive_tile_retry():
                 return self.encode_tiled(pixel_samples, output_device=output_device, _adaptive=True)
@@ -762,8 +772,8 @@ class VAE:
             return self.encode_tiled_3d(pixel_samples, tile_t=tile_t, tile_x=x, tile_y=y, overlap=(1, o, o), output_device=output_device)
 
         return retry_tiles(run, tile_x, tile_y, overlap, estimate if _adaptive else None,
-                           available, memory_management.is_oom,
-                           lambda: memory_management.soft_empty_cache(force=True),
+                           available, lambda error: is_device_allocation_oom(error, self.device),
+                           lambda: release_retry_memory(self.device),
                            alignment = alignment, minimum=64, prepare=prepare)
 
     @staticmethod

@@ -10,15 +10,11 @@ from traceback import clear_frames
 import gc
 
 from backend.adaptive_oom_budget import RetryBudget, failure_memory, observe_text, output_count
+from backend.memory_errors import is_cuda_allocation_oom
 
 _CONSERVATIVE = ContextVar("forge_conservative_cuda_placement", default=(None, None))
 _CONDITIONING = ContextVar("forge_conditioning_owns_retry", default=False)
 _JOB = ContextVar("forge_cuda_recovery_job", default=False)
-
-
-def is_cuda_allocation_oom(error):
-    import torch
-    return isinstance(error, torch.cuda.OutOfMemoryError) and "cuda" in str(error).lower()
 
 
 @contextmanager
@@ -124,9 +120,9 @@ def cleanup_environment(device):
 def retry_environment(device):
     from backend import memory_management as mm
     from backend.args import args, dynamic_args
-    from backend.single_gpu_fastpaths import single_gpu_flag
-    return (single_gpu_flag("memory_safeguards")
-            and mm.vram_state in (mm.VRAMState.NORMAL_VRAM, mm.VRAMState.LOW_VRAM)
+    # Recovery is a safety policy, not a speculative performance option.
+    # Keep the runtime, offload, deterministic and mutable-owner guards.
+    return (mm.vram_state in (mm.VRAMState.NORMAL_VRAM, mm.VRAMState.LOW_VRAM)
             and not getattr(args, "highvram", False)
             and not getattr(args, "deterministic", False)
             and not dynamic_args.nunchaku and cleanup_environment(device))
@@ -146,20 +142,38 @@ def placement_retry_eligible(models, error, *, strict, forced):
             and plain_placement(patcher))
 
 
+def release_retry_memory(device):
+    """Release idle allocations without unpatching the model being retried.
+
+    Used by bounded device-local recovery (e.g. VAE chunks/tiles). Never
+    reset the live request's adapter, reference or conditioning state here.
+    """
+    import torch
+    from backend import memory_management as mm
+    device = torch.device(device)
+    mm.soft_empty_cache(force=True)
+    if device.type == "cuda":
+        from backend import aimdo_runtime
+        if aimdo_runtime.enabled(device):
+            aimdo_runtime.reclaim(device, 1 << 62)
+
+
 def reclaim_cuda(device, *, engine=None):
     """At a quiescent boundary, use ordinary unload and owned-cache drains."""
     from backend import memory_management as mm
     from backend.pipeline_transition import clear_model_transition
+    from modules.model_reload_lifecycle import clear_conditioning_lists
+    import sys
     # Cache eviction may release the last strong reference to a patcher.
     owners = [p for p in (record.model for record in mm.current_loaded_models) if p is not None]
+    processing = sys.modules.get("modules.processing")
+    clear_conditioning_lists(getattr(processing, "StableDiffusionProcessing", None),
+                             getattr(processing, "StableDiffusionProcessingTxt2Img", None))
     clear_model_transition(engine)
     mm.unload_models_except([], device=device)
     owners.clear()
     gc.collect()
-    mm.soft_empty_cache(force=True)
-    from backend import aimdo_runtime
-    if aimdo_runtime.enabled(device):
-        aimdo_runtime.reclaim(device, 1 << 62)
+    release_retry_memory(device)
 
 
 def cleanup_terminal_oom(device, error, *, engine=None):
@@ -194,6 +208,11 @@ def _native_text_safe(engine, patcher):
     from backend.text_processing._comfy import SDClipModel
     from backend.text_processing.prefix_reuse import clip_wrapper_safe
     root = patcher.model
+    # An engine may declare delegated native execution methods. This is an
+    # execution contract only; retry admission and budgeting stay shared.
+    if any(getattr(getattr(engine, name, None), "__func__", None) is not original
+           for name, original in getattr(type(engine), "_forge_conditioning_replay_methods", ())):
+        return False
     if (not text_encoder_owner(patcher) or not plain_placement(patcher)
             or root._forward_hooks or root._forward_pre_hooks
             or any(name in vars(root) for name in ("forward", "_forward", "_call_impl"))
@@ -263,6 +282,8 @@ def native_text_oom_retry(function):
                     try:
                         return function(engine, prompt, *args, **kwargs)
                     except Exception as error:
+                        dynamic_args.last_extra_generation_params.clear()
+                        dynamic_args.last_extra_generation_params.update(metadata)
                         if is_cuda_allocation_oom(error):
                             cleanup_terminal_oom(patcher.load_device, error, engine=engine)
                         raise

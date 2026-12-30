@@ -1110,7 +1110,10 @@ class ModelPatcher:
         try:
             self.load(device_to, lowvram_model_memory=current_used + extra_memory, force_patch_weights=force_patch_weights, full_load=full_load)
         except Exception as e:
-            if isinstance(e, torch.cuda.OutOfMemoryError) and getattr(device_to, "type", None) == "cuda" and "cuda" in str(e).lower():
+            from backend.memory_errors import fatal_cuda_error, is_cuda_allocation_oom
+            if fatal_cuda_error(e):
+                raise
+            if getattr(device_to, "type", None) == "cuda" and is_cuda_allocation_oom(e):
                 # Drop temporary tensors in unwound frames before trying to
                 # restore CPU placement. Keep the original traceback locations.
                 from traceback import clear_frames

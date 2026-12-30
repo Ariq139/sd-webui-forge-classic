@@ -739,7 +739,10 @@ class AimdoResidencyManager:
                     owner.fail(error, "Could not establish VBAR consumer stream")
                 try:
                     result = entry.materialize(device, consumer_stream)
-                except torch.cuda.OutOfMemoryError:
+                except torch.cuda.OutOfMemoryError as error:
+                    from backend.memory_errors import is_cuda_allocation_oom
+                    if not is_cuda_allocation_oom(error):
+                        raise
                     result = None
                     failed_copy = True
                 else:

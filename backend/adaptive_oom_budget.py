@@ -43,7 +43,9 @@ def plan_reserve(memory, minimum, overhead, inference, *, available=None, total=
     The optional increment is limited by usable capacity after reclamation.
     A floor exceeding available memory is deliberately NOT lowered.
     """
-    floor = max(inference, max(0, memory, minimum or 0) + overhead)
+    # A failed placement may never publish a successful load observation.
+    # Its original caller floor is nevertheless a hard requirement.
+    floor = max(inference, max(0, memory, minimum or 0, prior_request if retry else 0) + overhead)
     margin = max(128*MIB, min(512*MIB, (total or 8*1024**3)//32))
     target = max(floor, workspace + overhead + margin, observed * 1.25 + overhead + margin)
     if retry:
@@ -99,6 +101,13 @@ class MemorySample:
     allocated: int
     peak: int
     reclaimable: int = 0
+    physical_free: int = 0
+    reusable: int = 0
+
+    @property
+    def capacity(self):
+        """Potential budget after safe eviction, not live execution headroom."""
+        return min(self.total, self.available + self.reclaimable)
 
 
 def observed_growth(before, after):
@@ -140,8 +149,9 @@ def _sample(device):
         reusable = max(0, stats["reserved_bytes.all.current"] - stats["active_bytes.all.current"])
         from backend import aimdo_runtime
         reclaimable = max(0, int(aimdo_runtime.reclaimable_bytes(device)))
-        return MemorySample(min(total, clamp_physical_free(free, device) + reusable + reclaimable),
-                            total, allocated, peak, reclaimable)
+        physical_free = max(0, clamp_physical_free(free, device))
+        return MemorySample(min(total, physical_free + reusable),
+                            total, allocated, peak, reclaimable, physical_free, reusable)
     except (RuntimeError, AssertionError, KeyError, AttributeError) as error:
         from backend.aimdo_safety import AimdoOwnershipError
         if isinstance(error, AimdoOwnershipError):
@@ -165,11 +175,14 @@ class _Observation:
 def observe_text(patcher, prompt, outputs=1):
     from backend.single_gpu_fastpaths import single_gpu_flag
     if (_CURRENT.get() is not None or patcher.load_device.type != "cuda"
-            or not hasattr(patcher, "model") or not single_gpu_flag("memory_safeguards")):
+            or not hasattr(patcher, "model")):
         yield
         return
     try:
         state = _Observation(patcher, prompt, outputs)
+        # Request accounting is unconditional. Allocator sampling on the
+        # successful path remains an optional performance-profile feature.
+        state.measure = single_gpu_flag("memory_safeguards")
     except (TypeError, AttributeError, ValueError):
         yield
         return
@@ -196,10 +209,17 @@ def _load_key(state):
             tuple(requested_scope(patcher.model)))
 
 
-def record_text_load(patcher, memory, minimum):
+def record_text_request(patcher, memory, minimum):
+    """Record explicit requirements BEFORE attempting any placement."""
     state = _CURRENT.get()
     if state is not None and state.patcher is patcher:
-        state.request = max(0, memory, minimum or 0)
+        state.request = max(state.request, 0, memory, minimum or 0)
+
+
+def record_text_load(patcher, memory, minimum):
+    record_text_request(patcher, memory, minimum)
+    state = _CURRENT.get()
+    if state is not None and state.patcher is patcher and state.measure:
         state.before = _sample(patcher.load_device)
         try:
             state.load_key = _load_key(state)
@@ -292,15 +312,22 @@ def adaptive_reserve(patcher, memory=0, minimum=None, *, text, failure=None, pro
     signal = failure
     overhead = mm.extra_reserved_memory()
     reserve = plan_reserve(memory, minimum, overhead, mm.minimum_inference_memory(),
-                           available=sample.available if sample is not None else None,
+                           available=sample.capacity if retry and sample is not None else None,
                            total=sample.total if sample is not None else None,
                            workspace=geometry, observed=learned, failure=signal,
                            prior_request=state.request if state is not None else 0,
                            prior_headroom=before.available if before is not None else 0, retry=retry)
     if retry:
-        mm.logger.info("Adaptive CUDA reserve: %.0f MiB total (geometry %.0f, observed %.0f, failed allocation %.0f, reclaimable VBAR %.0f, usable %.0f MiB)",
+        mm.logger.info("Adaptive CUDA reserve: %.0f MiB total (geometry %.0f, observed %.0f, failed allocation %.0f, driver free %.0f, reusable Torch %.0f, reclaimable VBAR %.0f MiB)",
                        (reserve + overhead)/MIB, geometry/MIB, learned/MIB,
                        (signal.allocation if signal is not None else 0)/MIB,
-                       (sample.reclaimable if sample is not None else 0)/MIB,
-                       sample.available/MIB if sample is not None else -1)
+                       sample.physical_free/MIB if sample is not None else -1,
+                       sample.reusable/MIB if sample is not None else -1,
+                       (sample.reclaimable if sample is not None else 0)/MIB)
     return reserve
+
+
+def text_workspace(patcher, prompt=None, *, memory=0, minimum=None):
+    """Total native text workspace target for non-retry placement decisions."""
+    from backend import memory_management as mm
+    return adaptive_reserve(patcher, memory, minimum, text=True, prompt=prompt, retry=False) + mm.extra_reserved_memory()

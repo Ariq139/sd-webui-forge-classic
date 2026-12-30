@@ -290,15 +290,10 @@ ACCELERATOR_ERROR = getattr(torch, "AcceleratorError", None)
 
 
 def is_oom(e: Exception) -> bool:
-    from backend.aimdo_safety import AimdoOwnershipError
-    if isinstance(e, AimdoOwnershipError):
-        return False
-    if OOM_EXCEPTION is not None and isinstance(e, OOM_EXCEPTION):
-        return True
-    if "out of memory" in str(e).lower():
-        discard_cuda_async_error()
-        return True
-    return False
+    from backend.memory_errors import is_allocation_oom
+    # Keep the generic compatibility predicate, without allocating a CUDA
+    # tensor to classify an error. Replay uses the stricter shared predicate.
+    return is_allocation_oom(e)
 
 
 if args.disable_xformers:
@@ -865,15 +860,17 @@ def free_memory(memory_required: float, device: torch.device, keep_loaded: list[
 def load_models_gpu(models: list["ModelPatcher"], memory_required: float = 0, force_patch_weights: bool = False, minimum_memory_required: float = None, force_full_load: bool = False, *, strict_minimum_memory=False):
     from backend.cuda_oom_recovery import (conservative_kind, conservative_text_reserve, conservative_placement,
         placement_retry_eligible, reclaim_cuda, retry_once, text_encoder_owner)
-    from backend.adaptive_oom_budget import adaptive_reserve, failure_memory, record_text_load
+    from backend.adaptive_oom_budget import adaptive_reserve, failure_memory, record_text_request, record_text_load
 
     models = list(models)
+    for patcher in models:
+        record_text_request(patcher, memory_required, minimum_memory_required)
 
     def load(memory, minimum, strict):
         result = _load_models_gpu_once(models, memory, force_patch_weights, minimum, force_full_load,
                                        strict_minimum_memory=strict)
         if len(models) == 1:
-            record_text_load(models[0], memory, minimum)
+            record_text_load(models[0], memory_required, minimum_memory_required)
         return result
 
     # A text-forward retry requests the same reserve through every native
@@ -1087,7 +1084,7 @@ def _load_models_gpu_once(models, memory_required=0, force_patch_weights=False, 
             if strict_minimum_memory:
                 from backend.placement_recovery import strict_resident_delta
                 lowvram_model_memory = strict_resident_delta(current_free_mem - loaded_memory, loaded_memory,
-                                                            minimum_memory_required) + loaded_memory
+                                                            max(extra_mem, minimum_memory_required)) + loaded_memory
             elif batch_guard_active():
                 # The legacy minimum resident-weight ratio must not consume
                 # the incremental activation headroom reserved for Krea.
@@ -1106,6 +1103,7 @@ def _load_models_gpu_once(models, memory_required=0, force_patch_weights=False, 
             loaded_model.model_load(lowvram_model_memory, force_patch_weights=force_patch_weights, force_full_load=force_full_load)
         except BaseException as error:
             from backend.cuda_oom_recovery import native_placement_owner, is_cuda_allocation_oom
+            from backend.memory_errors import fatal_cuda_error
             if (native_placement_owner(model)
                     and torch_dev.type == "cuda" and model.offload_device.type == "cpu"
                     and isinstance(error, Exception)
@@ -1127,6 +1125,11 @@ def _load_models_gpu_once(models, memory_required=0, force_patch_weights=False, 
                     if not any(item is loaded_model for item in current_loaded_models):
                         current_loaded_models.insert(0, loaded_model)
 
+                if fatal_cuda_error(error):
+                    # An incomplete owner still needs a registry record, but
+                    # a lost context or uncertain native pin cannot be moved.
+                    track()
+                    raise
                 try:
                     rollback_placement(loaded_model, current_loaded_models, track,
                                        lambda: soft_empty_cache(force=True))
@@ -1136,6 +1139,8 @@ def _load_models_gpu_once(models, memory_required=0, force_patch_weights=False, 
                 # Only a successfully rolled-back native placement failure
                 # may authorize the outer loader to make another attempt.
                 error._forge_placement_rolled_back = True
+                raise
+            if fatal_cuda_error(error):
                 raise
             if hasattr(model, "resident_devices") and isinstance(error, Exception) and is_oom(error) and getattr(model.model, "_anima_shard", None):
                 try:

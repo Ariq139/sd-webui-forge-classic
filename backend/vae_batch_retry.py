@@ -21,7 +21,10 @@ def retry_native_batches(output, completed, source, failed_batch, run, cleanup):
         failed = False
         try:
             part = run(source[completed:stop])
-        except torch.cuda.OutOfMemoryError:
+        except torch.cuda.OutOfMemoryError as error:
+            from backend.memory_errors import is_device_allocation_oom
+            if not is_device_allocation_oom(error, torch.device("cuda")):
+                raise
             failed = True
         if failed:
             # Leave the failed frame before retiring optional GPU owners.

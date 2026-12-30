@@ -458,22 +458,6 @@ def telemetry(device=None):
 
 
 def is_fatal_cuda_context_error(error):
-    """Classify context/driver failures that must not be treated as recoverable."""
-    if isinstance(error, AimdoOwnershipError):
-        return True
-    message = str(error).lower()
-    markers = ("cuda error", "device context", "invalid device", "illegal memory",
-               "context is destroyed", "unmapped", "cuda driver", "allocation not found")
-    return any(marker in message for marker in markers)
-
-
-def shutdown():
-    """Release runtime-owned VBAR regions (used by diagnostics and tests)."""
-    global _RUNTIME
-    runtime = _RUNTIME
-    if runtime is None:
-        return
-    # Keep the runtime (and its native owners) alive if shutdown fails.
-    runtime.manager.close_all()
-    runtime.closed = True
-    _RUNTIME = None
+    """Use the shared classification rather than a broader CUDA-only guess."""
+    from backend.memory_errors import fatal_cuda_error
+    return fatal_cuda_error(error)

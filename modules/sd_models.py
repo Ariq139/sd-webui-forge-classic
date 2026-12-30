@@ -313,6 +313,7 @@ model_data = SdModelData()
 
 def _retire_forge_model(*, reset_references=False):
     from backend.pipeline_transition import clear_model_transition
+    from backend.cuda_oom_recovery import release_retry_memory
     from modules.model_reload_lifecycle import clear_conditioning_lists, retire_engine
 
     # Cache/schedule cleanup can itself release the last strong reference
@@ -336,7 +337,7 @@ def _retire_forge_model(*, reset_references=False):
         owners.clear()
 
     retire_engine(model_data, clear, unload, gc.collect,
-                  lambda: memory_management.soft_empty_cache(force=True))
+                  lambda: release_retry_memory(primary))
 
 
 def unload_model_weights(*args, include_native=True, **kwargs):
@@ -443,36 +444,35 @@ def forge_model_reload():
     dynamic_args.embedding_dir = cmd_opts.embeddings_dir
 
     from modules.model_reload_lifecycle import load_with_cuda_retry
-    from backend.cuda_oom_recovery import is_cuda_allocation_oom
-    from backend.single_gpu_fastpaths import single_gpu_flag
-    from backend.args import args as forge_args
+    from backend.cuda_oom_recovery import is_cuda_allocation_oom, reclaim_cuda, retry_environment, cleanup_terminal_oom
+    from backend.memory_errors import fatal_cuda_error
 
     def retry_eligible():
-        mm = memory_management
-        return (single_gpu_flag("memory_safeguards")
-                and mm.get_torch_device().type == "cuda"
-                and mm.vram_state in (mm.VRAMState.NORMAL_VRAM, mm.VRAMState.LOW_VRAM)
-                and not forge_args.gpu_only and not dynamic_args.loading_refiner
-                and not dynamic_args.nunchaku)
+        return retry_environment(memory_management.get_torch_device())
 
     def retry_cleanup():
         memory_management.logger.warning("Checkpoint loading ran out of CUDA memory; retrying once with CPU initial denoiser placement")
-        memory_management.unload_all_models()
-        gc.collect()
-        memory_management.soft_empty_cache(force=True)
+        reclaim_cuda(memory_management.get_torch_device())
 
     try:
         sd_model = load_with_cuda_retry(
             lambda: forge_loader(state_dict, additional_state_dicts=additional_state_dicts),
             retry_eligible, retry_cleanup,
             is_cuda_allocation_oom)
-    except Exception:
+    except Exception as error:
         model_data.set_sd_model(FakeInitialModel())
         model_data.forge_hash = ""
+        if is_cuda_allocation_oom(error):
+            cleanup_terminal_oom(memory_management.get_torch_device(), error)
+        elif not fatal_cuda_error(error):
+            # Do not mask the original load error, or touch a lost context.
+            try:
+                memory_management.soft_empty_cache(force=True)
+            except Exception:
+                memory_management.logger.exception("Failed to trim after checkpoint loading error")
         raise
     else:
         timer.record("forge model load")
-    finally:
         memory_management.soft_empty_cache(force=True)
 
     if dynamic_args.moss and not _moss_vision:

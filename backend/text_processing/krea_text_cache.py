@@ -132,8 +132,8 @@ def text_placement(engine, patcher, *, prompts=None, conservative=False):
         from backend.krea_batch_policy import conditioning_reserve
         reserve = None if conservative else conditioning_reserve(
             prompts, max(0, mm.minimum_inference_memory() - mm.extra_reserved_memory()))
-        required = (max(mm.minimum_inference_memory(), reserve + mm.extra_reserved_memory())
-                    if reserve is not None else max(4 * 1024**3, mm.minimum_inference_memory()))
+        from backend.adaptive_oom_budget import text_workspace
+        required = text_workspace(patcher, prompts, memory=reserve or 0)
         if torch.cuda.mem_get_info(patcher.load_device)[0] >= required:
             return ()
     prefixes = ["qwen3vl_4b.visual"]
