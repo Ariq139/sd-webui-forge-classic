@@ -5,6 +5,7 @@ destination overlaps its D2H copy with the next GPU decode. The producer
 and copy events protect both owners, including interrupted/failed decodes.
 """
 import torch
+from backend.transfer_ownership import synchronize_owned
 
 
 class OutputTransfer:
@@ -21,20 +22,17 @@ class OutputTransfer:
         return self
 
     def __exit__(self, *exc):
-        try:
-            # take() has already synchronized completed submissions.
-            # Failed submissions drain before returning/raising.
-            if self.pending is not None:
-                self.pending[2].synchronize()
-        finally:
-            self.pending = self.buffer = self.stream = None
-            self.bytes = 0
+        # Keep the owning fields intact on a failed drain.
+        if self.pending is not None:
+            synchronize_owned(self.pending[2], self, "VAE output drain")
+        self.pending = self.buffer = self.stream = None
+        self.bytes = 0
 
     def take(self):
         if self.pending is None:
             return None
         index, owner, event = self.pending
-        event.synchronize()
+        synchronize_owned(event, self, "VAE output consumption")
         self.pending = None
         del owner
         # Conversion makes the returned tensor independent of the pin.
@@ -116,13 +114,13 @@ class OutputTransfer:
         except torch.cuda.OutOfMemoryError:
             # Only an allocation failure may decline. Synchronization must
             # succeed before the original synchronous transfer can retry.
-            self.stream.synchronize()
+            synchronize_owned(self.stream, (self, value), "VAE failed output copy")
             self.enabled = False
             self.buffer = None
             self.bytes = 0
             return False
         except BaseException:
-            self.stream.synchronize()
+            synchronize_owned(self.stream, (self, value), "VAE failed output copy")
             raise
         self.pending = (index, value, event)
         return True

@@ -154,7 +154,10 @@ class FakeRuntimeTests(unittest.TestCase):
         self.assertFalse(oom.cleanup_environment(CUDA))
 
     def test_placement_admission_requires_successful_rollback(self):
-        patcher = NS(load_device=CUDA, offload_device=CPU)
+        patcher = NS(load_device=CUDA, offload_device=CPU, model=object(),
+                     model_patches_models=lambda: [])
+        second = NS(load_device=CUDA, offload_device=CPU, model=object(),
+                    model_patches_models=lambda: [])
         error = allocation_error()
         with patch.object(oom, "plain_placement", return_value=True):
             self.assertFalse(oom.placement_retry_eligible([patcher], error, strict=False, forced=False))
@@ -163,6 +166,9 @@ class FakeRuntimeTests(unittest.TestCase):
             self.assertFalse(oom.placement_retry_eligible([patcher], error, strict=True, forced=False))
             self.assertFalse(oom.placement_retry_eligible([patcher], error, strict=False, forced=True))
             self.assertFalse(oom.placement_retry_eligible([patcher, patcher], error, strict=False, forced=False))
+            self.assertTrue(oom.placement_retry_eligible([patcher, second], error, strict=False, forced=False))
+            second.load_device = torch.device("cuda", 1)
+            self.assertFalse(oom.placement_retry_eligible([patcher, second], error, strict=False, forced=False))
             with oom.conservative_placement("text"):
                 self.assertFalse(oom.placement_retry_eligible([patcher], error, strict=False, forced=False))
             @oom.managed_conditioning
@@ -195,6 +201,7 @@ class FakeRuntimeTests(unittest.TestCase):
         self.mm.soft_empty_cache.side_effect = lambda **kwargs: events.append("flush")
         oom.reclaim_cuda(CUDA)
         self.assertEqual(events, ["clear", "unload", "flush"])
+        self.clear_conditions.assert_called_once()
         self.assertIsNone(ref())
 
     def make_engine(self, *, always_fail=False):
@@ -268,7 +275,9 @@ class FakeRuntimeTests(unittest.TestCase):
             self.assertIs(caught.exception, error)
             reclaim.assert_called_once_with(CUDA, engine=self.engine)
         self.assertEqual(calls, ["outer", "nested"])
-        self.clear_conditions.assert_called_once()
+        # The common reclamation helper owns cache invalidation; here it
+        # was mocked, so the outer job boundary must not duplicate it.
+        self.clear_conditions.assert_not_called()
         self.assertFalse(oom._JOB.get())
 
     def test_cleanup_failure_preserves_original_error(self):

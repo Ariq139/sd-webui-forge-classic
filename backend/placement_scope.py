@@ -49,8 +49,9 @@ def build_scope(root, prefixes, size_of, *, cpu_ancestor_parameters=(), storage_
         return ()
     # Explicitly excluded, unused CPU scalar parameters on scope ancestors
     # may remain on CPU too. All other ancestor-local tensors still decline.
+    from backend.storage_identity import storage_keys, storage_parts as native_parts
     direct_sizes = {}
-    owners = {}
+    owners, backing_owners = {}, {}
     for name, module in modules.items():
         inside = any(name == p or name.startswith(p + ".") for p in prefixes)
         ancestor = any(not name or p.startswith(name + ".") for p in prefixes)
@@ -72,21 +73,18 @@ def build_scope(root, prefixes, size_of, *, cpu_ancestor_parameters=(), storage_
             if id(tensor) in owners and owners[id(tensor)] != owned:
                 return ()
             owners[id(tensor)] = owned
+            keys = storage_keys(tensor, resolver=lambda value: (
+                native_parts(value) if storage_parts is None else
+                native_parts(value) or storage_parts(value)))
+            # Unknown backing ownership cannot prove a split safe.
+            if keys is None:
+                return ()
+            for key in keys:
+                if key in backing_owners and backing_owners[key] != owned:
+                    return ()
+                backing_owners[key] = owned
     if set(direct_sizes) != set(direct):
         return ()
-    if direct:
-        # No distinct views of an excluded scalar may cross the boundary.
-        for path, tensor in root.named_parameters(remove_duplicate=False):
-            if path in direct_sizes:
-                for other_path, other in (*root.named_parameters(remove_duplicate=False),
-                                          *root.named_buffers(remove_duplicate=False)):
-                    if other_path != path and other.device == tensor.device:
-                        parts = ((other,) if type(other) in (torch.Tensor, torch.nn.Parameter)
-                                 and other.layout == torch.strided else
-                                 storage_parts(other) if storage_parts is not None else None)
-                        if parts is None or any(part.numel() and part.untyped_storage().data_ptr()
-                                                == tensor.untyped_storage().data_ptr() for part in parts):
-                            return ()
     return (tuple((prefix, int(size_of(modules[prefix]))) for prefix in prefixes)
             + tuple((name, direct_sizes[name]) for name in direct))
 

@@ -855,7 +855,8 @@ def linear_input_act(linear: torch.nn.Linear, x: torch.Tensor, input_act: str, a
             return _residual_out(torch.nn.functional.linear(_eager_input_act(x, input_act, act_weight, act_eps), weight, bias))
 
         qdata, scale = TensorWiseINT8Layout.get_plain_tensors(weight)
-        if (single_gpu_flag("remaining_experiments") and residual is None
+        mapped_lease = isinstance(offload_stream, tuple) and len(offload_stream) > 3 and offload_stream[3] is not None
+        if (not mapped_lease and single_gpu_flag("remaining_experiments") and residual is None
                 and act_weight is None and residual_scale is None):
             from backend.chunked_int8_projection import try_chunked_int8
             bounded = try_chunked_int8(linear, x, weight, bias, input_act=input_act)

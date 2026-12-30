@@ -19,6 +19,8 @@ def drain_auxiliary_transfers():
 
 def clear_model_transition(engine):
     """Release only optional cache owners; never mutate live reference inputs."""
+    from backend.transfer_ownership import ensure_transfer_healthy
+    ensure_transfer_healthy()
     from backend.weight_prefetch import prefetch_active
     from backend.prefetch_runtime import current_prefetch_session, reset_sampling_prefetch, release_idle_prefetch
     if prefetch_active():

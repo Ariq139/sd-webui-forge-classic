@@ -1,6 +1,7 @@
 # https://github.com/Anzhc/anzhc-qwen2d-comfyui/blob/main/qwen2d_arch.py
 
 import torch
+from backend.vae_stage_prefetch import run_vae_stage
 import torch.nn as nn
 import torch.nn.functional as F
 from diffusers.configuration_utils import ConfigMixin, register_to_config
@@ -141,12 +142,12 @@ class QwenImageEncoder2D(nn.Module):
         self.conv_out = nn.Conv2d(out_dim, z_dim, 3, padding=1)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = self.conv_in(x)
+        x = run_vae_stage(self.conv_in, x)
         for layer in self.down_blocks:
-            x = layer(x)
-        x = self.mid_block(x)
-        x = F.silu(self.norm_out(x))
-        return self.conv_out(x)
+            x = run_vae_stage(layer, x)
+        x = run_vae_stage(self.mid_block, x)
+        x = F.silu(run_vae_stage(self.norm_out, x))
+        return run_vae_stage(self.conv_out, x)
 
 
 class QwenImageDecoder2D(nn.Module):
@@ -178,12 +179,12 @@ class QwenImageDecoder2D(nn.Module):
         self.conv_out = nn.Conv2d(out_dim, output_channels, 3, padding=1)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = self.conv_in(x)
-        x = self.mid_block(x)
+        x = run_vae_stage(self.conv_in, x)
+        x = run_vae_stage(self.mid_block, x)
         for up_block in self.up_blocks:
-            x = up_block(x)
-        x = F.silu(self.norm_out(x))
-        return self.conv_out(x)
+            x = run_vae_stage(up_block, x)
+        x = F.silu(run_vae_stage(self.norm_out, x))
+        return run_vae_stage(self.conv_out, x)
 
 
 class Qwen2DVAE(nn.Module, ProcessLatent, ConfigMixin):

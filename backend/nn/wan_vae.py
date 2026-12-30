@@ -3,6 +3,7 @@
 # Reference: https://github.com/Wan-Video/Wan2.1/blob/main/wan/modules/vae.py
 
 import torch
+from backend.vae_stage_prefetch import run_vae_stage
 import torch.nn as nn
 import torch.nn.functional as F
 from diffusers.configuration_utils import ConfigMixin, register_to_config
@@ -193,7 +194,7 @@ class Encoder3d(nn.Module):
             feat_cache[idx] = cache_x
             feat_idx[0] += 1
         else:
-            x = self.conv1(x)
+            x = run_vae_stage(self.conv1, x)
 
         for layer in self.downsamples:
             if feat_cache is not None:
@@ -201,13 +202,13 @@ class Encoder3d(nn.Module):
                 if x is None:
                     return None
             else:
-                x = layer(x)
+                x = run_vae_stage(layer, x)
 
         for layer in self.middle:
             if feat_cache is not None:
                 x = layer(x, feat_cache, feat_idx, final=final)
             else:
-                x = layer(x)
+                x = run_vae_stage(layer, x)
 
         return strip_apply(cached_chain(self.head, x, feat_cache, feat_idx), x)
 
@@ -259,7 +260,7 @@ class Decoder3d(nn.Module):
         if feat_cache is not None:
             x = layer(x, feat_cache, feat_idx)
         else:
-            x = layer(x)
+            x = run_vae_stage(layer, x)
 
         if isinstance(layer, Resample) and layer.mode == "upsample3d" and x.shape[2] > 2:
             for frame_idx in range(0, x.shape[2], 2):
@@ -285,13 +286,13 @@ class Decoder3d(nn.Module):
             feat_cache[idx] = cache_x
             feat_idx[0] += 1
         else:
-            x = self.conv1(x)
+            x = run_vae_stage(self.conv1, x)
 
         for layer in self.middle:
             if feat_cache is not None:
                 x = layer(x, feat_cache, feat_idx)
             else:
-                x = layer(x)
+                x = run_vae_stage(layer, x)
 
         out_chunks = []
 

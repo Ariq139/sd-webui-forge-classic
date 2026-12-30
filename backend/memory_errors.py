@@ -1,5 +1,5 @@
 """Shared memory-error classification. Classification never allocates or synchronizes."""
-from backend.aimdo_safety import AimdoOwnershipError
+from backend.transfer_ownership import TransferOwnershipError
 
 
 def fatal_cuda_error(error):
@@ -8,7 +8,7 @@ def fatal_cuda_error(error):
     for _ in range(8):
         if error is None:
             break
-        if isinstance(error, AimdoOwnershipError):
+        if isinstance(error, TransferOwnershipError):
             return True
         message = str(error).lower()
         if any(marker in message for marker in (

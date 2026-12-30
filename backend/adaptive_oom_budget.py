@@ -153,8 +153,8 @@ def _sample(device):
         return MemorySample(min(total, physical_free + reusable),
                             total, allocated, peak, reclaimable, physical_free, reusable)
     except (RuntimeError, AssertionError, KeyError, AttributeError) as error:
-        from backend.aimdo_safety import AimdoOwnershipError
-        if isinstance(error, AimdoOwnershipError):
+        from backend.memory_errors import fatal_cuda_error
+        if fatal_cuda_error(error):
             raise
         return None
 

@@ -10,6 +10,7 @@ from backend import memory_management
 from backend.attention import attention_function_vae
 from backend.nn._vae import ProcessLatent
 from backend.single_gpu_fastpaths import single_gpu_flag
+from backend.vae_stage_prefetch import run_vae_stage
 
 
 def nonlinearity(x):
@@ -232,22 +233,22 @@ class Encoder(nn.Module):
     @torch.inference_mode()
     def forward(self, x):
         temb = None
-        h = self.conv_in(x)
+        h = run_vae_stage(self.conv_in, x)
         for i_level in range(self.num_resolutions):
             for i_block in range(self.num_res_blocks):
-                h = self.down[i_level].block[i_block](h, temb)
+                h = run_vae_stage(self.down[i_level].block[i_block], h, temb)
                 if len(self.down[i_level].attn) > 0:
-                    h = self.down[i_level].attn[i_block](h)
+                    h = run_vae_stage(self.down[i_level].attn[i_block], h)
             if i_level != self.num_resolutions - 1:
-                h = self.down[i_level].downsample(h)
+                h = run_vae_stage(self.down[i_level].downsample, h)
 
-        h = self.mid.block_1(h, temb)
-        h = self.mid.attn_1(h)
-        h = self.mid.block_2(h, temb)
+        h = run_vae_stage(self.mid.block_1, h, temb)
+        h = run_vae_stage(self.mid.attn_1, h)
+        h = run_vae_stage(self.mid.block_2, h, temb)
 
-        h = self.norm_out(h)
+        h = run_vae_stage(self.norm_out, h)
         h = nonlinearity(h)
-        h = self.conv_out(h)
+        h = run_vae_stage(self.conv_out, h)
         return h
 
 
@@ -309,27 +310,26 @@ class Decoder(nn.Module):
                     and not any(getattr(m, "weight_function", None) or getattr(m, "bias_function", None)
                                 or getattr(m, "weight_scale", None) is not None for m in self.modules())):
                 z = z.contiguous(memory_format=torch.channels_last)
-        h = self.conv_in(z)
-        h = self.mid.block_1(h, temb, **kwargs)
-        h = self.mid.attn_1(h, **kwargs)
-        h = self.mid.block_2(h, temb, **kwargs)
+        h = run_vae_stage(self.conv_in, z)
+        h = run_vae_stage(self.mid.block_1, h, temb, **kwargs)
+        h = run_vae_stage(self.mid.attn_1, h, **kwargs)
+        h = run_vae_stage(self.mid.block_2, h, temb, **kwargs)
 
         for i_level in reversed(range(self.num_resolutions)):
             for i_block in range(self.num_res_blocks + 1):
-                _h = self.up[i_level].block[i_block](h, temb, **kwargs)
+                _h = run_vae_stage(self.up[i_level].block[i_block], h, temb, **kwargs)
                 del h
-                h = self.up[i_level].attn[i_block](_h, **kwargs) if len(self.up[i_level].attn) > 0 else _h
+                h = run_vae_stage(self.up[i_level].attn[i_block], _h, **kwargs) if len(self.up[i_level].attn) > 0 else _h
+                del _h
             if i_level != 0:
-                _h = self.up[i_level].upsample(h)
-                del h
-                h = _h
+                h = run_vae_stage(self.up[i_level].upsample, h)
 
         if self.give_pre_end:
             return h
 
-        h = self.norm_out(h)
+        h = run_vae_stage(self.norm_out, h)
         h = nonlinearity(h)
-        h = self.conv_out(h, **kwargs)
+        h = run_vae_stage(self.conv_out, h, **kwargs)
         if self.tanh_out:
             h = torch.tanh(h)
         return h

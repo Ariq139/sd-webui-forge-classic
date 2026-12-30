@@ -373,19 +373,11 @@ def status():
     return result
 
 
-def is_managed(module):
+def is_managed(module, device=None, dtype=None, *, resident_only=False):
+    """Advisory preference, never a promise of future fault admission."""
     if _RUNTIME is None:
         return False
-    _RUNTIME.manager.ensure_healthy()
-    entry = getattr(module, "_aimdo_entry", None)
-    if entry is None or entry.closed or entry.disabled:
-        return False
-    owner = entry.owner
-    # Cheap hint for optional transfer paths. Full dtype, source and
-    # consumer checks are repeated at acquire, before exposing a pointer.
-    return (owner is not None and not owner.closed and owner.budget is not None
-            and not getattr(module, "weight_function", None)
-            and not getattr(module, "bias_function", None))
+    return _RUNTIME.manager.prefer_mapping(module, device, dtype, resident_only=resident_only)
 
 
 def before_placement(patcher, *, invalidate=False):

@@ -209,8 +209,8 @@ class PackedStorage:
         return type(self.source)(parts[0], self.layout, params)
 
 
-def packed_storage(source):
-    """Snapshot supported original packed storage, never dequantized weights."""
+def packed_storage(source, *, require_versions=True):
+    """Snapshot audited packed layout; versionless snapshots are preparation-only."""
     if type(source).__name__ != "QuantizedTensor":
         return None
     base = _layout_types()
@@ -233,7 +233,7 @@ def packed_storage(source):
         if not all(_full_cpu_storage(t) for t in parts):
             return None
         versions = tuple(_version(t) for t in (source, *parts))
-        if None in versions:
+        if require_versions and None in versions:
             return None
         metadata = (("orig_dtype", p.orig_dtype), ("orig_shape", tuple(p.orig_shape)), *metadata)
         # Reject any new or unexpected parameter fields rather than dropping them.
@@ -241,7 +241,8 @@ def packed_storage(source):
         if {f.name for f in fields(p)} != set(names) | {name for name, _ in metadata}:
             return None
         return PackedStorage(source, layout, type(p), names, parts, metadata, versions,
-                             tuple(TransferSource(t, t) for t in parts))
+                             tuple(TransferSource(t, t) for t in parts)
+                             if None not in versions else ())
     except (AttributeError, TypeError, ValueError, RuntimeError):
         return None
 

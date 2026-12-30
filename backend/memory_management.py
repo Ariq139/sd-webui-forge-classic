@@ -778,6 +778,8 @@ def reconcile_placement_scope(patcher, *, force_full_load=False):
 
 @timed("placement/reclaim VRAM")
 def free_memory(memory_required: float, device: torch.device, keep_loaded: list["LoadedModel"] = []):
+    from backend.transfer_ownership import ensure_transfer_healthy
+    ensure_transfer_healthy()
     from backend.prefetch_runtime import release_idle_prefetch
     from modules.batch_resources import current_bulk, evict_bulk_graph
     release_idle_prefetch()
@@ -858,6 +860,8 @@ def free_memory(memory_required: float, device: torch.device, keep_loaded: list[
 
 @timed("placement/models")
 def load_models_gpu(models: list["ModelPatcher"], memory_required: float = 0, force_patch_weights: bool = False, minimum_memory_required: float = None, force_full_load: bool = False, *, strict_minimum_memory=False):
+    from backend.transfer_ownership import ensure_transfer_healthy
+    ensure_transfer_healthy()
     from backend.cuda_oom_recovery import (conservative_kind, conservative_text_reserve, conservative_placement,
         placement_retry_eligible, reclaim_cuda, retry_once, text_encoder_owner)
     from backend.adaptive_oom_budget import adaptive_reserve, failure_memory, record_text_request, record_text_load
@@ -869,8 +873,8 @@ def load_models_gpu(models: list["ModelPatcher"], memory_required: float = 0, fo
     def load(memory, minimum, strict):
         result = _load_models_gpu_once(models, memory, force_patch_weights, minimum, force_full_load,
                                        strict_minimum_memory=strict)
-        if len(models) == 1:
-            record_text_load(models[0], memory_required, minimum_memory_required)
+        for patcher in models:
+            record_text_load(patcher, memory_required, minimum_memory_required)
         return result
 
     # A text-forward retry requests the same reserve through every native
@@ -894,8 +898,11 @@ def load_models_gpu(models: list["ModelPatcher"], memory_required: float = 0, fo
         reclaim_cuda(models[0].load_device)
 
     def retry():
-        reserve = adaptive_reserve(models[0], memory_required, minimum_memory_required,
-                                   text=text_encoder_owner(models[0]), failure=failure)
+        # Native components share one execution device. Keep the largest
+        # individual staging estimate and the caller's complete floor.
+        reserve = max(adaptive_reserve(patcher, memory_required, minimum_memory_required,
+                                      text=text_encoder_owner(patcher), failure=failure)
+                      for patcher in models)
         with conservative_placement("placement"):
             return load(reserve, reserve, True)
 
@@ -1882,6 +1889,8 @@ signal_empty_cache = False
 
 @timed("placement/allocator cleanup")
 def soft_empty_cache(force=True):
+    from backend.transfer_ownership import ensure_transfer_healthy
+    ensure_transfer_healthy()
     global signal_empty_cache
 
     requested = force or signal_empty_cache
@@ -2113,6 +2122,8 @@ def _pin_cuda_devices(device):
 
 def drain_pin_transfers(device):
     """Drain outstanding H2D users once before releasing registrations."""
+    from backend.transfer_ownership import ensure_transfer_healthy, quarantine
+    ensure_transfer_healthy()
     if not torch.cuda.is_initialized():
         return
     from backend.weight_prefetch import prefetch_active
@@ -2120,16 +2131,19 @@ def drain_pin_transfers(device):
         with torch.cuda.device(target):
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("Cannot release pinned weights during CUDA graph capture")
-            if prefetch_active():
-                torch.cuda.synchronize(target)
-            else:
-                streams = {torch.cuda.current_stream(target)}
-                for owner, owned_streams in STREAMS.items():
-                    if is_device_cuda(owner) and torch.device("cuda", owner.index if owner.index is not None else torch.cuda.current_device()) == target:
-                        streams.update(owned_streams)
-                for stream in streams:
-                    if not stream.query():
-                        stream.synchronize()
+            try:
+                if prefetch_active():
+                    torch.cuda.synchronize(target)
+                else:
+                    streams = {torch.cuda.current_stream(target)}
+                    for owner, owned_streams in STREAMS.items():
+                        if is_device_cuda(owner) and torch.device("cuda", owner.index if owner.index is not None else torch.cuda.current_device()) == target:
+                            streams.update(owned_streams)
+                    for stream in streams:
+                        if not stream.query():
+                            stream.synchronize()
+            except BaseException as error:
+                quarantine((_PIN_OWNERS, STREAMS), error, "Pinned weight transfer drain")
 
 
 def reclaim_host_pins():
@@ -2474,6 +2488,8 @@ def _pin_raw_memory_locked(tensor):
 
 
 def unpin_memory(tensor):
+    from backend.transfer_ownership import ensure_transfer_healthy
+    ensure_transfer_healthy()
     with _PIN_LOCK:
         return _unpin_memory_locked(tensor)
 

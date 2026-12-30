@@ -213,11 +213,16 @@ def vae_stage_capture(vae, samples, *, encode):
     plan = request.plan if request is not None and request.vae is vae else None
     if (plan is None or request.captures >= 4 or plan[0] is not vae.patcher
             or plan[3] != vae.patcher.patches_uuid or plan[4] != applied_scope(vae.first_stage_model)
-            or encode != plan[5] or not getattr(vae.first_stage_model, "model_lowvram", False)
-            or native_vae_kind(vae, samples, "krea_comfy_memory") is None):
+            or encode != plan[5] or not getattr(vae.first_stage_model, "model_lowvram", False)):
         yield
         return
     from backend.runtime_residency import capture_residency
+    from backend.vae_stage_prefetch import vae_prefetch_scope
+    kind = native_vae_kind(vae, samples, "krea_comfy_memory")
+    if kind is None:
+        yield
+        return
     request.captures += 1
-    with capture_residency(plan[1], vae.device, plan[3], prefixes=("",)):
+    with capture_residency(plan[1], vae.device, plan[3], prefixes=("",)), \
+            vae_prefetch_scope(vae, samples, plan[1], kind, encode):
         yield

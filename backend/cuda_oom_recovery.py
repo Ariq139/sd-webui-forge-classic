@@ -39,7 +39,7 @@ def conditioning_owns_retry():
 
 
 def managed_conditioning(function):
-    """The existing Krea retry and native text retry own their load attempts."""
+    """Compatibility wrapper for callers managing a native conditioning attempt."""
     @wraps(function)
     def run(*args, **kwargs):
         token = _CONDITIONING.set(True)
@@ -101,6 +101,8 @@ def cleanup_environment(device):
     from backend.prefetch_runtime import current_prefetch_session
     from modules.lora_schedule import blocks_parallel
 
+    from backend.transfer_ownership import ensure_transfer_healthy
+    ensure_transfer_healthy()
     if (device.type != "cuda" or distributed_execution(args)
             or mm.vram_state not in (mm.VRAMState.NORMAL_VRAM, mm.VRAMState.LOW_VRAM, mm.VRAMState.NO_VRAM)
             or getattr(args, "gpu_only", False) or dynamic_args.loading_refiner
@@ -135,11 +137,17 @@ def text_encoder_owner(patcher):
 def placement_retry_eligible(models, error, *, strict, forced):
     if (strict or forced or conservative_kind() is not None or conditioning_owns_retry()
             or not getattr(error, "_forge_placement_rolled_back", False)
-            or len(models) != 1):
+            or not models or len({id(p) for p in models}) != len(models)):
         return False
-    patcher = models[0]
-    return (patcher.offload_device.type == "cpu" and retry_environment(patcher.load_device)
-            and plain_placement(patcher))
+    # Replay placement (never forward/sampling) for a group of independent
+    # plain native components on one device. Expansion through additional
+    # patcher owners remains an extension contract and is not replayed.
+    device = models[0].load_device
+    return (retry_environment(device)
+            and len({id(p.model) for p in models}) == len(models)
+            and all(p.load_device == device and p.offload_device.type == "cpu"
+                    and plain_placement(p) and not p.model_patches_models()
+                    for p in models))
 
 
 def release_retry_memory(device):
@@ -308,10 +316,7 @@ def recover_failed_generation(function):
                     try:
                         device = mm.get_torch_device()
                         if cleanup_environment(device):
-                            from modules import processing, sd_models
-                            from modules.model_reload_lifecycle import clear_conditioning_lists
-                            clear_conditioning_lists(processing.StableDiffusionProcessing,
-                                                     processing.StableDiffusionProcessingTxt2Img)
+                            from modules import sd_models
                             cleanup_terminal_oom(device, error, engine=sd_models.model_data.sd_model)
                     except Exception as cleanup_error:
                         mm.logger.exception("Failed-job CUDA OOM cleanup could not start")

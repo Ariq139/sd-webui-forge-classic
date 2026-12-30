@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 
 import torch
+from backend.transfer_ownership import query_owned, synchronize_owned, record_owned, quarantine
 
 from backend.args import args
 from backend.packed_weight_identity import TransferSource
@@ -165,14 +166,16 @@ class WeightPrefetch:
         return True
 
     def _reap(self):
-        remaining = []
-        # Several allocations often share a single completion event. Query
-        # that CUDA event once, without synchronizing the CPU or GPU.
+        # Retire successful records immediately. A later failed event or
+        # pool offer cannot replay their accounting or recycle them twice.
         completed = {}
-        for entry, event in self.retired:
+        index = 0
+        while index < len(self.retired):
+            entry, event = self.retired[index]
             if event not in completed:
-                completed[event] = event.query()
+                completed[event] = query_owned(event, self, "Weight prefetch retirement query")
             if completed[event]:
+                self.retired.pop(index)
                 self.bytes -= entry[-1]
                 if id(entry) in self._reusable:
                     self._reusable.discard(id(entry))
@@ -193,8 +196,7 @@ class WeightPrefetch:
                     self.pool.offer(values, transfer_budget_with_activations(self.budget, consumer="prefetch") - self.bytes,
                                     content = content, allow_arena=arena_enabled(values))
             else:
-                remaining.append((entry, event))
-        self.retired = remaining
+                index += 1
 
     def _potential_cpu_stage(self, block, dtype):
         """Advisory only: stage() remains authoritative for every transfer."""
@@ -334,9 +336,9 @@ class WeightPrefetch:
                 continue
             if getattr(module, "_aimdo_entry", None) is not None:
                 from backend import aimdo_runtime
-                if aimdo_runtime.is_managed(module):
-                    # The mapped VBAR path owns this CPU-offloaded weight;
-                    # never stage a duplicate ordinary H2D copy for it.
+                if aimdo_runtime.is_managed(module, self.device, dtype, resident_only=True):
+                    # A warm mapping is preferable. A cold or potentially
+                    # inadmissible fault must not suppress ordinary lookahead.
                     continue
             source = getattr(module, "weight", None)
             if (not isinstance(source, torch.Tensor) or source.device.type != "cpu"
@@ -529,7 +531,7 @@ class WeightPrefetch:
     def take(self, module, source, device, dtype):
         if device != self.device:
             return None
-        entry = self.pending.pop(module, None)
+        entry = self.pending.get(module)
         ticket = self._residency_samples.pop(module, None)
         if entry is None:
             return None
@@ -544,14 +546,19 @@ class WeightPrefetch:
                         else dtype is not None if packed else dtype not in (None, value.dtype))
         if not valid or incompatible:
             self._retire(entry, ready, reusable=True)
+            self.pending.pop(module)
             return None
         current = torch.cuda.current_stream(device)
         wait_start = ticket.begin_wait(current) if ticket is not None else None
-        with record_module_region("forge::weight_prefetch_wait", module, "packed" if packed else "weight"):
-            current.wait_event(ready)
-        for part in value if packed == "quantized" else (value,):
-            part.record_stream(current)
+        try:
+            with record_module_region("forge::weight_prefetch_wait", module, "packed" if packed else "weight"):
+                current.wait_event(ready)
+            for part in value if packed == "quantized" else (value,):
+                part.record_stream(current)
+        except BaseException as error:
+            quarantine((self, entry, current), error, "Weight prefetch consumer handoff failed")
         self.in_use[module] = (entry, current)
+        self.pending.pop(module)
         if ticket is not None:
             wait_end = ticket.accept(wait_start, current)
             if self.timing is not None and wait_start is not None and wait_end is not None:
@@ -566,7 +573,7 @@ class WeightPrefetch:
         # Do not begin CUDA capture while this runtime owns queued H2D.
         # Completed copies remain charged and available to following stages.
         if self.stream is not None:
-            self.stream.synchronize()
+            synchronize_owned(self.stream, self, "Weight prefetch capture drain")
 
     def discard(self, block):
         # One completion event per compute stream, after the block's kernels
@@ -574,19 +581,20 @@ class WeightPrefetch:
         consumed = {}
         for module in self._modules(block):
             self._residency_samples.pop(module, None)
-            entry = self.pending.pop(module, None)
+            entry = self.pending.get(module)
             if entry is not None:
                 self._retire(entry, entry[3], reusable=True)
-            used = self.in_use.pop(module, None)
+                self.pending.pop(module)
+            used = self.in_use.get(module)
             if used is not None:
                 entry, current = used
-                consumed.setdefault(current, []).append((entry, module in self._completed_consumers))
-            self._completed_consumers.discard(module)
+                consumed.setdefault(current, []).append((module, entry, module in self._completed_consumers))
         for current, entries in consumed.items():
-            done = torch.cuda.Event()
-            done.record(current)
-            for entry, reusable in entries:
+            done = record_owned(current, (self, entries), "Weight prefetch consumer retirement")
+            for module, entry, reusable in entries:
                 self._retire(entry, done, reusable=reusable)
+                self.in_use.pop(module)
+                self._completed_consumers.discard(module)
         self._reap()
 
     def close(self, *, preserve_pool=False):
@@ -595,9 +603,9 @@ class WeightPrefetch:
         # record_stream protects consumed GPU storage after this scope exits.
         if self.stream is not None:
             if self.last_copy is None:
-                self.stream.synchronize()
-            elif not self.last_copy.query():
-                self.last_copy.synchronize()
+                synchronize_owned(self.stream, self, "Weight prefetch copy drain")
+            elif not query_owned(self.last_copy, self, "Weight prefetch copy query"):
+                synchronize_owned(self.last_copy, self, "Weight prefetch copy drain")
         if preserve_pool:
             # Only already completed, audited allocations enter the shared
             # idle pool; unfinished consumers remain protected by record_stream.
@@ -680,10 +688,8 @@ def take_prefetched_weight(module, source, device, dtype):
     state = _ACTIVE.get()
     if state is None:
         return None
-    if getattr(module, "_aimdo_entry", None) is not None:
-        from backend import aimdo_runtime
-        if aimdo_runtime.is_managed(module):
-            return None
+    # A staged copy already owns memory and should be consumed first.
+    # weights_manual_cast can attempt VBAR if this returns None.
     return state.take(module, source, device, dtype)
 
 

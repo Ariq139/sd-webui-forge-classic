@@ -122,7 +122,8 @@ class PlacementTransfer:
 
     def drain(self):
         if self.pending:
-            torch.cuda.current_stream(self.device).synchronize()
+            from backend.transfer_ownership import synchronize_owned
+            synchronize_owned(torch.cuda.current_stream(self.device), self, "Resident placement drain")
             self.pending.clear()
             self.pending_bytes = 0
 

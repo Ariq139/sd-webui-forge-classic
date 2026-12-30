@@ -3,6 +3,7 @@
 # Reference: https://github.com/Wan-Video/Wan2.2/blob/main/wan/modules/vae2_2.py
 
 import torch
+from backend.vae_stage_prefetch import run_vae_stage
 import torch.nn as nn
 import torch.nn.functional as F
 from diffusers.configuration_utils import ConfigMixin, register_to_config
@@ -399,19 +400,19 @@ class Encoder3d(nn.Module):
             feat_cache[idx] = cache_x
             feat_idx[0] += 1
         else:
-            x = self.conv1(x)
+            x = run_vae_stage(self.conv1, x)
 
         for layer in self.downsamples:
             if feat_cache is not None:
                 x = layer(x, feat_cache, feat_idx)
             else:
-                x = layer(x)
+                x = run_vae_stage(layer, x)
 
         for layer in self.middle:
             if isinstance(layer, ResidualBlock) and feat_cache is not None:
                 x = layer(x, feat_cache, feat_idx)
             else:
-                x = layer(x)
+                x = run_vae_stage(layer, x)
 
         i = feat_idx[0]
         old = feat_cache[i : i + 1] if feat_cache is not None else []
@@ -490,19 +491,19 @@ class Decoder3d(nn.Module):
             feat_cache[idx] = cache_x
             feat_idx[0] += 1
         else:
-            x = self.conv1(x)
+            x = run_vae_stage(self.conv1, x)
 
         for layer in self.middle:
             if isinstance(layer, ResidualBlock) and feat_cache is not None:
                 x = layer(x, feat_cache, feat_idx)
             else:
-                x = layer(x)
+                x = run_vae_stage(layer, x)
 
         for layer in self.upsamples:
             if feat_cache is not None:
                 x = layer(x, feat_cache, feat_idx, first_chunk)
             else:
-                x = layer(x, first_chunk=first_chunk)
+                x = run_vae_stage(layer, x, first_chunk=first_chunk)
 
         i = feat_idx[0]
         old = feat_cache[i : i + 1] if feat_cache is not None else []

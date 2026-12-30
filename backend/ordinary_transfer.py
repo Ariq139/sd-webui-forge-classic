@@ -4,6 +4,7 @@ from contextlib import contextmanager
 import torch
 
 from backend.staging_buffer_pool import StagingBufferPool
+from backend.transfer_ownership import query_owned, synchronize_owned, record_owned
 
 
 class OrdinaryTransferPool:
@@ -24,7 +25,7 @@ class OrdinaryTransferPool:
     def reap(self, budget, *, reuse=True):
         remaining, completed = [], []
         for item in self.pending:
-            (completed if item[2].query() else remaining).append(item)
+            (completed if query_owned(item[2], self, "Ordinary transfer completion query") else remaining).append(item)
         self.pending = remaining
         available = max(0, budget - self.charged)
         self.pool.trim(available)
@@ -40,7 +41,7 @@ class OrdinaryTransferPool:
     def close(self):
         # Do not drop CPU copy owners before their transfer has finished.
         for _, _, event, _ in self.pending:
-            event.synchronize()
+            synchronize_owned(event, self, "Ordinary transfer drain")
         self.pending.clear()
         self.pool.clear()
 
@@ -92,13 +93,13 @@ class OrdinaryTransferPool:
         finally:
             # Never recycle before both copy and consuming compute complete.
             try:
+                owner = (self, values, owners)
+                event = record_owned(stream, owner, "Ordinary transfer completion recording")
                 try:
-                    event = torch.cuda.Event()
-                    event.record(stream)
+                    self.retire(values, owners, event)
                 except BaseException:
-                    stream.synchronize()
+                    synchronize_owned(event, owner, "Ordinary transfer retirement")
                     raise
-                self.retire(values, owners, event)
             finally:
                 self.borrowed_bytes = 0
 

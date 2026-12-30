@@ -389,7 +389,9 @@ class AimdoRegionOwner:
         self.budget = None
 
     def fail(self, error, message):
+        from backend.transfer_ownership import poison_transfer
         self.failed = True
+        poison_transfer(self, error, message)
         manager = self.manager_ref()
         failure = AimdoOwnershipError(message + ": " + str(error))
         if manager is not None:
@@ -449,12 +451,15 @@ class AimdoResidencyManager:
     def _fail_reservation(self, vbar, error):
         if vbar is not None:
             self._failed_reservations.append(vbar)
-        self._failure = "VBAR reservation/cleanup failed: " + str(error)
+        from backend.transfer_ownership import poison_transfer
+        self._failure = poison_transfer((self, vbar), error, "VBAR reservation/cleanup failed")
         raise AimdoOwnershipError(self._failure) from error
 
     def ensure_healthy(self):
         if self._failure is not None:
             raise AimdoOwnershipError("AIMDO requires process restart: " + self._failure)
+        from backend.transfer_ownership import ensure_transfer_healthy
+        ensure_transfer_healthy()
 
     def _prune(self):
         self._owners = [owner for owner in self._owners if not owner.closed]
@@ -488,15 +493,39 @@ class AimdoResidencyManager:
         except (AssertionError, KeyError, AttributeError):
             return None
 
-    def _admit(self, owner, entry):
+    def _missing_pages(self, owner, entry):
+        try:
+            return missing_page_bytes(entry.slot.offset, entry.slot.size,
+                                      owner.region.get_residency(), VBAR_PAGE_SIZE)
+        except Exception as error:
+            owner.fail(error, "VBAR residency query failed")
+
+    def prefer_mapping(self, module, device=None, dtype=None, *, resident_only=False):
+        self.ensure_healthy()
+        entry = getattr(module, "_aimdo_entry", None)
+        owner = entry.owner if entry is not None else None
+        if owner is None or owner.closed or entry.closed or entry.disabled:
+            return False
+        target = owner.device if device is None else torch.device(device)
+        if (target.type != owner.device.type
+                or target.index is not None and target.index != owner.device.index):
+            return False
+        with owner.lock:
+            if (owner.closed or entry.closed or entry.disabled or owner.budget is None
+                    or policy.execution_decline(module, target, dtype) is not None
+                    or entry.needs_refresh()):
+                return False
+            missing = self._missing_pages(owner, entry)
+            if resident_only:
+                return missing == 0 and entry.signature is not None
+            return self._admit(owner, entry, missing=missing)
+
+    def _admit(self, owner, entry, *, missing=None):
         if owner.budget is None:
             return False
         reserve, scratch, baseline = owner.budget
-        try:
-            missing = missing_page_bytes(entry.slot.offset, entry.slot.size,
-                                         owner.region.get_residency(), VBAR_PAGE_SIZE)
-        except Exception as error:
-            owner.fail(error, "VBAR residency query failed")
+        if missing is None:
+            missing = self._missing_pages(owner, entry)
         if missing == 0:
             return True
         try:

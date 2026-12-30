@@ -563,6 +563,8 @@ class ModelPatcher:
         return self.projection_pins.register(keys, raw.detach(), self.pinned, memory_management.pin_raw_memory)
 
     def unpin_weight(self, key):
+        from backend.transfer_ownership import ensure_transfer_healthy
+        ensure_transfer_healthy()
         from backend.pin_ranges import HostUnregisterError
         if key in self.pinned:
             if self.projection_pins.release(key, self.pinned, memory_management.unpin_memory):
@@ -623,6 +625,8 @@ class ModelPatcher:
 
     @timed("placement/patch and transfer")
     def load(self, device_to=None, lowvram_model_memory=0, force_patch_weights=False, full_load=False):
+        from backend.transfer_ownership import ensure_transfer_healthy
+        ensure_transfer_healthy()
         from modules.batch_resources import evict_bulk_graph
         evict_bulk_graph(self.model)
         from backend.resident_denoiser_graph import discard_resident_graph
@@ -863,6 +867,13 @@ class ModelPatcher:
             from backend.placement_preparation import pin_jobs
             with phase("placement/coalesce and pin offloaded weights"):
                 pack_offloaded_gate_up(self, offloaded)
+                from backend.vae_phase_placement import vae_placement_plan
+                if (getattr(device_to, "type", None) == "cuda"
+                        and (aimdo_runtime.enabled(device_to) or vae_placement_plan(self) is not None)):
+                    # Prepare the canonical CPU owner before registering it.
+                    # Do not replace an address that is already pinned.
+                    from backend.native_source_preparation import prepare_versioned_sources
+                    prepare_versioned_sources(self, offloaded)
                 from backend.deferred_pins import defer_pin_job
                 for n, param in pin_jobs(offloaded, selective=transfer.enabled):
                     if transfer.enabled and defer_pin_job(self, n, param):
@@ -934,6 +945,8 @@ class ModelPatcher:
         return self.model
 
     def unpatch_model(self, device_to=None, unpatch_weights=True):
+        from backend.transfer_ownership import ensure_transfer_healthy
+        ensure_transfer_healthy()
         from modules.batch_resources import evict_bulk_graph
         evict_bulk_graph(self.model)
         from backend.resident_denoiser_graph import discard_resident_graph
@@ -982,6 +995,8 @@ class ModelPatcher:
             self.model._forge_placement_incomplete = False
 
     def partially_unload(self, device_to, memory_to_free=0, force_patch_weights=False, *, shadow_names=None):
+        from backend.transfer_ownership import ensure_transfer_healthy
+        ensure_transfer_healthy()
         from modules.batch_resources import evict_bulk_graph
         evict_bulk_graph(self.model)
         from backend.resident_denoiser_graph import discard_resident_graph
@@ -1124,6 +1139,8 @@ class ModelPatcher:
         return self.model.model_loaded_weight_memory - current_used
 
     def detach(self, unpatch_all=True):
+        from backend.transfer_ownership import ensure_transfer_healthy
+        ensure_transfer_healthy()
         from modules.batch_resources import evict_bulk_graph
         evict_bulk_graph(self.model)
         from backend import aimdo_runtime

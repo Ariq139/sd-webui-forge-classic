@@ -1,5 +1,6 @@
 """Exact CPU tier for audited sampling invariants; no allocator hooks."""
 import torch
+from backend.transfer_ownership import query_owned, synchronize_owned
 
 MIB = 1024**2
 MAX_HOST_BYTES = 128 * MIB
@@ -96,13 +97,13 @@ class HostInvariantTier:
         return self.pending[1].bytes if self.pending is not None else 0
 
     def _retire_consumed(self):
-        if self.pending_consumed and self.pending is not None and self.pending[3].query():
+        if self.pending_consumed and self.pending is not None and query_owned(self.pending[3], self, "Host invariant restore completion"):
             self.pending = None
             self.pending_consumed = False
 
     def drop_pending(self):
         if self.pending is not None:
-            self.pending[3].synchronize()
+            synchronize_owned(self.pending[3], self, "Host invariant restore drain")
             self.pending = None
         self.pending_consumed = False
 
@@ -213,7 +214,7 @@ class HostInvariantTier:
                 return self.pending[1].device == device and not self.pending_consumed
             # A changed condition may leave a speculative restore unused.
             # Retire it before admitting a new one; never accumulate copies.
-            if not self.pending[3].query():
+            if not query_owned(self.pending[3], self, "Host invariant restore completion"):
                 return False
             self.pending = None
             self.pending_consumed = False
@@ -221,22 +222,24 @@ class HostInvariantTier:
         if (entry is None or not all(t.is_pinned() for t in entry.tensors)
                 or not self._admitted(entry, device, gpu_bytes, margin)):
             return False
+        values = []
         try:
             if self.stream is None:
                 self.stream = torch.cuda.Stream(device=device)
             with torch.cuda.stream(self.stream):
-                values = tuple(t.to(device, non_blocking=True) for t in entry.tensors)
+                for tensor in entry.tensors:
+                    values.append(tensor.to(device, non_blocking=True))
                 event = torch.cuda.Event()
                 event.record(self.stream)
-            self.pending = (key, entry, values, event)
+            self.pending = (key, entry, tuple(values), event)
             self.pending_consumed = False
         except (torch.OutOfMemoryError, MemoryError):
             if self.stream is not None:
-                self.stream.synchronize()
+                synchronize_owned(self.stream, (self, entry, values), "Host invariant failed restore")
             return False
         except BaseException:
             if self.stream is not None:
-                self.stream.synchronize()
+                synchronize_owned(self.stream, (self, entry, values), "Host invariant failed restore")
             raise
         return True
 

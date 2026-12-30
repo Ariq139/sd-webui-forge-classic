@@ -4,7 +4,10 @@ No torch import: these contracts can be tested without a CUDA driver.
 """
 
 
-class AimdoOwnershipError(RuntimeError):
+from backend.transfer_ownership import TransferOwnershipError
+
+
+class AimdoOwnershipError(TransferOwnershipError):
     """Native pin/stream/region state is uncertain; do not retry or fall back."""
 
 

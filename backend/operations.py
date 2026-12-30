@@ -173,6 +173,8 @@ def weights_manual_cast(
     * Reference: https://github.com/Comfy-Org/ComfyUI/blob/v0.16.4/comfy/ops.py#L210
     """
 
+    from backend.transfer_ownership import ensure_transfer_healthy
+    ensure_transfer_healthy()
     if x is not None:
         target_dtype, target_device = x.dtype, x.device
     else:
@@ -253,71 +255,90 @@ def weights_manual_cast(
         offload_stream = None
         context = None
 
-    residency_ticket = None
-    if layer.weight is not None and weight is None:
-        region = "forge::weight_transfer" if layer.weight.device != target_device else "forge::weight_prepare"
-        with record_module_region(region, layer, "weight"):
-            ticket = None
-            if (layer.weight.device.type == "cpu" and target_device.type == "cuda"
-                    and not weight_has_function and not bias_has_function
-                    and (not layer.weight_function or skip_weight_functions) and not layer.bias_function
-                    and weight_args.get("dtype") in (None, layer.weight.dtype)):
-                ticket = begin_transfer(layer, target_device, offload_stream if context is not None else None)
-            weight = memory_management.cast_to(
-                layer.weight,
-                **weight_args,
-                copy = weight_has_function,
-                context = context if layer.weight.device != target_device else None,
-            )
-            if ticket is not None:
-                ticket.finish()
-                residency_ticket = ticket
+    weight_a = bias_a = None
+    try:
+        residency_ticket = None
+        if layer.weight is not None and weight is None:
+            region = "forge::weight_transfer" if layer.weight.device != target_device else "forge::weight_prepare"
+            with record_module_region(region, layer, "weight"):
+                ticket = None
+                if (layer.weight.device.type == "cpu" and target_device.type == "cuda"
+                        and not weight_has_function and not bias_has_function
+                        and (not layer.weight_function or skip_weight_functions) and not layer.bias_function
+                        and weight_args.get("dtype") in (None, layer.weight.dtype)):
+                    ticket = begin_transfer(layer, target_device, offload_stream if context is not None else None)
+                weight = memory_management.cast_to(
+                    layer.weight,
+                    **weight_args,
+                    copy = weight_has_function,
+                    context = context if layer.weight.device != target_device else None,
+                )
+                if ticket is not None:
+                    ticket.finish()
+                    residency_ticket = ticket
 
-    if layer.bias is not None:
-        region = "forge::weight_transfer" if layer.bias.device != target_device else "forge::weight_prepare"
-        with record_module_region(region, layer, "bias"):
-            bias = memory_management.cast_to(
-                layer.bias,
-                **bias_args,
-                copy = bias_has_function,
-                context = context if layer.bias.device != target_device else None,
-            )
+        if layer.bias is not None:
+            region = "forge::weight_transfer" if layer.bias.device != target_device else "forge::weight_prepare"
+            with record_module_region(region, layer, "bias"):
+                bias = memory_management.cast_to(
+                    layer.bias,
+                    **bias_args,
+                    copy = bias_has_function,
+                    context = context if layer.bias.device != target_device else None,
+                )
 
-    if offload_stream is not None:
-        consumer = torch.cuda.current_stream(target_device) if residency_ticket is not None else None
-        wait_start = residency_ticket.begin_wait(consumer) if residency_ticket is not None else None
-        memory_management.sync_stream(target_device, offload_stream)
-        if residency_ticket is not None:
-            residency_ticket.accept(wait_start, consumer)
-    elif residency_ticket is not None:
-        residency_ticket.accept()
+        if offload_stream is not None:
+            consumer = torch.cuda.current_stream(target_device) if residency_ticket is not None else None
+            wait_start = residency_ticket.begin_wait(consumer) if residency_ticket is not None else None
+            memory_management.sync_stream(target_device, offload_stream)
+            if residency_ticket is not None:
+                residency_ticket.accept(wait_start, consumer)
+        elif residency_ticket is not None:
+            residency_ticket.accept()
 
-    weight_a = weight
-    bias_a = bias
+        weight_a = weight
+        bias_a = bias
 
-    if weight_has_function:
-        if isinstance(weight, QuantizedTensor):
-            weight = weight.dequantize()
-        if fp8_scale is not None and weight.dtype in memory_management.FLOAT8_TYPES:
-            scale = fp8_scale.to(device=weight.device, dtype=target_dtype or torch.float32)
-            weight = weight.to(dtype=target_dtype or torch.float32) * scale
-        if weight_fn is not None:
-            weight = weight_fn(weight)
-        if not skip_weight_dtype:
-            weight = weight.to(dtype=target_dtype)
-        if not skip_weight_functions:
-            for f in layer.weight_function:
-                weight = f(weight)
+        if weight_has_function:
+            if isinstance(weight, QuantizedTensor):
+                weight = weight.dequantize()
+            if fp8_scale is not None and weight.dtype in memory_management.FLOAT8_TYPES:
+                scale = fp8_scale.to(device=weight.device, dtype=target_dtype or torch.float32)
+                weight = weight.to(dtype=target_dtype or torch.float32) * scale
+            if weight_fn is not None:
+                weight = weight_fn(weight)
+            if not skip_weight_dtype:
+                weight = weight.to(dtype=target_dtype)
+            if not skip_weight_functions:
+                for f in layer.weight_function:
+                    weight = f(weight)
 
-    if bias_has_function:
-        if bias_fn is not None:
-            bias = bias_fn(bias)
-        if not skip_bias_dtype:
-            bias = bias.to(dtype=target_dtype)
-        for f in layer.bias_function:
-            bias = f(bias)
+        if bias_has_function:
+            if bias_fn is not None:
+                bias = bias_fn(bias)
+            if not skip_bias_dtype:
+                bias = bias.to(dtype=target_dtype)
+            for f in layer.bias_function:
+                bias = f(bias)
 
-    return weight, bias, (offload_stream, weight_a, bias_a)
+        return weight, bias, (offload_stream, weight_a, bias_a)
+    except BaseException as error:
+        # If bias allocation, a wait, or a weight callback fails before the
+        # worker context starts, it still owns any already submitted copy.
+        if target_device.type == "cuda":
+            from backend.memory_errors import fatal_cuda_error
+            from backend.transfer_ownership import quarantine, synchronize_owned
+            owners = (layer.weight, layer.bias, weight, bias, weight_a, bias_a)
+            if fatal_cuda_error(error):
+                quarantine((owners, offload_stream), error, "Manual cast CUDA context failure")
+            if offload_stream is not None:
+                synchronize_owned(offload_stream, owners, "Failed manual weight cast")
+                try:
+                    consumer = memory_management.current_stream(target_device)
+                except BaseException as stream_error:
+                    quarantine((owners, offload_stream), stream_error, "Failed manual cast consumer lookup")
+                synchronize_owned(consumer, owners, "Failed manual cast consumer drain")
+        raise
 
 
 _NATIVE_WEIGHTS_MANUAL_CAST = weights_manual_cast
@@ -352,7 +373,12 @@ def _main_stream_worker_offload(weight, bias, offload_stream):
             source = weight_a if weight_a is not None else bias_a
             if source is not None:
                 with record_region("forge::weight_transfer_wait"):
-                    stream.wait_stream(memory_management.current_stream(source.device))
+                    try:
+                        stream.wait_stream(memory_management.current_stream(source.device))
+                    except BaseException as error:
+                        from backend.transfer_ownership import quarantine
+                        quarantine((weight, bias, weight_a, bias_a, stream, lease),
+                                   error, "Ordinary offload consumer handoff")
         if lease is not None:
             from backend import aimdo_runtime
             # A failed stream lookup must not turn into an immediate unpin.
