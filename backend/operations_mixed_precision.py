@@ -16,6 +16,7 @@ from .operations import (
     ForgeWeights,
     _NATIVE_TORCH_LINEAR,
     _NATIVE_WEIGHTS_MANUAL_CAST,
+    aimdo_mapping_active,
     main_stream_worker,
     weights_manual_cast,
 )
@@ -420,18 +421,19 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                 return self._forward(input, *args, **kwargs)
 
             def _forward(self, input, *args, **kwargs):
-                if (getattr(cli_args, "krea_comfy_memory", False)
+                aimdo_managed = aimdo_mapping_active(self)
+                if (not aimdo_managed and getattr(cli_args, "krea_comfy_memory", False)
                         and getattr(self.weight, "_layout_cls", None) == "AsymW4A8Int8Layout"):
                     from backend.small_m_layout import try_small_m_linear
                     optimized = try_small_m_linear(self, input)
                     if optimized is not None:
                         return optimized
-                if getattr(cli_args, "krea_streamed_int8", False):
+                if not aimdo_managed and getattr(cli_args, "krea_streamed_int8", False):
                     from backend.krea_streamed_int8 import try_streamed_int8
                     streamed = try_streamed_int8(self, input)
                     if streamed is not None:
                         return streamed
-                if getattr(cli_args, "krea_text_int8_activations", False):
+                if not aimdo_managed and getattr(cli_args, "krea_text_int8_activations", False):
                     from backend.text_processing.krea_text_experiments import try_int8_activations
                     accelerated = try_int8_activations(self, input)
                     if accelerated is not None:
@@ -486,7 +488,7 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                             return _convrot_linear(input, weight, bias, self)
                         return torch.nn.functional.linear(input, weight.to(dtype=input.dtype), bias)
 
-                if full_precision and isinstance(self.weight, QuantizedTensor):
+                if not aimdo_managed and full_precision and isinstance(self.weight, QuantizedTensor):
                     from backend.bounded_mixed_linear import try_bounded_mixed_linear
                     bounded = try_bounded_mixed_linear(self, input, allow_lora=activation_loras is not None)
                     if bounded is not None:
@@ -494,11 +496,12 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
 
                 if weight_only_quant:
                     weight, bias, signal = weights_manual_cast(self, x=None, dtype=self.weight.dtype, device=input.device, bias_dtype=input.dtype, skip_weight_functions=activation_loras is not None)
-                    weight = weight.to(dtype=input.dtype)
                 else:
                     weight, bias, signal = weights_manual_cast(self, x=input, skip_weight_functions=activation_loras is not None)
 
                 with main_stream_worker(weight, bias, signal):
+                    if weight_only_quant:
+                        weight = weight.to(dtype=input.dtype)
                     region = "forge::quantized_linear" if isinstance(weight, QuantizedTensor) and not full_precision else "forge::linear"
                     with record_module_region(region, self, "compute"):
                         if full_precision and isinstance(weight, QuantizedTensor):

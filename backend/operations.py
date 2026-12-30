@@ -127,6 +127,14 @@ except Exception:
 # region Cast
 
 
+def aimdo_mapping_active(layer) -> bool:
+    """Cheap attribute-first check; imports the optional runtime only if mapped."""
+    if getattr(layer, "_aimdo_entry", None) is None:
+        return False
+    from backend import aimdo_runtime
+    return aimdo_runtime.is_managed(layer)
+
+
 def get_weight_and_bias(layer: torch.nn.Module) -> tuple[torch.Tensor, torch.Tensor]:
     """Forge-Specific Function for on-the-fly LoRA"""
 
@@ -194,6 +202,26 @@ def weights_manual_cast(
                 and getattr(layer, "_forge_demand_pin", False)):
             from backend.deferred_pins import ensure_demand_pin
             ensure_demand_pin(layer)
+
+    # AIMDO owns this CPU-offloaded native weight through a VBAR slot. A valid
+    # mapped page is reused directly; evicted/changed pages are repopulated by
+    # the residency manager, and fault/allocation failures leave this branch
+    # returning None so the ordinary transfer path below remains authoritative.
+    if (weight is None and target_device.type == "cuda"
+            and layer.weight is not None and layer.weight.device.type == "cpu"
+            and not weight_has_function and not bias_has_function
+            and not getattr(layer, "weight_function", None)
+            and not getattr(layer, "bias_function", None)
+            and (not torch.is_grad_enabled() or not getattr(layer.weight, "requires_grad", True))
+            and getattr(layer, "_aimdo_entry", None) is not None
+            and weight_args.get("dtype") in (None, layer.weight.dtype)
+            and (layer.bias is None or bias_args.get("dtype") in (None, layer.bias.dtype))):
+        from backend import aimdo_runtime
+        lease = aimdo_runtime.acquire(layer, target_device,
+                                      weight_args.get("dtype"), bias_args.get("dtype"))
+        if lease is not None:
+            weight, bias = lease.weight, lease.bias
+            return weight, bias, (None, weight, bias, lease)
 
     needs_offload_transfer = (
         weight is None and layer.weight is not None and layer.weight.device != target_device
@@ -283,21 +311,43 @@ _NATIVE_TORCH_LINEAR = torch.nn.functional.linear
 
 
 def main_stream_worker(weight, bias, offload_stream: tuple[torch.Stream, torch.Tensor, torch.Tensor]):
-    if offload_stream is None or offload_stream[0] is None:
+    if isinstance(offload_stream, tuple):
+        stream = offload_stream[0] if offload_stream else None
+        lease = offload_stream[3] if len(offload_stream) > 3 else None
+    else:
+        stream = offload_stream
+        lease = None
+    if stream is None and lease is None:
         return contextlib.nullcontext()
     return _main_stream_worker_offload(weight, bias, offload_stream)
 
 
 @contextlib.contextmanager
 def _main_stream_worker_offload(weight, bias, offload_stream):
+    if isinstance(offload_stream, tuple) and offload_stream:
+        stream = offload_stream[0]
+        weight_a = offload_stream[1] if len(offload_stream) > 1 else None
+        bias_a = offload_stream[2] if len(offload_stream) > 2 else None
+        lease = offload_stream[3] if len(offload_stream) > 3 else None
+    else:
+        stream, weight_a, bias_a, lease = offload_stream, None, None, None
     try:
         yield
     finally:
-        os, weight_a, bias_a = offload_stream
-        source = weight_a if weight_a is not None else bias_a
-        if source is not None:
-            with record_region("forge::weight_transfer_wait"):
-                os.wait_stream(memory_management.current_stream(source.device))
+        if stream is not None:
+            source = weight_a if weight_a is not None else bias_a
+            if source is not None:
+                with record_region("forge::weight_transfer_wait"):
+                    stream.wait_stream(memory_management.current_stream(source.device))
+        if lease is not None:
+            from backend import aimdo_runtime
+            release_stream = None
+            if getattr(lease.device, "type", None) == "cuda":
+                try:
+                    release_stream = torch.cuda.current_stream(lease.device)
+                except Exception:
+                    release_stream = None
+            aimdo_runtime.release(lease, release_stream)
 
 
 current_device: torch.device = None
@@ -326,6 +376,7 @@ class ForgeOperations:
             return None
 
         def forward(self, x):
+            aimdo_managed = aimdo_mapping_active(self)
             if self.weight_function and getattr(args, "experimental_complex_adapter_bypass", False):
                 from backend.complex_adapter_bypass import try_complex_linear
                 result = try_complex_linear(self, x)
@@ -341,12 +392,12 @@ class ForgeOperations:
                           and not torch.is_grad_enabled() and cache_dependencies_safe(self))
                 activation_loras = linear_activation_lora(self, allow_low_vram=native
                         and not getattr(self, "forge_force_cast_weights", False))
-            if self.parameters_manual_cast and getattr(args, "krea_comfy_memory", False):
+            if not aimdo_managed and self.parameters_manual_cast and getattr(args, "krea_comfy_memory", False):
                 from backend.file_backed_projection import try_file_backed_projection
                 streamed = try_file_backed_projection(self, x)
                 if streamed is not None:
                     return streamed
-            if self.parameters_manual_cast and getattr(args, "remaining_experiments", False):
+            if not aimdo_managed and self.parameters_manual_cast and getattr(args, "remaining_experiments", False):
                 from backend.ordinary_transfer import try_pooled_dense_linear
                 pooled = try_pooled_dense_linear(self, x, allow_lora=activation_loras is not None and native)
                 if pooled is not None:

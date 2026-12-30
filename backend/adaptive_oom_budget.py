@@ -98,6 +98,7 @@ class MemorySample:
     total: int
     allocated: int
     peak: int
+    reclaimable: int = 0
 
 
 def observed_growth(before, after):
@@ -137,7 +138,14 @@ def _sample(device):
         allocated = stats["allocated_bytes.all.current"]
         peak = stats["allocated_bytes.all.peak"]
         reusable = max(0, stats["reserved_bytes.all.current"] - stats["active_bytes.all.current"])
-        return MemorySample(min(total, clamp_physical_free(free, device) + reusable), total, allocated, peak)
+        reclaimable = 0
+        try:
+            from backend import aimdo_runtime
+            reclaimable = max(0, int(aimdo_runtime.reclaimable_bytes(device)))
+        except Exception:
+            reclaimable = 0
+        return MemorySample(min(total, clamp_physical_free(free, device) + reusable + reclaimable),
+                            total, allocated, peak, reclaimable)
     except (RuntimeError, AssertionError, KeyError, AttributeError):
         return None
 
@@ -291,8 +299,9 @@ def adaptive_reserve(patcher, memory=0, minimum=None, *, text, failure=None, pro
                            prior_request=state.request if state is not None else 0,
                            prior_headroom=before.available if before is not None else 0, retry=retry)
     if retry:
-        mm.logger.info("Adaptive CUDA reserve: %.0f MiB total (geometry %.0f, observed %.0f, failed allocation %.0f, usable %.0f MiB)",
+        mm.logger.info("Adaptive CUDA reserve: %.0f MiB total (geometry %.0f, observed %.0f, failed allocation %.0f, reclaimable VBAR %.0f, usable %.0f MiB)",
                        (reserve + overhead)/MIB, geometry/MIB, learned/MIB,
                        (signal.allocation if signal is not None else 0)/MIB,
+                       (sample.reclaimable if sample is not None else 0)/MIB,
                        sample.available/MIB if sample is not None else -1)
     return reserve

@@ -417,6 +417,17 @@ def forge_model_reload():
                 "Model switch: %.0f/%.0f MiB driver free, %.0f MiB PyTorch allocated, %.0f MiB reserved after teardown",
                 free / 1024**2, total / 1024**2,
                 torch.cuda.memory_allocated(device) / 1024**2, torch.cuda.memory_reserved(device) / 1024**2)
+            try:
+                from backend import aimdo_runtime
+                if aimdo_runtime.enabled(device):
+                    aimdo = aimdo_runtime.telemetry(device)
+                    memory_management.logger.info(
+                        "Model switch AIMDO: %.0f MiB VBAR resident, %.0f MiB reclaimable, %.0f MiB virtual",
+                        aimdo.get("resident_bytes", 0) / 1024**2,
+                        aimdo.get("reclaimable_vbar_bytes", 0) / 1024**2,
+                        aimdo.get("virtual_vbar_bytes", 0) / 1024**2)
+            except Exception:
+                pass
     timer.record("unload existing model")
 
     try:

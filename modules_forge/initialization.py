@@ -51,6 +51,12 @@ def initialize_forge():
         try_expandable_segments()
         startup_timer.record("expandable_segments")
 
+    from backend import aimdo_runtime
+
+    if args.aimdo:
+        aimdo_runtime.initialize_early(args)
+        startup_timer.record("aimdo early init")
+
     from backend import memory_management
 
     startup_timer.record("memory_management")
@@ -63,6 +69,10 @@ def initialize_forge():
     device = memory_management.get_torch_device()
     torch.zeros((1, 1)).to(device, torch.float32)
     memory_management.soft_empty_cache(force=True)
+
+    if args.aimdo:
+        aimdo_runtime.initialize_device(device)
+        startup_timer.record("aimdo device init")
 
     startup_timer.record("warmup")
 

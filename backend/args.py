@@ -19,6 +19,7 @@ parser.add_argument("--experimental-staged-weight-graphs", action="store_true", 
 parser.add_argument("--experimental-gds-checkpoint", action="store_true", help="With --experimental, use optional KvikIO/cuFile for eligible Linux CUDA checkpoint destinations")
 parser.add_argument("--experimental-complex-adapter-bypass", action="store_true", help="With --experimental, test factorized additive LoHa/LoKr linear execution instead of dense weight merging")
 parser.add_argument("--residency-plan", type=str, default=None, metavar="JSON", help="Optional trace-guided residency plan for the same checkpoint")
+parser.add_argument("--aimdo", action="store_true", help="Use optional comfy-aimdo VBAR weight residency for CPU-offloaded native weights. Requires comfy-aimdo 0.6.x, PyTorch 2.8+, CUDA 12.8+ and a single CUDA device; falls back to the existing backend if unavailable or if the device feasibility test fails")
 
 parser.add_argument("--text-enc-device", type=str, default=None, metavar="DEVICE", help='Set the device to load text encoder (e.g. "cuda:1")')
 parser.add_argument("--vae-device", type=str, default=None, metavar="DEVICE", help='Set the device to load VAE (e.g. "cuda:1")')

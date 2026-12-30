@@ -123,8 +123,10 @@ def ordinary_pool(device):
 
 def try_pooled_dense_linear(layer, x, *, allow_lora=False):
     from backend import memory_management
-    from backend.operations import ForgeOperations, _NATIVE_TORCH_LINEAR, _NATIVE_WEIGHTS_MANUAL_CAST, weights_manual_cast
+    from backend.operations import ForgeOperations, _NATIVE_TORCH_LINEAR, _NATIVE_WEIGHTS_MANUAL_CAST, aimdo_mapping_active, weights_manual_cast
     from backend.sampling.invariant_cache import cache_dependencies_safe
+    if aimdo_mapping_active(layer):
+        return None
     w, b = layer.weight, layer.bias
     if (type(layer) is not ForgeOperations.Linear
             or getattr(layer.forward, "__func__", None) is not ForgeOperations.Linear._forge_native_forward

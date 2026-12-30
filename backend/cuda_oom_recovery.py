@@ -157,6 +157,12 @@ def reclaim_cuda(device, *, engine=None):
     owners.clear()
     gc.collect()
     mm.soft_empty_cache(force=True)
+    try:
+        from backend import aimdo_runtime
+        if aimdo_runtime.enabled(device):
+            aimdo_runtime.reclaim(device, 1 << 62)
+    except Exception as error:
+        mm.logger.warning("AIMDO reclaim during CUDA OOM recovery failed: %s", error)
 
 
 def cleanup_terminal_oom(device, error, *, engine=None):

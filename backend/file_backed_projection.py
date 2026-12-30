@@ -38,6 +38,9 @@ def project_rows(x, weight, bias, rows, stage):
 def try_file_backed_projection(layer, x):
     from backend.single_gpu_fastpaths import single_gpu_flag
     from backend.krea_batch_policy import batch_guard_active, optional_failed
+    from backend.operations import aimdo_mapping_active
+    if aimdo_mapping_active(layer):
+        return None
     if (not single_gpu_flag("krea_comfy_memory") or batch_guard_active()
             or optional_failed("file_backed_projection")
             or type(x) is not torch.Tensor or not x.is_cuda or x.ndim < 2

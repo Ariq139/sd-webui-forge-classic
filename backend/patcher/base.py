@@ -627,6 +627,8 @@ class ModelPatcher:
         evict_bulk_graph(self.model)
         from backend.resident_denoiser_graph import discard_resident_graph
         discard_resident_graph(self.model)
+        from backend import aimdo_runtime
+        aimdo_runtime.close_patcher(self)
         # A failed load may have changed callbacks/manual-cast flags before
         # model_lowvram or the resident byte count has been published.
         self.model._forge_placement_incomplete = True
@@ -879,6 +881,20 @@ class ModelPatcher:
                     self.model.to(device_to)
                     mem_counter = self.model_size()
 
+        if device_to is not None and getattr(device_to, "type", None) == "cuda":
+            from backend import aimdo_runtime
+            if aimdo_runtime.enabled(device_to):
+                candidates = []
+                for name, module in self.model.named_modules():
+                    weight = getattr(module, "weight", None)
+                    if (weight is not None and getattr(weight, "device", None) is not None
+                            and weight.device.type == "cpu"
+                            and hasattr(module, "weight_function")
+                            and hasattr(module, "bias_function")):
+                        candidates.append((name, module))
+                if candidates:
+                    aimdo_runtime.prepare_patcher(self, device_to, candidates)
+
         # Patching copies and kernels run on the caller's current stream. Finish
         # them once before publishing residency, including transfers above.
         # Forward-time offload streams retain their own waits in operations.py.
@@ -917,6 +933,8 @@ class ModelPatcher:
         evict_bulk_graph(self.model)
         from backend.resident_denoiser_graph import discard_resident_graph
         discard_resident_graph(self.model)
+        from backend import aimdo_runtime
+        aimdo_runtime.close_patcher(self)
         if unpatch_weights:
             from backend.resident_placement import restore_all_shadows
             restore_all_shadows(self, device_to)

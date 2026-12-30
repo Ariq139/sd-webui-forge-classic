@@ -783,6 +783,15 @@ def free_memory(memory_required: float, device: torch.device, keep_loaded: list[
     from backend.prefetch_runtime import release_idle_prefetch
     from modules.batch_resources import current_bulk, evict_bulk_graph
     release_idle_prefetch()
+    if device.type == "cuda":
+        from backend import aimdo_runtime
+        if aimdo_runtime.enabled(device):
+            try:
+                deficit = memory_required - get_free_memory(device)
+                if deficit > 0:
+                    aimdo_runtime.reclaim(device, deficit, keep=tuple(keep_loaded or ()))
+            except Exception as error:
+                logger.warning("AIMDO reclaim before model placement failed: %s", error)
     reclaim_host_pins()
     bulk = current_bulk()
     if device.type == "cuda":
@@ -1002,6 +1011,9 @@ def _load_models_gpu_once(models, memory_required=0, force_patch_weights=False, 
                 from backend.prefetch_runtime import release_idle_prefetch
                 release_idle_prefetch()
                 if torch.cuda.mem_get_info(loaded.device)[0] > max(extra_mem, minimum_memory_required):
+                    from backend import aimdo_runtime
+                    if aimdo_runtime.enabled(loaded.device):
+                        aimdo_runtime.activate_patcher(loaded.model, loaded.device)
                     current_loaded_models.remove(loaded)
                     current_loaded_models.insert(0, loaded)
                     return
@@ -1088,6 +1100,11 @@ def _load_models_gpu_once(models, memory_required=0, force_patch_weights=False, 
 
         if vram_set_state is VRAMState.NO_VRAM or (UNET_ALWAYS_OFFLOAD and type(loaded_model.model).__name__.startswith("Unet")):
             lowvram_model_memory = 0.1
+
+        if getattr(torch_dev, "type", None) == "cuda":
+            from backend import aimdo_runtime
+            if aimdo_runtime.enabled(torch_dev):
+                aimdo_runtime.activate_patcher(model, torch_dev)
 
         try:
             loaded_model.model_load(lowvram_model_memory, force_patch_weights=force_patch_weights, force_full_load=force_full_load)

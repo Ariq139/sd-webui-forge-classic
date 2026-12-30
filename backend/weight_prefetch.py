@@ -332,6 +332,12 @@ class WeightPrefetch:
         for module in self._modules(block):
             if module in cached_modules or module in skip:
                 continue
+            if getattr(module, "_aimdo_entry", None) is not None:
+                from backend import aimdo_runtime
+                if aimdo_runtime.is_managed(module):
+                    # The mapped VBAR path owns this CPU-offloaded weight;
+                    # never stage a duplicate ordinary H2D copy for it.
+                    continue
             source = getattr(module, "weight", None)
             if (not isinstance(source, torch.Tensor) or source.device.type != "cpu"
                     or getattr(module, "bias_function", None)
@@ -672,7 +678,13 @@ def weight_prefetch_scope(device, options, enabled=True, *, owner=None, signatur
 
 def take_prefetched_weight(module, source, device, dtype):
     state = _ACTIVE.get()
-    return None if state is None else state.take(module, source, device, dtype)
+    if state is None:
+        return None
+    if getattr(module, "_aimdo_entry", None) is not None:
+        from backend import aimdo_runtime
+        if aimdo_runtime.is_managed(module):
+            return None
+    return state.take(module, source, device, dtype)
 
 
 def mark_native_prefetch_consumed(module):
