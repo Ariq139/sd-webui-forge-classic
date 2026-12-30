@@ -6,7 +6,7 @@ from contextlib import nullcontext
 from typing import Optional, Tuple
 
 import torch
-from backend.stage_runtime import run_stage
+from backend.execution.stages.stage_runtime import run_stage
 import torch.nn as nn
 import torch.nn.functional as F
 from einops import repeat
@@ -154,14 +154,14 @@ class FeedForward(nn.Module):
             from backend.operations_mixed_precision import try_native_int8_input_act
             if cache_dependencies_safe(self):
                 if single_gpu_flag("krea_comfy_memory"):
-                    from backend.bounded_native_mlp import try_mlp
+                    from backend.ops.bounded_native_mlp import try_mlp
                     bounded = try_mlp(self, hidden_states, (self.net[0].proj,), self.net[2],
                                       lambda value: self.net[1](F.gelu(value, approximate="tanh")),
                                       3 * getattr(self.net[0].proj, "out_features", 0))
                     if bounded is not None:
                         return bounded
                 from backend.operations import ForgeOperations
-                from backend.tokenwise_workspace import try_tokenwise
+                from backend.execution.workspace.tokenwise_workspace import try_tokenwise
                 if all(type(layer) in (nn.Linear, ForgeOperations.Linear) for layer in (self.net[0].proj, self.net[2])):
                     bounded = try_tokenwise(hidden_states, self.net[2].out_features,
                         3 * self.net[0].proj.out_features, (self,),
@@ -433,8 +433,8 @@ class QwenImageTransformer2DModel(nn.Module):
         return hidden_states, repeat(img_ids, "h w c -> b (h w) c", b=bs), orig_shape
 
     def forward(self, x, timesteps, context, attention_mask=None, guidance: torch.Tensor = None, transformer_options={}, control=None, **kwargs):
-        from backend.extended_stage_graphs import requested, try_qwen_graph
-        from backend.stage_runtime import try_stage_graph
+        from backend.execution.stages.extended_stage_graphs import requested, try_qwen_graph
+        from backend.execution.stages.stage_runtime import try_stage_graph
         stage_graph = requested(self, transformer_options, attention_mask is None and control is None and not kwargs)
         timestep = timesteps
         encoder_hidden_states = context
@@ -477,7 +477,7 @@ class QwenImageTransformer2DModel(nn.Module):
         del ids, txt_ids, img_ids
 
         hidden_states = self.img_in(hidden_states)
-        from backend.cross_model_invariants import native_text_cache
+        from backend.execution.stages.cross_model_invariants import native_text_cache
         from backend.single_gpu_fastpaths import single_gpu_flag
         if (single_gpu_flag("krea_comfy_memory") and type(self) is QwenImageTransformer2DModel
                 and getattr(self.forward, "__func__", None) is _NATIVE_QWEN_FORWARD

@@ -3,7 +3,7 @@ import diskcache
 import os
 
 from modules.paths import data_path
-from backend.file_identity import file_identity
+from backend.loading.storage.file_identity import file_identity
 
 cache_lock = threading.Lock()
 cache_dir = os.environ.get("SD_WEBUI_CACHE_DIR", os.path.join(data_path, "cache"))

@@ -1,7 +1,7 @@
 # https://github.com/Anzhc/anzhc-qwen2d-comfyui/blob/main/qwen2d_arch.py
 
 import torch
-from backend.vae_stage_prefetch import run_vae_stage
+from backend.vae.transfer.vae_stage_prefetch import run_vae_stage
 import torch.nn as nn
 import torch.nn.functional as F
 from diffusers.configuration_utils import ConfigMixin, register_to_config

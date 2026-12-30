@@ -1,7 +1,7 @@
 import torch
 
 from backend.performance import record_region
-from backend.preparation_timing import phase, finish_preparation
+from backend.performance.preparation_timing import phase, finish_preparation
 from backend.sampling.reconstruction_cache import ReconstructionCache, condition_source_key
 from backend.single_gpu_fastpaths import schedule_options_safe, single_gpu_flag
 from backend.sampling.sampling_function import sampling_function, should_skip_unconditional

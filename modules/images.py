@@ -724,7 +724,7 @@ def save_image(image, path, basename, seed=None, prompt=None, extension="png", i
         path = os.path.join(path, dirname)
 
     os.makedirs(path, exist_ok=True)
-    from modules.batch_resources import current_bulk, image_bytes
+    from modules.generation.batch.batch_resources import current_bulk, image_bytes
     bulk = current_bulk()
     deferred = (allow_async and bulk is not None and image.mode == "RGB"
                 and extension.lower() == "png" and not grid and forced_filename is None
@@ -817,7 +817,7 @@ def save_image(image, path, basename, seed=None, prompt=None, extension="png", i
                 without_extension = f"{filename_without_extension}-{n}"
                 filename = without_extension + extension
         if retain:
-            from modules.gallery_storage import publish_unique_png, preserve_before_overwrite
+            from modules.generation.outputs.gallery_storage import publish_unique_png, preserve_before_overwrite
             reference = publish_unique_png(temp_file_path, filename, image_to_save)
             if reference is not None:
                 return without_extension, reference

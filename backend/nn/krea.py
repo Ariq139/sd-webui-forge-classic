@@ -20,16 +20,16 @@ from backend.nn.flux import EmbedND, timestep_embedding, run_native_mlp
 from backend.operations import repeat_kv_for_gqa
 from backend.performance import record_region
 from backend.quant_ops import ck
-from backend.weight_prefetch import weight_prefetch_scope
-from backend.stage_runtime import run_stage
-from backend.activation_quantization import shared_activation_scope
-from backend.fused_pointwise import silu_gate, fusion_enabled
+from backend.memory.transfer.weight_prefetch import weight_prefetch_scope
+from backend.execution.stages.stage_runtime import run_stage
+from backend.quantization.layouts.activation_quantization import shared_activation_scope
+from backend.kernels.fusion.fused_pointwise import silu_gate, fusion_enabled
 from backend.sampling.krea_cache import cached_krea_text_features
 from backend.sampling.invariant_cache import cached_invariant, cache_dependencies_safe, invariants_enabled, retain_reference_sources
 from backend.single_gpu_fastpaths import device_flag, single_gpu_flag, reference_signature
 from backend.operations_mixed_precision import try_native_int8_input_act
-from backend.native_gqa import try_compact_gqa
-from backend.gate_up_packing import try_packed_gate_up, try_packed_projection_group
+from backend.kernels.attention.native_gqa import try_compact_gqa
+from backend.quantization.packing.gate_up_packing import try_packed_gate_up, try_packed_projection_group
 from backend.utils import pad_to_patch_size
 
 
@@ -136,8 +136,8 @@ _NATIVE_TEXT_HEAD_FORWARD = nn.Sequential.forward
 
 def run_krea_text_head(model, x):
     head = model.txtmlp
-    from backend.krea_txt2img import current_text_sampling
-    from backend.krea_batch_policy import batch_guard_active
+    from backend.model_specific.krea.krea_txt2img import current_text_sampling
+    from backend.model_specific.krea.krea_batch_policy import batch_guard_active
     if (not single_gpu_flag("krea_comfy_memory") or batch_guard_active()
             or type(model) is not SingleStreamDiT or type(head) is not nn.Sequential
             or len(head) != 4 or getattr(head.forward, "__func__", None) is not _NATIVE_TEXT_HEAD_FORWARD
@@ -194,14 +194,14 @@ class SwiGLU(nn.Module):
         self.down = nn.Linear(mlpdim, features, bias=bias)
 
     def forward(self, x, *, residual=None, residual_scale=None):
-        from backend.krea_txt2img import current_text_sampling, try_bounded_swiglu, owned_swiglu
+        from backend.model_specific.krea.krea_txt2img import current_text_sampling, try_bounded_swiglu, owned_swiglu
         text_only = type(self) is SwiGLU and current_text_sampling() is not None
         if text_only:
             bounded = try_bounded_swiglu(self, x)
             if bounded is not None:
                 return bounded if residual is None else residual.addcmul_(residual_scale, bounded)
         if type(self) is SwiGLU and single_gpu_flag("krea_comfy_memory"):
-            from backend.bounded_native_mlp import try_mlp
+            from backend.ops.bounded_native_mlp import try_mlp
             bounded = try_mlp(self, x, (self.gate, self.up), self.down,
                               lambda gate, up: silu_gate(gate, up) if fusion_enabled(gate) else F.silu(gate).mul_(up),
                               4 * getattr(self.gate, "out_features", 0))
@@ -252,7 +252,7 @@ class Attention(nn.Module):
     def forward(self, x, freqs=None, mask=None, transformer_options={}, *, query_start=0, input_norm=None):
         packed = None
         if input_norm is not None:
-            from backend.gate_up_packing import try_packed_rms_projection_group
+            from backend.quantization.packing.gate_up_packing import try_packed_rms_projection_group
             packed = try_packed_rms_projection_group(x, input_norm, self.wq, self.wk, self.wv, self.gate)
             if packed is None:
                 x = input_norm(x)
@@ -287,7 +287,7 @@ class Attention(nn.Module):
                 out = try_compact_gqa(q, k, v, mask, transformer_options, flash=flash_gqa,
                                       rectangular = bool(query_start))
             if out is None:
-                from backend.native_gqa import ck_gqa_eligible
+                from backend.kernels.attention.native_gqa import ck_gqa_eligible
                 if (type(self) is Attention and ck_gqa_eligible(
                         attention_function, q, k, v, mask, transformer_options,
                         rectangular = bool(query_start))):
@@ -304,11 +304,11 @@ class Attention(nn.Module):
                         transformer_options = transformer_options)
             return out
 
-        from backend.krea_batch_policy import batch_guard_active, native_first
-        from backend.krea_txt2img import current_text_sampling, bounded_attention_after_oom
+        from backend.model_specific.krea.krea_batch_policy import batch_guard_active, native_first
+        from backend.model_specific.krea.krea_txt2img import current_text_sampling, bounded_attention_after_oom
         text_only = current_text_sampling() is not None
         if (batch_guard_active() or text_only) and type(self) is Attention and attention_function is attention_pytorch:
-            from backend.native_gqa import compatible_gqa, grouped_attention
+            from backend.kernels.attention.native_gqa import compatible_gqa, grouped_attention
             if compatible_gqa(q, k, v, mask, transformer_options, rectangular=bool(query_start)):
                 from backend import memory_management
                 def bounded():
@@ -324,7 +324,7 @@ class Attention(nn.Module):
         else:
             out = native_attention()
         if text_only:
-            from backend.krea_txt2img import gated_attention_output
+            from backend.model_specific.krea.krea_txt2img import gated_attention_output
             gated = gated_attention_output(out, gate)
             if gated is not None:
                 return self.wo(gated)
@@ -395,7 +395,7 @@ class TextFusionTransformer(nn.Module):
     def forward(self, x, mask=None, transformer_options={}):
         b, l, n, d = x.shape
         x = x.reshape(b * l, n, d)
-        from backend.krea_txt2img import try_bounded_text_fusion
+        from backend.model_specific.krea.krea_txt2img import try_bounded_text_fusion
         bounded = try_bounded_text_fusion(self, x, transformer_options)
         if bounded is None:
             for block in self.layerwise_blocks:
@@ -432,9 +432,9 @@ class SingleStreamBlock(nn.Module):
                 and single_gpu_flag("krea_comfy_memory") and x.shape[0] == 1
                 and x.is_cuda and not torch.cuda.is_current_stream_capturing()
                 and not torch.is_grad_enabled()):
-            from backend.krea_txt2img import current_text_sampling
-            from backend.krea_batch_policy import batch_guard_active
-            from backend.operations_lora import native_weight_only_int8
+            from backend.model_specific.krea.krea_txt2img import current_text_sampling
+            from backend.model_specific.krea.krea_batch_policy import batch_guard_active
+            from backend.ops.lora import native_weight_only_int8
             state = current_text_sampling()
             if (state is not None and state.immutable() and not batch_guard_active()
                     and native_weight_only_int8(self.mlp.down) and self.mlp.down.weight.device == x.device
@@ -514,12 +514,12 @@ class SingleStreamDiT(nn.Module):
         )
 
     def forward(self, x, timesteps, context, attention_mask=None, transformer_options={}, **kwargs):
-        from backend.krea_batch_policy import batch_guard, limited_krea_batch
+        from backend.model_specific.krea.krea_batch_policy import batch_guard, limited_krea_batch
         guarded = (not torch.is_grad_enabled() and not self.training
                    and not torch.compiler.is_compiling() and not torch.cuda.is_current_stream_capturing()
                    and limited_krea_batch(self, x.shape, x.device)) if x.is_cuda else False
         from backend.args import args
-        from backend.performance_profile import feature_value
+        from backend.performance.performance_profile import feature_value
         bounded = (guarded and x.dtype in (torch.float16, torch.bfloat16)
                    and any(feature_value(args, name) for name in ("weight_prefetch_mib", "shared_activation_quantization",
                                                                     "pack_int8_qkv", "pack_int8_gate_up"))
@@ -599,7 +599,7 @@ class SingleStreamDiT(nn.Module):
             t = run_native_mlp(self.tmlp, timestep_embedding(timesteps, self.tdim).unsqueeze(1).to(img.dtype))
             return t, self.tproj(t)
 
-        from backend.krea_txt2img_cache import persistent_outputs
+        from backend.model_specific.krea.krea_txt2img_cache import persistent_outputs
         t, tvec = persistent_outputs(self, "modulation", timesteps, transformer_options,
                                       (self.tmlp, self.tproj), compute_modulation,
                                       geometry = (img.dtype, self.tdim))
@@ -645,23 +645,23 @@ class SingleStreamDiT(nn.Module):
         # Reference edits are admitted only on the audited immutable native path.
         edit_prefetch = (_edit and ref_key is not None and type(self) is SingleStreamDiT
                          and single_gpu_flag("krea_edit_prefetch") and cache_dependencies_safe(self))
-        from backend.krea_batch_policy import batch_workspace, bounded_batch_active
+        from backend.model_specific.krea.krea_batch_policy import batch_workspace, bounded_batch_active
         workspace = nullcontext()
         if bounded_batch_active() and not shard and not _edit and len(self.blocks):
             rows = combined.numel() // combined.shape[-1]
             workspace = batch_workspace(combined.device, rows, combined.shape[-1],
                                         max(block.mlp.gate.out_features for block in self.blocks),
                                         combined.element_size())
-        from backend.krea_txt2img import current_text_sampling, activation_scratch_scope, experiment
-        from backend.resident_denoiser_graph import krea_graph_plan, try_krea_span_graph, graph_replay_ready
-        from backend.graph_span_policy import span_replay_prefetch
+        from backend.model_specific.krea.krea_txt2img import current_text_sampling, activation_scratch_scope, experiment
+        from backend.memory.residency.resident_denoiser_graph import krea_graph_plan, try_krea_span_graph, graph_replay_ready
+        from backend.execution.graphs.graph_span_policy import span_replay_prefetch
         text_state = current_text_sampling()
         native_text = text_state is not None and text_state.model is self and not _edit and not shard
         graph_span = krea_graph_plan(self, combined, transformer_options) if native_text else None
         coexist = native_text and experiment("krea_comfy_memory")
         ordinary = graph_span is None or coexist
         scratch_enabled = native_text and ordinary and experiment("krea_txt2img_bounded_swiglu")
-        from backend.krea_txt2img import final_image_queries
+        from backend.model_specific.krea.krea_txt2img import final_image_queries
         image_only = native_text and ordinary and final_image_queries(self, combined, txtlen, transformer_options)
         with workspace, activation_scratch_scope(scratch_enabled), weight_prefetch_scope(
                 combined.device, transformer_options,
@@ -679,7 +679,7 @@ class SingleStreamDiT(nn.Module):
                             and m.weight.device.type == "cpu" for m in block.modules())
                         for block in self.blocks)
                 prefetch.krea_offloaded = text_state.prefetch_offloaded
-                from backend.krea_batch_policy import workspace_margin
+                from backend.model_specific.krea.krea_batch_policy import workspace_margin
                 prefetch.krea_live_margin = workspace_margin(combined.numel() // combined.shape[-1],
                     combined.shape[-1], max(block.mlp.gate.out_features for block in self.blocks),
                     combined.element_size()) or 0

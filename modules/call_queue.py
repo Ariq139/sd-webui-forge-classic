@@ -85,7 +85,7 @@ def wrap_gradio_gpu_call(func, extra_outputs=None, *, result_tab=None):
     @wraps(func)
     def wrapped(*args, **kwargs):
         nonlocal cleanup_complete
-        from modules.ui_result_recovery import public_task, reserved_task_id, recovery_ttl, DEFAULT_RECOVERY_MINUTES
+        from modules.interface.ui_result_recovery import public_task, reserved_task_id, recovery_ttl, DEFAULT_RECOVERY_MINUTES
         token = args[0] if result_tab is not None and args else None
         recovered_id = public_task(token)
         if recovered_id is not None:
@@ -101,7 +101,7 @@ def wrap_gradio_gpu_call(func, extra_outputs=None, *, result_tab=None):
         # The shared memory monitor, last_exception and GPU state are owned
         # by the serialized request, including the final performance report.
         with queue_lock:
-            from modules.completed_gallery import gallery as completed_gallery
+            from modules.generation.outputs.completed_gallery import gallery as completed_gallery
             cleanup_complete = False
             main_thread.last_exception = None
             # Only a capability-bearing built-in UI request owns this ledger.
@@ -121,7 +121,7 @@ def wrap_gradio_gpu_call(func, extra_outputs=None, *, result_tab=None):
 
     @wraps(func)
     def deliver(*args, **kwargs):
-        from modules.ui_result_recovery import public_task, receipt, results, recovery_ttl, DEFAULT_RECOVERY_MINUTES, NO_SUBMIT
+        from modules.interface.ui_result_recovery import public_task, receipt, results, recovery_ttl, DEFAULT_RECOVERY_MINUTES, NO_SUBMIT
         token = args[0] if args else None
         if token == NO_SUBMIT:
             import gradio as gr
@@ -141,8 +141,8 @@ def wrap_gradio_gpu_call(func, extra_outputs=None, *, result_tab=None):
                 # Recovery bookkeeping must not invalidate an ordinary result.
                 logging.getLogger(__name__).exception("Failed to retain generation result")
                 results.finish(token, result_tab, None, ttl=recovery_ttl(getattr(shared.opts, "forge_recovery_minutes", DEFAULT_RECOVERY_MINUTES)))
-        from modules.mobile_gallery import paginated_token, page_result
-        from modules.ui_result_recovery import resolve_delivery_gallery
+        from modules.generation.outputs.mobile_gallery import paginated_token, page_result
+        from modules.interface.ui_result_recovery import resolve_delivery_gallery
         page = None
         if paginated_token(token):
             result, page = page_result(result, retained=results.status(token, result_tab) == "ready")

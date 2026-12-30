@@ -322,7 +322,7 @@ class MLP(nn.Module):
 
     def forward(self, x):
         if type(self) is MLP and single_gpu_flag("remaining_experiments"):
-            from backend.bounded_execution import try_resident_mlp
+            from backend.ops.bounded_execution import try_resident_mlp
             bounded = try_resident_mlp(self, x)
             if bounded is not None:
                 return bounded
@@ -437,9 +437,9 @@ class TransformerBlockGemma2(nn.Module):
 
 
 from backend.single_gpu_fastpaths import requested_layer_stop, single_gpu_flag
-from backend.hidden_state_assembly import HiddenStateAssembly, hidden_state_count
-from backend.activation_quantization import shared_activation_scope
-from backend.gate_up_packing import try_packed_projection_group, try_packed_gate_up
+from backend.execution.workspace.hidden_state_assembly import HiddenStateAssembly, hidden_state_count
+from backend.quantization.layouts.activation_quantization import shared_activation_scope
+from backend.quantization.packing.gate_up_packing import try_packed_projection_group, try_packed_gate_up
 from backend.sampling.invariant_cache import cache_dependencies_safe
 
 
@@ -586,7 +586,7 @@ class Llama2_(nn.Module):
             intermediate = assembled()
 
         if intermediate is not None and final_layer_norm_intermediate and self.norm is not None:
-            from backend.bounded_execution import try_owned_intermediate_norm
+            from backend.ops.bounded_execution import try_owned_intermediate_norm
             normalized = try_owned_intermediate_norm(intermediate, self.norm)
             intermediate = self.norm(intermediate) if normalized is None else normalized
 
@@ -830,7 +830,7 @@ class Qwen35_9BConfig:
     rope_scale = None
 
 
-from backend.bounded_execution import torch_chunk_gated_delta_rule
+from backend.ops.bounded_execution import torch_chunk_gated_delta_rule
 
 
 class GatedDeltaNet(nn.Module):
@@ -885,7 +885,7 @@ class GatedDeltaNet(nn.Module):
         query = query.reshape(batch_size, seq_len, self.num_key_heads, self.key_head_dim)
         key = key.reshape(batch_size, seq_len, self.num_key_heads, self.key_head_dim)
         value = value.reshape(batch_size, seq_len, self.num_value_heads, self.value_head_dim)
-        from backend.bounded_execution import bounded_delta_rule, delta_admitted
+        from backend.ops.bounded_execution import bounded_delta_rule, delta_admitted
         if delta_admitted(self, query):
             # Repeat heads only inside the bounded recurrent groups.
             core_attn_out, _ = bounded_delta_rule(torch_chunk_gated_delta_rule, query, key, value, g, beta)
@@ -1086,7 +1086,7 @@ class Qwen35Transformer(nn.Module):
             intermediate = all_intermediate.finish() if direct else torch.cat(all_intermediate, dim=1)
 
         if intermediate is not None and final_layer_norm_intermediate and self.norm is not None:
-            from backend.bounded_execution import try_owned_intermediate_norm
+            from backend.ops.bounded_execution import try_owned_intermediate_norm
             normalized = try_owned_intermediate_norm(intermediate, self.norm)
             intermediate = self.norm(intermediate) if normalized is None else normalized
 

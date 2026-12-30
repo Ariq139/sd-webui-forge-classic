@@ -12,7 +12,7 @@ import torch
 from backend import memory_management
 from backend.args import dynamic_args
 from backend.loader import forge_loader
-from backend.preparation_timing import phase, timed
+from backend.performance.preparation_timing import phase, timed
 from modules import cache, errors, extra_networks, hashes, modelloader, paths, processing, script_callbacks, sd_unet, sd_vae, shared  # noqa
 from modules.prompt_parser import DictWithShape, SdConditioning  # noqa
 from modules.shared import cmd_opts, opts
@@ -213,7 +213,7 @@ _NATIVE_MODEL_HASH = model_hash
 
 @lru_cache(maxsize=4096)
 def _legacy_hash_for_identity(identity):
-    from backend.file_identity import file_identity
+    from backend.loading.storage.file_identity import file_identity
 
     value = _NATIVE_MODEL_HASH(identity[0])
     if file_identity(identity[0]) != identity:
@@ -225,7 +225,7 @@ def _indexed_model_hash(filename):
     # Keep the public legacy hash function and extension replacements intact.
     if model_hash is not _NATIVE_MODEL_HASH:
         return model_hash(filename)
-    from backend.file_identity import file_identity
+    from backend.loading.storage.file_identity import file_identity
 
     return _legacy_hash_for_identity(file_identity(filename))
 
@@ -312,9 +312,9 @@ model_data = SdModelData()
 
 
 def _retire_forge_model(*, reset_references=False):
-    from backend.pipeline_transition import clear_model_transition
-    from backend.cuda_oom_recovery import release_retry_memory
-    from modules.model_reload_lifecycle import clear_conditioning_lists, retire_engine
+    from backend.memory.placement.pipeline_transition import clear_model_transition
+    from backend.memory.recovery.cuda_oom_recovery import release_retry_memory
+    from modules.model_management.switching.model_reload_lifecycle import clear_conditioning_lists, retire_engine
 
     # Cache/schedule cleanup can itself release the last strong reference
     # to a clone. Keep every currently tracked patcher through offload.
@@ -341,7 +341,7 @@ def _retire_forge_model(*, reset_references=False):
 
 
 def unload_model_weights(*args, include_native=True, **kwargs):
-    from modules_forge.native_runtime import unload_native_pipelines
+    from modules_forge.native.native_runtime import unload_native_pipelines
 
     failures = unload_native_pipelines(sys.modules) if include_native else []
     _retire_forge_model()
@@ -443,9 +443,9 @@ def forge_model_reload():
     dynamic_args.forge_unet_storage_dtype = model_data.forge_loading_parameters.get("unet_storage_dtype", None)
     dynamic_args.embedding_dir = cmd_opts.embeddings_dir
 
-    from modules.model_reload_lifecycle import load_with_cuda_retry
-    from backend.cuda_oom_recovery import is_cuda_allocation_oom, reclaim_cuda, retry_environment, cleanup_terminal_oom
-    from backend.memory_errors import fatal_cuda_error
+    from modules.model_management.switching.model_reload_lifecycle import load_with_cuda_retry
+    from backend.memory.recovery.cuda_oom_recovery import is_cuda_allocation_oom, reclaim_cuda, retry_environment, cleanup_terminal_oom
+    from backend.memory.recovery.memory_errors import fatal_cuda_error
 
     def retry_eligible():
         return retry_environment(memory_management.get_torch_device())

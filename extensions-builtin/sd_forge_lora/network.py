@@ -3,7 +3,7 @@ from typing import Final
 
 from modules import cache, errors, hashes, sd_models, shared
 from modules_forge.presets import PresetArch
-from backend.file_identity import file_identity
+from backend.loading.storage.file_identity import file_identity
 
 SD_VERSION: Final[list[str]] = ["Unknown"] + PresetArch.choices()
 

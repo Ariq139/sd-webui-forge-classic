@@ -62,10 +62,10 @@ def merge_lora_to_weight(patches: list[tuple], weight: torch.Tensor, key: str, c
             output = None
             if (identity_function and offset is None and strength_model == 1.0
                     and single_gpu_flag("krea_comfy_memory")):
-                from backend.kitchen_adapter_fusion import try_adapter_merge
+                from backend.adapters.fusion.kitchen_adapter_fusion import try_adapter_merge
                 output = try_adapter_merge(weight, v, strength, computation_dtype)
                 if output is None:
-                    from backend.bounded_complex_adapter import try_bounded_complex_merge
+                    from backend.adapters.fusion.bounded_complex_adapter import try_bounded_complex_merge
                     output = try_bounded_complex_merge(weight, v, strength, computation_dtype)
             if output is not None:
                 weight = output

@@ -39,7 +39,7 @@ ver = importlib.metadata.version("comfy-kitchen")
 
 print(f"Comfy-Kitchen {ver}:", {k: v["available"] and not v["disabled"] for k, v in ck.list_backends().items()})
 
-from . import float
+from backend import float
 
 # region Layouts
 

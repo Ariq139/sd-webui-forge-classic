@@ -117,7 +117,7 @@ def native_text_path(engine, patcher):
 def text_placement(engine, patcher, *, prompts=None, conservative=False):
     from backend import memory_management as mm
     from backend.single_gpu_fastpaths import device_flag
-    from backend.placement_scope import applied_scope, build_scope
+    from backend.memory.placement.placement_scope import applied_scope, build_scope
     from backend.args import args
 
     if (patcher.load_device.type != "cuda" or patcher.offload_device.type != "cpu"
@@ -129,10 +129,10 @@ def text_placement(engine, patcher, *, prompts=None, conservative=False):
     # the next encode's original reserve is available without eviction.
     if (not applied_scope(patcher.model) and patcher.current_device == patcher.load_device
             and patcher.loaded_size() >= patcher.model_size() and mm.host_pressure_level() == 0):
-        from backend.krea_batch_policy import conditioning_reserve
+        from backend.model_specific.krea.krea_batch_policy import conditioning_reserve
         reserve = None if conservative else conditioning_reserve(
             prompts, max(0, mm.minimum_inference_memory() - mm.extra_reserved_memory()))
-        from backend.adaptive_oom_budget import text_workspace
+        from backend.memory.recovery.adaptive_oom_budget import text_workspace
         required = text_workspace(patcher, prompts, memory=reserve or 0)
         if torch.cuda.mem_get_info(patcher.load_device)[0] >= required:
             return ()
@@ -151,7 +151,7 @@ def cache_signature(engine, patcher, *, image_conditioning=False, conservative=F
     from backend.args import args
     from modules.shared import opts
     from backend.single_gpu_fastpaths import single_gpu_flag, device_flag
-    from modules.lora_schedule import blocks_parallel
+    from modules.generation.conditioning.lora_schedule import blocks_parallel
     if (blocks_parallel() or not opts.persistent_cond_cache or image_conditioning or conservative or patcher.load_device.type != "cuda"
             or getattr(args, "deterministic", False)
             or getattr(args, "krea_text_int8_activations", False)

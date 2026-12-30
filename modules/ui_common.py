@@ -361,7 +361,7 @@ def create_output_panel(tabname, outdir, toprow=None):
                         button, request, tabname, destination, paste_field_names)
 
                 def save_completed(raw, make_zip=False):
-                    from modules.completed_gallery import selected_entry, decode_selected, thumbnail_slots
+                    from modules.generation.outputs.completed_gallery import selected_entry, decode_selected, thumbnail_slots
                     from PIL import Image
                     entry = selected_entry(raw, tabname)
                     if not thumbnail_slots.acquire(blocking=False):

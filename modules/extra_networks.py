@@ -110,7 +110,7 @@ def activate(p, extra_network_data):
     activate for all remaining registered networks with an empty argument list"""
 
     from modules.scripts import ScriptInputError
-    from modules.lora_schedule import is_schedule
+    from modules.generation.conditioning.lora_schedule import is_schedule
 
     if "lora" not in extra_network_registry and any(
             len(params.positional) > 1 and is_schedule(params.positional[1])

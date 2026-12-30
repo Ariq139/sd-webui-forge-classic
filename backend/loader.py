@@ -34,7 +34,7 @@ from backend.diffusion_engine.sdxl import StableDiffusionXL, StableDiffusionXLRe
 from backend.diffusion_engine.wan import Wan
 from backend.diffusion_engine.zimage import ZImage
 from backend.logging import setup_logger
-from backend.preparation_timing import phase, timed
+from backend.performance.preparation_timing import phase, timed
 from backend.operations import using_forge_operations
 from backend.state_dict import (
     convert_quantization,
@@ -1125,7 +1125,7 @@ def split_state_dict(path: os.PathLike, additional_state_dicts: list[os.PathLike
             # Both native eager loading and the audited metadata reader can
             # reuse the original descriptor/tensor map during format fallback.
             import huggingface_guess
-            from backend.checkpoint_detection import detect_checkpoint_once
+            from backend.loading.storage.checkpoint_detection import detect_checkpoint_once
             sd, metadata, guess = detect_checkpoint_once(path, load_file, convert_quantization,
                                                          preprocess_state_dict, huggingface_guess.guess,
                                                          convert_diffusers_mmdit, phase)
@@ -1227,7 +1227,7 @@ def _forge_loader_from_components(state_dicts, estimated_config, sd: os.PathLike
             lib_name, cls_name = v
             component_sd = state_dicts.pop(component_name, None)
             if metadata_plan:
-                from backend.metadata_checkpoint import (dense_component_streaming_supported,
+                from backend.loading.checkpoint.metadata_checkpoint import (dense_component_streaming_supported,
                                                          dense_t5_streaming_supported,
                                                          marked_component_streaming_supported, materialize_component)
                 from backend.single_gpu_fastpaths import single_gpu_flag
@@ -1297,7 +1297,7 @@ def _forge_loader_from_components(state_dicts, estimated_config, sd: os.PathLike
 def forge_loader(sd: os.PathLike, additional_state_dicts: list[os.PathLike] = None) -> "ForgeDiffusionEngine":
     """Load a checkpoint through Forge's normal component loader."""
     from backend.single_gpu_fastpaths import single_gpu_flag
-    from backend.metadata_checkpoint import MetadataCheckpoint, MetadataPlanUnsupported, component_metadata_supported
+    from backend.loading.checkpoint.metadata_checkpoint import MetadataCheckpoint, MetadataPlanUnsupported, component_metadata_supported
     files = [sd, *(additional_state_dicts if isinstance(additional_state_dicts, list) else [])]
     suffixes = [os.path.splitext(str(path).lower())[1] for path in files]
     safe_suffixes = (".safetensors", ".sft")

@@ -55,7 +55,7 @@ def can_reuse_job_allocator():
     if torch_gc is not _NATIVE_TORCH_GC or not torch.cuda.is_initialized():
         return False
     from backend.single_gpu_fastpaths import single_gpu_flag
-    from modules.batch_resources import keep_idle_allocator
+    from modules.generation.batch.batch_resources import keep_idle_allocator
 
     if (not single_gpu_flag("memory_safeguards") or device.type != "cuda"
             or torch.version.hip is not None or memory_management.DISABLE_SMART_MEMORY

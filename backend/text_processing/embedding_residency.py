@@ -49,7 +49,7 @@ def cpu_parts(tensor):
         if type(tensor) is ParameterGGUF and tensor.data.is_contiguous():
             return (tensor.data,)
         return None
-    from backend.quantized_storage import packed_storage
+    from backend.quantization.layouts.quantized_storage import packed_storage
     storage = packed_storage(tensor)
     return storage.parts if storage is not None else None
 
@@ -90,13 +90,13 @@ def table_kind(layer):
             or layer.weight.requires_grad or layer.weight.grad is not None
             or tuple(layer.weight.shape) != (layer.num_embeddings, layer.embedding_dim)):
         return None
-    from backend.embedding_rows import mixed_row_source
+    from backend.quantization.layouts.embedding_rows import mixed_row_source
     return "packed" if mixed_row_source(layer, resident_equivalent=True) is not None else None
 
 
 def independent_table(root, weight):
     """Reject tied parameters and different tensor views of every CPU table part."""
-    from backend.storage_identity import storage_keys
+    from backend.memory.transfer.storage_identity import storage_keys
     keys = storage_keys(weight, resolver=cpu_parts)
     if not keys or len(set(keys)) != len(keys):
         return False
@@ -140,8 +140,8 @@ def tail_prefixes(encoder, device, component):
 
 def dense_scope_storage_safe(root, prefixes):
     """Detect cross-boundary aliases, including distinct dense tensor views."""
-    from backend.placement_scope import excluded
-    from backend.storage_identity import storage_keys
+    from backend.memory.placement.placement_scope import excluded
+    from backend.memory.transfer.storage_identity import storage_keys
     scope = tuple((name, 0) for name in prefixes)
     owners = {}
     for name, tensor in (*root.named_parameters(remove_duplicate=False), *root.named_buffers(remove_duplicate=False)):
@@ -183,7 +183,7 @@ def gather_rows(weight, rows, device):
 
 def gather_packed_rows(layer, rows, device):
     """Use the existing native row decoder; never materialize a whole table."""
-    from backend.embedding_rows import decode_mixed_embedding_rows
+    from backend.quantization.layouts.embedding_rows import decode_mixed_embedding_rows
     weight = layer.weight
     ids = torch.tensor(rows, device="cpu", dtype=torch.long)
     flat = ids.reshape(-1)
@@ -236,7 +236,7 @@ def patcher_safe(patcher):
     from backend.args import args
     from backend.patcher.base import ModelPatcher
     from backend.patcher.clip import JointTextEncoder
-    from modules.lora_schedule import blocks_parallel
+    from modules.generation.conditioning.lora_schedule import blocks_parallel
 
     if (blocks_parallel()
             or getattr(args, "gpu_only", False) or getattr(args, "deterministic", False)
@@ -286,7 +286,7 @@ def plan_scope(patcher, encoder, component):
         return ()
     from backend import memory_management as mm
     from backend.nn.llm.llama import BaseLlama, Llama2_, Qwen3_06B, Qwen3_4B, Qwen3_8B
-    from backend.placement_scope import applied_scope, build_scope
+    from backend.memory.placement.placement_scope import applied_scope, build_scope
     from backend.text_processing.prefix_reuse import prefix_arithmetic_safe
     root, model = patcher.model, encoder.transformer
     if component == "t5xxl":
@@ -341,7 +341,7 @@ def plan_scope(patcher, encoder, component):
 
 def extend_krea_scope(engine, patcher, scope, *, conservative=False):
     from backend import memory_management as mm
-    from backend.placement_scope import applied_scope, build_scope
+    from backend.memory.placement.placement_scope import applied_scope, build_scope
     from backend.text_processing.krea_text_cache import native_text_path
     if conservative or not scope or not patcher_safe(patcher) or not native_text_path(engine, patcher):
         return scope
@@ -403,7 +403,7 @@ def bind_loaded_scope(patcher, encoder, scope):
 @contextmanager
 def text_encoder_scope(patcher, encoder, component):
     from backend import memory_management as mm
-    from backend.placement_scope import placement_scope
+    from backend.memory.placement.placement_scope import placement_scope
     from backend.text_processing.token_cache import token_cache_scope
     scope = plan_scope(patcher, encoder, component)
     token = _ACTIVE.set(None)
@@ -420,7 +420,7 @@ def active_binding(encoder):
     binding = _ACTIVE.get()
     if binding is None or binding.encoder is not encoder:
         return None
-    from backend.placement_scope import applied_scope
+    from backend.memory.placement.placement_scope import applied_scope
     p = binding.patcher
     layer = encoder.transformer.get_input_embeddings()
     if (applied_scope(p.model) != binding.scope or p.patches_uuid != binding.revision
@@ -468,7 +468,7 @@ def fully_resident_except_table(encoder, device):
     table = model.get_input_embeddings().weight
     if len(binding.scope) == 1:
         return all(p.device == device or p is table for p in model.parameters())
-    from backend.placement_scope import excluded
+    from backend.memory.placement.placement_scope import excluded
     component = binding.scope[0][0].split(".")[0]
     return all(p.device == device or excluded(binding.scope, component + "." + name)
                for name, p in model.named_parameters())

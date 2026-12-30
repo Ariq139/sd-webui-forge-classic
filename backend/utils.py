@@ -58,7 +58,7 @@ def read_arbitrary_config(directory: os.PathLike) -> dict:
     return config_data
 
 
-from backend.preparation_timing import timed as _preparation_timed
+from backend.performance.preparation_timing import timed as _preparation_timed
 
 
 @_preparation_timed("checkpoint/file read")
@@ -76,7 +76,7 @@ def load_torch_file(ckpt: str, *, safe_load=True, device=None, return_metadata=F
             open_device = "cpu" if device.type == "cpu" else str(device)
             parallel_signature = None
             if backend == "pread" and device.type == "cpu":
-                from backend.checkpoint_read_order import file_signature, read_ordered, read_parallel, parallel_pread_admitted
+                from backend.loading.storage.checkpoint_read_order import file_signature, read_ordered, read_parallel, parallel_pread_admitted
                 if parallel_pread_admitted(ckpt):
                     parallel_signature = file_signature(ckpt)
             with safetensors.safe_open(ckpt, framework="pt", device=open_device, backend=backend) as f:
@@ -189,7 +189,7 @@ def weight_dtype(sd: dict[str, torch.Tensor], prefix: str = "") -> torch.dtype |
     if any(hasattr(v, "gguf_cls") for v in sd.values()):
         return "gguf"
 
-    from backend.metadata_checkpoint import DeferredTensor
+    from backend.loading.checkpoint.metadata_checkpoint import DeferredTensor
     dtypes: dict[torch.dtype, int] = {}
     for k in sd.keys():
         if k.startswith(prefix):

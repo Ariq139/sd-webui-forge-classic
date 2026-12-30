@@ -4,7 +4,7 @@ import torch
 from huggingface_guess import model_list
 
 from backend import memory_management
-from backend.cuda_oom_recovery import native_text_oom_retry
+from backend.memory.recovery.cuda_oom_recovery import native_text_oom_retry
 from backend.args import dynamic_args
 from backend.diffusion_engine.base import ForgeDiffusionEngine, ForgeObjects
 from backend.patcher.clip import CLIP

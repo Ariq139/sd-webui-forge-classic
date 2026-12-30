@@ -236,7 +236,7 @@ args, _ = parser.parse_known_args()
 configure_legacy_performance(args)
 configure_multi_gpu(args)
 
-from backend.performance_profile import initialize_performance_fields
+from backend.performance.performance_profile import initialize_performance_fields
 
 initialize_performance_fields(args)
 

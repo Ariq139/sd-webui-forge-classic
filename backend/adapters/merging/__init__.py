@@ -1,0 +1,1 @@
+"""adapters.merging package."""

@@ -3,7 +3,7 @@
 from contextlib import nullcontext
 
 import torch
-from backend.stage_runtime import run_stage
+from backend.execution.stages.stage_runtime import run_stage
 import torch.nn as nn
 import torch.nn.functional as F
 
@@ -63,7 +63,7 @@ class SwiGLUFeedForward(nn.Module):
     def forward(self, x):
         from backend.single_gpu_fastpaths import single_gpu_flag
         if type(self) is SwiGLUFeedForward and single_gpu_flag("krea_comfy_memory"):
-            from backend.bounded_native_mlp import try_mlp
+            from backend.ops.bounded_native_mlp import try_mlp
             if self.fused:
                 def gate_up(value):
                     gate, up = value.chunk(2, dim=-1)
@@ -101,7 +101,7 @@ class Attention(nn.Module):
         q_scale, _, q_stream = weights_manual_cast(self.norm_q, q)
         k_scale, _, k_stream = weights_manual_cast(self.norm_k, k)
         with main_stream_worker(q_scale, None, q_stream), main_stream_worker(k_scale, None, k_stream):
-            from backend.ck_rope_policy import can_inplace_ck_rope
+            from backend.kernels.attention.ck_rope_policy import can_inplace_ck_rope
             inplace = type(self) is Attention and can_inplace_ck_rope(
                 self, q, k, self.to_q, self.to_k, self.to_v,
                 self.norm_q, self.norm_k)
@@ -161,7 +161,7 @@ class QwenImage21TransformerBlock(nn.Module):
             return _finish_residual(value, owned=owned)
 
         if _owned_residual and _prefix_context is not None:
-            from backend.qwen21_prefix_cache import run_prefix_block
+            from backend.model_specific.qwen.qwen21_prefix_cache import run_prefix_block
             return run_prefix_block(self, x, pe, attn_fn, prefix_len, transformer_options,
                                     _prefix_context, compute, attention_function)
         return compute(x, pe, attn_fn, prefix_len, _owned_residual)
@@ -272,7 +272,7 @@ class QwenImage21Transformer2DModel(nn.Module):
                 and getattr(self.build_sequence, "__func__", None) is _NATIVE_BUILD_SEQUENCE
                 and type(self.pe_embedder) is EmbedND
                 and getattr(self.pe_embedder.forward, "__func__", None) is _NATIVE_QWEN21_ROPE):
-            from backend.cross_model_invariants import native_text_cache
+            from backend.execution.stages.cross_model_invariants import native_text_cache
             if native_text_cache(self, x, context, transformer_options, kwargs):
                 cache_options = dict(transformer_options)
         if cache_options is None:
@@ -304,7 +304,7 @@ class QwenImage21Transformer2DModel(nn.Module):
         shard = getattr(self, "_anima_shard_devices", None)
         stage_graph_enabled = False
         if cache_options is not None:
-            from backend.native_stage_graph import enabled as stage_graphs_enabled
+            from backend.execution.stages.native_stage_graph import enabled as stage_graphs_enabled
             stage_graph_enabled = stage_graphs_enabled()
         skip_until = 0
         for i, block in enumerate(self.transformer_blocks):
@@ -326,8 +326,8 @@ class QwenImage21Transformer2DModel(nn.Module):
                 with torch.cuda.device(hidden_states.device) if shard else nullcontext():
                     graphed = None
                     if stage_graph_enabled:
-                        from backend.native_stage_graph import try_qwen21_stage_graph, resident_span_count
-                        from backend.stage_runtime import try_stage_graph
+                        from backend.execution.stages.native_stage_graph import try_qwen21_stage_graph, resident_span_count
+                        from backend.execution.stages.stage_runtime import try_stage_graph
                         span = resident_span_count(self, self.transformer_blocks, i, hidden_states,
                             block_type = QwenImage21TransformerBlock, native_forward=_NATIVE_BLOCK_FORWARD) if not shard and not blocks_replace and not patches else 1
                         graphed = try_stage_graph(block, hidden_states, lambda prefetch:

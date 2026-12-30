@@ -4,7 +4,7 @@ import torch
 
 
 def load_state_dict(model: torch.nn.Module, sd: dict[str, torch.Tensor], ignore_errors: list[str] = [], log_name: str = None, ignore_start: str | list[str] = None, *, consume=False):
-    from backend.consuming_loader import can_consume, consume_state_dict
+    from backend.loading.checkpoint.consuming_loader import can_consume, consume_state_dict
     from backend.single_gpu_fastpaths import single_gpu_flag
 
     is_meta = any(p.is_meta for p in model.parameters())
@@ -13,7 +13,7 @@ def load_state_dict(model: torch.nn.Module, sd: dict[str, torch.Tensor], ignore_
                # descendants before they run; keep those on the native path.
                and all(not m._modules or type(m)._load_from_state_dict is torch.nn.Module._load_from_state_dict
                        for m in model.modules()))
-    from backend.metadata_checkpoint import DeferredTensor, materialize_component, materialize_entry
+    from backend.loading.checkpoint.metadata_checkpoint import DeferredTensor, materialize_component, materialize_entry
     deferred = any(type(value) is DeferredTensor for value in sd.values())
     if deferred and not consume:
         # Hooks and custom non-leaf loaders keep their original eager contract.
@@ -53,7 +53,7 @@ def load_state_dict(model: torch.nn.Module, sd: dict[str, torch.Tensor], ignore_
         direct_read = None
         if deferred and not is_meta and single_gpu_flag("krea_comfy_memory"):
             from backend.operations import ForgeOperations
-            from backend.checkpoint_destination import read_native_destination
+            from backend.loading.storage.checkpoint_destination import read_native_destination
             if not torch.__future__.get_swap_module_params_on_conversion():
                 def direct_read(module, name, value):
                     if (type(value) is DeferredTensor and name == "weight"

@@ -27,14 +27,14 @@ import modules.shared as shared
 from backend import args, memory_management
 from backend.logging import setup_logger
 from backend.performance import record_region
-from backend.preparation_timing import phase, preparation_request
-from backend.cuda_oom_recovery import recover_failed_generation
-from backend.image_postprocessing import can_decode_direct_pixels, chw_to_uint8
+from backend.performance.preparation_timing import phase, preparation_request
+from backend.memory.recovery.cuda_oom_recovery import recover_failed_generation
+from backend.vae.image_postprocessing import can_decode_direct_pixels, chw_to_uint8
 from backend.modules.k_prediction import rescale_zero_terminal_snr_sigmas
 from backend.utils import hash_tensor
-from modules.latent_retention import retain_latents, scripts_require_latents
+from modules.generation.conditioning.latent_retention import retain_latents, scripts_require_latents
 from modules import forge_prompt_metadata, lora_schedule
-from modules.grid_policy import DEFAULT_THRESHOLD, requested_images, completed_images, skip_automatic_grid
+from modules.generation.batch.grid_policy import DEFAULT_THRESHOLD, requested_images, completed_images, skip_automatic_grid
 from modules import infinite_generation as inf
 from modules import batch_planning, grouped_inputs, devices, errors, extra_networks, images, infotext_utils, masking, profiling, prompt_parser, rng, scripts, script_callbacks, sd_samplers, sd_samplers_common, sd_unet, sd_vae_approx
 from modules.sd_models import apply_token_merging, forge_model_reload
@@ -247,7 +247,7 @@ class StableDiffusionProcessing:
     pixels_after_sampling = []
 
     def clear_prompt_cache(self):
-        from modules.model_reload_lifecycle import clear_conditioning_lists
+        from modules.model_management.switching.model_reload_lifecycle import clear_conditioning_lists
         clear_conditioning_lists(self, StableDiffusionProcessing, StableDiffusionProcessingTxt2Img)
         clear_raw = getattr(sd_models.model_data.sd_model, "clear_raw_conditioning_cache", None)
         if callable(clear_raw):
@@ -424,7 +424,7 @@ class StableDiffusionProcessing:
     def cached_params(self, required_prompts: list[str], steps: int, extra_network_data: dict, hires_steps: int | None):
         """Returns parameters that invalidate the cond cache if changed"""
 
-        from modules.model_reload_lifecycle import conditioning_revision
+        from modules.model_management.switching.model_reload_lifecycle import conditioning_revision
 
         return (
             forge_prompt_metadata.conditioning_signature(required_prompts),
@@ -458,7 +458,7 @@ class StableDiffusionProcessing:
         """
 
         cached_params = self.cached_params(required_prompts, steps, extra_network_data, hires_steps)
-        from modules.bulk_conditioning import condition_key, recall_condition, remember_condition
+        from modules.generation.conditioning.bulk_conditioning import condition_key, recall_condition, remember_condition
         bulk_key = condition_key(self, function, required_prompts, cached_params, extra_network_data)
 
         for cache in caches:
@@ -616,7 +616,7 @@ class Processed:
             "version": self.version,
         }
 
-        from modules.ui_result_utils import serialized_gallery
+        from modules.interface.ui_result_utils import serialized_gallery
         obj["gallery_kinds"], obj["infotexts"] = serialized_gallery(
             self.images, self.extra_images, self.index_of_first_image,
             self.infotexts, getattr(self, "gallery_kinds", None))
@@ -1121,7 +1121,7 @@ def process_images_inner(p: StableDiffusionProcessing) -> Processed:
     if p.scripts is not None:
         p._retain_all_pixels |= scripts_require_latents(p.scripts, p.script_args, "requires_all_pixels")
     inf.require_bounded_retention(p.infinite_generation, retain_all, p._retain_all_pixels)
-    from modules.batch_resources import bulk_scope
+    from modules.generation.batch.batch_resources import bulk_scope
     from backend.single_gpu_fastpaths import single_gpu_flag
     selected = p.script_args.get(0, 0) if isinstance(p.script_args, dict) else (p.script_args[0] if p.script_args else 0)
     bulk = (not selected and single_gpu_flag("remaining_experiments") and type(p) is StableDiffusionProcessingTxt2Img
@@ -1135,7 +1135,7 @@ def process_images_inner(p: StableDiffusionProcessing) -> Processed:
 
 
 def _bulk_plain_txt2img(p, attribute, *, require_bulk=True, allow_krea_gallery=False):
-    from modules.batch_resources import current_bulk
+    from modules.generation.batch.batch_resources import current_bulk
     wan = shared.sd_model.is_wan
     if wan and allow_krea_gallery and not args.dynamic_args.wan:
         from backend.diffusion_engine.krea import Krea2
@@ -1153,8 +1153,8 @@ def _bulk_plain_txt2img(p, attribute, *, require_bulk=True, allow_krea_gallery=F
 
 def _bulk_microbatch(p):
     from backend.single_gpu_fastpaths import single_gpu_flag
-    from modules.batch_resources import current_bulk
-    from modules.memory_admission import script_callbacks_safe, sampling_callbacks_safe
+    from modules.generation.batch.batch_resources import current_bulk
+    from modules.runtime.memory.memory_admission import script_callbacks_safe, sampling_callbacks_safe
     from modules.paths_internal import extensions_builtin_dir
     explicit = current_bulk() is not None and getattr(opts, "forge_bulk_microbatch", False)
     automatic = single_gpu_flag("memory_safeguards") and getattr(p, "_forge_native_ui_request", False) and not p.is_api
@@ -1166,7 +1166,7 @@ def _bulk_microbatch(p):
         return
     from backend import memory_management
     from backend.modules.k_model import KModel
-    from modules.batch_resources import choose_microbatch, split_microbatches
+    from modules.generation.batch.batch_resources import choose_microbatch, split_microbatches
     unet = p.sd_model.forge_objects.unet
     if type(unet.model) is not KModel or unet.load_device.type != "cuda":
         return
@@ -1338,7 +1338,7 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
     original_n_iter = getattr(p, "_extra_network_original_n_iter", p.n_iter)
     grid_requested_images = requested_images(original_batch_size, original_n_iter, batch_plan)
     from modules import progress
-    from modules.completed_gallery import gallery as completed_gallery
+    from modules.generation.outputs.completed_gallery import gallery as completed_gallery
     selected_script = p.script_args.get(0, 0) if isinstance(p.script_args, dict) else (p.script_args[0] if p.script_args else 0)
     stream_completed = (
         getattr(opts, "forge_show_completed_images", True) and not opts.do_not_show_images
@@ -1371,7 +1371,7 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
             raise ValueError("Grouped inpainting source images must have identical sizes.")
     infotexts = []
     output_images = []
-    from modules.batch_resources import trim_saved_prefix, grid_pages, image_bytes, flush_saves
+    from modules.generation.batch.batch_resources import trim_saved_prefix, grid_pages, image_bytes, flush_saves
     gallery_budget = 0
     grid_budget = 0
     gallery_omitted = 0
@@ -1379,8 +1379,8 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
     plain_bulk = _bulk_plain_txt2img(p, "requires_all_results")
     from backend.single_gpu_fastpaths import single_gpu_flag
     from backend import memory_management
-    from modules.gallery_storage import compact_saved_samples, materialize_saved_samples
-    from modules.memory_admission import script_callbacks_safe
+    from modules.generation.outputs.gallery_storage import compact_saved_samples, materialize_saved_samples
+    from modules.runtime.memory.memory_admission import script_callbacks_safe
     from modules.paths_internal import extensions_builtin_dir
     file_gallery = (
         single_gpu_flag("memory_safeguards") and getattr(p, "_forge_native_ui_request", False)
@@ -2405,7 +2405,7 @@ class StableDiffusionProcessingTxt2Img(StableDiffusionProcessing):
         self.hr_c = None
         self.hr_uc = None
         if not opts.persistent_cond_cache:
-            from modules.model_reload_lifecycle import clear_conditioning_lists
+            from modules.model_management.switching.model_reload_lifecycle import clear_conditioning_lists
             clear_conditioning_lists(self, StableDiffusionProcessingTxt2Img)
 
     def setup_prompts(self):

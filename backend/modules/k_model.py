@@ -104,13 +104,13 @@ class KModel(torch.nn.Module):
 
             graph_output = None
             if getattr(args.args, "resident_denoiser_graph_mib", 0) > 0:
-                from backend.resident_denoiser_graph import discard_resident_graph, try_resident_graph
+                from backend.memory.residency.resident_denoiser_graph import discard_resident_graph, try_resident_graph
                 if c_concat is None and control is None and not shard:
                     graph_output = try_resident_graph(self.diffusion_model, xc, t, context, transformer_options, extra_conds)
                 else:
                     discard_resident_graph()
             if graph_output is None:
-                from backend.stage_runtime import native_stage_scope
+                from backend.execution.stages.stage_runtime import native_stage_scope
                 with native_stage_scope(self.diffusion_model, xc, transformer_options,
                                         enabled = type(self) is KModel and control is None and
                                         bool(shard or getattr(self, "model_lowvram", False))):

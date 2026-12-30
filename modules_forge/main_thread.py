@@ -37,7 +37,7 @@ def _recover_from_oom():
     except Exception:
         memory_management.logger.debug("Forge model cleanup after OOM failed", exc_info=True)
 
-    for module_name in ("modules.ui_ltx2_video", "modules.ui_ideogram"):
+    for module_name in ("modules.interface.ui_ltx2_video", "modules.interface.ui_ideogram"):
         try:
             module = sys.modules.get(module_name)
             if module is not None:

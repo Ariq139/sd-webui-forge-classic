@@ -8,8 +8,8 @@ import torch
 from huggingface_guess import model_list
 
 from backend import memory_management
-from backend.cuda_oom_recovery import native_text_oom_retry, conservative_kind
-from backend.adaptive_oom_budget import text_workspace
+from backend.memory.recovery.cuda_oom_recovery import native_text_oom_retry, conservative_kind
+from backend.memory.recovery.adaptive_oom_budget import text_workspace
 from backend.args import dynamic_args
 from backend.single_gpu_fastpaths import version_reference_latents
 from backend.diffusion_engine.base import ForgeDiffusionEngine, ForgeObjects
@@ -50,7 +50,7 @@ class Krea2(ForgeDiffusionEngine):
     def clear_raw_conditioning_cache(self):
         super().clear_raw_conditioning_cache()
         self.text_processing_engine_qwen.prompt_cache.clear()
-        from backend.krea_txt2img_cache import clear_persistent_krea_outputs
+        from backend.model_specific.krea.krea_txt2img_cache import clear_persistent_krea_outputs
         clear_persistent_krea_outputs(self.forge_objects.unet.model.diffusion_model)
 
     @native_text_oom_retry
@@ -68,7 +68,7 @@ class Krea2(ForgeDiffusionEngine):
     def _get_learned_conditioning(self, prompt: "SdConditioning", *, conservative=False):
         clip_patcher = self.forge_objects.clip.patcher
         has_image_conditioning = self.ini_latent is not None or bool(self.ref_latents)
-        from backend.placement_scope import placement_scope
+        from backend.memory.placement.placement_scope import placement_scope
         from backend.text_processing.krea_text_cache import cache_signature, text_placement, native_text_path
         from backend.text_processing.krea_text_experiments import text_experiments
         from backend.text_processing.embedding_residency import extend_krea_scope
@@ -100,7 +100,7 @@ class Krea2(ForgeDiffusionEngine):
             hits, missing = {}, prompt
 
         # Prepare VAE latents before requesting the complete multimodal encoder.
-        from backend.krea_reference_preparation import reference_admitted
+        from backend.model_specific.krea.krea_reference_preparation import reference_admitted
         if (has_image_conditioning and not conservative and not prompt.is_negative_prompt
                 and opts.krea2_do_reference and reference_admitted(self)):
             references = [*self.ref_latents]
@@ -144,8 +144,8 @@ class Krea2(ForgeDiffusionEngine):
         clip_patcher = self.forge_objects.clip.patcher
         device = clip_patcher.load_device
         from backend.single_gpu_fastpaths import single_gpu_flag
-        from backend.krea_batch_policy import conditioning_reserve
-        from backend.placement_scope import requested_scope
+        from backend.model_specific.krea.krea_batch_policy import conditioning_reserve
+        from backend.memory.placement.placement_scope import requested_scope
         reserve = (conditioning_reserve(missing, max(0, memory_management.minimum_inference_memory()
                                                      - memory_management.extra_reserved_memory()))
                    if not conservative and not has_image_conditioning and device.type == "cuda"

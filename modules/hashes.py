@@ -3,8 +3,8 @@ import os.path
 
 import modules.cache
 from modules import shared
-from backend.file_identity import cached_sha256, get_or_hash, stable_sha256
-from backend.preparation_timing import phase
+from backend.loading.storage.file_identity import cached_sha256, get_or_hash, stable_sha256
+from backend.performance.preparation_timing import phase
 
 dump_cache = modules.cache.dump_cache
 cache = modules.cache.cache

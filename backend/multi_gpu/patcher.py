@@ -95,7 +95,7 @@ class ShardedModelPatcher(UnetPatcher):
             del dit._forge_krea_stage_specs
 
     def _readonly_staging_enabled(self):
-        from backend.stage_architectures import ordered_stages
+        from backend.execution.stages.stage_architectures import ordered_stages
         return (getattr(args, "experimental_performance", False)
                 and not getattr(args, "disable_auto_performance", False)
                 and not getattr(args, "deterministic", False)
@@ -111,7 +111,7 @@ class ShardedModelPatcher(UnetPatcher):
         specs = {}
         readonly = bool(offloaded) and self._readonly_staging_enabled()
         if readonly:
-            from backend.stage_architectures import ordered_stages
+            from backend.execution.stages.stage_architectures import ordered_stages
             readonly = tuple(stages) == ordered_stages(self.model.diffusion_model)
         for index in offloaded:
             block = stages[index][1]
@@ -149,7 +149,7 @@ class ShardedModelPatcher(UnetPatcher):
 
     def _stages(self):
         dit = self.model.diffusion_model
-        from backend.stage_architectures import ordered_stages
+        from backend.execution.stages.stage_architectures import ordered_stages
         stages = ordered_stages(dit)
         if stages:
             return list(stages)

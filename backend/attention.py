@@ -87,7 +87,7 @@ def _should_use_pytorch_for_ck_int8_attention(q, k, v, heads, mask, skip_reshape
         # This decision is reached only from the selected CK attention
         # wrapper. The previous --use-ck-attention check made every offline
         # calibration rule unreachable.
-        from backend.attention_calibration import calibrated_sdpa
+        from backend.kernels.attention.attention_calibration import calibrated_sdpa
         selected = calibrated_sdpa(
             torch.__version__, _cuda_compute_capability(q.device), batch,
             query_heads, query_length, key_length, head_dim,
@@ -223,7 +223,7 @@ if memory_management.ck_enabled():
     @wrap_attn
     @torch.compiler.disable
     def attention_comfy_kitchen_int8(q, k, v, heads, mask=None, attn_precision=None, skip_reshape=False, skip_output_reshape=False, **kwargs):
-        from backend.ck_attention_policy import ck_int8_layout_supported, ck_causal_fallback_options
+        from backend.kernels.attention.ck_attention_policy import ck_int8_layout_supported, ck_causal_fallback_options
         from backend.performance import record_region
         # CK is approximate noncausal attention. Qwen-Image 2.1 passes a
         # separate causal *hint* together with an explicit segment mask; that

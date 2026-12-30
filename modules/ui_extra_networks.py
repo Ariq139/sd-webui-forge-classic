@@ -898,7 +898,7 @@ def create_ui(interface: gr.Blocks, unrelated_tabs, tabname):
 
 
 def path_is_parent(parent_path, child_path):
-    from modules.ui_result_utils import path_is_child
+    from modules.interface.ui_result_utils import path_is_child
 
     return path_is_child(parent_path, child_path)
 

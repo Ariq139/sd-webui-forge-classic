@@ -24,7 +24,7 @@ def dequantize(p: torch.nn.Parameter, dtype: torch.dtype) -> torch.Tensor:
 
 def _remap_qwen35_rows(weight, order, bounded):
     if bounded and weight.device.type == "cpu":
-        from backend.gguf_remap_tiles import permute_rows
+        from backend.loading.gguf.gguf_remap_tiles import permute_rows
         from backend.operations_gguf import _checkpoint_packed_rows
         rows = _checkpoint_packed_rows(weight)
         if rows is not None:
@@ -39,7 +39,7 @@ def _remap_qwen35_rows(weight, order, bounded):
 
 def _remap_qwen35_columns(weight, order, bounded):
     if bounded and weight.device.type == "cpu" and len(weight.shape) == 2:
-        from backend.gguf_remap_tiles import permute_decoded_columns
+        from backend.loading.gguf.gguf_remap_tiles import permute_decoded_columns
         from backend.operations_gguf import _checkpoint_packed_rows, _row_subset
         rows = _checkpoint_packed_rows(weight)
         if rows is not None:

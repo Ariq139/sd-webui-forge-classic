@@ -18,7 +18,7 @@ from PIL import Image
 from backend import memory_management
 from backend.args import dynamic_args
 from backend.sampling.sampling_function import sampling_cleanup, sampling_prepare
-from backend.krea_txt2img import krea_txt2img_sampling
+from backend.model_specific.krea.krea_txt2img import krea_txt2img_sampling
 from modules import (
     batch_planning,
     devices,
@@ -215,7 +215,7 @@ def single_sample_to_image(sample, approximation=None):
         x_sample = x_sample.squeeze(0)
 
     from backend.single_gpu_fastpaths import single_gpu_flag
-    from backend.remaining_performance import preview_uint8
+    from backend.performance.remaining_performance import preview_uint8
     if single_gpu_flag("remaining_experiments") and type(x_sample) is torch.Tensor and x_sample.is_cuda:
         x_sample = preview_uint8(x_sample).cpu()
     else:
@@ -248,7 +248,7 @@ def samples_to_image_grid(samples, approximation=None):
     if single_gpu_flag("remaining_experiments") and resolved == 2:
         batch = sd_vae_approx.try_cheap_approximation_batch(samples)
         if batch is not None:
-            from backend.remaining_performance import preview_uint8
+            from backend.performance.remaining_performance import preview_uint8
             pixels = preview_uint8(batch * 0.5 + 0.5).cpu().numpy()
             return images.image_grid([Image.fromarray(row) for row in pixels])
     return images.image_grid([single_sample_to_image(sample, approximation) for sample in samples])
@@ -286,7 +286,7 @@ def sample_to_video(samples, approximation=None):
     x_sample = samples_to_images_tensor(samples, approximation)[0] * 0.5 + 0.5
 
     from backend.single_gpu_fastpaths import single_gpu_flag
-    from backend.remaining_performance import preview_uint8
+    from backend.performance.remaining_performance import preview_uint8
     if single_gpu_flag("remaining_experiments") and type(x_sample) is torch.Tensor and x_sample.is_cuda:
         x_sample = preview_uint8(x_sample).cpu()
     else:
@@ -599,9 +599,9 @@ class Sampler:
         state.sampling_step = 0
         state.preview_step = 0
 
-        from backend.resident_denoiser_graph import sampling_graph_scope
-        from backend.prefetch_runtime import sampling_prefetch_scope
-        from backend.runtime_residency import sampling_residency_scope
+        from backend.memory.residency.resident_denoiser_graph import sampling_graph_scope
+        from backend.memory.transfer.prefetch_runtime import sampling_prefetch_scope
+        from backend.memory.residency.runtime_residency import sampling_residency_scope
         state.sampling_active = True
         try:
             with sampling_graph_scope(), sampling_prefetch_scope(), sampling_residency_scope():

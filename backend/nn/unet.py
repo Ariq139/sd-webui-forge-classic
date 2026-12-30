@@ -2,7 +2,7 @@ import math
 from contextlib import nullcontext
 
 import torch
-from backend.stage_runtime import run_stage
+from backend.execution.stages.stage_runtime import run_stage
 from einops import rearrange, repeat
 from torch import nn
 
@@ -133,7 +133,7 @@ class FeedForward(nn.Module):
                 and getattr(self.net.forward, "__func__", None) is _NATIVE_UNET_SEQUENTIAL
                 and type(self.net[1]) is nn.Dropout and not self.net[1].training
                 and getattr(self.net[1].forward, "__func__", None) is _NATIVE_UNET_DROPOUT):
-            from backend.bounded_native_mlp import try_mlp
+            from backend.ops.bounded_native_mlp import try_mlp
             first = self.net[0]
             if type(first) is GEGLU and getattr(first.forward, "__func__", None) is _NATIVE_UNET_GEGLU:
                 def activate(value):

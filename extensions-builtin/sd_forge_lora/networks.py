@@ -13,9 +13,9 @@ if TYPE_CHECKING:
 
 from backend.args import dynamic_args
 from backend.logging import setup_logger
-from backend.file_identity import file_identity
-from backend.preparation_timing import phase, timed
-from backend.adapter_key_maps import activation_key_maps, current_key_maps
+from backend.loading.storage.file_identity import file_identity
+from backend.performance.preparation_timing import phase, timed
+from backend.adapters.lora.adapter_key_maps import activation_key_maps, current_key_maps
 from backend.nn.anima import BLOCK_MAPPINGS
 from backend.patcher.lora import load_lora, model_lora_keys_clip, model_lora_keys_unet
 from backend.state_dict import state_dict_prefix_replace
@@ -250,7 +250,7 @@ def load_networks(names: list[str], te_multipliers: list[float] = None, unet_mul
                     raise OSError("LoRA changed before loading")
                 # Adapter casts require real mutation counters. Loading inside
                 # process_images' inference_mode otherwise defeats that cache.
-                from backend.adapter_key_maps import read_versioned_adapter
+                from backend.adapters.lora.adapter_key_maps import read_versioned_adapter
                 lora_sd = read_versioned_adapter(load_torch_file, filename)
                 if file_identity(filename) != revisions[name]:
                     raise OSError("LoRA changed while loading")

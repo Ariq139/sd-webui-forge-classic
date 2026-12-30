@@ -5,7 +5,7 @@ import math
 from contextlib import nullcontext
 
 import torch
-from backend.stage_runtime import run_stage
+from backend.execution.stages.stage_runtime import run_stage
 import torch.nn as nn
 import torch.nn.functional as F
 from einops import repeat
@@ -15,14 +15,14 @@ from backend.nn.flux import EmbedND
 from backend.operations import main_stream_worker, weights_manual_cast
 from backend.quant_ops import ck
 from backend.sampling.invariant_cache import cached_invariant, invariants_enabled, native_bound_method
-from backend.activation_quantization import shared_activation_scope
-from backend.weight_prefetch import weight_prefetch_scope
-from backend.fused_pointwise import silu_gate, scale_modulation, norm_scale, post_norm_gated_residual
+from backend.quantization.layouts.activation_quantization import shared_activation_scope
+from backend.memory.transfer.weight_prefetch import weight_prefetch_scope
+from backend.kernels.fusion.fused_pointwise import silu_gate, scale_modulation, norm_scale, post_norm_gated_residual
 from backend.single_gpu_fastpaths import dense_tokenwise_head, device_flag, single_gpu_flag, uniform_unpatchify
 from backend.sampling.invariant_cache import cache_dependencies_safe
 from backend.operations_mixed_precision import try_native_int8_input_act
-from backend.native_gqa import try_compact_gqa
-from backend.gate_up_packing import try_packed_gate_up
+from backend.kernels.attention.native_gqa import try_compact_gqa
+from backend.quantization.packing.gate_up_packing import try_packed_gate_up
 from backend.utils import fp16_fix as clamp_fp16
 from backend.utils import pad_to_patch_size
 
@@ -105,7 +105,7 @@ class JointAttention(nn.Module):
             k_scale, _, k_offload_stream = weights_manual_cast(self.k_norm, xk)
             epsilon = self.q_norm.eps if self.q_norm.eps is not None else torch.finfo(torch.float32).eps
             with main_stream_worker(q_scale, None, q_offload_stream), main_stream_worker(k_scale, None, k_offload_stream):
-                from backend.ck_rope_policy import can_inplace_ck_rope
+                from backend.kernels.attention.ck_rope_policy import can_inplace_ck_rope
                 inplace = type(self) is JointAttention and can_inplace_ck_rope(
                     self, xq, xk, self.qkv, self.q_norm, self.k_norm)
                 if self.n_local_heads == self.n_local_kv_heads:
@@ -130,7 +130,7 @@ class JointAttention(nn.Module):
         output = None
         if n_rep > 1 and type(self) is JointAttention:
             q, k, v = xq.movedim(1, 2), xk.movedim(1, 2), xv.movedim(1, 2)
-            from backend.native_gqa import ck_gqa_eligible
+            from backend.kernels.attention.native_gqa import ck_gqa_eligible
             if ck_gqa_eligible(attention_function, q, k, v, x_mask, transformer_options):
                 # The selected CK kernel consumes compact grouped K/V.
                 from backend.performance import record_region
@@ -176,13 +176,13 @@ class FeedForward(nn.Module):
     def forward(self, x):
         if type(self) is FeedForward and single_gpu_flag("remaining_experiments") and native_bound_method(self._forward_silu_gating, _NATIVE_LUMINA_GATING):
             if single_gpu_flag("krea_comfy_memory"):
-                from backend.bounded_native_mlp import try_mlp
+                from backend.ops.bounded_native_mlp import try_mlp
                 bounded = try_mlp(self, x, (self.w1, self.w3), self.w2,
                                   self._forward_silu_gating, 4 * getattr(self.w1, "out_features", 0))
                 if bounded is not None:
                     return bounded
             from backend.operations import ForgeOperations
-            from backend.tokenwise_workspace import try_tokenwise
+            from backend.execution.workspace.tokenwise_workspace import try_tokenwise
             if all(type(layer) in (nn.Linear, ForgeOperations.Linear) for layer in (self.w1, self.w2, self.w3)):
                 bounded = try_tokenwise(x, self.w2.out_features, 3 * self.w1.out_features, (self,),
                     lambda piece: self.w2(self._forward_silu_gating(self.w1(piece), self.w3(piece))))
@@ -515,7 +515,7 @@ class NextDiT(nn.Module):
         return padded_full_embed, mask, img_sizes, l_effective_cap_len, freqs_cis
 
     def forward(self, x, timesteps, context, num_tokens=None, attention_mask=None, transformer_options={}, **kwargs):
-        from backend.native_stage_graph import lumina_stage_graph_requested, try_lumina_stage_graph
+        from backend.execution.stages.native_stage_graph import lumina_stage_graph_requested, try_lumina_stage_graph
         stage_graph = lumina_stage_graph_requested(self, x, transformer_options, mask=attention_mask,
                                                    num_tokens=num_tokens, extra=kwargs)
         t = 1.0 - timesteps

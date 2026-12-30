@@ -19,7 +19,7 @@ from modules.options import (
     categories,
     options_section,
 )
-from modules.grid_policy import DEFAULT_THRESHOLD
+from modules.generation.batch.grid_policy import DEFAULT_THRESHOLD
 from modules.paths_internal import data_path, default_output_dir
 from modules.shared_cmd_options import cmd_opts
 from modules_forge import presets as forge_presets

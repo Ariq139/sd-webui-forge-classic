@@ -3,7 +3,7 @@
 # Reference: https://github.com/Wan-Video/Wan2.2/blob/main/wan/modules/vae2_2.py
 
 import torch
-from backend.vae_stage_prefetch import run_vae_stage
+from backend.vae.transfer.vae_stage_prefetch import run_vae_stage
 import torch.nn as nn
 import torch.nn.functional as F
 from diffusers.configuration_utils import ConfigMixin, register_to_config

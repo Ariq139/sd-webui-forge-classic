@@ -126,7 +126,7 @@ def cached_krea_text_features(module, context, transformer_options, compute, *, 
     cache = _CACHE.get()
     condition_key = _CONDITION_KEY.get()
     if cache is not None:
-        from modules.lora_schedule import blocks_parallel
+        from modules.generation.conditioning.lora_schedule import blocks_parallel
         if blocks_parallel():
             return compute()
     if (cache is None or condition_key is None or not isinstance(context, torch.Tensor)
@@ -164,7 +164,7 @@ def cached_krea_text_features(module, context, transformer_options, compute, *, 
     # shared tier. Other callers keep the separate existing text cache.
     from backend.single_gpu_fastpaths import single_gpu_flag
     if single_gpu_flag("krea_comfy_memory") and context.is_cuda:
-        from backend.krea_txt2img import current_text_sampling
+        from backend.model_specific.krea.krea_txt2img import current_text_sampling
         from backend.sampling.invariant_cache import cached_invariant, invariants_enabled
         state = current_text_sampling()
         if (state is not None and state.model is module and state.immutable()

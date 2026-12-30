@@ -10,7 +10,7 @@ from contextlib import nullcontext
 from typing import Callable, Final, Optional
 
 import torch
-from backend.stage_runtime import run_stage
+from backend.execution.stages.stage_runtime import run_stage
 from einops import rearrange, repeat
 from einops.layers.torch import Rearrange
 from torch import nn
@@ -31,13 +31,13 @@ from backend.sampling.invariant_cache import (
     cached_invariant, cached_invariant_available, cached_invariant_kind_available,
     invariants_enabled, call_native_with_options, cache_dependencies_safe,
 )
-from backend.activation_quantization import shared_activation_scope
-from backend.gate_up_packing import try_packed_projection_group
-from backend.weight_prefetch import weight_prefetch_scope
-from backend.fused_pointwise import norm_affine, cast_gated_residual
+from backend.quantization.layouts.activation_quantization import shared_activation_scope
+from backend.quantization.packing.gate_up_packing import try_packed_projection_group
+from backend.memory.transfer.weight_prefetch import weight_prefetch_scope
+from backend.kernels.fusion.fused_pointwise import norm_affine, cast_gated_residual
 from backend.utils import pad_to_patch_size
 from backend.single_gpu_fastpaths import single_gpu_flag, dense_tokenwise_head
-from backend.anima_schedule import scheduled_embedding, scheduled_modulations
+from backend.model_specific.anima.anima_schedule import scheduled_embedding, scheduled_modulations
 
 BLOCK_MAPPINGS: Final[dict[tuple[int, int], list[int]]] = {
     (28, 40): [0, 1, 1, 2, 3, 3, 4, 5, 5, 6, 7, 7, 8, 9, 9, 10, 11, 11, 12, 13, 14, 14, 15, 16, 16, 17, 18, 18, 19, 20, 20, 21, 22, 22, 23, 24, 24, 25, 26, 27],
@@ -62,7 +62,7 @@ _NATIVE_ANIMA_NORMALIZE = _fn
 def _fn_compute(x, norm, scale, shift, dtype):
     """Preserve CK and patched fallbacks; fuse only the original non-CK path."""
     if not args.ck_anima and _fn is _NATIVE_ANIMA_NORMALIZE:
-        from backend.fused_pointwise import norm_affine_to_compute
+        from backend.kernels.fusion.fused_pointwise import norm_affine_to_compute
         return norm_affine_to_compute(norm, x, scale, shift, dtype)
     return _fn(x, norm, scale, shift).to(dtype)
 
@@ -151,7 +151,7 @@ class GPT2FeedForward(nn.Module):
         if (type(self) is GPT2FeedForward and single_gpu_flag("krea_comfy_memory")
                 and type(self.activation) is nn.GELU
                 and getattr(self.activation.forward, "__func__", None) is _NATIVE_ANIMA_GELU):
-            from backend.bounded_native_mlp import try_mlp
+            from backend.ops.bounded_native_mlp import try_mlp
             bounded = try_mlp(self, x, (self.layer1,), self.layer2, self.activation,
                               3 * getattr(self.layer1, "out_features", 0), allow_last_convrot=True)
             if bounded is not None:
@@ -206,7 +206,7 @@ class SelfCrossAttention(nn.Module):
             q_scale, _, q_offload_stream = weights_manual_cast(self.q_norm, q)
             k_scale, _, k_offload_stream = weights_manual_cast(self.k_norm, k)
             with main_stream_worker(q_scale, None, q_offload_stream), main_stream_worker(k_scale, None, k_offload_stream):
-                from backend.ck_rope_policy import can_inplace_ck_rope
+                from backend.kernels.attention.ck_rope_policy import can_inplace_ck_rope
                 inplace = type(self) is SelfCrossAttention and can_inplace_ck_rope(
                     self, q, k, self.q_proj, self.k_proj, self.v_proj,
                     self.q_norm, self.k_norm)
@@ -610,7 +610,7 @@ class Anima(nn.Module):
 
     def forward(self, x: torch.Tensor, timesteps: torch.Tensor, context: torch.Tensor, padding_mask: Optional[torch.Tensor] = None, **kwargs):
         orig_shape = list(x.shape)
-        from backend.extended_stage_graphs import requested, try_anima_graph, run_legacy_graph
+        from backend.execution.stages.extended_stage_graphs import requested, try_anima_graph, run_legacy_graph
         stage_graph = requested(self, kwargs.get("transformer_options", {}),
                                 padding_mask is None and kwargs.keys() <= {"transformer_options", "control"}
                                 and kwargs.get("control") is None)

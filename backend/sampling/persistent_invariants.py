@@ -70,7 +70,7 @@ def clear_persistent_invariants():
 def _dependency_stamp(dependencies, device):
     from backend.operations import ForgeOperations
     from backend.operations_mixed_precision import is_native_mixed_linear
-    from backend.resident_denoiser_graph import model_stamp
+    from backend.memory.residency.resident_denoiser_graph import model_stamp
     allowed = (torch.nn.Sequential, torch.nn.Linear, ForgeOperations.Linear,
         torch.nn.LayerNorm, ForgeOperations.LayerNorm, torch.nn.RMSNorm, ForgeOperations.RMSNorm,
         torch.nn.SiLU, torch.nn.GELU, torch.nn.Identity)
@@ -101,7 +101,7 @@ def _dependency_stamp(dependencies, device):
 def maybe_persistent_projection(cache, key, module, kind, source, dependencies, geometry, compute):
     from backend.single_gpu_fastpaths import single_gpu_flag
     from backend.args import args, dynamic_args
-    from backend.krea_batch_policy import batch_guard_active
+    from backend.model_specific.krea.krea_batch_policy import batch_guard_active
     if (kind not in KINDS or not single_gpu_flag("krea_comfy_memory")
             or batch_guard_active() or key in cache.persistent_attempts
             or len(cache.persistent_attempts) >= 16 or not dependencies
@@ -120,11 +120,11 @@ def maybe_persistent_projection(cache, key, module, kind, source, dependencies, 
     snapshot = _dependency_stamp(dependencies, source.device)
     if snapshot is None:
         return compute()
-    from backend.krea_txt2img_cache import tensor_key
-    from backend.performance_profile import _BOOLEAN_FIELDS, feature_value
-    from backend.kitchen_compat import installed_release
+    from backend.model_specific.krea.krea_txt2img_cache import tensor_key
+    from backend.performance.performance_profile import _BOOLEAN_FIELDS, feature_value
+    from backend.quantization.layouts.kitchen_compat import installed_release
     from backend.sampling.host_invariants import host_room
-    from backend.physical_vram import cuda_free_bytes
+    from backend.memory.pressure.physical_vram import cuda_free_bytes
     from backend.performance import record_region
     from backend.text_processing.krea_text_cache import _cache_allocation_failure
     room, _, _ = host_room(source.numel() * source.element_size())

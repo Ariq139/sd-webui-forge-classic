@@ -10,7 +10,7 @@ import sys
 
 import torch
 
-from backend.packed_weight_identity import TransferSource
+from backend.quantization.packing.packed_weight_identity import TransferSource
 
 _TEMPORARY = ContextVar("forge_temporary_krea_stage", default=None)
 _MIN_HEADROOM = 384 * 1024**2
@@ -139,10 +139,10 @@ def snapshot_sources(block):
                 source = Source(name, stamp, (stamp.raw,))
             else:
                 if type(value).__name__ == "ParameterGGUF":
-                    from backend.gguf_stage_storage import gguf_stage_storage
+                    from backend.loading.gguf.gguf_stage_storage import gguf_stage_storage
                     stamp = gguf_stage_storage(value)
                 else:
-                    from backend.quantized_storage import packed_storage
+                    from backend.quantization.layouts.quantized_storage import packed_storage
                     stamp = packed_storage(value)
                 if stamp is None or None in stamp.versions:
                     return None

@@ -194,7 +194,7 @@ def txt2img_upscale_function(id_task: str, request: gr.Request, gallery, gallery
 
 
 def txt2img_function(id_task: str, request: gr.Request, *args, _native_seed=None):
-    from modules.completed_gallery import gallery
+    from modules.generation.outputs.completed_gallery import gallery
     gallery.begin_attempt(id_task)
     capabilities = get_capabilities(
         opts.forge_preset,
@@ -218,7 +218,7 @@ def txt2img_function(id_task: str, request: gr.Request, *args, _native_seed=None
         width, height = native["width"], native["height"]
         guidance = native["cfg_scale"]
         if opts.forge_preset == "ltx2":
-            from modules.ui_ltx2_video import generate_from_preset
+            from modules.interface.ui_ltx2_video import generate_from_preset
 
             if count != 1:
                 raise ValueError("LTX-2.3 supports one video per request; set Batch Count to 1.")
@@ -230,12 +230,12 @@ def txt2img_function(id_task: str, request: gr.Request, *args, _native_seed=None
             if not video_path:
                 return gr.skip(), gr.skip(), gr.skip(), gr.skip(), plaintext_to_html(status)
             native_info = {"infotexts": [status], "prompt": prompt, "negative_prompt": negative_prompt}
-            from modules_forge.native_outputs import video_metadata
+            from modules_forge.native.native_outputs import video_metadata
             native_info.update(video_metadata(video_path))
             generation_info_js = json.dumps(native_info)
             return gr.update(value=None, visible=False), gr.update(value=video_path, visible=True), generation_info_js, plaintext_to_html(status), ""
 
-        from modules.ui_ideogram import generate_from_preset
+        from modules.interface.ui_ideogram import generate_from_preset
 
         images, status = generate_from_preset(
             prompt, width = width, height=height,
@@ -243,7 +243,7 @@ def txt2img_function(id_task: str, request: gr.Request, *args, _native_seed=None
         )
         if not images:
             return gr.skip(), gr.skip(), gr.skip(), gr.skip(), plaintext_to_html(status)
-        from modules_forge.native_outputs import gallery_metadata
+        from modules_forge.native.native_outputs import gallery_metadata
 
         generation_info_js = json.dumps(gallery_metadata(images))
         return gr.update(value=images, visible=True), gr.update(value=None, visible=False), generation_info_js, plaintext_to_html(status), ""

@@ -3,7 +3,7 @@
 from contextlib import nullcontext
 
 import torch
-from backend.stage_runtime import run_stage
+from backend.execution.stages.stage_runtime import run_stage
 import torch.nn as nn
 
 from backend.args import dynamic_args
@@ -127,7 +127,7 @@ class Block(nn.Module):
         from backend.single_gpu_fastpaths import single_gpu_flag
         bounded = None
         if type(self) is Block and ref is None and ref_kv is None and kv_out is None and single_gpu_flag("krea_comfy_memory"):
-            from backend.bounded_native_mlp import try_mlp
+            from backend.ops.bounded_native_mlp import try_mlp
             bounded = try_mlp(self, y, (self.proj["ffn_up_gate"],), self.proj["ffn_down"],
                               lambda value: situ(*value.chunk(2, dim=-1)),
                               3 * getattr(self.proj["ffn_up_gate"], "out_features", 0), allow_packed_last=False)
@@ -177,7 +177,7 @@ class MOSSImage(nn.Module):
         mod = self.shared_block_modulation(vec).unflatten(-1, (6, -1)).unsqueeze(2).unbind(1)
         kv = None
         if _host_cache:
-            from backend.moss_reference_tier import allocate_host_reference
+            from backend.model_specific.moss.moss_reference_tier import allocate_host_reference
             kv = allocate_host_reference(x, len(self.layers))
         if kv is None:
             kv = x.new_empty((x.shape[0], len(self.layers), 2) + x.shape[1:])
@@ -185,7 +185,7 @@ class MOSSImage(nn.Module):
         shard = getattr(self, "_anima_shard_devices", None)
         page = None
         if host and not shard and attention is _NATIVE_MOSS_ATTENTION:
-            from backend.moss_reference_tier import allocate_reference_page
+            from backend.model_specific.moss.moss_reference_tier import allocate_reference_page
             page = allocate_reference_page(kv[:, 0], x.device)
         for i, block in enumerate(self.layers):
             if shard and i == shard[2]:
@@ -205,8 +205,8 @@ class MOSSImage(nn.Module):
         return kv
 
     def forward(self, x, timestep, context, transformer_options={}, **kwargs):
-        from backend.extended_stage_graphs import requested, try_moss_graph
-        from backend.stage_runtime import try_stage_graph
+        from backend.execution.stages.extended_stage_graphs import requested, try_moss_graph
+        from backend.execution.stages.stage_runtime import try_stage_graph
         stage_graph = requested(self, transformer_options, kwargs.keys() <= {"control"} and kwargs.get("control") is None)
         B, _, H, W = x.shape
         dtype, device = x.dtype, x.device
@@ -218,7 +218,7 @@ class MOSSImage(nn.Module):
 
         host_ref = False
         if ref_latents and method not in ("index", "index_timestep_zero", None):
-            from backend.moss_reference_tier import reference_stamp
+            from backend.model_specific.moss.moss_reference_tier import reference_stamp
             stamp = reference_stamp(self, x, ref_latents, method, transformer_options, kwargs)
             ref_kv = dynamic_args.get("moss_ref_kv", None)
             if ref_kv is not None:
@@ -256,7 +256,7 @@ class MOSSImage(nn.Module):
             ref_vec = self.time_embedding(timestep_embedding(torch.zeros_like(timestep), 256).to(dtype))
             ref = (H * W + text_len, self.shared_block_modulation(ref_vec).unflatten(-1, (6, -1)).unsqueeze(2).unbind(1))
 
-        from backend.cross_model_invariants import native_text_cache
+        from backend.execution.stages.cross_model_invariants import native_text_cache
         from backend.single_gpu_fastpaths import single_gpu_flag
         if (single_gpu_flag("krea_comfy_memory") and type(self) is MOSSImage
                 and getattr(self.forward, "__func__", None) is _NATIVE_MOSS_FORWARD
@@ -278,7 +278,7 @@ class MOSSImage(nn.Module):
         shard = getattr(self, "_anima_shard_devices", None)
         page = None
         if host_ref and not shard and not blocks_replace and attention is _NATIVE_MOSS_ATTENTION:
-            from backend.moss_reference_tier import allocate_reference_page
+            from backend.model_specific.moss.moss_reference_tier import allocate_reference_page
             page = allocate_reference_page(ref_kv[:, 0], x.device)
         for i, block in enumerate(self.layers):
             if shard and i == shard[2]:
@@ -292,7 +292,7 @@ class MOSSImage(nn.Module):
                     del graphed
                     continue
             if host_ref:
-                from backend.moss_reference_tier import reference_block
+                from backend.model_specific.moss.moss_reference_tier import reference_block
                 ref_kv_i = reference_block(ref_kv, i, B, x.device, page)
             else:
                 ref_kv_i = None if ref_kv is None else ref_kv[:, i].to(x.device) if shard else ref_kv[:, i]

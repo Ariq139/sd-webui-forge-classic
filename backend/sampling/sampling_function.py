@@ -378,7 +378,7 @@ def calc_cond_uncond_batch(model, cond, uncond, x_in, timestep, model_options, c
             and not model_options.get("transformer_options", {}).get("patches")
             and not model_options.get("transformer_options", {}).get("patches_replace"))
     if lazy:
-        from backend.conditioning_accumulator import ConditioningAccumulator
+        from backend.execution.stages.conditioning_accumulator import ConditioningAccumulator
         accumulators = [ConditioningAccumulator(x_in),
                         ConditioningAccumulator(x_in) if uncond is not None else None]
     out_cond = None if direct or lazy else torch.zeros_like(x_in)
@@ -392,8 +392,8 @@ def calc_cond_uncond_batch(model, cond, uncond, x_in, timestep, model_options, c
 
     stage_graph_ok = False
     if getattr(args, "experimental_resident_stage_graphs", False) and uncond is None and len(cond) == 1:
-        from backend.native_stage_graph import graph_model_candidate
-        from backend.resident_denoiser_graph import graph_scope_active
+        from backend.execution.stages.native_stage_graph import graph_model_candidate
+        from backend.memory.residency.resident_denoiser_graph import graph_scope_active
         stage_graph_ok = (condition_cache is not None and graph_scope_active()
                           and graph_model_candidate(model, x_in, model_options)
                           and _unit_full_area(cond[0], x_in))
@@ -550,7 +550,7 @@ def calc_cond_uncond_batch(model, cond, uncond, x_in, timestep, model_options, c
             else:
                 stage_graph_scope = contextlib.nullcontext()
                 if stage_graph_ok and krea_condition_key is not None and batch_chunks == 1 and control is None and patches is None:
-                    from backend.resident_denoiser_graph import graph_candidate
+                    from backend.memory.residency.resident_denoiser_graph import graph_candidate
                     stage_graph_scope = graph_candidate(True)
                 with krea_text_fusion_condition(krea_condition_key), invariant_condition(krea_condition_key), stage_graph_scope:
                     output = model.apply_model(input_x, timestep_, **c).chunk(batch_chunks)
@@ -658,15 +658,15 @@ def calc_single_condition(model, cond, x, timestep, model_options, condition_cac
     # Krea has its own bounded sampling cache. Native CFG1 does not require
     # the separate opt-in invariant cache to use that existing text cache.
     krea_key = invariant_key if invariant_scope_active() or reuse_condition else None
-    from backend.resident_denoiser_graph import graph_scope_active, graph_candidate
+    from backend.memory.residency.resident_denoiser_graph import graph_scope_active, graph_candidate
     graph_ok = (graph_scope_active() and _native_full_area_cfg(model, x, model_options, condition_cache)
                 and _unit_full_area(item, x) and _standard_condition_fields(conditioning))
     if (not graph_ok and getattr(args, "experimental_resident_stage_graphs", False)
             and invariant_key is not None and graph_scope_active()):
-        from backend.native_stage_graph import graph_model_candidate
+        from backend.execution.stages.native_stage_graph import graph_model_candidate
         graph_ok = (graph_model_candidate(model, x, model_options)
                     and _unit_full_area(item, x) and _standard_condition_fields(conditioning))
-    from backend.anima_schedule import native_schedule_model
+    from backend.model_specific.anima.anima_schedule import native_schedule_model
     with (record_region("forge::single_condition_cfg1"), invariant_condition(invariant_key),
           krea_text_fusion_condition(krea_key), graph_candidate(graph_ok),
           native_schedule_model(model, timestep, x,
@@ -822,7 +822,7 @@ def sampling_function(self, denoiser_params, cond_scale, cond_composition, extra
     parallel_cfg = getattr(unet_patcher, "_experimental_parallel_cfg", None)
     from backend.multi_gpu.parallel import ParallelBatch
 
-    from modules.lora_schedule import blocks_parallel
+    from modules.generation.conditioning.lora_schedule import blocks_parallel
     scheduled = blocks_parallel()
     batch_mode = (not scheduled and bool(getattr(unet_patcher, "_experimental_cfg_batch_mode", False))
                   and cond_scale == 1.0 and _parallel_batch_callbacks_safe())
@@ -839,7 +839,7 @@ def sampling_function(self, denoiser_params, cond_scale, cond_composition, extra
         parallel_cfg = _load_parallel_cfg(unet_patcher, cond, uncond, model_options, x, batch_mode=batch_mode)
     try:
         revision = (id(unet_patcher), unet_patcher.patches_uuid)
-        from backend.cross_model_invariants import inactive_native_context
+        from backend.execution.stages.cross_model_invariants import inactive_native_context
         context_inactive = inactive_native_context(getattr(model, "diffusion_model", None), x)
         invariant_revision_key = None
         ref_signature = None
@@ -896,7 +896,7 @@ def sampling_function(self, denoiser_params, cond_scale, cond_composition, extra
         if (invariant_revision_key == revision and model is unet_patcher.model
                 and parallel_cfg is None and control is None and extra_concat_condition is None
                 and x.shape[0] == 1 and single_gpu_flag("krea_comfy_memory")):
-            from backend.native_pressure import evict_at_boundary
+            from backend.memory.pressure.native_pressure import evict_at_boundary
             evict_at_boundary(unet_patcher, x.device, revision)
         residency_capture = contextlib.nullcontext()
         lora_residency = getattr(unet_patcher, "_forge_lora_residency_revision", None) == unet_patcher.patches_uuid
@@ -915,10 +915,10 @@ def sampling_function(self, denoiser_params, cond_scale, cond_composition, extra
                     "cond_or_uncond", "sigmas", "cond_mark", "cond_indices", "uncond_indices", "sampling_sigmas"}):
             from backend.modules.k_model import KModel
             from backend.performance import profiler_enabled
-            from backend.runtime_residency import capture_residency
-            from backend.stage_architectures import residency_prefixes
+            from backend.memory.residency.runtime_residency import capture_residency
+            from backend.execution.stages.stage_architectures import residency_prefixes
             from modules import script_callbacks
-            from modules.memory_admission import sampling_callbacks_safe
+            from modules.runtime.memory.memory_admission import sampling_callbacks_safe
             from modules.paths_internal import extensions_builtin_dir
             if (type(model) is KModel and not getattr(model.diffusion_model, "_anima_shard_devices", None)
                     and not profiler_enabled() and not torch.cuda.is_current_stream_capturing()
@@ -932,7 +932,7 @@ def sampling_function(self, denoiser_params, cond_scale, cond_composition, extra
         with krea_text_fusion_revision(revision), invariant_revision(invariant_revision_key), residency_capture:
             return sampling_function_inner(model, x, timestep, uncond, cond, cond_scale, model_options, seed, return_full=return_full, condition_cache=condition_cache, parallel_cfg=parallel_cfg)
     except BaseException as error:
-        from backend.prefetch_runtime import reset_sampling_prefetch
+        from backend.memory.transfer.prefetch_runtime import reset_sampling_prefetch
         reset_sampling_prefetch()
         clear_current_krea_cache()
         clear_invariants()
@@ -1178,16 +1178,16 @@ def _load_parallel_cfg(unet, cond, uncond, model_options, x, batch_mode=False):
         unet._experimental_cfg_loading = False
 
 
-from backend.preparation_timing import timed as _preparation_timed
+from backend.performance.preparation_timing import timed as _preparation_timed
 
 
 @_preparation_timed("request/sampler placement")
 def sampling_prepare(unet: "UnetPatcher", x: torch.Tensor, cfg_scale=None, cfg1_single_condition=False):
     global _parallel_cfg_cache
-    from backend.prefetch_runtime import reset_sampling_prefetch
+    from backend.memory.transfer.prefetch_runtime import reset_sampling_prefetch
     reset_sampling_prefetch()
     _release_parallel_cfg(unet)
-    from modules.lora_schedule import blocks_parallel
+    from modules.generation.conditioning.lora_schedule import blocks_parallel
     scheduled = blocks_parallel()
     batch_mode = (not scheduled and cfg1_single_condition and cfg_scale == 1.0 and x.shape[0] > 1 and args.parallel_batch is not None
                   and (args.parallel_cfg is None or args.parallel_cfg == args.parallel_batch)
@@ -1269,9 +1269,9 @@ def sampling_prepare(unet: "UnetPatcher", x: torch.Tensor, cfg_scale=None, cfg1_
         mem_shape = [(2 if shared.batch_cond_uncond and not single_condition else 1) * shape[0]] + shape[1:]
 
         unet_inference_memory = unet.memory_required(mem_shape)
-        from backend.krea_batch_policy import limited_krea_batch, estimate_extra, activation_reserve, batch_guard
+        from backend.model_specific.krea.krea_batch_policy import limited_krea_batch, estimate_extra, activation_reserve, batch_guard
         krea_guarded = limited_krea_batch(getattr(unet.model, "diffusion_model", None), mem_shape, unet.load_device)
-        from backend.krea_txt2img import current_text_sampling, live_reserve
+        from backend.model_specific.krea.krea_txt2img import current_text_sampling, live_reserve
         text_state = current_text_sampling()
         text_tokens = text_state.tokens if text_state is not None and text_state.patcher is unet else None
         live = 0
@@ -1308,7 +1308,7 @@ def sampling_prepare(unet: "UnetPatcher", x: torch.Tensor, cfg_scale=None, cfg1_
                 and unet.controlnet_linked_list is None and not additional_model_patchers
                 and not dynamic_args.ref_latents and dynamic_args.context_handler is None
                 and (unet.patches or unet.weight_wrapper_patches)):
-            from backend.operations_lora import native_lora_residency_eligible
+            from backend.ops.lora import native_lora_residency_eligible
             if native_lora_residency_eligible(unet):
                 unet._forge_lora_residency_revision = unet.patches_uuid
 
@@ -1365,7 +1365,7 @@ def sampling_prepare(unet: "UnetPatcher", x: torch.Tensor, cfg_scale=None, cfg1_
 
 
 def sampling_cleanup(unet: "UnetPatcher"):
-    from backend.prefetch_runtime import reset_sampling_prefetch
+    from backend.memory.transfer.prefetch_runtime import reset_sampling_prefetch
     reset_sampling_prefetch()
     _release_parallel_cfg(unet, preserve_cpu=True)
     for cnet in unet.list_controlnets():

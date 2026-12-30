@@ -265,7 +265,7 @@ def register(options_templates: dict):
 
     from modules.options import OptionInfo, OptionRow, options_section
     from modules.shared_items import list_samplers, list_schedulers
-    from modules_forge.native_pipeline_speed import ATTENTION_BACKEND_CHOICES, OFFLOAD_CHOICES
+    from modules_forge.native.native_pipeline_speed import ATTENTION_BACKEND_CHOICES, OFFLOAD_CHOICES
     from modules.shared import cmd_opts
 
     for arch in PresetArch:

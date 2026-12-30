@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from contextlib import nullcontext
 
 import torch
-from backend.stage_runtime import run_stage
+from backend.execution.stages.stage_runtime import run_stage
 from einops import rearrange, repeat
 from torch import nn
 
@@ -160,8 +160,8 @@ class IntegratedChromaTransformer2DModel(nn.Module):
         attn_mask: torch.Tensor = None,
     ) -> torch.Tensor:
         patches_replace = transformer_options.get("patches_replace", {})
-        from backend.extended_stage_graphs import requested, try_flux_single_graph
-        from backend.stage_runtime import try_stage_graph
+        from backend.execution.stages.extended_stage_graphs import requested, try_flux_single_graph
+        from backend.execution.stages.stage_runtime import try_stage_graph
         stage_graph = requested(self, transformer_options, not patches_replace and control is None
                                 and attn_mask is None and not self.skip_mmdit and not self.skip_dit)
 
@@ -178,7 +178,7 @@ class IntegratedChromaTransformer2DModel(nn.Module):
 
         mod_vectors = self.distilled_guidance_layer(input_vec)
 
-        from backend.cross_model_invariants import native_text_cache
+        from backend.execution.stages.cross_model_invariants import native_text_cache
         from backend.single_gpu_fastpaths import single_gpu_flag
         if (single_gpu_flag("krea_comfy_memory") and type(self) is IntegratedChromaTransformer2DModel
                 and getattr(self.forward_orig, "__func__", None) is _NATIVE_CHROMA_FORWARD_ORIG

@@ -36,10 +36,10 @@ import torch
 
 from backend.args import args, use_single_gpu_if_secondary_unavailable
 from backend.logging import setup_logger
-from backend.preparation_timing import timed
-from backend.placement_scope import applied_scope, requested_scope, placement_size
+from backend.performance.preparation_timing import timed
+from backend.memory.placement.placement_scope import applied_scope, requested_scope, placement_size
 from backend.quant_ops import QuantizedTensor, ck
-from backend.transfer_ownership import ensure_transfer_healthy, quarantine
+from backend.memory.transfer.transfer_ownership import ensure_transfer_healthy, quarantine
 
 if TYPE_CHECKING:
     from backend.patcher.base import ModelPatcher
@@ -243,7 +243,7 @@ logger.info("Total VRAM {:0.0f} MB, total RAM {:0.0f} MB".format(total_vram, tot
 
 # Device visibility is settled and CUDA allocator selection has already happened.
 # Resolve internal defaults before stream count and pinning globals are initialized.
-from backend.performance_profile import configure_performance, detect_hardware, device_stream_count
+from backend.performance.performance_profile import configure_performance, detect_hardware, device_stream_count
 
 primary_device = get_torch_device()
 hardware = detect_hardware(torch, ck, primary_device,
@@ -291,7 +291,7 @@ ACCELERATOR_ERROR = getattr(torch, "AcceleratorError", None)
 
 
 def is_oom(e: Exception) -> bool:
-    from backend.memory_errors import is_allocation_oom
+    from backend.memory.recovery.memory_errors import is_allocation_oom
     # Keep the generic compatibility predicate, without allocating a CUDA
     # tensor to classify an error. Replay uses the stricter shared predicate.
     return is_allocation_oom(e)
@@ -780,8 +780,8 @@ def reconcile_placement_scope(patcher, *, force_full_load=False):
 @timed("placement/reclaim VRAM")
 def free_memory(memory_required: float, device: torch.device, keep_loaded: list["LoadedModel"] = []):
     ensure_transfer_healthy()
-    from backend.prefetch_runtime import release_idle_prefetch
-    from modules.batch_resources import current_bulk, evict_bulk_graph
+    from backend.memory.transfer.prefetch_runtime import release_idle_prefetch
+    from modules.generation.batch.batch_resources import current_bulk, evict_bulk_graph
     release_idle_prefetch()
     if device.type == "cuda":
         from backend import aimdo_runtime
@@ -794,7 +794,7 @@ def free_memory(memory_required: float, device: torch.device, keep_loaded: list[
     if device.type == "cuda":
         from backend.single_gpu_fastpaths import single_gpu_flag
         if single_gpu_flag("krea_comfy_memory"):
-            from backend.resident_denoiser_graph import release_graph_for_pressure
+            from backend.memory.residency.resident_denoiser_graph import release_graph_for_pressure
             release_graph_for_pressure(device, memory_required, get_free_memory)
     if bulk is not None and bulk.graph is not None and device.type == "cuda":
         if DISABLE_SMART_MEMORY or get_free_memory(device) < memory_required + 512 * 1024**2:
@@ -802,10 +802,10 @@ def free_memory(memory_required: float, device: torch.device, keep_loaded: list[
     cleanup_models_gc()
     can_unload = []
     unloaded_models = []
-    from backend.placement_recovery import remove_record
+    from backend.memory.placement.placement_recovery import remove_record
     synchronized = False
     from backend.single_gpu_fastpaths import single_gpu_flag
-    from backend.vae_phase_policy import phase_kind, phase_eviction_rank
+    from backend.vae.vae_phase_policy import phase_kind, phase_eviction_rank
     phase_priority = (device.type == "cuda" and single_gpu_flag("vae_phase_residency")
                       and bool(keep_loaded)
                       and all(m.model is not None and phase_kind(m.model.model) is not None
@@ -851,7 +851,7 @@ def free_memory(memory_required: float, device: torch.device, keep_loaded: list[
         if vram_state is not VRAMState.HIGH_VRAM:
             mem_free_total, mem_free_torch = get_free_memory(device, torch_free_too=True)
             if mem_free_torch > mem_free_total * 0.25:
-                from modules.batch_resources import keep_idle_allocator
+                from modules.generation.batch.batch_resources import keep_idle_allocator
                 if not (bulk is not None and device.type == "cuda"
                         and keep_idle_allocator(torch.cuda.mem_get_info(device)[0], memory_required, mem_free_torch)):
                     soft_empty_cache(force=True)
@@ -861,9 +861,9 @@ def free_memory(memory_required: float, device: torch.device, keep_loaded: list[
 @timed("placement/models")
 def load_models_gpu(models: list["ModelPatcher"], memory_required: float = 0, force_patch_weights: bool = False, minimum_memory_required: float = None, force_full_load: bool = False, *, strict_minimum_memory=False):
     ensure_transfer_healthy()
-    from backend.cuda_oom_recovery import (conservative_kind, conservative_text_reserve, conservative_placement,
+    from backend.memory.recovery.cuda_oom_recovery import (conservative_kind, conservative_text_reserve, conservative_placement,
         placement_retry_eligible, reclaim_cuda, retry_once, text_encoder_owner)
-    from backend.adaptive_oom_budget import adaptive_reserve, failure_memory, record_text_request, record_text_load
+    from backend.memory.recovery.adaptive_oom_budget import adaptive_reserve, failure_memory, record_text_request, record_text_load
 
     models = list(models)
     for patcher in models:
@@ -931,9 +931,9 @@ def _load_models_gpu_once(models, memory_required=0, force_patch_weights=False, 
     models = models_temp
     from backend.single_gpu_fastpaths import single_gpu_flag
     if single_gpu_flag("krea_comfy_memory") and models:
-        from backend.vae_phase_policy import phase_kind
+        from backend.vae.vae_phase_policy import phase_kind
         if all(phase_kind(m.model) == "auxiliary" and m.load_device.type == "cuda" for m in models):
-            from backend.pipeline_transition import drain_auxiliary_transfers
+            from backend.memory.placement.pipeline_transition import drain_auxiliary_transfers
             drain_auxiliary_transfers()
 
     for model in models:
@@ -967,7 +967,7 @@ def _load_models_gpu_once(models, memory_required=0, force_patch_weights=False, 
                 logger.info(f"Requested to load {x.model.__class__.__name__}")
             models_to_load.append(loaded_model)
 
-    from backend.placement_recovery import remove_record
+    from backend.memory.placement.placement_recovery import remove_record
     for loaded_model in models_to_load:
         to_unload = []
         for candidate in reversed(current_loaded_models):
@@ -1003,15 +1003,15 @@ def _load_models_gpu_once(models, memory_required=0, force_patch_weights=False, 
         if loaded in current_loaded_models and is_device_cuda(loaded.device):
             from backend.patcher.clip import JointTextEncoder
             from backend.patcher.base import ModelPatcher
-            from modules.batch_resources import current_bulk
-            from backend.vae_phase_placement import vae_placement_plan
+            from modules.generation.batch.batch_resources import current_bulk
+            from backend.vae.placement.vae_phase_placement import vae_placement_plan
             if (type(loaded.model) is ModelPatcher
                     and (type(loaded.model.model) is JointTextEncoder or vae_placement_plan(loaded.model) is not None)
                     and current_bulk() is None and not loaded.model.patches
                     and not loaded.model.force_cast_weights and loaded.resident_unchanged()
                     and loaded.model_memory_required(loaded.device) == 0
                     and host_pressure_level() == 0):
-                from backend.prefetch_runtime import release_idle_prefetch
+                from backend.memory.transfer.prefetch_runtime import release_idle_prefetch
                 release_idle_prefetch()
                 if torch.cuda.mem_get_info(loaded.device)[0] > max(extra_mem, minimum_memory_required):
                     from backend import aimdo_runtime
@@ -1086,9 +1086,9 @@ def _load_models_gpu_once(models, memory_required=0, force_patch_weights=False, 
             loaded_memory = loaded_model.model_loaded_memory()
             current_free_mem = get_free_memory(torch_dev) + loaded_memory
 
-            from backend.krea_batch_policy import batch_guard_active
+            from backend.model_specific.krea.krea_batch_policy import batch_guard_active
             if strict_minimum_memory:
-                from backend.placement_recovery import strict_resident_delta
+                from backend.memory.placement.placement_recovery import strict_resident_delta
                 lowvram_model_memory = strict_resident_delta(current_free_mem - loaded_memory, loaded_memory,
                                                             max(extra_mem, minimum_memory_required)) + loaded_memory
             elif batch_guard_active():
@@ -1108,15 +1108,15 @@ def _load_models_gpu_once(models, memory_required=0, force_patch_weights=False, 
         try:
             loaded_model.model_load(lowvram_model_memory, force_patch_weights=force_patch_weights, force_full_load=force_full_load)
         except BaseException as error:
-            from backend.cuda_oom_recovery import native_placement_owner, is_cuda_allocation_oom
-            from backend.memory_errors import fatal_cuda_error
+            from backend.memory.recovery.cuda_oom_recovery import native_placement_owner, is_cuda_allocation_oom
+            from backend.memory.recovery.memory_errors import fatal_cuda_error
             if (native_placement_owner(model)
                     and torch_dev.type == "cuda" and model.offload_device.type == "cpu"
                     and isinstance(error, Exception)
                     and (getattr(model.model, "_forge_placement_incomplete", False)
                          or is_cuda_allocation_oom(error))):
                 from traceback import clear_frames
-                from backend.placement_recovery import rollback_placement
+                from backend.memory.placement.placement_recovery import rollback_placement
                 clear_frames(error.__traceback__)
 
                 def track():
@@ -1263,7 +1263,7 @@ def unet_initial_load_device(parameters: int, dtype: torch.dtype) -> torch.devic
         return torch_dev
 
     cpu_dev = torch.device("cpu")
-    from modules.model_reload_lifecycle import cpu_initial_reload_requested
+    from modules.model_management.switching.model_reload_lifecycle import cpu_initial_reload_requested
     if (DISABLE_SMART_MEMORY or vram_state is VRAMState.NO_VRAM
             or cpu_initial_reload_requested() and vram_state in (VRAMState.NORMAL_VRAM, VRAMState.LOW_VRAM)):
         return cpu_dev
@@ -1640,7 +1640,7 @@ def get_free_memory(dev: torch.device = None, torch_free_too: bool = False) -> i
             mem_free_total = mem_free_cuda + mem_free_torch
 
             if PYNVML_IS_AVAILABLE:
-                from backend.physical_vram import clamp_physical_free
+                from backend.memory.pressure.physical_vram import clamp_physical_free
                 mem_free_total = clamp_physical_free(mem_free_cuda, dev) + mem_free_torch
 
     if torch_free_too:
@@ -1896,8 +1896,8 @@ def soft_empty_cache(force=True):
     if not requested:
         return
 
-    from backend.prefetch_runtime import release_idle_prefetch
-    from modules.batch_resources import evict_bulk_graph
+    from backend.memory.transfer.prefetch_runtime import release_idle_prefetch
+    from modules.generation.batch.batch_resources import evict_bulk_graph
     release_idle_prefetch()
     evict_bulk_graph()
     if cpu_state is CPUState.MPS:
@@ -1970,7 +1970,7 @@ def current_stream(device: torch.device):
 
 stream_counters: dict[torch.device, int] = {}
 
-from backend.memory_pressure import PressureMonitor, transfer_limits
+from backend.memory.pressure.memory_pressure import PressureMonitor, transfer_limits
 _HOST_PRESSURE = PressureMonitor(psutil.virtual_memory)
 
 
@@ -1986,7 +1986,7 @@ def host_pressure_level(force=False):
     if level:
         # Shadow sources are ordinary pageable owners. The placement batch
         # independently retains in-flight copy sources until its barrier.
-        from backend.resident_shadows import reclaim_shadows
+        from backend.memory.residency.resident_shadows import reclaim_shadows
         reclaim_shadows()
     return level
 
@@ -2019,7 +2019,7 @@ def idle_denoiser_spill_eligible(patcher):
     from backend.patcher.base import ModelPatcher
     from backend.patcher.unet import UnetPatcher
     from backend.modules.k_model import KModel
-    from backend.stage_architectures import stage_roots
+    from backend.execution.stages.stage_architectures import stage_roots
     from backend.args import dynamic_args
     from backend.sampling.invariant_cache import cache_dependencies_safe
     if (type(patcher) not in (ModelPatcher, UnetPatcher) or type(patcher.model) is not KModel
@@ -2047,7 +2047,7 @@ def idle_spill_eligible(patcher):
         return True
     from backend.single_gpu_fastpaths import single_gpu_flag
     from backend.patcher.base import ModelPatcher
-    from backend.vae_phase_policy import phase_kind
+    from backend.vae.vae_phase_policy import phase_kind
     if (not single_gpu_flag("krea_comfy_memory") or type(patcher) is not ModelPatcher
             or phase_kind(patcher.model) != "auxiliary" or patcher.offload_device.type != "cpu"
             or patcher.model.training or patcher.patches or patcher.weight_wrapper_patches
@@ -2067,9 +2067,9 @@ def idle_spill_eligible(patcher):
 
 
 def spill_idle_weights(patcher):
-    from backend.file_backed_weights import eligible_raw, plain_description, spill_weights
+    from backend.memory.transfer.file_backed_weights import eligible_raw, plain_description, spill_weights
     from backend.operations_gguf import ParameterGGUF
-    from backend.quantized_storage import packed_storage
+    from backend.quantization.layouts.quantized_storage import packed_storage
     encoder = encoder_spill_eligible(patcher)
     denoiser = not encoder and idle_denoiser_spill_eligible(patcher)
     if not idle_spill_eligible(patcher) or patcher.pinned:
@@ -2123,7 +2123,7 @@ def drain_pin_transfers(device):
     ensure_transfer_healthy()
     if not torch.cuda.is_initialized():
         return
-    from backend.weight_prefetch import prefetch_active
+    from backend.memory.transfer.weight_prefetch import prefetch_active
     for target in _pin_cuda_devices(device) - _PIN_DRAINED_DEVICES.get():
         with torch.cuda.device(target):
             if torch.cuda.is_current_stream_capturing():
@@ -2146,7 +2146,7 @@ def drain_pin_transfers(device):
 def reclaim_host_pins():
     """Release owned registrations only at model-placement boundaries."""
     global PINNING_SUSPENDED
-    from backend.resident_shadows import has_shadows
+    from backend.memory.residency.resident_shadows import has_shadows
     from backend.single_gpu_fastpaths import single_gpu_flag
     trim_optional = single_gpu_flag("remaining_experiments")
     if not TOTAL_PINNED_MEMORY and not has_shadows() and not trim_optional:
@@ -2155,14 +2155,14 @@ def reclaim_host_pins():
     device = get_torch_device()
     if not is_device_cuda(device) or torch.cuda.is_current_stream_capturing():
         return 0
-    from backend.weight_prefetch import prefetch_active
+    from backend.memory.transfer.weight_prefetch import prefetch_active
     if prefetch_active():
         return 0
     if trim_optional and pressure:
         from backend.text_processing.krea_text_cache import reclaim_prompt_caches
-        from backend.krea_txt2img_cache import clear_persistent_krea_outputs
+        from backend.model_specific.krea.krea_txt2img_cache import clear_persistent_krea_outputs
         from backend.sampling.persistent_invariants import clear_persistent_invariants
-        from modules.batch_resources import current_bulk, evict_bulk_graph
+        from modules.generation.batch.batch_resources import current_bulk, evict_bulk_graph
         reclaim_prompt_caches()
         clear_persistent_krea_outputs()
         clear_persistent_invariants()
@@ -2171,7 +2171,7 @@ def reclaim_host_pins():
             bulk.conditions.clear()
             bulk.modulations.clear()
         if pressure >= 2:
-            from backend.prefetch_runtime import release_idle_prefetch
+            from backend.memory.transfer.prefetch_runtime import release_idle_prefetch
             release_idle_prefetch()
             evict_bulk_graph()
     if not TOTAL_PINNED_MEMORY or pressure < 2:
@@ -2347,7 +2347,7 @@ def sync_stream(device: torch.device, stream):
 
 
 from threading import RLock as _PinLock
-from backend.pin_ranges import PinnedRanges, pin_ranges_overlap
+from backend.memory.transfer.pin_ranges import PinnedRanges, pin_ranges_overlap
 
 _PIN_LOCK = _PinLock()
 PINNED_MEMORY = PinnedRanges()
@@ -2436,7 +2436,7 @@ def _pin_raw_memory_locked(tensor):
     if tensor.is_pinned():
         return False
 
-    from backend.file_backed_weights import is_file_backed
+    from backend.memory.transfer.file_backed_weights import is_file_backed
     if is_file_backed(tensor):
         # Keep private mapped pages pageable; pinning the entire file
         # defeats its purpose and competes with bounded transfer staging.
@@ -2449,7 +2449,7 @@ def _pin_raw_memory_locked(tensor):
     level = host_pressure_level()
     limit = 0 if level >= 2 else MAX_PINNED_MEMORY // 2 if level == 1 else MAX_PINNED_MEMORY
     # Request-owned Torch pinned tile sources also consume physical RAM.
-    from backend.host_tile_ring import retained_host_ring_bytes
+    from backend.memory.transfer.host_tile_ring import retained_host_ring_bytes
     if (TOTAL_PINNED_MEMORY + retained_host_ring_bytes() + size) > limit:
         return False
 
@@ -2457,7 +2457,7 @@ def _pin_raw_memory_locked(tensor):
     virtual_memory = psutil.virtual_memory()
     ram_headroom = max(2 * 1024 * 1024 * 1024, int(virtual_memory.total * 0.05))
     available = virtual_memory.available
-    from backend.memory_pressure import windows_commit_headroom
+    from backend.memory.pressure.memory_pressure import windows_commit_headroom
     commit = windows_commit_headroom()
     if commit is not None:
         available = min(available, commit)

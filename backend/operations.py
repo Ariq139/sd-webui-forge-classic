@@ -11,11 +11,11 @@ import torch
 
 from backend import memory_management, stream, utils
 from backend.args import args, dynamic_args
-from backend.operations_lora import activation_space_lora_patches, apply_activation_space_lora, linear_activation_lora
-from backend.weight_prefetch import take_prefetched_weight
-from backend.runtime_residency import begin_transfer
+from backend.ops.lora import activation_space_lora_patches, apply_activation_space_lora, linear_activation_lora
+from backend.memory.transfer.weight_prefetch import take_prefetched_weight
+from backend.memory.residency.runtime_residency import begin_transfer
 from backend.performance import record_region, record_module_region
-from backend.transfer_ownership import ensure_transfer_healthy, quarantine, synchronize_owned
+from backend.memory.transfer.transfer_ownership import ensure_transfer_healthy, quarantine, synchronize_owned
 
 
 def gqa_repeat_factor(query_heads: int, key_heads: int, value_heads: int) -> int:
@@ -64,7 +64,7 @@ def scaled_dot_product_attention(q, k, v, *args, **kwargs):
     q, k, v = match_attention_dtypes(q, k, v)
     attn_mask = args[0] if len(args) > 0 else kwargs.get("attn_mask")
     if kwargs.get("enable_gqa", False) and attn_mask is not None:
-        from backend.native_gqa import try_masked_gqa
+        from backend.kernels.attention.native_gqa import try_masked_gqa
         grouped = try_masked_gqa(q, k, v, attn_mask, args, kwargs)
         if grouped is not None:
             return grouped
@@ -110,7 +110,7 @@ try:
                         params = torch.backends.cuda.SDPAParams(q, k, v, attn_mask, dropout_p, is_causal, True)
                         supports_native_gqa = torch.backends.cuda.can_use_flash_attention(params) or torch.backends.cuda.can_use_cudnn_attention(params) or torch.backends.cuda.can_use_efficient_attention(params)
                         if not supports_native_gqa:
-                            from backend.native_gqa import try_masked_gqa
+                            from backend.kernels.attention.native_gqa import try_masked_gqa
                             grouped = try_masked_gqa(q, k, v, attn_mask, args, kwargs)
                             if grouped is not None:
                                 return grouped
@@ -202,7 +202,7 @@ def weights_manual_cast(
         weight = take_prefetched_weight(layer, layer.weight, target_device, weight_args.get("dtype"))
         if (weight is None and target_device.type == "cuda" and layer.weight.device.type == "cpu"
                 and getattr(layer, "_forge_demand_pin", False)):
-            from backend.deferred_pins import ensure_demand_pin
+            from backend.memory.transfer.deferred_pins import ensure_demand_pin
             ensure_demand_pin(layer)
 
     # AIMDO owns this CPU-offloaded native weight through a VBAR slot. A valid
@@ -235,7 +235,7 @@ def weights_manual_cast(
             and not torch.cuda.is_current_stream_capturing()):
         from backend import aimdo_runtime
         if aimdo_runtime.enabled(target_device):
-            from backend.native_pressure import required_bytes
+            from backend.memory.pressure.native_pressure import required_bytes
             required = sum(required_bytes(source, cast_args.get("dtype"))
                            for source, cast_args, mapped in ((layer.weight, weight_args, weight),
                                                             (layer.bias, bias_args, bias))
@@ -246,7 +246,7 @@ def weights_manual_cast(
     if (needs_offload_transfer and target_device.type == "cuda" and getattr(args, "krea_comfy_memory", False)
             and weight is None and layer.weight is not None and layer.weight.device.type == "cpu"
             and not weight_has_function and not bias_has_function):
-        from backend.native_pressure import required_bytes, relieve
+        from backend.memory.pressure.native_pressure import required_bytes, relieve
         relieve(target_device, required_bytes(layer.weight, weight_args.get("dtype")))
     if needs_offload_transfer and stream.should_use_stream():
         offload_stream = memory_management.get_offload_stream(target_device)
@@ -326,7 +326,7 @@ def weights_manual_cast(
         # If bias allocation, a wait, or a weight callback fails before the
         # worker context starts, it still owns any already submitted copy.
         if target_device.type == "cuda":
-            from backend.memory_errors import fatal_cuda_error
+            from backend.memory.recovery.memory_errors import fatal_cuda_error
             owners = (layer.weight, layer.bias, weight, bias, weight_a, bias_a)
             if fatal_cuda_error(error):
                 quarantine((owners, offload_stream), error, "Manual cast CUDA context failure")
@@ -412,7 +412,7 @@ class ForgeOperations:
         def forward(self, x):
             aimdo_managed = aimdo_mapping_active(self, x.device, x.dtype)
             if self.weight_function and getattr(args, "experimental_complex_adapter_bypass", False):
-                from backend.complex_adapter_bypass import try_complex_linear
+                from backend.adapters.fusion.complex_adapter_bypass import try_complex_linear
                 result = try_complex_linear(self, x)
                 if result is not None:
                     return result
@@ -427,12 +427,12 @@ class ForgeOperations:
                 activation_loras = linear_activation_lora(self, allow_low_vram=native
                         and not getattr(self, "forge_force_cast_weights", False))
             if not aimdo_managed and self.parameters_manual_cast and getattr(args, "krea_comfy_memory", False):
-                from backend.file_backed_projection import try_file_backed_projection
+                from backend.memory.transfer.file_backed_projection import try_file_backed_projection
                 streamed = try_file_backed_projection(self, x)
                 if streamed is not None:
                     return streamed
             if not aimdo_managed and self.parameters_manual_cast and getattr(args, "remaining_experiments", False):
-                from backend.ordinary_transfer import try_pooled_dense_linear
+                from backend.memory.transfer.ordinary_transfer import try_pooled_dense_linear
                 pooled = try_pooled_dense_linear(self, x, allow_lora=activation_loras is not None and native)
                 if pooled is not None:
                     return apply_activation_space_lora(pooled, x, activation_loras, owned_output=native)
@@ -460,7 +460,7 @@ class ForgeOperations:
                     and not self._forward_hooks and not self._forward_pre_hooks
                     and not torch.nn.modules.module._global_forward_hooks
                     and not torch.nn.modules.module._global_forward_pre_hooks):
-                from backend.weight_prefetch import mark_native_prefetch_consumed
+                from backend.memory.transfer.weight_prefetch import mark_native_prefetch_consumed
                 mark_native_prefetch_consumed(self)
             return output
 
@@ -622,7 +622,7 @@ class ForgeOperations:
 
         def forward(self, x):
             if self.parameters_manual_cast:
-                from backend.embedding_rows import try_dense_embedding_rows
+                from backend.quantization.layouts.embedding_rows import try_dense_embedding_rows
                 selected = try_dense_embedding_rows(self, x)
                 if selected is not None:
                     return selected
@@ -890,7 +890,7 @@ class ForgeOperationsGGUF(ForgeOperations):
                     dense = dequantize_tensor(weight)
                     o = torch.nn.functional.embedding(x, dense, self.padding_idx, self.max_norm, self.norm_type, self.scale_grad_by_freq, self.sparse)
                     return o.to(dtype=self._dtype)
-            from backend.embedding_rows import try_dense_embedding_rows
+            from backend.quantization.layouts.embedding_rows import try_dense_embedding_rows
             selected = try_dense_embedding_rows(self, x)
             if selected is not None:
                 return selected.to(dtype=self._dtype)
@@ -972,7 +972,7 @@ class ForgeOperationsFP8(ForgeOperations):
             try:
                 out = fp8_linear(self, x) if loras is None else fp8_linear(self, x, skip_weight_functions=True)
             except Exception as e:
-                from backend.aimdo_safety import AimdoOwnershipError
+                from backend.memory.aimdo.safety import AimdoOwnershipError
                 if isinstance(e, AimdoOwnershipError) or memory_management.is_oom(e):
                     raise
                 memory_management.logger.error(f"Error during fp8_fast: {e}")

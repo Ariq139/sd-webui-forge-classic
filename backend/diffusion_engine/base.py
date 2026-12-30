@@ -128,7 +128,7 @@ class ForgeDiffusionEngine:
                 and x.ndim == 4 and x.dtype in (torch.float16, torch.bfloat16)
                 and getattr(output_device, "type", None) == "cpu"):
             from backend.patcher.vae import VAE
-            from backend.image_postprocessing import can_decode_direct_pixels
+            from backend.vae.image_postprocessing import can_decode_direct_pixels
             if can_decode_direct_pixels(self, x, ForgeDiffusionEngine, VAE):
                 vae = self.forge_objects.vae
                 # Preserve the native signed-output rounding, but assemble

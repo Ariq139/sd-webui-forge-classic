@@ -132,7 +132,7 @@ def signature(patcher, encoder, component):
     from backend import memory_management as mm
     from backend.args import args
     from backend.text_processing.embedding_residency import patcher_safe, clean_encoder, t5_contract, execution_device
-    from backend.placement_scope import applied_scope
+    from backend.memory.placement.placement_scope import applied_scope
     from backend.text_processing.prefix_reuse import prefix_arithmetic_safe
     from backend.single_gpu_fastpaths import single_gpu_flag, device_flag
     from modules.shared import opts

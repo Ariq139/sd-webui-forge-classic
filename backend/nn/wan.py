@@ -6,7 +6,7 @@ import math
 from contextlib import nullcontext
 
 import torch
-from backend.stage_runtime import run_stage
+from backend.execution.stages.stage_runtime import run_stage
 import torch.nn as nn
 from einops import repeat
 
@@ -95,7 +95,7 @@ class WanT2VCrossAttention(WanSelfAttention):
             context(Tensor): Shape [B, L2, C]
         """
         # Restore an immutable context while the ordinary query projects.
-        from backend.cross_model_invariants import wan_context_options
+        from backend.execution.stages.cross_model_invariants import wan_context_options
         options = wan_context_options(context) if type(self) is WanT2VCrossAttention else None
         candidate = options is not None and getattr(self.forward, "__func__", None) is _NATIVE_WAN_T2V_FORWARD
         if candidate:
@@ -136,7 +136,7 @@ class WanI2VCrossAttention(WanSelfAttention):
             x(Tensor): Shape [B, L1, C]
             context(Tensor): Shape [B, L2, C]
         """
-        from backend.cross_model_invariants import wan_vision_options
+        from backend.execution.stages.cross_model_invariants import wan_vision_options
         vision_options, vision_stamp = wan_vision_options(context)
         context_img = context[:, :context_img_len]
         context = context[:, context_img_len:]
@@ -434,8 +434,8 @@ class WanModel(nn.Module):
         transformer_options["total_blocks"] = len(self.blocks)
         transformer_options["block_type"] = "double"
         shard = getattr(self, "_anima_shard_devices", None)
-        from backend.cross_model_invariants import wan_context_scope
-        from backend.weight_prefetch import cached_module_filter_scope
+        from backend.execution.stages.cross_model_invariants import wan_context_scope
+        from backend.memory.transfer.weight_prefetch import cached_module_filter_scope
         cache_scope = filter_scope = nullcontext()
         if _native_cache_options is not None:
             cache_scope = wan_context_scope(context, _native_cache_options, _native_vision_stamp)
@@ -449,7 +449,7 @@ class WanModel(nn.Module):
                 filter_scope = cached_module_filter_scope(cached_modules)
         stage_graph_enabled = False
         if _native_cache_options is not None and context_img_len is None:
-            from backend.native_stage_graph import enabled as stage_graphs_enabled
+            from backend.execution.stages.native_stage_graph import enabled as stage_graphs_enabled
             stage_graph_enabled = stage_graphs_enabled()
         skip_until = 0
         with cache_scope, filter_scope:
@@ -472,8 +472,8 @@ class WanModel(nn.Module):
                     with torch.cuda.device(x.device) if shard else nullcontext():
                         graphed = None
                         if stage_graph_enabled:
-                            from backend.native_stage_graph import try_wan_stage_graph, resident_span_count
-                            from backend.stage_runtime import try_stage_graph
+                            from backend.execution.stages.native_stage_graph import try_wan_stage_graph, resident_span_count
+                            from backend.execution.stages.stage_runtime import try_stage_graph
                             span = (resident_span_count(self, self.blocks, i, x,
                                         block_type = WanAttentionBlock, native_forward=_NATIVE_WAN_BLOCK_FORWARD)
                                     if not shard and not patches_replace else 1)
@@ -511,7 +511,7 @@ class WanModel(nn.Module):
                 and getattr(self.forward_orig, "__func__", None) is _NATIVE_WAN_FORWARD_ORIG
                 and type(self.rope_embedder) is EmbedND
                 and getattr(self.rope_embedder.forward, "__func__", None) is _NATIVE_WAN_ROPE_FORWARD):
-            from backend.cross_model_invariants import native_text_cache
+            from backend.execution.stages.cross_model_invariants import native_text_cache
             if native_text_cache(self, x, context, transformer_options, kwargs):
                 if i2v:
                     from backend.sampling.invariant_cache import stable_vision_source

@@ -24,7 +24,7 @@ from modules import (
     ui_common,
 )
 from modules_forge.presets import Preset, PresetArch, get_capabilities, load_presets, reset_registration
-from modules_forge.native_models import compatible_model_directories, is_compatible_model, select_model_path
+from modules_forge.native.native_models import compatible_model_directories, is_compatible_model, select_model_path
 
 logger = logging.getLogger("ui_models")
 setup_logger(logger)
@@ -118,7 +118,7 @@ def unload_for_vram_mode_change():
     except Exception:
         logger.debug("Forge model cleanup during VRAM mode change failed", exc_info=True)
 
-    for module_name in ("modules.ui_ltx2_video", "modules.ui_ideogram"):
+    for module_name in ("modules.interface.ui_ltx2_video", "modules.interface.ui_ideogram"):
         try:
             module = sys.modules.get(module_name)
             if module is not None:

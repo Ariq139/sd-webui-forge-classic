@@ -783,7 +783,7 @@ from functools import wraps
 
 from backend.nn.lumina import JointAttention, NextDiT, clamp_fp16
 from backend.nn.flux import EmbedND
-from backend.rope_packing_cache import PackedRopeViews
+from backend.kernels.attention.rope_packing_cache import PackedRopeViews
 from backend.sampling.invariant_cache import cached_invariant, invariants_enabled
 from backend.single_gpu_fastpaths import single_gpu_flag
 

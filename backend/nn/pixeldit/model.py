@@ -4,7 +4,7 @@ from abc import abstractmethod
 from contextlib import nullcontext
 
 import torch
-from backend.stage_runtime import run_stage
+from backend.execution.stages.stage_runtime import run_stage
 import torch.nn as nn
 import torch.nn.functional as F
 
@@ -206,7 +206,7 @@ class PixDiT_T2I(nn.Module):
         Ltxt = min(context.shape[1], self.txt_max_length)
         y = context[:, :Ltxt, :]
         from backend.single_gpu_fastpaths import single_gpu_flag
-        from backend.cross_model_invariants import native_text_cache
+        from backend.execution.stages.cross_model_invariants import native_text_cache
         from backend.nn.pixeldit.pid import PidNet, _NATIVE_PID_FORWARD
         if (single_gpu_flag("krea_comfy_memory") and type(self) is PidNet
                 and getattr(self.forward, "__func__", None) is _NATIVE_PID_FORWARD

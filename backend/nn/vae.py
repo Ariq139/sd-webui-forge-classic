@@ -10,7 +10,7 @@ from backend import memory_management
 from backend.attention import attention_function_vae
 from backend.nn._vae import ProcessLatent
 from backend.single_gpu_fastpaths import single_gpu_flag
-from backend.vae_stage_prefetch import run_vae_stage
+from backend.vae.transfer.vae_stage_prefetch import run_vae_stage
 
 
 def nonlinearity(x):
@@ -50,7 +50,7 @@ class Upsample(nn.Module):
     def forward(self, x):
         if self.with_conv and type(self) is Upsample and single_gpu_flag("remaining_experiments"):
             from backend.operations import ForgeOperations
-            from backend.remaining_performance import upsample_conv_weight
+            from backend.performance.remaining_performance import upsample_conv_weight
             from backend.sampling.invariant_cache import cache_dependencies_safe
             conv = self.conv
             weight = conv.weight
@@ -132,7 +132,7 @@ class ResnetBlock(nn.Module):
     def forward(self, x, temb):
         h = None
         if type(self) is ResnetBlock and temb is None and single_gpu_flag("remaining_experiments"):
-            from backend.vae_fused_strips import try_fused_norm_conv
+            from backend.vae.transfer.vae_fused_strips import try_fused_norm_conv
             h = try_fused_norm_conv(x, self.norm1, self.conv1, self.swish, self)
         if h is None:
             h = self.norm1(x)
@@ -144,7 +144,7 @@ class ResnetBlock(nn.Module):
         if (type(self) is ResnetBlock and temb is None and single_gpu_flag("remaining_experiments")
                 and type(self.dropout) is nn.Dropout and not self.dropout.training
                 and getattr(self.dropout.forward, "__func__", None) is _NATIVE_VAE_DROPOUT):
-            from backend.vae_fused_strips import try_fused_norm_conv
+            from backend.vae.transfer.vae_fused_strips import try_fused_norm_conv
             fused = try_fused_norm_conv(h, self.norm2, self.conv2, self.swish, self)
         if fused is None:
             h = self.norm2(h)

@@ -21,7 +21,7 @@ from modules.shared import cmd_opts, opts
 from modules.ui_common import create_refresh_button  # noqa: F401
 from modules.ui_components import FormGroup, FormHTML, FormRow, InputAccordion, ResizeHandleRow, ToolButton
 from modules.ui_gradio_extensions import reload_javascript
-from modules.ui_workspace import register_workspace
+from modules.interface.ui_workspace import register_workspace
 import json
 from modules_forge import main_entry
 from modules_forge.forge_canvas.canvas import ForgeCanvas, canvas_head

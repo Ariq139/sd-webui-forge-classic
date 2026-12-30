@@ -268,7 +268,7 @@ def _connect_completed_params_button(button, request, source_tab, destination, p
     outputs = [dest_image, *([width, height] if dimensions else []), *(field for field, _ in selected)]
 
     def send_completed(raw):
-        from modules.completed_gallery import selected_entry, decode_selected, thumbnail_slots
+        from modules.generation.outputs.completed_gallery import selected_entry, decode_selected, thumbnail_slots
         entry = selected_entry(raw, source_tab)
         if not thumbnail_slots.acquire(blocking=False):
             raise gr.Error("Completed-image decoder is busy; try again.")

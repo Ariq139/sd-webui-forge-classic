@@ -1,6 +1,6 @@
 """Exact CPU tier for audited sampling invariants; no allocator hooks."""
 import torch
-from backend.transfer_ownership import query_owned, synchronize_owned
+from backend.memory.transfer.transfer_ownership import query_owned, synchronize_owned
 
 MIB = 1024**2
 MAX_HOST_BYTES = 128 * MIB
@@ -64,7 +64,7 @@ class HostEntry:
 
 def enabled(device):
     from backend.single_gpu_fastpaths import single_gpu_flag
-    from backend.krea_batch_policy import batch_guard_active
+    from backend.model_specific.krea.krea_batch_policy import batch_guard_active
     return (device.type == "cuda" and single_gpu_flag("krea_comfy_memory")
             and not batch_guard_active() and not torch.is_grad_enabled()
             and not torch.compiler.is_compiling()
@@ -74,7 +74,7 @@ def enabled(device):
 def host_room(size):
     import psutil
     from backend import memory_management as mm
-    from backend.memory_pressure import windows_commit_headroom
+    from backend.memory.pressure.memory_pressure import windows_commit_headroom
     memory = psutil.virtual_memory()
     commit = windows_commit_headroom()
     free = min(memory.available, commit) if commit is not None else memory.available
@@ -141,7 +141,7 @@ class HostInvariantTier:
         if not room:
             return False
         from backend import memory_management as mm
-        from backend.host_tile_ring import ring_admitted, retained_host_ring_bytes, track_host_ring
+        from backend.memory.transfer.host_tile_ring import ring_admitted, retained_host_ring_bytes, track_host_ring
         pin = (mm.PINNING_ENABLED and not mm.PINNING_SUSPENDED
                and ring_admitted(size, mm.TOTAL_PINNED_MEMORY, retained_host_ring_bytes(),
                                  mm.MAX_PINNED_MEMORY, free, reserve, 0))
@@ -190,9 +190,9 @@ class HostInvariantTier:
     def _admitted(self, entry, device, gpu_bytes, margin):
         if entry.device != device or not enabled(device):
             return False
-        from backend.prefetch_runtime import request_workspace_cap, retained_transfer_bytes
-        from backend.activation_quantization import retained_activation_bytes
-        from backend.physical_vram import cuda_free_bytes
+        from backend.memory.transfer.prefetch_runtime import request_workspace_cap, retained_transfer_bytes
+        from backend.quantization.layouts.activation_quantization import retained_activation_bytes
+        from backend.memory.pressure.physical_vram import cuda_free_bytes
         return restore_allowed(entry.bytes, cuda_free_bytes(device), request_workspace_cap(),
                                retained_transfer_bytes() + retained_activation_bytes() + gpu_bytes, margin)
 

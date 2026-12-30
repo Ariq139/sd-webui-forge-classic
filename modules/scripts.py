@@ -425,14 +425,16 @@ def list_scripts(scriptdirname, extension, *, include_extensions=True):
     # build script dependency map
     root_script_basedir = os.path.join(paths.script_path, scriptdirname)
     if os.path.exists(root_script_basedir):
-        for filename in sorted(os.listdir(root_script_basedir)):
-            if not os.path.isfile(os.path.join(root_script_basedir, filename)):
-                continue
-
-            if os.path.splitext(filename)[1].lower() != extension:
-                continue
-
-            script_file = ScriptFile(paths.script_path, filename, os.path.join(root_script_basedir, filename))
+        # Built-in scripts may be organized in subdirectories; canonical
+        # names stay basenames and load order stays basename-sorted.
+        discovered = []
+        for dirpath, _dirnames, filenames in os.walk(root_script_basedir):
+            for filename in filenames:
+                if os.path.splitext(filename)[1].lower() == extension:
+                    discovered.append(os.path.join(dirpath, filename))
+        for filepath in sorted(discovered, key=lambda path: (os.path.basename(path), path)):
+            filename = os.path.basename(filepath)
+            script_file = ScriptFile(paths.script_path, filename, filepath)
             scripts[filename] = ScriptWithDependencies(filename, script_file, [], [], [])
 
     if include_extensions:

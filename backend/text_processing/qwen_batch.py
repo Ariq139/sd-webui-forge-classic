@@ -72,7 +72,7 @@ def encode_prompt_pairs(encoder, tokenizer, formatted_lines, format_condition, *
     # without a KV cache. A separate layerwise path handles divergent suffixes.
     prefix_sources = {}
     if single_gpu_flag("remaining_experiments"):
-        from backend.remaining_performance import complete_prefix_sources
+        from backend.performance.remaining_performance import complete_prefix_sources
         from backend.text_processing.prefix_reuse import clip_wrapper_safe, prefix_arithmetic_safe
         if (clip_wrapper_safe(encoder) and prefix_arithmetic_safe(encoder.transformer)
                 and encoder.enable_attention_masks and not getattr(encoder, "zero_out_masked", False)

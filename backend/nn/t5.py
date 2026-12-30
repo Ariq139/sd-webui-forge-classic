@@ -3,8 +3,8 @@ import math
 import torch
 
 from backend.memory_management import pytorch_attention_enabled
-from backend.activation_quantization import shared_activation_scope
-from backend.gate_up_packing import try_packed_projection_group, try_packed_gate_up
+from backend.quantization.layouts.activation_quantization import shared_activation_scope
+from backend.quantization.packing.gate_up_packing import try_packed_projection_group, try_packed_gate_up
 from backend.single_gpu_fastpaths import single_gpu_flag
 from backend.sampling.invariant_cache import cache_dependencies_safe
 

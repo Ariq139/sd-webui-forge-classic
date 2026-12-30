@@ -61,7 +61,7 @@ def try_fused_convrot(module, x, qdata, scale, bias):
                                      or not bias.is_contiguous() or bias.shape != (qdata.shape[0],))):
         return None
     try:
-        from backend.krea_weight_only_kernel import launch
+        from backend.model_specific.krea.krea_weight_only_kernel import launch
     except ImportError:
         return None
     from backend import memory_management
@@ -85,7 +85,7 @@ def try_int8_activations(module, x):
         return None
     from backend.quant_ops import QuantizedTensor, TensorWiseINT8Layout
     from backend.operations_mixed_precision import is_native_mixed_linear
-    from backend.native_int8_rows import _cuda_backend, try_native_cutlass, cutlass_eligible
+    from backend.quantization.packing.native_int8_rows import _cuda_backend, try_native_cutlass, cutlass_eligible
     from backend.operations import weights_manual_cast, main_stream_worker
     from backend import memory_management
     from backend.performance import record_region

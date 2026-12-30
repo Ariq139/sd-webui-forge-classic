@@ -29,7 +29,7 @@ from modules.api import models, native_models
 from modules.processing import StableDiffusionProcessingImg2Img, StableDiffusionProcessingTxt2Img, process_extra_images, process_images
 from modules import progress as generation_progress
 from modules.progress import add_task_to_queue, create_task_id, finish_task, start_task
-from modules.ui_result_recovery import reserved_task_id
+from modules.interface.ui_result_recovery import reserved_task_id
 from modules.shared import cmd_opts, opts
 
 
@@ -231,7 +231,7 @@ class Api:
         self.router = APIRouter()
         self.app = app
         self.queue_lock = queue_lock
-        from modules_forge.native_requests import NativeTaskOwner
+        from modules_forge.native.native_requests import NativeTaskOwner
         self.native_owner = NativeTaskOwner()
         self.add_api_route("/sdapi/v1/native/ideogram", self.native_ideogram, methods=["POST"])
         self.add_api_route("/sdapi/v1/native/ltx2", self.native_ltx2, methods=["POST"])
@@ -593,7 +593,7 @@ class Api:
 
     @contextmanager
     def native_api_task(self, value, preset):
-        from modules_forge.native_requests import native_task_id, DuplicateNativeTask, CancelledNativeTask
+        from modules_forge.native.native_requests import native_task_id, DuplicateNativeTask, CancelledNativeTask
 
         try:
             task_id = native_task_id(value)
@@ -615,7 +615,7 @@ class Api:
     def native_ideogram(self, req: native_models.IdeogramRequest):
         from modules import ui_ideogram
         from modules_forge import main_thread, native_validation
-        from modules_forge.native_outputs import gallery_metadata
+        from modules_forge.native.native_outputs import gallery_metadata
 
         seed = native_validation.actual_seed(req.seed)
         with self.native_api_task(req.task_id, "ideogram") as task_id:
@@ -628,7 +628,7 @@ class Api:
     def native_ltx2(self, req: native_models.LTXRequest):
         from modules import ui_ltx2_video
         from modules_forge import main_thread, native_validation
-        from modules_forge.native_outputs import video_metadata
+        from modules_forge.native.native_outputs import video_metadata
 
         condition = None
         if req.image:
@@ -653,7 +653,7 @@ class Api:
         return FileResponse(path, media_type="video/mp4", filename=filename)
 
     def native_interrupt(self, task_id: str):
-        from modules_forge.native_requests import native_task_id
+        from modules_forge.native.native_requests import native_task_id
 
         try:
             task_id = native_task_id(task_id)
@@ -710,7 +710,7 @@ class Api:
 
         textinfo = shared.state.textinfo
         if shared.state.infinite_generation:
-            from modules.infinite_generation import progress_text
+            from modules.generation.recovery.infinite_generation import progress_text
 
             # The public API reports overall progress; an infinite request has no total or ETA.
             progress = 0

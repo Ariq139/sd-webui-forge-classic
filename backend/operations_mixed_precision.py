@@ -7,11 +7,11 @@ import torch
 from backend import memory_management
 from backend.args import args as cli_args
 from backend.memory_management import cast_to_device, logger
-from backend.operations_lora import activation_space_lora_patches, apply_activation_space_lora, native_mixed_activation_lora, mixed_int8_activation_lora
-from backend.activation_quantization import quantize_shared_activation, try_shared_int8_linear
+from backend.ops.lora import activation_space_lora_patches, apply_activation_space_lora, native_mixed_activation_lora, mixed_int8_activation_lora
+from backend.quantization.layouts.activation_quantization import quantize_shared_activation, try_shared_int8_linear
 from backend.performance import record_region, record_module_region
 
-from .operations import (
+from backend.operations import (
     ForgeOperations,
     ForgeWeights,
     _NATIVE_TORCH_LINEAR,
@@ -20,7 +20,7 @@ from .operations import (
     main_stream_worker,
     weights_manual_cast,
 )
-from .quant_ops import (  # noqa
+from backend.quant_ops import (  # noqa
     QUANT_ALGOS,
     QuantizedTensor,
     TensorCoreFP8Layout,
@@ -47,7 +47,7 @@ def _convrot_linear(x: torch.Tensor, weight: QuantizedTensor, bias: torch.Tensor
     group_size = weight._params.convrot_groupsize
     x = ck.tensor.int8_utils._rotate_activation(x, ck.tensor.int8_utils._build_hadamard(group_size, device=x.device, dtype=x.dtype), group_size)
     scale = scale.to(dtype=x.dtype).reshape(-1)
-    from backend.bounded_mixed_linear import try_convrot_row_tiles
+    from backend.ops.bounded_mixed_linear import try_convrot_row_tiles
     from backend.text_processing.krea_text_experiments import active_text_linear, try_fused_convrot
     safe_text = x.is_cuda and active_text_linear(module)
     if safe_text:
@@ -424,12 +424,12 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                 aimdo_managed = aimdo_mapping_active(self)
                 if (not aimdo_managed and getattr(cli_args, "krea_comfy_memory", False)
                         and getattr(self.weight, "_layout_cls", None) == "AsymW4A8Int8Layout"):
-                    from backend.small_m_layout import try_small_m_linear
+                    from backend.quantization.packing.small_m_layout import try_small_m_linear
                     optimized = try_small_m_linear(self, input)
                     if optimized is not None:
                         return optimized
                 if not aimdo_managed and getattr(cli_args, "krea_streamed_int8", False):
-                    from backend.krea_streamed_int8 import try_streamed_int8
+                    from backend.model_specific.krea.krea_streamed_int8 import try_streamed_int8
                     streamed = try_streamed_int8(self, input)
                     if streamed is not None:
                         return streamed
@@ -489,7 +489,7 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                         return torch.nn.functional.linear(input, weight.to(dtype=input.dtype), bias)
 
                 if not aimdo_managed and full_precision and isinstance(self.weight, QuantizedTensor):
-                    from backend.bounded_mixed_linear import try_bounded_mixed_linear
+                    from backend.ops.bounded_mixed_linear import try_bounded_mixed_linear
                     bounded = try_bounded_mixed_linear(self, input, allow_lora=activation_loras is not None)
                     if bounded is not None:
                         return apply_activation_space_lora(bounded, input, activation_loras, owned_output=True)
@@ -507,7 +507,7 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                         if full_precision and isinstance(weight, QuantizedTensor):
                             weight = weight.dequantize()
                         output = None
-                        from backend.performance_profile import feature_value
+                        from backend.performance.performance_profile import feature_value
                         # The audited native linear consumes mapped storage
                         # within this lease. Optional caching/chunking paths
                         # may retain weight aliases beyond the call.
@@ -523,7 +523,7 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                                                             transposed = getattr(weight._params, "transposed", False), module=self)
                         if (not mapped_lease and output is None and weight_only_quant and activation_loras is None
                                 and feature_value(cli_args, "remaining_experiments")):
-                            from backend.chunked_int8_projection import try_chunked_int8
+                            from backend.quantization.packing.chunked_int8_projection import try_chunked_int8
                             output = try_chunked_int8(self, input, weight, bias)
                         if output is None:
                             output = torch.nn.functional.linear(input, weight, bias)
@@ -684,7 +684,7 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
             def _forward(self, input):
                 weight = self.weight
                 if isinstance(weight, QuantizedTensor) and weight.device.type == "cpu":
-                    from backend.embedding_rows import try_mixed_embedding_rows
+                    from backend.quantization.layouts.embedding_rows import try_mixed_embedding_rows
                     gathered = try_mixed_embedding_rows(self, input)
                     if gathered is not None:
                         return gathered
@@ -858,7 +858,7 @@ def linear_input_act(linear: torch.nn.Linear, x: torch.Tensor, input_act: str, a
         mapped_lease = isinstance(offload_stream, tuple) and len(offload_stream) > 3 and offload_stream[3] is not None
         if (not mapped_lease and single_gpu_flag("remaining_experiments") and residual is None
                 and act_weight is None and residual_scale is None):
-            from backend.chunked_int8_projection import try_chunked_int8
+            from backend.quantization.packing.chunked_int8_projection import try_chunked_int8
             bounded = try_chunked_int8(linear, x, weight, bias, input_act=input_act)
             if bounded is not None:
                 return bounded
@@ -893,7 +893,7 @@ def try_native_int8_input_act(linear, x, input_act, *, act_weight=None, act_eps=
     from backend.single_gpu_fastpaths import single_gpu_flag
     from backend.sampling.invariant_cache import cache_dependencies_safe
 
-    from backend.krea_batch_policy import optional_failed
+    from backend.model_specific.krea.krea_batch_policy import optional_failed
     if (not single_gpu_flag("native_int8_mlp_activation") or torch.is_grad_enabled()
             or optional_failed("native_int8_mlp_activation")):
         return None
@@ -987,7 +987,7 @@ def try_native_int8_input_act(linear, x, input_act, *, act_weight=None, act_eps=
     # the authoritative original module path rather than guess at fusion.
     from importlib.metadata import version, PackageNotFoundError
     try:
-        from backend.kitchen_compat import native_abi_enabled
+        from backend.quantization.layouts.kitchen_compat import native_abi_enabled
         if not native_abi_enabled():
             return None
         from comfy_kitchen.backends import cuda
@@ -1002,7 +1002,7 @@ def try_native_int8_input_act(linear, x, input_act, *, act_weight=None, act_eps=
     # Keep all speculative allocations in the same read-only frame, so a
     # failed concatenation, projection or adapter releases its temporary
     # storage before the authoritative ordinary forward is attempted.
-    from backend.krea_batch_policy import try_readonly_optional
+    from backend.model_specific.krea.krea_batch_policy import try_readonly_optional
 
     def project():
         if not capacity(sample.reshape(-1, sample.shape[-1]), k, 256):
@@ -1025,7 +1025,7 @@ def try_native_int8_input_act(linear, x, input_act, *, act_weight=None, act_eps=
         output = None
         if (not extended and loras is None and not isinstance(original, tuple)
                 and single_gpu_flag("remaining_experiments")):
-            from backend.chunked_int8_projection import try_chunked_int8
+            from backend.quantization.packing.chunked_int8_projection import try_chunked_int8
             output = try_chunked_int8(linear, packed, weight, bias, input_act=input_act)
         if output is None:
             with record_region("forge::native_int8_compound" if extended else "forge::native_int8_mlp_activation"):

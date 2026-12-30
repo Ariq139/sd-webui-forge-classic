@@ -32,11 +32,11 @@ import torch
 from backend import memory_management, utils
 from backend.float import stochastic_rounding
 from backend.logging import setup_logger
-from backend.preparation_timing import phase, timed
-from backend.placement_scope import applied_scope, excluded, move_active_subtrees, placement_size
+from backend.performance.preparation_timing import phase, timed
+from backend.memory.placement.placement_scope import applied_scope, excluded, move_active_subtrees, placement_size
 from backend.patcher.lora import merge_lora_to_weight, string_to_seed
 from backend.quant_ops import QuantizedTensor
-from backend.transfer_ownership import ensure_transfer_healthy
+from backend.memory.transfer.transfer_ownership import ensure_transfer_healthy
 
 logger = logging.getLogger("model_patcher")
 setup_logger(logger)
@@ -181,7 +181,7 @@ class ModelPatcher:
         self.parent = None
         self.pinned = set()
         self.pinned_quantized_sources = {}
-        from backend.projection_pinning import ProjectionPins
+        from backend.memory.transfer.projection_pinning import ProjectionPins
         self.projection_pins = ProjectionPins()
 
         if not hasattr(self.model, "model_loaded_weight_memory"):
@@ -479,7 +479,7 @@ class ModelPatcher:
         if key not in self.patches and not force_cast:
             return weight
 
-        from modules.batch_resources import evict_bulk_graph
+        from modules.generation.batch.batch_resources import evict_bulk_graph
         if not return_weight:
             evict_bulk_graph(self.model)
         inplace_update = self.weight_inplace_update or inplace_update
@@ -487,14 +487,14 @@ class ModelPatcher:
         if key not in self.backup and not return_weight:
             backup = weight.to(device=self.offload_device, copy=inplace_update)
             if set_func is None and convert_func is None:
-                from backend.tiled_weight_merge import maybe_back_backup
+                from backend.adapters.merging.tiled_weight_merge import maybe_back_backup
                 backup = maybe_back_backup(weight, backup, independent=inplace_update or weight.device != backup.device)
             self.backup[key] = collections.namedtuple("Dimension", ["weight", "inplace_update"])(backup, inplace_update)
             del backup
 
         temp_dtype = memory_management.lora_compute_dtype(device_to) if key in self.patches else None
         if key in self.patches and set_func is None and convert_func is None:
-            from backend.tiled_weight_merge import try_tiled_merge
+            from backend.adapters.merging.tiled_weight_merge import try_tiled_merge
             tiled = try_tiled_merge(weight, self.patches[key], device_to, temp_dtype)
             if tiled is not None:
                 if return_weight:
@@ -506,7 +506,7 @@ class ModelPatcher:
                 return None
         if (key in self.patches and set_func is not None and convert_func is not None
                 and not inplace_update and key.endswith(".weight")):
-            from backend.packed_weight_merge import try_packed_merge
+            from backend.quantization.packing.packed_weight_merge import try_packed_merge
             merged = try_packed_merge(weight, self.patches[key], device_to, temp_dtype,
                                       set_func, convert_func)
             if merged is not None:
@@ -540,7 +540,7 @@ class ModelPatcher:
         weight, _, _ = get_key_weight(self.model, key)
         from backend.single_gpu_fastpaths import single_gpu_flag
         if single_gpu_flag("pin_quantized_weights"):
-            from backend.quantized_storage import packed_storage
+            from backend.quantization.layouts.quantized_storage import packed_storage
             storage = packed_storage(weight)
             if storage is not None:
                 # Retain only registrations we actually own, including partial success.
@@ -565,7 +565,7 @@ class ModelPatcher:
 
     def unpin_weight(self, key):
         ensure_transfer_healthy()
-        from backend.pin_ranges import HostUnregisterError
+        from backend.memory.transfer.pin_ranges import HostUnregisterError
         if key in self.pinned:
             if self.projection_pins.release(key, self.pinned, memory_management.unpin_memory):
                 return
@@ -588,14 +588,14 @@ class ModelPatcher:
         if getattr(self, "pinned", None):
             memory_management.drain_pin_transfers(getattr(self, "load_device", None))
         if best_effort:
-            from backend.pin_ranges import reclaim_registered_keys
+            from backend.memory.transfer.pin_ranges import reclaim_registered_keys
             return reclaim_registered_keys(self.pinned, self.unpin_weight, self.projection_pins.groups)
         for key in list(self.pinned):
             self.unpin_weight(key)
 
     @timed("placement/build module list")
     def _load_list(self):
-        from backend.cold_placement import placement_parameters
+        from backend.memory.placement.cold_placement import placement_parameters
         loading = []
         scope = applied_scope(self.model)
         for n, m in self.model.named_modules():
@@ -626,9 +626,9 @@ class ModelPatcher:
     @timed("placement/patch and transfer")
     def load(self, device_to=None, lowvram_model_memory=0, force_patch_weights=False, full_load=False):
         ensure_transfer_healthy()
-        from modules.batch_resources import evict_bulk_graph
+        from modules.generation.batch.batch_resources import evict_bulk_graph
         evict_bulk_graph(self.model)
-        from backend.resident_denoiser_graph import discard_resident_graph
+        from backend.memory.residency.resident_denoiser_graph import discard_resident_graph
         discard_resident_graph(self.model)
         from backend import aimdo_runtime
         aimdo_runtime.before_placement(self, invalidate=force_patch_weights or full_load)
@@ -663,7 +663,7 @@ class ModelPatcher:
                 and not getattr(self, "extra_model_patchers_during_sampling", None)):
             from backend.args import args
             from backend.modules.k_model import KModel
-            from backend.residency_policy import load_plan, fresh_load_order, hot_krea_load_order
+            from backend.memory.residency.residency_policy import load_plan, fresh_load_order, hot_krea_load_order
             from backend.sampling.invariant_cache import cache_dependencies_safe
             if (type(self.model) is KModel
                     and not getattr(self.model.diffusion_model, "_anima_shard_devices", None)
@@ -678,8 +678,8 @@ class ModelPatcher:
                     if type(self.model.diffusion_model) is SingleStreamDiT:
                         ordered = hot_krea_load_order(loading)
                     if single_gpu_flag("memory_safeguards") or getattr(args, "experimental_performance", False):
-                        from backend.stage_architectures import residency_prefixes
-                        from backend.runtime_residency import adaptive_resident_set, runtime_evidence, placement_evidence
+                        from backend.execution.stages.stage_architectures import residency_prefixes
+                        from backend.memory.residency.runtime_residency import adaptive_resident_set, runtime_evidence, placement_evidence
                         prefixes = residency_prefixes(self.model.diffusion_model)
                         if prefixes:
                             measured = runtime_evidence(self.model.diffusion_model, device_to, self.patches_uuid)
@@ -695,10 +695,10 @@ class ModelPatcher:
                                 logger.info("Applying runtime-measured %s residency within the original memory budget",
                                             type(self.model.diffusion_model).__name__)
                 if not evidence:
-                    from backend.krea_txt2img import current_text_sampling
+                    from backend.model_specific.krea.krea_txt2img import current_text_sampling
                     state = current_text_sampling()
                     if state is not None and state.patcher is self and state.immutable():
-                        from backend.krea_transfer_policy import fusion_is_cold, phase_resident_set
+                        from backend.model_specific.krea.krea_transfer_policy import fusion_is_cold, phase_resident_set
                         phase_plan = phase_resident_set(ordered, lowvram_model_memory, memory_management.NUM_STREAMS,
                                                         cold = fusion_is_cold(state.model, state.revision),
                                                         selected = runtime_resident)
@@ -706,7 +706,7 @@ class ModelPatcher:
                             runtime_resident = phase_plan
                             logger.info("Krea cache feedback: prefer hot block weights on fresh placement")
                         if single_gpu_flag("krea_fit_packing"):
-                            from backend.fit_plan_cache import cached_fit_rows
+                            from backend.memory.placement.fit_plan_cache import cached_fit_rows
                             fitted = cached_fit_rows(ordered, lowvram_model_memory, memory_management.NUM_STREAMS,
                                                      selected = runtime_resident)
                             if fitted is not None:
@@ -719,10 +719,10 @@ class ModelPatcher:
         # Use the same fresh-placement budget replay, never a new reserve.
         if (not full_load and not force_patch_weights and getattr(device_to, "type", None) == "cuda"
                 and single_gpu_flag("krea_comfy_memory")):
-            from backend.vae_phase_placement import vae_placement_plan
+            from backend.vae.placement.vae_phase_placement import vae_placement_plan
             phase_plan = vae_placement_plan(self)
             if phase_plan is not None:
-                from backend.runtime_residency import adaptive_resident_set, runtime_evidence, placement_evidence
+                from backend.memory.residency.runtime_residency import adaptive_resident_set, runtime_evidence, placement_evidence
                 placement_owner, placement_root_prefix = phase_plan
                 placement_prefixes = ("",)
                 runtime_resident = adaptive_resident_set(
@@ -838,7 +838,7 @@ class ModelPatcher:
             logger.debug("lowvram: loaded module regularly {} {}".format(n, m))
             m.forge_patched_weights = True
 
-        from backend.resident_placement import placement_transfer
+        from backend.memory.placement.resident_placement import placement_transfer
         with phase("placement/resident weight transfer"), placement_transfer(
                 self, device_to, full_load = full_load, force_patch_weights=force_patch_weights) as transfer:
             for x in load_completely:
@@ -862,18 +862,18 @@ class ModelPatcher:
 
             # Offloaded CPU preparation can overlap queued, disjoint H2D
             # transfers. The enclosing owner scope drains before publication.
-            from backend.gate_up_packing import pack_offloaded_gate_up
-            from backend.placement_preparation import pin_jobs
+            from backend.quantization.packing.gate_up_packing import pack_offloaded_gate_up
+            from backend.memory.placement.placement_preparation import pin_jobs
             with phase("placement/coalesce and pin offloaded weights"):
                 pack_offloaded_gate_up(self, offloaded)
-                from backend.vae_phase_placement import vae_placement_plan
+                from backend.vae.placement.vae_phase_placement import vae_placement_plan
                 if (getattr(device_to, "type", None) == "cuda"
                         and (aimdo_runtime.enabled(device_to) or vae_placement_plan(self) is not None)):
                     # Prepare the canonical CPU owner before registering it.
                     # Do not replace an address that is already pinned.
-                    from backend.native_source_preparation import prepare_versioned_sources
+                    from backend.memory.residency.native_source_preparation import prepare_versioned_sources
                     prepare_versioned_sources(self, offloaded)
-                from backend.deferred_pins import defer_pin_job
+                from backend.memory.transfer.deferred_pins import defer_pin_job
                 for n, param in pin_jobs(offloaded, selective=transfer.enabled):
                     if transfer.enabled and defer_pin_job(self, n, param):
                         continue
@@ -919,7 +919,7 @@ class ModelPatcher:
             torch.xpu.current_stream(device_to).synchronize()
 
         if placement_owner is not None and placement_samples:
-            from backend.runtime_residency import record_placement_samples
+            from backend.memory.residency.runtime_residency import record_placement_samples
             record_placement_samples(placement_owner, device_to, self.patches_uuid, placement_samples)
         self.current_device = device_to
         self.model.lowvram_patch_counter += patch_counter
@@ -945,14 +945,14 @@ class ModelPatcher:
 
     def unpatch_model(self, device_to=None, unpatch_weights=True):
         ensure_transfer_healthy()
-        from modules.batch_resources import evict_bulk_graph
+        from modules.generation.batch.batch_resources import evict_bulk_graph
         evict_bulk_graph(self.model)
-        from backend.resident_denoiser_graph import discard_resident_graph
+        from backend.memory.residency.resident_denoiser_graph import discard_resident_graph
         discard_resident_graph(self.model)
         from backend import aimdo_runtime
         aimdo_runtime.before_placement(self, invalidate=unpatch_weights)
         if unpatch_weights:
-            from backend.resident_placement import restore_all_shadows
+            from backend.memory.placement.resident_placement import restore_all_shadows
             restore_all_shadows(self, device_to)
             self.unpin_all_weights()
             if self.model.model_lowvram or getattr(self.model, "_forge_placement_incomplete", False):
@@ -994,9 +994,9 @@ class ModelPatcher:
 
     def partially_unload(self, device_to, memory_to_free=0, force_patch_weights=False, *, shadow_names=None):
         ensure_transfer_healthy()
-        from modules.batch_resources import evict_bulk_graph
+        from modules.generation.batch.batch_resources import evict_bulk_graph
         evict_bulk_graph(self.model)
-        from backend.resident_denoiser_graph import discard_resident_graph
+        from backend.memory.residency.resident_denoiser_graph import discard_resident_graph
         discard_resident_graph(self.model)
         from backend import aimdo_runtime
         aimdo_runtime.close_patcher(self)
@@ -1005,14 +1005,14 @@ class ModelPatcher:
         patch_counter = 0
         unload_list = self._load_list()
         unload_list.sort()
-        from backend.resident_placement import shadow_restore_allowed, restore_cpu_shadow
+        from backend.memory.placement.resident_placement import shadow_restore_allowed, restore_cpu_shadow
         restore_shadows = shadow_restore_allowed(self, device_to, force_patch_weights=force_patch_weights)
         if shadow_names is not None:
             # Cooperative eviction must never fall back to a new D2H copy.
             if not restore_shadows:
                 return 0
-            from backend.resident_shadows import existing_pool
-            from backend.resident_placement import _leaf
+            from backend.memory.residency.resident_shadows import existing_pool
+            from backend.memory.placement.resident_placement import _leaf
             pool = existing_pool(self.model)
             unload_list = [item for item in unload_list if item[2] in shadow_names
                            and set(item[4]) == {"weight"} and _leaf(item[3])
@@ -1122,7 +1122,7 @@ class ModelPatcher:
         try:
             self.load(device_to, lowvram_model_memory=current_used + extra_memory, force_patch_weights=force_patch_weights, full_load=full_load)
         except Exception as e:
-            from backend.memory_errors import fatal_cuda_error, is_cuda_allocation_oom
+            from backend.memory.recovery.memory_errors import fatal_cuda_error, is_cuda_allocation_oom
             if fatal_cuda_error(e):
                 raise
             if getattr(device_to, "type", None) == "cuda" and is_cuda_allocation_oom(e):
@@ -1137,7 +1137,7 @@ class ModelPatcher:
 
     def detach(self, unpatch_all=True):
         ensure_transfer_healthy()
-        from modules.batch_resources import evict_bulk_graph
+        from modules.generation.batch.batch_resources import evict_bulk_graph
         evict_bulk_graph(self.model)
         from backend import aimdo_runtime
         aimdo_runtime.close_patcher(self)

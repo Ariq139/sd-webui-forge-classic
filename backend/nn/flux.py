@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from contextlib import ExitStack, nullcontext
 
 import torch
-from backend.stage_runtime import run_stage
+from backend.execution.stages.stage_runtime import run_stage
 from einops import rearrange, repeat
 from torch import nn
 
@@ -15,18 +15,18 @@ from backend.args import dynamic_args
 from backend.attention import attention_function
 from backend.quant_ops import ck
 from backend.sampling.invariant_cache import cached_invariant
-from backend.activation_quantization import shared_activation_scope
-from backend.weight_prefetch import weight_prefetch_scope
-from backend.fused_pointwise import silu_gate, norm_affine, can_fuse_silu
-from backend.flux_attention_assembly import try_flux_attention_assembly, _SAFE_OPTIONS as _ASSEMBLY_SAFE_OPTIONS
-from backend.flux_rope_assembly import try_flux_rms_rope_assembly
+from backend.quantization.layouts.activation_quantization import shared_activation_scope
+from backend.memory.transfer.weight_prefetch import weight_prefetch_scope
+from backend.kernels.fusion.fused_pointwise import silu_gate, norm_affine, can_fuse_silu
+from backend.model_specific.flux.flux_attention_assembly import try_flux_attention_assembly, _SAFE_OPTIONS as _ASSEMBLY_SAFE_OPTIONS
+from backend.model_specific.flux.flux_rope_assembly import try_flux_rms_rope_assembly
 from backend.utils import fp16_fix, pad_to_patch_size
 from backend.single_gpu_fastpaths import dense_tokenwise_head, reference_signature, single_gpu_flag
 from backend.sampling.invariant_cache import invariant_scope_active, retain_reference_sources, invariants_enabled
 from backend.sampling.invariant_cache import cache_dependencies_safe, native_bound_method
 from backend.operations_mixed_precision import try_native_int8_input_act
-from backend.gate_up_packing import try_packed_gate_up
-from backend.segmented_int8 import try_segmented_int8_linear
+from backend.quantization.packing.gate_up_packing import try_packed_gate_up
+from backend.quantization.packing.segmented_int8 import try_segmented_int8_linear
 
 
 def attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, pe: torch.Tensor, mask=None, transformer_options={}) -> torch.Tensor:
@@ -107,7 +107,7 @@ class YakMLP(nn.Module):
         if (type(self) is YakMLP and single_gpu_flag("krea_comfy_memory")
                 and type(self.act_fn) is nn.SiLU and not self.act_fn.inplace
                 and native_bound_method(self.act_fn.forward, _NATIVE_SILU_FORWARD)):
-            from backend.bounded_native_mlp import try_mlp
+            from backend.ops.bounded_native_mlp import try_mlp
             bounded = try_mlp(self, x, (self.gate_proj, self.up_proj), self.down_proj,
                               lambda gate, up: silu_gate(gate, up) if can_fuse_silu(self.act_fn, gate) else self.act_fn(gate) * up,
                               4 * self.intermediate_size)
@@ -157,13 +157,13 @@ def run_native_mlp(module, x):
     else:
         return module(x)
     if single_gpu_flag("krea_comfy_memory"):
-        from backend.bounded_native_mlp import try_mlp
+        from backend.ops.bounded_native_mlp import try_mlp
         bounded = try_mlp(module, x, (module[0],), module[2], act,
                           3 * getattr(module[0], "out_features", 0))
         if bounded is not None:
             return bounded
     if single_gpu_flag("remaining_experiments"):
-        from backend.tokenwise_workspace import try_tokenwise
+        from backend.execution.workspace.tokenwise_workspace import try_tokenwise
         # Only dense resident modules are eligible; quantized or offloaded
         # projections keep the established packed/fused path.
         from backend.operations import ForgeOperations
@@ -442,7 +442,7 @@ class DoubleStreamBlock(nn.Module):
             (img_mod1, img_mod2), (txt_mod1, txt_mod2) = vec
 
         # prepare image for attention
-        from backend.tokenwise_workspace import try_modulated_projection
+        from backend.execution.workspace.tokenwise_workspace import try_modulated_projection
         img_qkv = None
         if type(self) is DoubleStreamBlock and modulation_dims_img is None:
             img_qkv = try_modulated_projection(img, self.img_norm1, img_mod1.scale, img_mod1.shift,
@@ -575,7 +575,7 @@ class SingleStreamBlock(nn.Module):
         else:
             mod = vec
 
-        from backend.tokenwise_workspace import try_modulated_projection
+        from backend.execution.workspace.tokenwise_workspace import try_modulated_projection
         projected = None
         if type(self) is SingleStreamBlock and modulation_dims is None:
             projected = try_modulated_projection(x, self.pre_norm, mod.scale, mod.shift, self.linear1, transformer_options,
@@ -610,7 +610,7 @@ class SingleStreamBlock(nn.Module):
             mlp = self.mlp_act(mlp)
         output = try_segmented_int8_linear(self.linear2, attn, mlp)
         if output is None and type(self) is SingleStreamBlock and modulation_dims is None and single_gpu_flag("krea_comfy_memory"):
-            from backend.bounded_native_mlp import try_segmented_projection
+            from backend.ops.bounded_native_mlp import try_segmented_projection
             output = try_segmented_projection(self.linear2, attn, mlp)
         if output is None:
             output = self.linear2(torch.cat((attn, mlp), 2))
@@ -760,7 +760,7 @@ class IntegratedFluxTransformer2DModel(nn.Module):
         patches = transformer_options.get("patches", {})
         patches_replace = transformer_options.get("patches_replace", {})
         shard = getattr(self, "_anima_shard_devices", None)
-        from backend.extended_stage_graphs import requested, try_flux_single_graph, run_legacy_graph
+        from backend.execution.stages.extended_stage_graphs import requested, try_flux_single_graph, run_legacy_graph
         stage_graph = requested(self, transformer_options, not patches and not patches_replace
                                 and control is None and attn_mask is None and not shard)
         if img.ndim != 3 or txt.ndim != 3:

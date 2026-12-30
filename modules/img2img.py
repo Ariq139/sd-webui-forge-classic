@@ -10,8 +10,8 @@ import modules.processing as processing
 import modules.scripts
 import modules.shared as shared
 from modules import images
-from modules.batch_gallery import BatchGallery
-from modules.grid_policy import grid_request_scope
+from modules.generation.batch.batch_gallery import BatchGallery
+from modules.generation.batch.grid_policy import grid_request_scope
 from modules.infotext_utils import (
     create_override_settings_dict,
     parse_generation_parameters,
@@ -183,7 +183,7 @@ def process_batch(p: StableDiffusionProcessingImg2Img, input, output_dir, inpain
 
 def img2img_function(id_task: str, request: gr.Request, mode: int, prompt: str, negative_prompt: str, prompt_styles, init_img, sketch, sketch_fg, init_img_with_mask, init_img_with_mask_fg, inpaint_color_sketch, inpaint_color_sketch_fg, init_img_inpaint, init_mask_inpaint, mask_blur: int, mask_alpha: float, inpainting_fill: int, n_iter: int, batch_size: int, cfg_scale: float, distilled_cfg_scale: float, image_cfg_scale: float, denoising_strength: float, selected_scale_tab: int, height: int, width: int, scale_by: float, resize_mode: int, inpaint_full_res: bool, inpaint_full_res_padding: int, inpainting_mask_invert: int, img2img_batch_input_dir: str, img2img_batch_output_dir: str, img2img_batch_inpaint_mask_dir: str, override_settings_texts, img2img_batch_use_png_info: bool, img2img_batch_png_info_props: list, img2img_batch_png_info_dir: str, img2img_batch_source_type: str, img2img_batch_upload: list, *args, _native_seed=None):
 
-    from modules.completed_gallery import gallery
+    from modules.generation.outputs.completed_gallery import gallery
     gallery.begin_attempt(id_task)
     override_settings = create_override_settings_dict(override_settings_texts)
     try:
@@ -265,7 +265,7 @@ def img2img_function(id_task: str, request: gr.Request, mode: int, prompt: str, 
         seed = _native_seed if _native_seed is not None else native_validation.actual_seed(
             native_requests.script_control(runner, args, "ScriptSeed", "seed", getattr(opts, "ltx2_seed", -1)))
 
-        from modules.ui_ltx2_video import generate_from_preset
+        from modules.interface.ui_ltx2_video import generate_from_preset
 
         prompt = shared.prompt_styles.apply_styles_to_prompt(prompt, prompt_styles or [])
         negative_prompt = shared.prompt_styles.apply_negative_styles_to_prompt(negative_prompt, prompt_styles or [])
@@ -283,7 +283,7 @@ def img2img_function(id_task: str, request: gr.Request, mode: int, prompt: str, 
         if not video_path:
             return gr.skip(), gr.skip(), gr.skip(), gr.skip(), plaintext_to_html(status)
         native_info = {"infotexts": [status], "prompt": prompt, "negative_prompt": negative_prompt}
-        from modules_forge.native_outputs import video_metadata
+        from modules_forge.native.native_outputs import video_metadata
         native_info.update(video_metadata(video_path))
         generation_info_js = json.dumps(native_info)
         return (

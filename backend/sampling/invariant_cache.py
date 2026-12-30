@@ -91,10 +91,10 @@ class InvariantCache:
                     return False
                 device = next(iter(cuda_devices))
         if device is not None and shared:
-            from backend.prefetch_runtime import request_workspace_cap, retained_transfer_bytes
-            from backend.activation_quantization import retained_activation_bytes
-            from backend.krea_batch_policy import batch_guard_active, batch_optional_allowance
-            from backend.physical_vram import cuda_free_bytes
+            from backend.memory.transfer.prefetch_runtime import request_workspace_cap, retained_transfer_bytes
+            from backend.quantization.layouts.activation_quantization import retained_activation_bytes
+            from backend.model_specific.krea.krea_batch_policy import batch_guard_active, batch_optional_allowance
+            from backend.memory.pressure.physical_vram import cuda_free_bytes
             capacity = request_workspace_cap()
             if self.adaptive_adapters:
                 limit = capacity if adapter else self.adapter_bytes + self.max_bytes - self.adapter_reserve
@@ -106,9 +106,9 @@ class InvariantCache:
             # A bigger adapter cache borrows from the existing request
             # workspace, not from the model placement/activation reserve.
             if self.adaptive_adapters:
-                from backend.prefetch_runtime import request_workspace_cap, retained_transfer_bytes
-                from backend.activation_quantization import retained_activation_bytes
-                from backend.krea_batch_policy import batch_guard_active, batch_optional_allowance
+                from backend.memory.transfer.prefetch_runtime import request_workspace_cap, retained_transfer_bytes
+                from backend.quantization.layouts.activation_quantization import retained_activation_bytes
+                from backend.model_specific.krea.krea_batch_policy import batch_guard_active, batch_optional_allowance
                 capacity = request_workspace_cap()
                 available = max(0, capacity - retained_transfer_bytes() - retained_activation_bytes() - self.staged_bytes)
                 limit = min(available, capacity if adapter else self.adapter_bytes + self.max_bytes - self.adapter_reserve)
@@ -142,7 +142,7 @@ class InvariantCache:
         return self.host_tier.store(key, value, device)
 
     def host_margin(self):
-        from backend.weight_prefetch import active_weight_prefetch
+        from backend.memory.transfer.weight_prefetch import active_weight_prefetch
         active = active_weight_prefetch()
         return active.krea_live_margin if active is not None else 0
 
@@ -481,9 +481,9 @@ def optional_invariant_slot(module, kind, tensor, options, geometry, size):
 
 
 def optional_invariant_room(cache, device, size):
-    from backend.prefetch_runtime import request_workspace_cap, retained_transfer_bytes
-    from backend.activation_quantization import retained_activation_bytes
-    from backend.physical_vram import cuda_free_bytes
+    from backend.memory.transfer.prefetch_runtime import request_workspace_cap, retained_transfer_bytes
+    from backend.quantization.layouts.activation_quantization import retained_activation_bytes
+    from backend.memory.pressure.physical_vram import cuda_free_bytes
     if (size > cache.max_bytes - cache.bytes_used - cache.staged_bytes
             or size > min(cache.max_bytes - cache.adapter_reserve,
                           cache.invariant_limit if cache.invariant_limit is not None else cache.max_bytes)
@@ -549,14 +549,14 @@ def cached_krea_norm_weight(module, inputs, compute):
             or torch.is_autocast_enabled(inputs.device.type)):
         return compute()
     from backend.single_gpu_fastpaths import single_gpu_flag
-    from backend.krea_txt2img import current_text_sampling
-    from backend.krea_batch_policy import batch_guard_active
+    from backend.model_specific.krea.krea_txt2img import current_text_sampling
+    from backend.model_specific.krea.krea_batch_policy import batch_guard_active
     if not single_gpu_flag("krea_norm_weight_cache") or batch_guard_active():
         return compute()
     state = current_text_sampling()
     if state is None or not state.immutable() or not cache_dependencies_safe(module):
         return compute()
-    from backend.krea_norm_cache import reuse_norm_weight
+    from backend.model_specific.krea.krea_norm_cache import reuse_norm_weight
 
     def on_hit():
         with record_region("forge::krea_norm_weight_cache_hit"):
@@ -600,7 +600,7 @@ def cached_complex_adapter_group(layer, inputs, plans, size, prepare):
     owner_key = ("complex_factors", id(layer))
     if owner_key in cache.complex_declined:
         return None
-    from backend.resident_denoiser_graph import tensor_stamp
+    from backend.memory.residency.resident_denoiser_graph import tensor_stamp
     sources = tuple(t for plan in plans for t in plan[1] if t is not None)
     stamps = tuple(tensor_stamp(t, storage=True) for t in sources)
     if any(stamp is None for stamp in stamps):
@@ -618,7 +618,7 @@ def cached_complex_adapter_group(layer, inputs, plans, size, prepare):
                 and all(a is b for a, b in zip(previous[2], sources))):
             value = cache.entries.get(key)
             if value is not None:
-                from backend.prefetch_runtime import request_workspace_cap
+                from backend.memory.transfer.prefetch_runtime import request_workspace_cap
                 if cache.bytes_used <= request_workspace_cap() // 4:
                     cache.adapter_hits += 1
                     return value
@@ -626,9 +626,9 @@ def cached_complex_adapter_group(layer, inputs, plans, size, prepare):
                 cache.complex_declined.add(owner_key)
                 return None
         _drop_complex_group(cache, owner_key)
-    from backend.prefetch_runtime import request_workspace_cap, retained_transfer_bytes
-    from backend.activation_quantization import retained_activation_bytes
-    from backend.physical_vram import cuda_free_bytes
+    from backend.memory.transfer.prefetch_runtime import request_workspace_cap, retained_transfer_bytes
+    from backend.quantization.layouts.activation_quantization import retained_activation_bytes
+    from backend.memory.pressure.physical_vram import cuda_free_bytes
     cap = request_workspace_cap()
     if (cache.bytes_used + size > min(cache.max_bytes, cap // 4)
             or size + cache.bytes_used + retained_transfer_bytes() + retained_activation_bytes() > cap
