@@ -126,7 +126,7 @@ def try_pooled_dense_linear(layer, x, *, allow_lora=False):
     from backend import memory_management
     from backend.operations import ForgeOperations, _NATIVE_TORCH_LINEAR, _NATIVE_WEIGHTS_MANUAL_CAST, aimdo_mapping_active, weights_manual_cast
     from backend.sampling.invariant_cache import cache_dependencies_safe
-    if aimdo_mapping_active(layer):
+    if type(x) is not torch.Tensor or aimdo_mapping_active(layer, x.device, x.dtype):
         return None
     w, b = layer.weight, layer.bias
     if (type(layer) is not ForgeOperations.Linear

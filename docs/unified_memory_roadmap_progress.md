@@ -352,3 +352,19 @@ Base: `4f6012b90c4a77c18f165d4694a99d27992f1443`. No new dependency, precision c
 - Add tracked ownership, backing-alias, adaptive-budget, versionless admission and VAE stage-order regression fixtures; update shared recovery fixtures.
 
 Validation: source inspection and remote publication verification only. CPU tests explicitly skipped at the user's request, no new passing tests or full application imports. CUDA execution, parity, actual performance and target RTX 3060 Ti acceptance remain outstanding. Packed graphs, unrestricted custom/scheduled replay, recurrent video lookahead and canonical finer substage eviction remain deferred without a separately proven semantic/ownership contract. Historical A/B/C fixture files are largely unavailable; new tracked tests cover selected contracts, not a reconstruction of all earlier suites. No default promotion.
+
+## Follow-up refactor — shared memory and execution contracts
+
+Base: `ff84628686a3c06115e8636f67069762d3f729cf`.
+
+- One lazy CUDA memory snapshot now supplies adaptive reserve observations, native VBAR fault admission and AIMDO diagnostics. Driver-free, NVML-clamped physical free, active/reserved/reusable allocator bytes and reclaimable VBAR capacity remain distinct. Keep the legacy hot-path device-free APIs and early AIMDO initialization contract. Fatal ownership/context errors propagate rather than silently becoming empty diagnostics.
+- Share backing-storage inventory between resident shadows and source preparation; reuse device-aware backing keys in text-table and tail admission. Preserve audited packed-layout and dense-tail restrictions. Explicitly excluded ancestor scalars must have exclusive backing allocations, including within the inactive scope.
+- Resident placement drains the actual submitting stream and splits batches on a stream change. Hoist the dependency-light transfer health helpers out of frequently called functions.
+- Deduplicate AIMDO static admission checks. Linear and ordinary pooling hints use the actual input device and dtype (including bias compatibility). Share warm-mapping eligibility between lookahead selection and transfer submission, leaving existing native prefetch consumption first in manual casting.
+- Give the VAE stage dispatcher one idempotent successful-close path and reuse the configured prefetch budget value. Decline optional CPU version-counter preparation if host memory telemetry is unavailable; fatal errors still propagate.
+- Extend tracked regression fixtures for the shared accounting, excluded-scalar alias and stage-close contracts. Existing public compatibility interfaces and feature defaults remain.
+
+Scope decision: concentrate the refactor on the shared memory, residency, recovery and execution subsystem modified by A–E, not a repository-wide mechanical rewrite of unrelated UI, model or extension code. Do not remove compatibility implementations simply because the optional fast path exists. No precision change, new dependency, default activation, or unsupported execution-mode expansion.
+
+Validation: reviewed source changes and retained compatibility signatures. CPU tests remain skipped by request; no test execution, CUDA benchmark, or numerical parity claim. New optional optimizations and grouped retry need hardware verification. All acceptance restrictions and open items from the preceding integration report still apply.
+

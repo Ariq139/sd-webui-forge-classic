@@ -4,6 +4,7 @@ Only explicitly selected native callers may omit weights. The last applied
 scope lives on the shared model, not its patcher clones. A new unscoped load
 must restore the full model's ordinary placement contract.
 """
+from collections import Counter
 from contextlib import contextmanager
 from contextvars import ContextVar
 
@@ -50,8 +51,13 @@ def build_scope(root, prefixes, size_of, *, cpu_ancestor_parameters=(), storage_
     # Explicitly excluded, unused CPU scalar parameters on scope ancestors
     # may remain on CPU too. All other ancestor-local tensors still decline.
     from backend.storage_identity import storage_keys, storage_parts as native_parts
-    direct_sizes = {}
+    def resolve(value):
+        parts = native_parts(value)
+        return parts if parts is not None or storage_parts is None else storage_parts(value)
+
+    direct_sizes, direct_keys = {}, set()
     owners, backing_owners = {}, {}
+    backing_counts = Counter()
     for name, module in modules.items():
         inside = any(name == p or name.startswith(p + ".") for p in prefixes)
         ancestor = any(not name or p.startswith(name + ".") for p in prefixes)
@@ -73,17 +79,21 @@ def build_scope(root, prefixes, size_of, *, cpu_ancestor_parameters=(), storage_
             if id(tensor) in owners and owners[id(tensor)] != owned:
                 return ()
             owners[id(tensor)] = owned
-            keys = storage_keys(tensor, resolver=lambda value: (
-                native_parts(value) if storage_parts is None else
-                native_parts(value) or storage_parts(value)))
+            keys = storage_keys(tensor, resolver=resolve)
             # Unknown backing ownership cannot prove a split safe.
             if keys is None:
                 return ()
+            if direct:
+                backing_counts.update(keys)
+                if direct_inside:
+                    direct_keys.update(keys)
             for key in keys:
                 if key in backing_owners and backing_owners[key] != owned:
                     return ()
                 backing_owners[key] = owned
-    if set(direct_sizes) != set(direct):
+    # The ancestor-scalar exception requires exclusive backing storage,
+    # even if another alias would also remain outside the active scope.
+    if set(direct_sizes) != set(direct) or any(backing_counts[key] != 1 for key in direct_keys):
         return ()
     return (tuple((prefix, int(size_of(modules[prefix]))) for prefix in prefixes)
             + tuple((name, direct_sizes[name]) for name in direct))

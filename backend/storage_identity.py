@@ -51,12 +51,19 @@ def storage_keys(tensor, *, resolver=storage_parts):
         return None
 
 
-def root_storage_counts(root):
-    counts = Counter()
+def root_storage_inventory(root):
+    """Count both backing allocations and repeated parameter identities."""
+    counts, identities = Counter(), Counter()
     for _, tensor in (*root.named_parameters(remove_duplicate=False),
                       *root.named_buffers(remove_duplicate=False)):
         keys = storage_keys(tensor)
         if keys is None:
             return None
         counts.update(keys)
-    return counts
+        identities[id(tensor)] += 1
+    return counts, identities
+
+
+def root_storage_counts(root):
+    inventory = root_storage_inventory(root)
+    return inventory[0] if inventory is not None else None

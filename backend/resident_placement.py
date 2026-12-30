@@ -4,13 +4,14 @@ Audited native denoisers may start a shadow-backed transfer under the
 existing experimental profile. Custom movers, patches, views and unknown
 versions keep the ordinary placement path.
 """
-from collections import Counter
 from contextlib import contextmanager
 
 import psutil
 import torch
 
 from backend.resident_shadows import existing_pool, pool_for, shadow_capacity, trim_shadow_pools, weight_stamp
+from backend.storage_identity import root_storage_inventory, storage_keys
+from backend.transfer_ownership import synchronize_owned
 
 MIB = 1024**2
 
@@ -82,30 +83,6 @@ def _leaf(module):
     return native_linear_leaf(module, generalized=_generalized())
 
 
-def _storage_counts(root):
-    from backend.quant_ops import QuantizedTensor
-    counts, identities = Counter(), Counter()
-    from dataclasses import fields
-    for _, weight in (*root.named_parameters(remove_duplicate=False), *root.named_buffers(remove_duplicate=False)):
-        identities[id(weight)] += 1
-        if type(weight) is QuantizedTensor:
-            try:
-                parts = (weight._qdata, *(getattr(weight._params, f.name) for f in fields(weight._params)))
-            except (AttributeError, TypeError):
-                return None
-        elif type(weight) in (torch.Tensor, torch.nn.Parameter):
-            parts = (weight,)
-        else:
-            return None
-        for part in parts:
-            if isinstance(part, torch.Tensor):
-                if type(part) not in (torch.Tensor, torch.nn.Parameter):
-                    return None
-                if part.device.type == "cpu":
-                    counts[part.untyped_storage().data_ptr()] += 1
-    return counts, identities
-
-
 class PlacementTransfer:
     def __init__(self, patcher, device, enabled, capacity=0):
         self.patcher, self.device = patcher, device
@@ -113,6 +90,7 @@ class PlacementTransfer:
         self.pool = existing_pool(patcher.model)
         self.limit = 0
         self.pending = []
+        self.stream = None
         self.pending_bytes = 0
         self.queued_bytes = 0
         self.counts = None
@@ -122,10 +100,10 @@ class PlacementTransfer:
 
     def drain(self):
         if self.pending:
-            from backend.transfer_ownership import synchronize_owned
-            synchronize_owned(torch.cuda.current_stream(self.device), self, "Resident placement drain")
+            synchronize_owned(self.stream, self, "Resident placement drain")
             self.pending.clear()
             self.pending_bytes = 0
+            self.stream = None
 
     def move(self, name, module):
         pool = self.pool
@@ -151,20 +129,24 @@ class PlacementTransfer:
             return
         size = sum(t.untyped_storage().nbytes() for t in storage.parts)
         if not self.checked_counts:
-            self.counts = _storage_counts(self.patcher.model)
+            self.counts = root_storage_inventory(self.patcher.model)
             self.checked_counts = True
         if self.counts is None:
             module.to(self.device)
             return
         counts, identities = self.counts
-        if (identities[id(weight)] != 1
-                or any(counts[t.untyped_storage().data_ptr()] != 1 for t in storage.parts)):
+        keys = storage_keys(weight)
+        if (identities[id(weight)] != 1 or not keys
+                or any(counts[key] != 1 for key in keys)):
             module.to(self.device)
             return
         # Submit ordinary copies on the caller's stream. Keep every source
         # alive until a bounded byte/count batch completes, even on error.
-        if self.pending and (self.pending_bytes + size > 256 * MIB or len(self.pending) >= 16):
+        stream = torch.cuda.current_stream(self.device)
+        if self.pending and (stream != self.stream or self.pending_bytes + size > 256 * MIB
+                             or len(self.pending) >= 16):
             self.drain()
+        self.stream = stream
         self.pending.append(weight)
         self.pending_bytes += size
         with torch.inference_mode(False), torch.no_grad():

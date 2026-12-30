@@ -35,12 +35,19 @@ def _headroom():
     import psutil
     from backend import memory_management as mm
     from backend.memory_pressure import windows_commit_headroom
-    if mm.host_pressure_level(force=True):
+    try:
+        if mm.host_pressure_level(force=True):
+            return 0
+        memory = psutil.virtual_memory()
+        commit = windows_commit_headroom()
+        available = min(memory.available, commit) if commit is not None else memory.available
+        return max(0, available - max(2 * 1024**3, memory.total // 20))
+    except (OSError, RuntimeError, ValueError) as error:
+        from backend.memory_errors import fatal_cuda_error
+        if fatal_cuda_error(error):
+            raise
+        # Optional preparation must decline when host headroom is unknown.
         return 0
-    memory = psutil.virtual_memory()
-    commit = windows_commit_headroom()
-    available = min(memory.available, commit) if commit is not None else memory.available
-    return max(0, available - max(2 * 1024**3, memory.total // 20))
 
 
 def prepare_versioned_sources(patcher, offloaded):

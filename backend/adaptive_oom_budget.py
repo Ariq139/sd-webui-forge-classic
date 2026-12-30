@@ -139,19 +139,13 @@ _CURRENT = ContextVar("forge_oom_workspace", default=None)
 
 
 def _sample(device):
-    import torch
-    from backend.physical_vram import clamp_physical_free
+    from backend.physical_vram import sample_cuda_memory
     try:
-        free, total = torch.cuda.mem_get_info(device)
-        stats = torch.cuda.memory_stats(device)
-        allocated = stats["allocated_bytes.all.current"]
-        peak = stats["allocated_bytes.all.peak"]
-        reusable = max(0, stats["reserved_bytes.all.current"] - stats["active_bytes.all.current"])
+        live = sample_cuda_memory(device)
         from backend import aimdo_runtime
         reclaimable = max(0, int(aimdo_runtime.reclaimable_bytes(device)))
-        physical_free = max(0, clamp_physical_free(free, device))
-        return MemorySample(min(total, physical_free + reusable),
-                            total, allocated, peak, reclaimable, physical_free, reusable)
+        return MemorySample(live.available, live.total, live.allocated, live.peak,
+                            reclaimable, live.physical_free, live.reusable)
     except (RuntimeError, AssertionError, KeyError, AttributeError) as error:
         from backend.memory_errors import fatal_cuda_error
         if fatal_cuda_error(error):

@@ -66,6 +66,14 @@ def current_prefetch_charge():
     return (0, None) if state is None else (state.bytes, state.pool)
 
 
+def _warm_mapping(module, device, dtype):
+    # Cold or potentially inadmissible faults must not suppress lookahead.
+    if getattr(module, "_aimdo_entry", None) is None:
+        return False
+    from backend import aimdo_runtime
+    return aimdo_runtime.is_managed(module, device, dtype, resident_only=True)
+
+
 def _gguf_metadata(source):
     return (source.tensor_type, source.gguf_cls, tuple(source.real_shape), source.baked, source.computation_dtype)
 
@@ -204,7 +212,8 @@ class WeightPrefetch:
         cached = cached_modulation_modules(block)
         skip = self.cached_module_filter(block) if self.cached_module_filter is not None else ()
         for module in self._modules(block):
-            if module in cached or module in skip or module in self.pending or module in self.in_use:
+            if (module in cached or module in skip or module in self.pending or module in self.in_use
+                    or _warm_mapping(module, self.device, dtype)):
                 continue
             source = getattr(module, "weight", None)
             if (not isinstance(source, torch.Tensor) or source.device.type != "cpu"
@@ -334,12 +343,8 @@ class WeightPrefetch:
         for module in self._modules(block):
             if module in cached_modules or module in skip:
                 continue
-            if getattr(module, "_aimdo_entry", None) is not None:
-                from backend import aimdo_runtime
-                if aimdo_runtime.is_managed(module, self.device, dtype, resident_only=True):
-                    # A warm mapping is preferable. A cold or potentially
-                    # inadmissible fault must not suppress ordinary lookahead.
-                    continue
+            if _warm_mapping(module, self.device, dtype):
+                continue
             source = getattr(module, "weight", None)
             if (not isinstance(source, torch.Tensor) or source.device.type != "cpu"
                     or getattr(module, "bias_function", None)

@@ -15,6 +15,7 @@ from backend.operations_lora import activation_space_lora_patches, apply_activat
 from backend.weight_prefetch import take_prefetched_weight
 from backend.runtime_residency import begin_transfer
 from backend.performance import record_region, record_module_region
+from backend.transfer_ownership import ensure_transfer_healthy, quarantine, synchronize_owned
 
 
 def gqa_repeat_factor(query_heads: int, key_heads: int, value_heads: int) -> int:
@@ -127,12 +128,12 @@ except Exception:
 # region Cast
 
 
-def aimdo_mapping_active(layer) -> bool:
-    """Cheap attribute-first check; imports the optional runtime only if mapped."""
+def aimdo_mapping_active(layer, device=None, dtype=None) -> bool:
+    """Check mapping admission for the actual consumer, not just registration."""
     if getattr(layer, "_aimdo_entry", None) is None:
         return False
     from backend import aimdo_runtime
-    return aimdo_runtime.is_managed(layer)
+    return aimdo_runtime.is_managed(layer, device, dtype)
 
 
 def get_weight_and_bias(layer: torch.nn.Module) -> tuple[torch.Tensor, torch.Tensor]:
@@ -173,7 +174,6 @@ def weights_manual_cast(
     * Reference: https://github.com/Comfy-Org/ComfyUI/blob/v0.16.4/comfy/ops.py#L210
     """
 
-    from backend.transfer_ownership import ensure_transfer_healthy
     ensure_transfer_healthy()
     if x is not None:
         target_dtype, target_device = x.dtype, x.device
@@ -327,7 +327,6 @@ def weights_manual_cast(
         # worker context starts, it still owns any already submitted copy.
         if target_device.type == "cuda":
             from backend.memory_errors import fatal_cuda_error
-            from backend.transfer_ownership import quarantine, synchronize_owned
             owners = (layer.weight, layer.bias, weight, bias, weight_a, bias_a)
             if fatal_cuda_error(error):
                 quarantine((owners, offload_stream), error, "Manual cast CUDA context failure")
@@ -376,7 +375,6 @@ def _main_stream_worker_offload(weight, bias, offload_stream):
                     try:
                         stream.wait_stream(memory_management.current_stream(source.device))
                     except BaseException as error:
-                        from backend.transfer_ownership import quarantine
                         quarantine((weight, bias, weight_a, bias_a, stream, lease),
                                    error, "Ordinary offload consumer handoff")
         if lease is not None:
@@ -412,7 +410,7 @@ class ForgeOperations:
             return None
 
         def forward(self, x):
-            aimdo_managed = aimdo_mapping_active(self)
+            aimdo_managed = aimdo_mapping_active(self, x.device, x.dtype)
             if self.weight_function and getattr(args, "experimental_complex_adapter_bypass", False):
                 from backend.complex_adapter_bypass import try_complex_linear
                 result = try_complex_linear(self, x)

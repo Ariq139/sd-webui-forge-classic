@@ -224,41 +224,34 @@ class AimdoRuntime:
             device = torch.device(device)
         manager = self.manager.telemetry(device)
         try:
-            free, total = torch.cuda.mem_get_info(device)
-            stats = torch.cuda.memory_stats(device)
-            allocated = int(stats["allocated_bytes.all.current"])
-            reserved = int(stats["reserved_bytes.all.current"])
-            active = int(stats["active_bytes.all.current"])
-            reusable = max(0, reserved - active)
-            physical = int(free)
-            try:
-                from backend.physical_vram import clamp_physical_free
-                physical = int(clamp_physical_free(free, device))
-            except (ImportError, AttributeError, RuntimeError, TypeError):
-                pass
+            from backend.physical_vram import sample_cuda_memory
+            live = sample_cuda_memory(device)
             reclaimable = int(self.manager.reclaimable_bytes(device))
-            breakdown = policy.memory_breakdown(free, total,
-                                                physical_free=physical,
-                                                allocator_reusable=reusable,
+            breakdown = policy.memory_breakdown(live.driver_free, live.total,
+                                                physical_free=live.physical_free,
+                                                allocator_reusable=live.reusable,
                                                 reclaimable_vbar=reclaimable,
                                                 virtual_vbar=manager["virtual_bytes"])
             result = {
                 "enabled": not self.closed,
                 "version": self.version,
                 "device": str(device),
-                "driver_free_bytes": int(free),
-                "total_bytes": int(total),
-                "torch_allocated_bytes": allocated,
-                "torch_reserved_bytes": reserved,
-                "torch_active_bytes": active,
-                "torch_reusable_bytes": reusable,
-                "physical_free_bytes": physical,
+                "driver_free_bytes": live.driver_free,
+                "total_bytes": live.total,
+                "torch_allocated_bytes": live.allocated,
+                "torch_reserved_bytes": live.reserved,
+                "torch_active_bytes": live.active,
+                "torch_reusable_bytes": live.reusable,
+                "physical_free_bytes": live.physical_free,
                 "reclaimable_vbar_bytes": reclaimable,
                 "usable_bytes": breakdown.usable,
                 "virtual_vbar_bytes": breakdown.virtual_vbar,
                 "probe": dict(self.probe),
             }
-        except (RuntimeError, AssertionError, KeyError, AttributeError):
+        except (RuntimeError, AssertionError, KeyError, AttributeError) as error:
+            from backend.memory_errors import fatal_cuda_error
+            if fatal_cuda_error(error):
+                raise
             result = {
                 "enabled": not self.closed,
                 "version": self.version,

@@ -96,19 +96,18 @@ def table_kind(layer):
 
 def independent_table(root, weight):
     """Reject tied parameters and different tensor views of every CPU table part."""
-    parts = cpu_parts(weight)
-    if parts is None:
+    from backend.storage_identity import storage_keys
+    keys = storage_keys(weight, resolver=cpu_parts)
+    if not keys or len(set(keys)) != len(keys):
         return False
-    pointers = {part.untyped_storage().data_ptr() for part in parts}
-    if len(pointers) != len(parts):
-        return False
+    pointers = set(keys)
     count = 0
     for _, tensor in (*root.named_parameters(remove_duplicate=False), *root.named_buffers(remove_duplicate=False)):
         if tensor is weight:
             count += 1
         elif tensor.device.type == "cpu":
-            others = cpu_parts(tensor)
-            if others is None or any(part.numel() and part.untyped_storage().data_ptr() in pointers for part in others):
+            others = storage_keys(tensor, resolver=cpu_parts)
+            if others is None or any(key in pointers for key in others):
                 return False
     return count == 1
 
@@ -142,6 +141,7 @@ def tail_prefixes(encoder, device, component):
 def dense_scope_storage_safe(root, prefixes):
     """Detect cross-boundary aliases, including distinct dense tensor views."""
     from backend.placement_scope import excluded
+    from backend.storage_identity import storage_keys
     scope = tuple((name, 0) for name in prefixes)
     owners = {}
     for name, tensor in (*root.named_parameters(remove_duplicate=False), *root.named_buffers(remove_duplicate=False)):
@@ -150,12 +150,13 @@ def dense_scope_storage_safe(root, prefixes):
         inside = excluded(scope, name)
         if inside and tensor.device.type != "cpu":
             return False
-        if not tensor.numel():
-            continue
-        key = (tensor.device, tensor.untyped_storage().data_ptr())
-        if key in owners and owners[key] != inside:
+        keys = storage_keys(tensor)
+        if keys is None:
             return False
-        owners[key] = inside
+        for key in keys:
+            if key in owners and owners[key] != inside:
+                return False
+            owners[key] = inside
     return True
 
 

@@ -39,6 +39,7 @@ from backend.logging import setup_logger
 from backend.preparation_timing import timed
 from backend.placement_scope import applied_scope, requested_scope, placement_size
 from backend.quant_ops import QuantizedTensor, ck
+from backend.transfer_ownership import ensure_transfer_healthy, quarantine
 
 if TYPE_CHECKING:
     from backend.patcher.base import ModelPatcher
@@ -778,7 +779,6 @@ def reconcile_placement_scope(patcher, *, force_full_load=False):
 
 @timed("placement/reclaim VRAM")
 def free_memory(memory_required: float, device: torch.device, keep_loaded: list["LoadedModel"] = []):
-    from backend.transfer_ownership import ensure_transfer_healthy
     ensure_transfer_healthy()
     from backend.prefetch_runtime import release_idle_prefetch
     from modules.batch_resources import current_bulk, evict_bulk_graph
@@ -860,7 +860,6 @@ def free_memory(memory_required: float, device: torch.device, keep_loaded: list[
 
 @timed("placement/models")
 def load_models_gpu(models: list["ModelPatcher"], memory_required: float = 0, force_patch_weights: bool = False, minimum_memory_required: float = None, force_full_load: bool = False, *, strict_minimum_memory=False):
-    from backend.transfer_ownership import ensure_transfer_healthy
     ensure_transfer_healthy()
     from backend.cuda_oom_recovery import (conservative_kind, conservative_text_reserve, conservative_placement,
         placement_retry_eligible, reclaim_cuda, retry_once, text_encoder_owner)
@@ -1889,7 +1888,6 @@ signal_empty_cache = False
 
 @timed("placement/allocator cleanup")
 def soft_empty_cache(force=True):
-    from backend.transfer_ownership import ensure_transfer_healthy
     ensure_transfer_healthy()
     global signal_empty_cache
 
@@ -2122,7 +2120,6 @@ def _pin_cuda_devices(device):
 
 def drain_pin_transfers(device):
     """Drain outstanding H2D users once before releasing registrations."""
-    from backend.transfer_ownership import ensure_transfer_healthy, quarantine
     ensure_transfer_healthy()
     if not torch.cuda.is_initialized():
         return
@@ -2488,7 +2485,6 @@ def _pin_raw_memory_locked(tensor):
 
 
 def unpin_memory(tensor):
-    from backend.transfer_ownership import ensure_transfer_healthy
     ensure_transfer_healthy()
     with _PIN_LOCK:
         return _unpin_memory_locked(tensor)

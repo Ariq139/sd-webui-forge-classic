@@ -54,13 +54,17 @@ class VAEStageDispatch:
         self.index = 0
         self.disabled = False
 
+    def close(self):
+        if not self.disabled:
+            self.prefetch.close()
+            self.disabled = True
+
     def run(self, block, x, args, kwargs):
         if self.disabled:
             return block(x, *args, **kwargs)
         if (self.index >= len(self.stages) or block is not self.stages[self.index]
                 or x.device != self.prefetch.device or x.dtype != self.dtype):
-            self.prefetch.close()
-            self.disabled = True
+            self.close()
             return block(x, *args, **kwargs)
         self.index += 1
         if self.index < len(self.stages):
@@ -86,7 +90,8 @@ def vae_prefetch_scope(vae, samples, owner, kind, encode):
     from backend.weight_prefetch import WeightPrefetch, _ACTIVE as _WEIGHTS, prefetch_active
     from backend.operations import ForgeOperations, native_aimdo_consumer
     from backend.sampling.invariant_cache import cache_dependencies_safe
-    if (not single_gpu_flag("krea_comfy_memory") or not feature_value(args, "weight_prefetch_mib", 0)
+    configured_mib = feature_value(args, "weight_prefetch_mib", 0)
+    if (not single_gpu_flag("krea_comfy_memory") or not configured_mib
             or _ACTIVE.get() is not None or prefetch_active()
             or samples.ndim not in (4, 5) or samples.ndim == 5 and samples.shape[2] != 1
             or vae.vae_dtype != vae.vae_storage_dtype or mm.host_pressure_level()
@@ -104,7 +109,7 @@ def vae_prefetch_scope(vae, samples, owner, kind, encode):
     estimate = vae.memory_used_encode if encode else vae.memory_used_decode
     workspace = int(estimate(samples.shape, vae.vae_dtype) * samples.shape[0])
     from backend.physical_vram import cuda_free_bytes
-    budget = min(mm.runtime_prefetch_budget(feature_value(args, "weight_prefetch_mib", 0) * 1024**2),
+    budget = min(mm.runtime_prefetch_budget(configured_mib * 1024**2),
                  max(0, cuda_free_bytes(vae.device) - workspace))
     if budget < 8 * 1024**2:
         yield
@@ -122,12 +127,13 @@ def vae_prefetch_scope(vae, samples, owner, kind, encode):
     state.krea_live_margin = workspace
     state.cached_module_filter = lambda block: tuple(m for m in block.modules() if m not in eligible)
     token = _WEIGHTS.set(state)
-    dispatch = _ACTIVE.set(VAEStageDispatch(stages, state, vae.vae_dtype))
+    dispatch = VAEStageDispatch(stages, state, vae.vae_dtype)
+    dispatch_token = _ACTIVE.set(dispatch)
     try:
         yield
     finally:
         try:
-            state.close()
+            dispatch.close()
         finally:
-            _ACTIVE.reset(dispatch)
+            _ACTIVE.reset(dispatch_token)
             _WEIGHTS.reset(token)

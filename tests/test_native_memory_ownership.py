@@ -10,6 +10,7 @@ from backend import transfer_ownership as ownership
 from backend.aimdo_safety import AimdoOwnershipError, complete_pending, workspace_admits
 from backend.memory_errors import fatal_cuda_error, is_cuda_allocation_oom
 from backend.placement_scope import build_scope
+from backend.physical_vram import sample_cuda_memory
 from backend.storage_identity import root_storage_counts, storage_keys
 from backend.native_source_preparation import _candidate
 from backend.vae_stage_prefetch import VAEStageDispatch
@@ -87,6 +88,15 @@ class PlacementTests(unittest.TestCase):
         root = self.root(False)
         self.assertEqual(build_scope(root, ("inactive",), self.size), (("inactive", 32),))
 
+    def test_excluded_ancestor_scalar_has_exclusive_storage(self):
+        root = self.root(False)
+        scalar = torch.tensor(3.)
+        root.register_parameter("scale", torch.nn.Parameter(scalar, requires_grad=False))
+        scope = build_scope(root, ("inactive",), self.size, cpu_ancestor_parameters=("scale",))
+        self.assertEqual(scope, (("inactive", 32), ("scale", 4)))
+        root.inactive.register_buffer("alias", scalar.view(1))
+        self.assertFalse(build_scope(root, ("inactive",), self.size, cpu_ancestor_parameters=("scale",)))
+
     def test_dense_preparation_requires_inference_full_storage(self):
         with torch.inference_mode():
             module = torch.nn.Module()
@@ -97,6 +107,18 @@ class PlacementTests(unittest.TestCase):
 
 
 class BudgetTests(unittest.TestCase):
+    def test_shared_cuda_snapshot_separates_driver_and_allocator_bytes(self):
+        stats = {"allocated_bytes.all.current": 100,
+                 "allocated_bytes.all.peak": 160,
+                 "reserved_bytes.all.current": 200,
+                 "active_bytes.all.current": 120}
+        with patch.object(torch.cuda, "mem_get_info", return_value=(500, 1000)), \
+                patch.object(torch.cuda, "memory_stats", return_value=stats), \
+                patch("backend.physical_vram.clamp_physical_free", return_value=400):
+            sample = sample_cuda_memory(torch.device("cuda"))
+        self.assertEqual((sample.driver_free, sample.physical_free, sample.reusable,
+                          sample.available, sample.peak), (500, 400, 80, 480, 160))
+
     def test_live_workspace_excludes_reclaimable_vbar(self):
         sample = budget.MemorySample(2 * budget.MIB, 8 * budget.MIB, 0, 0, 3 * budget.MIB)
         self.assertEqual(sample.available, 2 * budget.MIB)
@@ -137,6 +159,7 @@ class StageTests(unittest.TestCase):
         x = torch.ones(1)
         self.assertIs(dispatch.run(b, x, (), {}), x)
         self.assertTrue(dispatch.disabled)
+        dispatch.close()
         prefetch.close.assert_called_once()
         prefetch.stage.assert_not_called()
 

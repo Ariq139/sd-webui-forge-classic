@@ -484,12 +484,10 @@ class AimdoResidencyManager:
 
     @staticmethod
     def _memory(device):
-        from backend.physical_vram import clamp_physical_free
+        from backend.physical_vram import sample_cuda_memory
         try:
-            free, _ = torch.cuda.mem_get_info(device)
-            stats = torch.cuda.memory_stats(device)
-            reusable = max(0, stats["reserved_bytes.all.current"] - stats["active_bytes.all.current"])
-            return clamp_physical_free(free, device), reusable, stats["allocated_bytes.all.current"]
+            live = sample_cuda_memory(device)
+            return live.physical_free, live.reusable, live.allocated
         except (AssertionError, KeyError, AttributeError):
             return None
 
@@ -512,7 +510,7 @@ class AimdoResidencyManager:
             return False
         with owner.lock:
             if (owner.closed or entry.closed or entry.disabled or owner.budget is None
-                    or policy.execution_decline(module, target, dtype) is not None
+                    or policy.execution_decline(module, target, dtype, bias_dtype=dtype) is not None
                     or entry.needs_refresh()):
                 return False
             missing = self._missing_pages(owner, entry)

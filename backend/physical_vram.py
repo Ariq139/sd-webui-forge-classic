@@ -1,4 +1,7 @@
-"""Optional physical VRAM bound, not an estimate of reusable Torch storage."""
+"""Physical VRAM bounds and shared live allocator accounting."""
+from dataclasses import dataclass
+
+
 class PhysicalVRAMProbe:
     def __init__(self, nvml):
         self.nvml = nvml
@@ -54,3 +57,36 @@ def clamp_physical_free(free, device):
     except (RuntimeError, AttributeError):
         return free
     return _PROBE.clamp(free, uuid)
+
+
+@dataclass(frozen=True)
+class CudaMemorySample:
+    driver_free: int
+    total: int
+    physical_free: int
+    allocated: int
+    reserved: int
+    active: int
+    peak: int
+
+    @property
+    def reusable(self):
+        return max(0, self.reserved - self.active)
+
+    @property
+    def available(self):
+        # Reclaimable foreign allocations are not free workspace.
+        return min(self.total, self.physical_free + self.reusable)
+
+
+def sample_cuda_memory(device):
+    """One live snapshot; never initialize Torch at module import time."""
+    import torch
+    free, total = torch.cuda.mem_get_info(device)
+    stats = torch.cuda.memory_stats(device)
+    allocated = int(stats["allocated_bytes.all.current"])
+    return CudaMemorySample(int(free), int(total),
+                            max(0, int(clamp_physical_free(free, device))),
+                            allocated, int(stats["reserved_bytes.all.current"]),
+                            int(stats["active_bytes.all.current"]),
+                            int(stats.get("allocated_bytes.all.peak", allocated)))

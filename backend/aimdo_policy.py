@@ -169,14 +169,7 @@ def execution_decline(module, device, dtype=None, bias_dtype=None):
     reason = decline_reason(module)
     if reason is not None:
         return reason
-    if not hasattr(module, "weight_function") or not hasattr(module, "bias_function"):
-        return "module no longer uses Forge's manual weight path"
-    if getattr(module, "weight_function", None) or getattr(module, "bias_function", None):
-        return "module now has weight or bias callbacks"
-    if getattr(module, "weight_scale", None) is not None:
-        return "module has a separate FP8 scale path"
-    if getattr(module, "forge_force_cast_weights", False):
-        return "module is forced to materialize casted weights"
+    # Static admission is rechecked above, including mutable callbacks.
     source = getattr(module, "weight", None)
     if source is None or getattr(source, "device", None) is None or source.device.type != "cpu":
         return "weight source is not on CPU"

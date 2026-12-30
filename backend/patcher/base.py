@@ -36,6 +36,7 @@ from backend.preparation_timing import phase, timed
 from backend.placement_scope import applied_scope, excluded, move_active_subtrees, placement_size
 from backend.patcher.lora import merge_lora_to_weight, string_to_seed
 from backend.quant_ops import QuantizedTensor
+from backend.transfer_ownership import ensure_transfer_healthy
 
 logger = logging.getLogger("model_patcher")
 setup_logger(logger)
@@ -563,7 +564,6 @@ class ModelPatcher:
         return self.projection_pins.register(keys, raw.detach(), self.pinned, memory_management.pin_raw_memory)
 
     def unpin_weight(self, key):
-        from backend.transfer_ownership import ensure_transfer_healthy
         ensure_transfer_healthy()
         from backend.pin_ranges import HostUnregisterError
         if key in self.pinned:
@@ -625,7 +625,6 @@ class ModelPatcher:
 
     @timed("placement/patch and transfer")
     def load(self, device_to=None, lowvram_model_memory=0, force_patch_weights=False, full_load=False):
-        from backend.transfer_ownership import ensure_transfer_healthy
         ensure_transfer_healthy()
         from modules.batch_resources import evict_bulk_graph
         evict_bulk_graph(self.model)
@@ -945,7 +944,6 @@ class ModelPatcher:
         return self.model
 
     def unpatch_model(self, device_to=None, unpatch_weights=True):
-        from backend.transfer_ownership import ensure_transfer_healthy
         ensure_transfer_healthy()
         from modules.batch_resources import evict_bulk_graph
         evict_bulk_graph(self.model)
@@ -995,7 +993,6 @@ class ModelPatcher:
             self.model._forge_placement_incomplete = False
 
     def partially_unload(self, device_to, memory_to_free=0, force_patch_weights=False, *, shadow_names=None):
-        from backend.transfer_ownership import ensure_transfer_healthy
         ensure_transfer_healthy()
         from modules.batch_resources import evict_bulk_graph
         evict_bulk_graph(self.model)
@@ -1139,7 +1136,6 @@ class ModelPatcher:
         return self.model.model_loaded_weight_memory - current_used
 
     def detach(self, unpatch_all=True):
-        from backend.transfer_ownership import ensure_transfer_healthy
         ensure_transfer_healthy()
         from modules.batch_resources import evict_bulk_graph
         evict_bulk_graph(self.model)
