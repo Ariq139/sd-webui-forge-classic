@@ -118,7 +118,7 @@ def reconstruct(weight, plan, rows):
 
 def try_bounded_complex_merge(weight, adapter, strength, computation_dtype):
     from backend.single_gpu_fastpaths import single_gpu_flag
-    from backend.model_specific.krea.krea_batch_policy import batch_guard_active, try_readonly_optional
+    from backend.execution.workspace.batch_runtime import batch_guard_active, try_readonly_optional
     if (not single_gpu_flag("remaining_experiments") or batch_guard_active()
             or type(weight) is not torch.Tensor or not weight.is_cuda
             or weight.ndim not in (2, 4) or not weight.is_contiguous()

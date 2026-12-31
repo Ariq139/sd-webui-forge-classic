@@ -79,7 +79,7 @@ class InvariantCache:
                 self.invariant_limit if self.invariant_limit is not None else self.max_bytes):
             return False
         from backend.single_gpu_fastpaths import single_gpu_flag
-        shared = bool(single_gpu_flag("krea_comfy_memory"))
+        shared = bool(single_gpu_flag("experimental_memory_optimizations"))
         sample = value[0] if isinstance(value, tuple) and value else value
         device = sample.device if isinstance(sample, torch.Tensor) and sample.is_cuda else None
         limit = self.max_bytes
@@ -93,7 +93,7 @@ class InvariantCache:
         if device is not None and shared:
             from backend.memory.transfer.prefetch_runtime import request_workspace_cap, retained_transfer_bytes
             from backend.quantization.layouts.activation_quantization import retained_activation_bytes
-            from backend.model_specific.krea.krea_batch_policy import batch_guard_active, batch_optional_allowance
+            from backend.execution.workspace.batch_runtime import batch_guard_active, batch_optional_allowance
             from backend.memory.pressure.physical_vram import cuda_free_bytes
             capacity = request_workspace_cap()
             if self.adaptive_adapters:
@@ -108,7 +108,7 @@ class InvariantCache:
             if self.adaptive_adapters:
                 from backend.memory.transfer.prefetch_runtime import request_workspace_cap, retained_transfer_bytes
                 from backend.quantization.layouts.activation_quantization import retained_activation_bytes
-                from backend.model_specific.krea.krea_batch_policy import batch_guard_active, batch_optional_allowance
+                from backend.execution.workspace.batch_runtime import batch_guard_active, batch_optional_allowance
                 capacity = request_workspace_cap()
                 available = max(0, capacity - retained_transfer_bytes() - retained_activation_bytes() - self.staged_bytes)
                 limit = min(available, capacity if adapter else self.adapter_bytes + self.max_bytes - self.adapter_reserve)
@@ -144,7 +144,7 @@ class InvariantCache:
     def host_margin(self):
         from backend.memory.transfer.weight_prefetch import active_weight_prefetch
         active = active_weight_prefetch()
-        return active.krea_live_margin if active is not None else 0
+        return active.activation_memory_margin if active is not None else 0
 
     def get_tiered(self, key, device):
         value = self.entries.get(key)
@@ -550,7 +550,7 @@ def cached_krea_norm_weight(module, inputs, compute):
         return compute()
     from backend.single_gpu_fastpaths import single_gpu_flag
     from backend.model_specific.krea.krea_txt2img import current_text_sampling
-    from backend.model_specific.krea.krea_batch_policy import batch_guard_active
+    from backend.execution.workspace.batch_runtime import batch_guard_active
     if not single_gpu_flag("krea_norm_weight_cache") or batch_guard_active():
         return compute()
     state = current_text_sampling()

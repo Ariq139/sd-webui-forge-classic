@@ -2001,7 +2001,7 @@ def _process_images_inner(p: StableDiffusionProcessing, conditioning_group: Opti
 
     # The outer private UI job still performs its authoritative cleanup.
     # Only skip this duplicate trim for an admitted CPU-only postprocess.
-    reuse_cache = (file_gallery and single_gpu_flag("krea_comfy_memory")
+    reuse_cache = (file_gallery and single_gpu_flag("experimental_memory_optimizations")
                    and not state.interrupted and not state.skipped
                    and devices.torch_gc is devices._NATIVE_TORCH_GC
                    and script_callbacks_safe(p.scripts, p.script_args, ("postprocess",), extensions_builtin_dir)

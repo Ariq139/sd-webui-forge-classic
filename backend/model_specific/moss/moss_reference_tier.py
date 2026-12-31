@@ -14,8 +14,8 @@ def reference_stamp(model, x, refs, method, options, extra):
         cache_dependencies_safe, retain_reference_sources, native_bound_method)
     from backend.nn.moss_image import (MOSSImage, Block, _NATIVE_MOSS_FORWARD,
         _NATIVE_MOSS_ROPE, _NATIVE_MOSS_PREPROCESS, _NATIVE_MOSS_BLOCK)
-    from backend.model_specific.krea.krea_batch_policy import batch_guard_active
-    if (not single_gpu_flag("krea_comfy_memory") or batch_guard_active()
+    from backend.execution.workspace.batch_runtime import batch_guard_active
+    if (not single_gpu_flag("experimental_memory_optimizations") or batch_guard_active()
             or type(model) is not MOSSImage or not refs
             or not x.is_cuda or not isinstance(method, str)
             or not native_bound_method(model.forward, _NATIVE_MOSS_FORWARD)
@@ -99,7 +99,7 @@ def allocate_reference_page(source, device):
     from backend.single_gpu_fastpaths import single_gpu_flag
     from backend.memory.pressure.physical_vram import cuda_free_bytes
     size = source.numel() * source.element_size()
-    if (not single_gpu_flag("krea_comfy_memory") or device.type != "cuda"
+    if (not single_gpu_flag("experimental_memory_optimizations") or device.type != "cuda"
             or source.device.type != "cpu" or not 0 < size <= MAX_PAGE_BYTES
             or torch.is_grad_enabled() or torch.compiler.is_compiling()
             or torch.cuda.is_current_stream_capturing() or cuda_free_bytes(device) < size + 256 * MIB):

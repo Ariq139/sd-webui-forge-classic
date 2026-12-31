@@ -53,10 +53,10 @@ def _dispatch(weight, x):
 def try_small_m_linear(layer, x):
     import torch
     from backend.single_gpu_fastpaths import single_gpu_flag
-    from backend.model_specific.krea.krea_batch_policy import batch_guard_active
+    from backend.execution.workspace.batch_runtime import batch_guard_active
     from backend.memory.transfer.prefetch_runtime import current_prefetch_session
     from backend.memory.transfer.weight_prefetch import prefetch_active
-    if (not single_gpu_flag("krea_comfy_memory") or batch_guard_active() or prefetch_active()
+    if (not single_gpu_flag("experimental_memory_optimizations") or batch_guard_active() or prefetch_active()
             or type(x) is not torch.Tensor or not x.is_cuda or x.ndim < 2
             or x.dtype not in (torch.float16, torch.bfloat16) or not x.is_contiguous()
             or not x.shape[-1] or x.numel() // x.shape[-1] not in (1, 2)

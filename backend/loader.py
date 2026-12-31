@@ -1243,7 +1243,7 @@ def _forge_loader_from_components(state_dicts, estimated_config, sd: os.PathLike
                     dense_component_streaming_supported(component_sd)
                     or single_gpu_flag("remaining_experiments")
                     and marked_component_streaming_supported(component_sd))
-                if not streaming and single_gpu_flag("krea_comfy_memory"):
+                if not streaming and single_gpu_flag("experimental_memory_optimizations"):
                     streaming = dense_t5_streaming_supported(component_name, lib_name, cls_name, component_sd)
                 if not streaming:
                     with phase("checkpoint/materialize/" + component_name):

@@ -139,8 +139,8 @@ _NATIVE_TEXT_HEAD_FORWARD = nn.Sequential.forward
 def run_krea_text_head(model, x):
     head = model.txtmlp
     from backend.model_specific.krea.krea_txt2img import current_text_sampling
-    from backend.model_specific.krea.krea_batch_policy import batch_guard_active
-    if (not single_gpu_flag("krea_comfy_memory") or batch_guard_active()
+    from backend.execution.workspace.batch_runtime import batch_guard_active
+    if (not single_gpu_flag("experimental_memory_optimizations") or batch_guard_active()
             or type(model) is not SingleStreamDiT or type(head) is not nn.Sequential
             or len(head) != 4 or getattr(head.forward, "__func__", None) is not _NATIVE_TEXT_HEAD_FORWARD
             or type(x) is not torch.Tensor or not x.is_cuda or not x.is_contiguous()
@@ -202,7 +202,7 @@ class SwiGLU(nn.Module):
             bounded = try_bounded_swiglu(self, x)
             if bounded is not None:
                 return bounded if residual is None else residual.addcmul_(residual_scale, bounded)
-        if type(self) is SwiGLU and single_gpu_flag("krea_comfy_memory"):
+        if type(self) is SwiGLU and single_gpu_flag("experimental_memory_optimizations"):
             from backend.ops.bounded_native_mlp import try_mlp
             bounded = try_mlp(self, x, (self.gate, self.up), self.down,
                               lambda gate, up: silu_gate(gate, up) if fusion_enabled(gate) else F.silu(gate).mul_(up),
@@ -306,7 +306,8 @@ class Attention(nn.Module):
                         transformer_options = transformer_options)
             return out
 
-        from backend.model_specific.krea.krea_batch_policy import batch_guard_active, native_first
+        from backend.execution.workspace.batch_runtime import batch_guard_active
+        from backend.memory.recovery.allocation_fallback import native_first
         from backend.model_specific.krea.krea_txt2img import current_text_sampling, bounded_attention_after_oom
         text_only = current_text_sampling() is not None
         if (batch_guard_active() or text_only) and type(self) is Attention and attention_function is attention_pytorch:
@@ -373,7 +374,7 @@ class TextFusionBlock(nn.Module):
     def forward(self, x, mask=None, transformer_options={}):
         # Krea's main AdaLN blocks include a shift; only this unmodulated
         # native text-fusion norm can be folded into a combined INT8 GEMM.
-        if (single_gpu_flag("krea_comfy_memory") and type(self) is TextFusionBlock
+        if (single_gpu_flag("experimental_memory_optimizations") and type(self) is TextFusionBlock
                 and type(self.attn) is Attention and type(self.prenorm) is RMSNorm
                 and getattr(self.attn.forward, "__func__", None) is _NATIVE_KREA_ATTENTION_FORWARD
                 and getattr(self.prenorm.forward, "__func__", None) is _NATIVE_KREA_RMS_FORWARD
@@ -431,11 +432,11 @@ class SingleStreamBlock(nn.Module):
         else:
             x.addcmul_(pregate, self.attn(self.prenorm.modulated(x, prescale, preshift), freqs, mask, transformer_options=transformer_options))
         if (type(self) is SingleStreamBlock and type(self.mlp) is SwiGLU
-                and single_gpu_flag("krea_comfy_memory") and x.shape[0] == 1
+                and single_gpu_flag("experimental_memory_optimizations") and x.shape[0] == 1
                 and x.is_cuda and not torch.cuda.is_current_stream_capturing()
                 and not torch.is_grad_enabled()):
             from backend.model_specific.krea.krea_txt2img import current_text_sampling
-            from backend.model_specific.krea.krea_batch_policy import batch_guard_active
+            from backend.execution.workspace.batch_runtime import batch_guard_active
             from backend.ops.lora import native_weight_only_int8
             state = current_text_sampling()
             if (state is not None and state.immutable() and not batch_guard_active()
@@ -647,7 +648,7 @@ class SingleStreamDiT(nn.Module):
         # Reference edits are admitted only on the audited immutable native path.
         edit_prefetch = (_edit and ref_key is not None and type(self) is SingleStreamDiT
                          and single_gpu_flag("krea_edit_prefetch") and cache_dependencies_safe(self))
-        from backend.model_specific.krea.krea_batch_policy import batch_workspace, bounded_batch_active
+        from backend.execution.workspace.batch_runtime import batch_workspace, bounded_batch_active
         workspace = nullcontext()
         if bounded_batch_active() and not shard and not _edit and len(self.blocks):
             rows = combined.numel() // combined.shape[-1]
@@ -660,7 +661,7 @@ class SingleStreamDiT(nn.Module):
         text_state = current_text_sampling()
         native_text = text_state is not None and text_state.model is self and not _edit and not shard
         graph_span = krea_graph_plan(self, combined, transformer_options) if native_text else None
-        coexist = native_text and experiment("krea_comfy_memory")
+        coexist = native_text and experiment("experimental_memory_optimizations")
         ordinary = graph_span is None or coexist
         scratch_enabled = native_text and ordinary and experiment("krea_txt2img_bounded_swiglu")
         from backend.model_specific.krea.krea_txt2img import final_image_queries
@@ -681,8 +682,8 @@ class SingleStreamDiT(nn.Module):
                             and m.weight.device.type == "cpu" for m in block.modules())
                         for block in self.blocks)
                 prefetch.krea_offloaded = text_state.prefetch_offloaded
-                from backend.model_specific.krea.krea_batch_policy import workspace_margin
-                prefetch.krea_live_margin = workspace_margin(combined.numel() // combined.shape[-1],
+                from backend.execution.workspace.batch_runtime import workspace_margin
+                prefetch.activation_memory_margin = workspace_margin(combined.numel() // combined.shape[-1],
                     combined.shape[-1], max(block.mlp.gate.out_features for block in self.blocks),
                     combined.element_size()) or 0
             skip_to = 0

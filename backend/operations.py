@@ -243,7 +243,7 @@ def weights_manual_cast(
             deficit = required - memory_management.get_free_memory(target_device)
             if deficit > 0:
                 aimdo_runtime.reclaim(target_device, deficit)
-    if (needs_offload_transfer and target_device.type == "cuda" and getattr(args, "krea_comfy_memory", False)
+    if (needs_offload_transfer and target_device.type == "cuda" and getattr(args, "experimental_memory_optimizations", False)
             and weight is None and layer.weight is not None and layer.weight.device.type == "cpu"
             and not weight_has_function and not bias_has_function):
         from backend.memory.pressure.native_pressure import required_bytes, relieve
@@ -426,7 +426,7 @@ class ForgeOperations:
                           and not torch.is_grad_enabled() and cache_dependencies_safe(self))
                 activation_loras = linear_activation_lora(self, allow_low_vram=native
                         and not getattr(self, "forge_force_cast_weights", False))
-            if not aimdo_managed and self.parameters_manual_cast and getattr(args, "krea_comfy_memory", False):
+            if not aimdo_managed and self.parameters_manual_cast and getattr(args, "experimental_memory_optimizations", False):
                 from backend.memory.transfer.file_backed_projection import try_file_backed_projection
                 streamed = try_file_backed_projection(self, x)
                 if streamed is not None:

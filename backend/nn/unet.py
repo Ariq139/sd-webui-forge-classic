@@ -130,7 +130,7 @@ class FeedForward(nn.Module):
 
     def forward(self, x):
         from backend.single_gpu_fastpaths import single_gpu_flag
-        if (type(self) is FeedForward and single_gpu_flag("krea_comfy_memory")
+        if (type(self) is FeedForward and single_gpu_flag("experimental_memory_optimizations")
                 and type(self.net) is nn.Sequential and len(self.net) == 3
                 and getattr(self.net.forward, "__func__", None) is _NATIVE_UNET_SEQUENTIAL
                 and type(self.net[1]) is nn.Dropout and not self.net[1].training
@@ -723,7 +723,7 @@ class IntegratedUNet2DConditionModel(nn.Module):
     def forward(self, x, timesteps=None, context=None, y=None, control=None, transformer_options={}, **kwargs):
         from backend.single_gpu_fastpaths import single_gpu_flag
         label_cache = False
-        if (single_gpu_flag("krea_comfy_memory") and type(self) is IntegratedUNet2DConditionModel
+        if (single_gpu_flag("experimental_memory_optimizations") and type(self) is IntegratedUNet2DConditionModel
                 and getattr(self.forward, "__func__", None) is _NATIVE_UNET_FORWARD
                 and self.num_classes == "sequential" and type(y) is torch.Tensor
                 and y.is_cuda and y.ndim == 2 and y.shape[0] == x.shape[0]

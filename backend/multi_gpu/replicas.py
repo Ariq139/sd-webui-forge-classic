@@ -78,7 +78,7 @@ def clone_unet_patcher(unet, secondary):
     return replica
 
 
-class ReplicaPair:
+class ReplicaGroup:
     """Own independent inference replicas created from a CPU model.
 
     This loader deliberately accepts only ordinary floating-point parameters.
@@ -127,3 +127,7 @@ class ReplicaPair:
 
     def __exit__(self, *exc):
         self.close()
+
+
+# Compatibility for extensions importing the historical class name.
+ReplicaPair = ReplicaGroup

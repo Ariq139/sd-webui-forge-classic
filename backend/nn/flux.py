@@ -106,7 +106,7 @@ class YakMLP(nn.Module):
         self.act_fn = nn.SiLU()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if (type(self) is YakMLP and single_gpu_flag("krea_comfy_memory")
+        if (type(self) is YakMLP and single_gpu_flag("experimental_memory_optimizations")
                 and type(self.act_fn) is nn.SiLU and not self.act_fn.inplace
                 and native_bound_method(self.act_fn.forward, _NATIVE_SILU_FORWARD)):
             from backend.ops.bounded_native_mlp import try_mlp
@@ -158,7 +158,7 @@ def run_native_mlp(module, x):
         kind = "gelu_tanh"
     else:
         return module(x)
-    if single_gpu_flag("krea_comfy_memory"):
+    if single_gpu_flag("experimental_memory_optimizations"):
         from backend.ops.bounded_native_mlp import try_mlp
         bounded = try_mlp(module, x, (module[0],), module[2], act,
                           3 * getattr(module[0], "out_features", 0))
@@ -582,7 +582,7 @@ class SingleStreamBlock(nn.Module):
         if type(self) is SingleStreamBlock and modulation_dims is None:
             projected = try_modulated_projection(x, self.pre_norm, mod.scale, mod.shift, self.linear1, transformer_options,
                 lambda piece: self.linear1(apply_norm_scale_shift(self.pre_norm, piece, mod.scale, mod.shift)),
-                split_widths = (3 * self.hidden_size, self.mlp_hidden_dim_first) if single_gpu_flag("krea_comfy_memory") else None)
+                split_widths = (3 * self.hidden_size, self.mlp_hidden_dim_first) if single_gpu_flag("experimental_memory_optimizations") else None)
         if projected is None:
             projected = self.linear1(apply_norm_scale_shift(self.pre_norm, x, mod.scale, mod.shift, modulation_dims))
         # On the bounded path QKV and MLP own independent full storage,
@@ -611,7 +611,7 @@ class SingleStreamBlock(nn.Module):
         else:
             mlp = self.mlp_act(mlp)
         output = try_segmented_int8_linear(self.linear2, attn, mlp)
-        if output is None and type(self) is SingleStreamBlock and modulation_dims is None and single_gpu_flag("krea_comfy_memory"):
+        if output is None and type(self) is SingleStreamBlock and modulation_dims is None and single_gpu_flag("experimental_memory_optimizations"):
             from backend.ops.bounded_native_mlp import try_segmented_projection
             output = try_segmented_projection(self.linear2, attn, mlp)
         if output is None:

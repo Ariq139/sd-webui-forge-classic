@@ -230,7 +230,7 @@ def rectangular_tokens(tokens):
 
 def patcher_safe(patcher):
     from backend.single_gpu_fastpaths import single_gpu_flag
-    if not single_gpu_flag("krea_comfy_memory"):
+    if not single_gpu_flag("experimental_memory_optimizations"):
         return False
     from backend import memory_management as mm
     from backend.args import args

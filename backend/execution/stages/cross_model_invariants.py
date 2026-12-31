@@ -59,7 +59,7 @@ def inactive_native_context(model, x):
     handler = dynamic_args.context_handler
     if handler is None:
         return True
-    if (not single_gpu_flag("krea_comfy_memory") or type(x) is not torch.Tensor
+    if (not single_gpu_flag("experimental_memory_optimizations") or type(x) is not torch.Tensor
             or x.ndim != 4 or type(model).__module__ != "backend.nn.pixeldit.pid"):
         return False
     from backend.nn.pixeldit.pid import PidNet

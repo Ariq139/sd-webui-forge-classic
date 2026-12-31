@@ -101,8 +101,8 @@ def _dependency_stamp(dependencies, device):
 def maybe_persistent_projection(cache, key, module, kind, source, dependencies, geometry, compute):
     from backend.single_gpu_fastpaths import single_gpu_flag
     from backend.args import args, dynamic_args
-    from backend.model_specific.krea.krea_batch_policy import batch_guard_active
-    if (kind not in KINDS or not single_gpu_flag("krea_comfy_memory")
+    from backend.execution.workspace.batch_runtime import batch_guard_active
+    if (kind not in KINDS or not single_gpu_flag("experimental_memory_optimizations")
             or batch_guard_active() or key in cache.persistent_attempts
             or len(cache.persistent_attempts) >= 16 or not dependencies
             or type(source) is not torch.Tensor or not source.is_cuda or not source.is_contiguous()
@@ -120,13 +120,13 @@ def maybe_persistent_projection(cache, key, module, kind, source, dependencies, 
     snapshot = _dependency_stamp(dependencies, source.device)
     if snapshot is None:
         return compute()
-    from backend.model_specific.krea.krea_txt2img_cache import tensor_key
+    from backend.sampling.cpu_cache import tensor_key
     from backend.performance.performance_profile import _BOOLEAN_FIELDS, feature_value
     from backend.quantization.layouts.kitchen_compat import installed_release
     from backend.sampling.host_invariants import host_room
     from backend.memory.pressure.physical_vram import cuda_free_bytes
     from backend.performance import record_region
-    from backend.text_processing.krea_text_cache import _cache_allocation_failure
+    from backend.memory.recovery.memory_errors import is_cpu_cache_allocation_failure
     room, _, _ = host_room(source.numel() * source.element_size())
     if not room:
         return compute()
@@ -141,7 +141,7 @@ def maybe_persistent_projection(cache, key, module, kind, source, dependencies, 
                           digest, geometry, snapshot[0], precision)
         hash(persistent_key)
     except (MemoryError, RuntimeError) as error:
-        if not _cache_allocation_failure(error):
+        if not is_cpu_cache_allocation_failure(error):
             raise
         clear_persistent_invariants()
         return compute()
@@ -168,7 +168,7 @@ def maybe_persistent_projection(cache, key, module, kind, source, dependencies, 
         try:
             _CACHE.put(persistent_key, result.detach().to("cpu", copy=True), (ref(module), *snapshot[1]))
         except (MemoryError, RuntimeError) as error:
-            if not _cache_allocation_failure(error):
+            if not is_cpu_cache_allocation_failure(error):
                 raise
             clear_persistent_invariants()
     return result

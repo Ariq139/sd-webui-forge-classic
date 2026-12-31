@@ -93,8 +93,8 @@ class ShardedModelPatcher(UnetPatcher):
             handle.remove()
         self.model._multi_gpu_offload_hooks = []
         dit = self.model.diffusion_model
-        if hasattr(dit, "_forge_krea_stage_specs"):
-            del dit._forge_krea_stage_specs
+        if hasattr(dit, "_forge_stage_specs"):
+            del dit._forge_stage_specs
 
     def _readonly_staging_enabled(self):
         from backend.execution.stages.stage_architectures import ordered_stages
@@ -109,7 +109,7 @@ class ShardedModelPatcher(UnetPatcher):
     def _install_offload_hooks(self, stages, split, offloaded):
         self._remove_offload_hooks()
         handles = self.model._multi_gpu_offload_hooks
-        from backend.multi_gpu.krea_stage_pipeline import StageSpec, is_temporary_stage
+        from backend.multi_gpu.stage_pipeline import StageSpec, is_temporary_stage
         specs = {}
         readonly = bool(offloaded) and self._readonly_staging_enabled()
         if readonly:
@@ -145,7 +145,7 @@ class ShardedModelPatcher(UnetPatcher):
             if readonly:
                 specs[index] = StageSpec(device, self._planned_staging[stage_owner(split, index)], pre.id, post.id)
         if specs:
-            self.model.diffusion_model._forge_krea_stage_specs = specs
+            self.model.diffusion_model._forge_stage_specs = specs
             mm.logger.info("Experimental read-only %s staging available for %d CPU-offloaded stages",
                            type(self.model.diffusion_model).__name__, len(specs))
 
@@ -188,7 +188,6 @@ class ShardedModelPatcher(UnetPatcher):
         return max(wrapper_reserve, cast_reserve)
 
     def prepare_sharded_load(self, keep_loaded, force_patch_weights=False, reserve=0):
-        from backend.nn.krea import SingleStreamDiT
         if self.object_patches:
             raise RuntimeError("Multi-GPU does not support object patches")
         if self.model._multi_gpu_shard:
@@ -228,10 +227,16 @@ class ShardedModelPatcher(UnetPatcher):
                 self.detach()
             else:
                 mm.logger.debug("Reusing sharded model with verified residency on %s", self.shard_devices)
-        if isinstance(self.model.diffusion_model, SingleStreamDiT) and not self.model._multi_gpu_shard:
-            # Krea's text encoder can otherwise occupy several GiB while the
-            # denoiser is resident. Release it before budgeting the selected devices.
-            mm.free_memory(float("inf"), self.load_device, keep_loaded=keep_loaded)
+        if not self.model._multi_gpu_shard:
+            # Only reclaim idle models when a selected GPU lacks the minimum
+            # inference/patch headroom. If the weights still cannot be placed,
+            # the memory manager performs its ordinary all-device placement retry.
+            patch_reserve = max((low_vram_patch_estimate_vram(self.model, key)
+                                 for key in self.patches), default=0)
+            required = reserve + max(self._runtime_scratch(), patch_reserve) + self._offload_retry_margin
+            for device in self.shard_devices:
+                if mm.get_free_memory(device) < required:
+                    mm.free_memory(required, device, keep_loaded=keep_loaded)
 
     def device_memory_requirements(self, reserve, allow_offload=False):
         runtime_reserve = self._runtime_scratch()

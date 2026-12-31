@@ -504,7 +504,7 @@ class WanModel(nn.Module):
         vision_stamp = None
         from backend.single_gpu_fastpaths import single_gpu_flag
         t2v = self.model_type == "t2v" and c == self.in_dim and clip_fea is None
-        i2v = (single_gpu_flag("krea_comfy_memory") and self.model_type == "i2v"
+        i2v = (single_gpu_flag("experimental_memory_optimizations") and self.model_type == "i2v"
                and c <= self.in_dim and type(clip_fea) is torch.Tensor and clip_fea.ndim == 3
                and clip_fea.device == x.device and clip_fea.shape[0] == bs
                and clip_fea.shape[-2] > 0 and self.img_emb is not None)

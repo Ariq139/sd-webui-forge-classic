@@ -62,7 +62,7 @@ def speculative_prefetch_safe(model, device):
     """Reject observable model hooks and capture before staging immutable CPU weights."""
     if device.type != "cuda" or not ordered_stages(model, include_fixed=True):
         return False
-    from backend.multi_gpu.krea_stage_pipeline import model_hooks_safe
+    from backend.multi_gpu.stage_pipeline import model_hooks_safe
     import torch
 
     if not model_hooks_safe(model, {}, ()):

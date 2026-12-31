@@ -41,7 +41,7 @@ def _try_lora_addmm(output, hidden, up, scale, *, owned_output, addmm):
     enabled = single_gpu_flag("remaining_experiments")
     if not enabled and output.is_cuda:
         from backend.args import args
-        from backend.model_specific.krea.krea_batch_policy import batch_workspace_ready, batch_optional_allowance
+        from backend.execution.workspace.batch_runtime import batch_workspace_ready, batch_optional_allowance
         # The broad experimental flag stays suppressed in constrained batches.
         # Admit just the small, out-of-place fused residual under live headroom.
         need = (0 if owned_output else output.numel() * output.element_size()) + 16 * 1024**2

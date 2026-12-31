@@ -77,7 +77,7 @@ def merge_rows(shape, plans, device, output_dtype, rows, cast, read):
 
 def try_tiled_merge(weight, patches, device, dtype):
     from backend.single_gpu_fastpaths import single_gpu_flag
-    if (not single_gpu_flag("krea_comfy_memory") or dtype not in DTYPES
+    if (not single_gpu_flag("experimental_memory_optimizations") or dtype not in DTYPES
             or torch.is_grad_enabled() or torch.compiler.is_compiling()):
         return None
     device = torch.device(device) if device is not None else weight.device
@@ -117,7 +117,7 @@ def try_tiled_merge(weight, patches, device, dtype):
 
 def maybe_back_backup(weight, backup, *, independent):
     from backend.single_gpu_fastpaths import single_gpu_flag
-    if (not independent or not single_gpu_flag("krea_comfy_memory")
+    if (not independent or not single_gpu_flag("experimental_memory_optimizations")
             or type(weight) not in (torch.Tensor, torch.nn.Parameter)
             or type(backup) not in (torch.Tensor, torch.nn.Parameter)
             or backup.device.type != "cpu" or backup.requires_grad):
@@ -146,7 +146,7 @@ def merge_row_plan(n, k, element, rank, down_bytes, free, margin=512 * MIB):
 
 def try_packed_merge(weight, patches, device, dtype, set_func, convert_func):
     from backend.single_gpu_fastpaths import single_gpu_flag
-    if (not single_gpu_flag("krea_comfy_memory") or dtype not in DTYPES
+    if (not single_gpu_flag("experimental_memory_optimizations") or dtype not in DTYPES
             or torch.is_grad_enabled() or torch.compiler.is_compiling()
             or device is None or torch.device(device).type != "cuda"):
         return None

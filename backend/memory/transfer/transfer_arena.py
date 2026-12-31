@@ -34,8 +34,8 @@ def arena_enabled(parts):
     if len(parts) < 2 or any(not t.numel() for t in parts):
         return False
     from backend.single_gpu_fastpaths import single_gpu_flag
-    from backend.model_specific.krea.krea_batch_policy import batch_guard_active
-    return single_gpu_flag("krea_comfy_memory") and not batch_guard_active()
+    from backend.execution.workspace.batch_runtime import batch_guard_active
+    return single_gpu_flag("experimental_memory_optimizations") and not batch_guard_active()
 
 
 def transfer_size(parts):
@@ -110,7 +110,7 @@ def plan_inputs(values, device):
 
 def graph_input_plan(values, device):
     from backend.single_gpu_fastpaths import single_gpu_flag
-    if not single_gpu_flag("krea_comfy_memory"):
+    if not single_gpu_flag("experimental_memory_optimizations"):
         return None
     return plan_inputs(values, device)
 

@@ -31,12 +31,12 @@ def deficit(free, required, margin):
 def relieve(device, required, *, margin=256 * MIB):
     from backend.single_gpu_fastpaths import single_gpu_flag
     if (required < MIN_ALLOCATION or device.type != "cuda"
-            or not single_gpu_flag("krea_comfy_memory")
+            or not single_gpu_flag("experimental_memory_optimizations")
             or _BUSY.get() or torch.is_grad_enabled() or torch.compiler.is_compiling()
             or torch.is_autocast_enabled(device.type)
             or torch.cuda.is_current_stream_capturing()):
         return 0
-    from backend.model_specific.krea.krea_batch_policy import batch_guard_active
+    from backend.execution.workspace.batch_runtime import batch_guard_active
     if batch_guard_active():
         return 0
     from backend import memory_management as mm
@@ -148,7 +148,7 @@ def evict_at_boundary(patcher, device, revision):
     from backend.args import args, dynamic_args
     from backend import memory_management as mm
     from backend.memory.transfer.weight_prefetch import active_weight_prefetch
-    from backend.model_specific.krea.krea_batch_policy import batch_guard_active
+    from backend.execution.workspace.batch_runtime import batch_guard_active
     from backend.patcher.base import ModelPatcher
     from backend.patcher.unet import UnetPatcher
     from backend.memory.placement.resident_placement import _contract, _leaf, native_transfer_request, _generalized_request
@@ -157,7 +157,7 @@ def evict_at_boundary(patcher, device, revision):
     from backend.memory.residency.runtime_residency import runtime_evidence, placement_evidence
     observed, session.native_pressure_observation = session.native_pressure_observation, None
     if (observed[:2] != (revision, device) or session.native_pressure_attempts >= MAX_ATTEMPTS
-            or not single_gpu_flag("krea_comfy_memory") or device.type != "cuda"
+            or not single_gpu_flag("experimental_memory_optimizations") or device.type != "cuda"
             or type(patcher) not in (ModelPatcher, UnetPatcher)
             or patcher.load_device != device or patcher.offload_device.type != "cpu"
             or mm.vram_state not in (mm.VRAMState.NORMAL_VRAM, mm.VRAMState.LOW_VRAM)

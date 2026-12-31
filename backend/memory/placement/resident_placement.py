@@ -30,7 +30,7 @@ def _contract(patcher):
         return False
     model = getattr(patcher.model, "diffusion_model", None)
     generalized = (type(model) is not SingleStreamDiT
-                   and single_gpu_flag("krea_comfy_memory")
+                   and single_gpu_flag("experimental_memory_optimizations")
                    and type(patcher) in (ModelPatcher, UnetPatcher)
                    and bool(stage_roots(model))
                    and not getattr(patcher, "controlnet_linked_list", None)
@@ -39,7 +39,7 @@ def _contract(patcher):
                    and dynamic_args.context_handler is None
                    and patcher.load_device.type == "cuda"
                    and speculative_prefetch_safe(model, patcher.load_device))
-    return (single_gpu_flag("krea_resident_transfers")
+    return (single_gpu_flag("resident_weight_transfers")
             and type(patcher.model) is KModel and (type(model) is SingleStreamDiT or generalized)
             and patcher.offload_device.type == "cpu" and patcher.load_device.type == "cuda"
             and not patcher.patches and not patcher.backup and not patcher.weight_wrapper_patches
@@ -58,7 +58,7 @@ def _contract(patcher):
 
 def native_transfer_request(patcher):
     from backend.single_gpu_fastpaths import single_gpu_flag
-    if not single_gpu_flag("krea_resident_transfers"):
+    if not single_gpu_flag("resident_weight_transfers"):
         return False
     from backend.model_specific.krea.krea_txt2img import current_text_sampling
     state = current_text_sampling()
@@ -67,7 +67,7 @@ def native_transfer_request(patcher):
 
 def _generalized():
     from backend.single_gpu_fastpaths import single_gpu_flag
-    return single_gpu_flag("krea_comfy_memory")
+    return single_gpu_flag("experimental_memory_optimizations")
 
 
 def _generalized_request(patcher):

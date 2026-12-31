@@ -58,9 +58,9 @@ def load_state_dict(model: torch.nn.Module, sd: dict[str, torch.Tensor], ignore_
 
     if consume:
         materialize = materialize_entry if deferred else None
-        if deferred and single_gpu_flag("krea_resident_transfers"):
+        if deferred and single_gpu_flag("resident_weight_transfers"):
             from backend.nn.krea import SingleStreamDiT
-            generalized = single_gpu_flag("krea_comfy_memory")
+            generalized = single_gpu_flag("experimental_memory_optimizations")
             if (type(model) is SingleStreamDiT or generalized) and not is_meta:
                 packed_dtypes = ((torch.int8, torch.uint8, torch.float8_e4m3fn, torch.float8_e5m2,
                                   getattr(torch, "float8_e8m0fnu", None)) if generalized else (torch.int8,))
@@ -70,7 +70,7 @@ def load_state_dict(model: torch.nn.Module, sd: dict[str, torch.Tensor], ignore_
                             return value.materialize()
                     return materialize_entry(value)
         direct_read = None
-        if deferred and not is_meta and single_gpu_flag("krea_comfy_memory"):
+        if deferred and not is_meta and single_gpu_flag("experimental_memory_optimizations"):
             from backend.operations import ForgeOperations
             from backend.loading.storage.checkpoint_destination import read_native_destination
             if not torch.__future__.get_swap_module_params_on_conversion():

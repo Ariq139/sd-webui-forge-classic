@@ -4,14 +4,10 @@ from weakref import WeakSet
 
 import torch
 
+from backend.memory.recovery.memory_errors import is_cpu_cache_allocation_failure
 
-def _cache_allocation_failure(error):
-    # CPU torch.empty/clone may report a narrowly identified allocator error
-    # as RuntimeError rather than torch.OutOfMemoryError.
-    return (isinstance(error, (MemoryError, torch.OutOfMemoryError))
-            or isinstance(error, RuntimeError)
-            and "DefaultCPUAllocator" in str(error)
-            and ("can't allocate memory" in str(error) or "not enough memory" in str(error)))
+# Preserve the historical helper import without duplicating classification.
+_cache_allocation_failure = is_cpu_cache_allocation_failure
 
 
 _PROMPT_CACHES = WeakSet()
@@ -53,7 +49,7 @@ class KreaPromptCache:
                 try:
                     hits[line] = value.clone()
                 except (MemoryError, RuntimeError) as error:
-                    if not _cache_allocation_failure(error):
+                    if not is_cpu_cache_allocation_failure(error):
                         raise
                     # Free retained prompt storage and encode a normal miss.
                     self.clear()
@@ -80,7 +76,7 @@ class KreaPromptCache:
         try:
             copy = value.detach().clone(memory_format=torch.contiguous_format)
         except (MemoryError, RuntimeError) as error:
-            if not _cache_allocation_failure(error):
+            if not is_cpu_cache_allocation_failure(error):
                 raise
             self.clear()
             return
@@ -163,7 +159,7 @@ def cache_signature(engine, patcher, *, image_conditioning=False, conservative=F
     signature = (patcher.patches_uuid, patcher.load_device, id(engine.text_encoder.transformer),
             repr(engine.text_encoder.transformer.model.config), id(engine.tokenizer.tokenizer), engine.llama_template,
             tuple(engine.text_encoder.layer), torch.get_float32_matmul_precision(),
-            single_gpu_flag("krea_comfy_memory"), device_flag("qwen_intermediate_only", patcher.load_device),
+            single_gpu_flag("experimental_memory_optimizations"), device_flag("qwen_intermediate_only", patcher.load_device),
             bool(getattr(opts, "forge_auto_quantized_embedding_rows", True)),
             mm.nvfp4_embedding_rowwise_enabled(), mm.w4a8_embedding_rowwise_enabled(), mm.w4a16_embedding_rowwise_enabled(),
             bool(torch.backends.cuda.matmul.allow_tf32),

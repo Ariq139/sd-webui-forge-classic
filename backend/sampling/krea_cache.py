@@ -163,7 +163,7 @@ def cached_krea_text_features(module, context, transformer_options, compute, *, 
     # Only an already admitted immutable native Krea request may use the
     # shared tier. Other callers keep the separate existing text cache.
     from backend.single_gpu_fastpaths import single_gpu_flag
-    if single_gpu_flag("krea_comfy_memory") and context.is_cuda:
+    if single_gpu_flag("experimental_memory_optimizations") and context.is_cuda:
         from backend.model_specific.krea.krea_txt2img import current_text_sampling
         from backend.sampling.invariant_cache import cached_invariant, invariants_enabled
         state = current_text_sampling()

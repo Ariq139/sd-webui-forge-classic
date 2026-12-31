@@ -135,7 +135,7 @@ def workspace_bytes(plan, rows, n, k):
 def try_complex_linear(layer, x):
     from backend.args import args
     from backend.single_gpu_fastpaths import single_gpu_flag
-    from backend.model_specific.krea.krea_batch_policy import batch_guard_active, optional_failed, try_readonly_optional
+    from backend.execution.workspace.batch_runtime import batch_guard_active, optional_failed, try_readonly_optional
     if (not getattr(args, "experimental_complex_adapter_bypass", False)
             or not single_gpu_flag("remaining_experiments") or batch_guard_active()
             or optional_failed(_FEATURE) or type(x) is not torch.Tensor

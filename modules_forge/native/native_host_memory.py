@@ -10,7 +10,7 @@ def experimental_host_memory():
     if "backend.memory_management" not in sys.modules:
         return False
     from backend.single_gpu_fastpaths import single_gpu_flag
-    return single_gpu_flag("krea_comfy_memory")
+    return single_gpu_flag("experimental_memory_optimizations")
 
 
 def host_cache_room(size):

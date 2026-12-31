@@ -189,7 +189,7 @@ def lora_residual_tiles(output, hidden, up, scale, rows, *, owned_output=False):
 
 def try_bounded_lora(output, hidden, up, scale, *, owned_output=False):
     from backend.single_gpu_fastpaths import single_gpu_flag
-    from backend.model_specific.krea.krea_batch_policy import batch_guard_active
+    from backend.execution.workspace.batch_runtime import batch_guard_active
     enabled = (single_gpu_flag("remaining_experiments")
                or batch_guard_active() and single_gpu_flag("memory_safeguards"))
     if (not enabled or not output.is_cuda
@@ -210,7 +210,7 @@ def try_bounded_lora(output, hidden, up, scale, *, owned_output=False):
     # conservative tile when constrained or low on memory.
     if owned_output:
         if batch_guard_active():
-            from backend.model_specific.krea.krea_batch_policy import batch_optional_allowance
+            from backend.execution.workspace.batch_runtime import batch_optional_allowance
             budget = batch_optional_allowance(output.device, 64 * 1024**2)
         else:
             budget = max(0, min(64 * 1024**2, torch.cuda.mem_get_info(output.device)[0] - 512 * 1024**2))

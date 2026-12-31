@@ -12,7 +12,7 @@ _FEATURE = "native_int8_token_chunks"
 
 def try_chunked_int8(layer, x, weight, bias, *, input_act=None):
     from backend.single_gpu_fastpaths import single_gpu_flag
-    from backend.model_specific.krea.krea_batch_policy import batch_guard_active, optional_failed
+    from backend.execution.workspace.batch_runtime import batch_guard_active, optional_failed
     if (not single_gpu_flag("remaining_experiments") or batch_guard_active()
             or optional_failed(_FEATURE) or type(x) is not torch.Tensor or not x.is_cuda
             or x.ndim not in (2, 3) or not x.is_contiguous()
@@ -100,7 +100,7 @@ def try_chunked_int8(layer, x, weight, bias, *, input_act=None):
                 return None
     except NoCapableBackendError:
         return None
-    from backend.model_specific.krea.krea_batch_policy import try_readonly_optional
+    from backend.execution.workspace.batch_runtime import try_readonly_optional
     from backend.performance import record_region
 
     def project():

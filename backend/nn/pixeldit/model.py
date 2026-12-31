@@ -210,7 +210,7 @@ class PixDiT_T2I(nn.Module):
         from backend.single_gpu_fastpaths import single_gpu_flag
         from backend.execution.stages.cross_model_invariants import native_text_cache
         from backend.nn.pixeldit.pid import PidNet, _NATIVE_PID_FORWARD
-        if (single_gpu_flag("krea_comfy_memory") and type(self) is PidNet
+        if (single_gpu_flag("experimental_memory_optimizations") and type(self) is PidNet
                 and getattr(self.forward, "__func__", None) is _NATIVE_PID_FORWARD
                 and PixDiT_T2I.forward is _NATIVE_PIXDIT_FORWARD
                 and type(self.y_embedder) is PatchTokenEmbedder

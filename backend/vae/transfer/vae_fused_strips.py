@@ -99,7 +99,7 @@ def try_fused_norm_conv(x, norm, conv, activation, owner):
             return None
     except (AttributeError, NoCapableBackendError):
         return None
-    from backend.model_specific.krea.krea_batch_policy import try_readonly_optional
+    from backend.execution.workspace.batch_runtime import try_readonly_optional
     from backend.performance import record_region
 
     def run():

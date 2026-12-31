@@ -71,7 +71,7 @@ def try_bounded_mixed_linear(layer, x, *, allow_lora=False):
     from backend.quantization.layouts.quantized_storage import rowwise_storage_supported
     from backend.sampling.invariant_cache import cache_dependencies_safe
     from backend.operations_mixed_precision import is_native_mixed_linear
-    from backend.model_specific.krea.krea_batch_policy import optional_failed, try_readonly_optional
+    from backend.execution.workspace.batch_runtime import optional_failed, try_readonly_optional
     if (not single_gpu_flag("remaining_experiments") or not is_native_mixed_linear(layer)
             or type(x) is not torch.Tensor or not x.is_cuda or x.ndim < 2 or not x.is_contiguous()
             or x.dtype not in (torch.float16, torch.bfloat16, torch.float32)

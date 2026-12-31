@@ -4,13 +4,25 @@ from math import isfinite
 import torch
 
 MIB = 1024**2
+DEFAULT_STAGE_PREFIXES = ("diffusion_model.blocks.",)
 
 
-def fit_rows(loading, budget, streams, selected=None, *, minimum_gain=MIB):
+def fit_candidate(row, stage_prefixes=DEFAULT_STAGE_PREFIXES):
+    """Restrict optional exchanges to caller-admitted native stage modules."""
+    _, size, name, module, _ = row
+    return (size > 0 and name.startswith(stage_prefixes)
+            and hasattr(module, "parameters_manual_cast")
+            and not getattr(module, "weight_function", None)
+            and not getattr(module, "bias_function", None))
+
+
+def fit_rows(loading, budget, streams, selected=None, *, minimum_gain=MIB,
+             stage_prefixes=DEFAULT_STAGE_PREFIXES):
     """Improve whole-module packing without changing the loader's fit checks.
 
     Preserve an explicit measured plan; otherwise try a bounded single swap
-    among native main-block manual-cast modules. Never increase scratch.
+    among native manual-cast modules in explicitly admitted stage prefixes.
+    Never increase scratch. The default preserves the original block contract.
     """
     if not loading or not isfinite(budget) or budget <= 0 or streams < 0:
         return None
@@ -48,9 +60,7 @@ def fit_rows(loading, budget, streams, selected=None, *, minimum_gain=MIB):
     original, used, reserve = baseline
     if used + reserve >= budget:
         return None
-    candidates = [i for i, r in enumerate(loading) if r[1] > 0 and r[2].startswith("diffusion_model.blocks.")
-                  and hasattr(r[3], "parameters_manual_cast")
-                  and not getattr(r[3], "weight_function", None) and not getattr(r[3], "bias_function", None)]
+    candidates = [i for i, row in enumerate(loading) if fit_candidate(row, stage_prefixes)]
     incoming = sorted((i for i in candidates if i not in original), key=lambda i: (-loading[i][1], i))[:32]
 
     def fill(seed):

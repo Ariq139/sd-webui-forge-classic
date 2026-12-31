@@ -77,7 +77,7 @@ class Krea2(ForgeDiffusionEngine):
         # Plan the experimental placement once, so cache lookup and any
         # subsequent miss use the same decoder and placement contract.
         planned_scope = None
-        if single_gpu_flag("krea_comfy_memory") and not has_image_conditioning and not conservative:
+        if single_gpu_flag("experimental_memory_optimizations") and not has_image_conditioning and not conservative:
             planned_scope = extend_krea_scope(engine, clip_patcher,
                 text_placement(engine, clip_patcher, prompts=prompt), conservative=conservative)
         signature = cache_signature(engine, clip_patcher, image_conditioning=has_image_conditioning,

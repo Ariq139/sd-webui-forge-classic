@@ -19,9 +19,9 @@ def try_lora_bypass(output, inputs, up, down, scale):
     import torch
     from backend.single_gpu_fastpaths import single_gpu_flag
     from backend.quantization.layouts.kitchen_compat import native_abi_enabled, installed_release
-    from backend.model_specific.krea.krea_batch_policy import batch_guard_active
+    from backend.execution.workspace.batch_runtime import batch_guard_active
     from backend.memory.transfer.prefetch_runtime import current_prefetch_session
-    if (not single_gpu_flag("krea_comfy_memory") or batch_guard_active()
+    if (not single_gpu_flag("experimental_memory_optimizations") or batch_guard_active()
             or not native_abi_enabled() or installed_release() == "0.2.40"
             or type(output) is not torch.Tensor or type(inputs) is not torch.Tensor
             or not output.is_cuda or output.dtype not in (torch.bfloat16, torch.float16)
@@ -81,10 +81,10 @@ def try_adapter_merge(weight, adapter, strength, computation_dtype):
     import torch
     from backend.quantization.layouts.kitchen_compat import native_abi_enabled, installed_release
     from backend.single_gpu_fastpaths import single_gpu_flag
-    from backend.model_specific.krea.krea_batch_policy import batch_guard_active
+    from backend.execution.workspace.batch_runtime import batch_guard_active
     from modules_forge.packages.comfy.weight_adapter.loha import LoHaAdapter
     from modules_forge.packages.comfy.weight_adapter.lokr import LoKrAdapter
-    if (not single_gpu_flag("krea_comfy_memory") or batch_guard_active()
+    if (not single_gpu_flag("experimental_memory_optimizations") or batch_guard_active()
             or not native_abi_enabled() or installed_release() == "0.2.40"
             or type(weight) is not torch.Tensor or not weight.is_cuda
             or weight.ndim != 2 or not weight.is_contiguous()

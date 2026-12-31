@@ -247,7 +247,7 @@ def try_bounded_swiglu(module, x):
     from backend.operations import weights_manual_cast, main_stream_worker
     from backend.quant_ops import QuantizedTensor
     from backend.performance import record_region
-    from backend.model_specific.krea.krea_batch_policy import batch_guard_active
+    from backend.execution.workspace.batch_runtime import batch_guard_active
     # The constrained batch path has a separate bounded admission policy.
     if batch_guard_active():
         return None
@@ -309,7 +309,7 @@ def try_bounded_text_fusion(module, x, options):
             or torch.cuda.is_current_stream_capturing() or torch.is_autocast_enabled(x.device.type)):
         return None
     from backend.single_gpu_fastpaths import single_gpu_flag
-    from backend.model_specific.krea.krea_batch_policy import batch_guard_active
+    from backend.execution.workspace.batch_runtime import batch_guard_active
     from backend.nn.krea import TextFusionTransformer, TextFusionBlock, Attention, SwiGLU, attention_function, attention_pytorch
     from backend.sampling.invariant_cache import cache_dependencies_safe
     state = current_text_sampling()
@@ -411,7 +411,7 @@ def final_image_queries(model, x, text_tokens, options):
     from backend.nn.krea import SingleStreamBlock, Attention, SwiGLU
     from backend.attention import attention_function, attention_pytorch
     from backend.sampling.invariant_cache import cache_dependencies_safe
-    from backend.model_specific.krea.krea_batch_policy import batch_guard_active
+    from backend.execution.workspace.batch_runtime import batch_guard_active
     state = current_text_sampling()
     if (state is None or state.model is not model or not state.immutable()
             or not single_gpu_flag("krea_final_image_queries") or batch_guard_active()

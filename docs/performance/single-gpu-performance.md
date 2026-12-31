@@ -44,9 +44,17 @@ An explicit `--cuda-allocator` takes precedence regardless of argument order.
 If both legacy allocator flags are present, async takes precedence; remove both
 and select one explicit allocator. Unknown flags still fail strict parsing.
 
+## Shared memory and execution internals
+
+Shared runtime controls use architecture-independent internal names: `adaptive_weight_residency`, `resident_weight_transfers`, and `experimental_memory_optimizations`. These are internal profile fields, not additional launch switches. The existing automatic and experimental admission rules are unchanged.
+
+The common batch guard and activation-workspace state live in `backend/execution/workspace/batch_runtime.py`. Read-only allocation fallback and cache-error classification live under `backend/memory/recovery/`; tensor fingerprints and bounded CPU output storage live in `backend/sampling/cpu_cache.py`. Individual architectures still supply their own safe geometry, feature suppression and model-specific cache policies.
+
+The stage-fitting planner accepts explicit eligible stage prefixes, with the original native block contract as its default. Its cached geometry uses the same admission predicate and replays the original budget and scratch checks. The current fresh-placement optimization remains admitted only by the existing Krea request contract; other architectures are not automatically enabled without validation. The generic stage-placement cache uses a new schema, so older optional fit records are rebuilt on demand.
+
 ## Multiple GPUs
 
-Forge does not automatically enlist an unused GPU. Existing `--multi-gpu` (optionally with a secondary CUDA index) requests two-device execution. Its existing memory-based planner selects replicas, sharding, or single-device fallback, and the replica path measures adaptive batch splitting. The existing precision and quantization guards remain authoritative.
+Forge does not automatically enlist an unused GPU. `--multi-gpu` selects all visible CUDA devices by default, or an explicit comma-separated list of additional indexes. The memory-based planner selects replicas, N-device sharding, or single-device fallback; replica mode uses only as many devices as there are independent predictions and can measure adaptive CFG-1 batch allocation. Precision and quantization guards remain authoritative. See the [Multi-GPU guide](../guides/multi-gpu.md).
 
 For selected devices, independently probe capability and memory and choose local transfer stream counts, native Flash GQA (with actual per-call eligibility), and Qwen intermediate shortcuts. For heterogeneous CUDA architectures, automatic attention selection uses PyTorch SDPA rather than a process-global third-party kernel, unless the user explicitly selects an attention implementation. Global scratch accounting conservatively uses the maximum selected stream count. Unprobed devices use the baseline. Model-wide caches, pinned-weight registration, prefetch/recycling, packing, graph capture and other single-device experiments remain disabled for distributed/separate-device configurations until their cross-device ownership and lifetime contracts are validated. Existing sharded CPU-stage hooks remain unchanged.
 

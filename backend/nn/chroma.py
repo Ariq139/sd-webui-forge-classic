@@ -182,7 +182,7 @@ class IntegratedChromaTransformer2DModel(nn.Module):
 
         from backend.execution.stages.cross_model_invariants import native_text_cache
         from backend.single_gpu_fastpaths import single_gpu_flag
-        if (single_gpu_flag("krea_comfy_memory") and type(self) is IntegratedChromaTransformer2DModel
+        if (single_gpu_flag("experimental_memory_optimizations") and type(self) is IntegratedChromaTransformer2DModel
                 and getattr(self.forward_orig, "__func__", None) is _NATIVE_CHROMA_FORWARD_ORIG
                 and attn_mask is None and native_text_cache(self, img, txt, transformer_options, {"control": control})):
             from backend.sampling.invariant_cache import cached_invariant

@@ -187,7 +187,7 @@ def apply_activation_space_lora(output, inputs, patches, *, owned_output=False):
                     and not torch.is_autocast_enabled(output.device.type)
                     and (not output.is_cuda or not torch.cuda.is_current_stream_capturing()))
     from backend.single_gpu_fastpaths import single_gpu_flag
-    bypass_enabled = owned_output and single_gpu_flag("krea_comfy_memory")
+    bypass_enabled = owned_output and single_gpu_flag("experimental_memory_optimizations")
     for up, down, scale in patches:
         if scale == 0:
             continue

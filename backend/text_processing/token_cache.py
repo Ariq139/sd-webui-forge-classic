@@ -78,11 +78,11 @@ class RawTokenCache:
         if entry is None:
             return None
         self.entries.move_to_end(key)
-        from backend.text_processing.krea_text_cache import _cache_allocation_failure
+        from backend.memory.recovery.memory_errors import is_cpu_cache_allocation_failure
         try:
             return copy_result(entry[0])[0]
         except (MemoryError, RuntimeError) as error:
-            if not _cache_allocation_failure(error):
+            if not is_cpu_cache_allocation_failure(error):
                 raise
             self.clear()
             return None
@@ -95,11 +95,11 @@ class RawTokenCache:
             self.used -= self.entries.pop(key)[1]
         while self.entries and (len(self.entries) >= self.max_entries or self.used + size > self.max_bytes):
             self.used -= self.entries.popitem(last=False)[1][1]
-        from backend.text_processing.krea_text_cache import _cache_allocation_failure
+        from backend.memory.recovery.memory_errors import is_cpu_cache_allocation_failure
         try:
             copy, _ = copy_result(value)
         except (MemoryError, RuntimeError) as error:
-            if not _cache_allocation_failure(error):
+            if not is_cpu_cache_allocation_failure(error):
                 raise
             self.clear()
             return
@@ -176,7 +176,7 @@ def signature(patcher, encoder, component):
             tuple(f() for f in (torch.backends.cuda.flash_sdp_enabled,
                 torch.backends.cuda.math_sdp_enabled, torch.backends.cuda.mem_efficient_sdp_enabled)),
             tuple(single_gpu_flag(n) for n in
-                ("remaining_experiments", "memory_safeguards", "krea_comfy_memory", "activation_space_lora")),
+                ("remaining_experiments", "memory_safeguards", "experimental_memory_optimizations", "activation_space_lora")),
             device_flag("qwen_intermediate_only", patcher.load_device), bool(getattr(args, "deterministic", False)))
 
 
@@ -184,7 +184,7 @@ def signature(patcher, encoder, component):
 def token_cache_scope(patcher, encoder, component):
     from modules.shared import opts
     from backend.single_gpu_fastpaths import single_gpu_flag
-    if not getattr(opts, "persistent_cond_cache", False) or not single_gpu_flag("krea_comfy_memory"):
+    if not getattr(opts, "persistent_cond_cache", False) or not single_gpu_flag("experimental_memory_optimizations"):
         clear_raw_token_cache()
         state = None
     else:

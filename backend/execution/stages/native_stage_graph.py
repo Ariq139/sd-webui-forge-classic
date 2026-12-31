@@ -81,7 +81,7 @@ def resident_span_count(model, blocks, index, x, *, block_type, native_forward):
     from backend.single_gpu_fastpaths import single_gpu_flag
     slot = _SLOT.get()
     if (slot is None or slot.disabled or not _CANDIDATE.get() or not enabled()
-            or not single_gpu_flag("krea_comfy_memory") or index + 2 >= len(blocks)
+            or not single_gpu_flag("experimental_memory_optimizations") or index + 2 >= len(blocks)
             or type(x) is not torch.Tensor or not x.is_cuda or x.ndim != 3
             or x.shape[0] != 1 or not x.is_contiguous()):
         return 1
@@ -172,7 +172,7 @@ def _run(model, block, index, x, options, prepare, invoke, geometry, prefetch=No
                                              tuple(owner for item in snapshots for owner in item[1]))
     from backend.memory.pressure.physical_vram import cuda_free_bytes
     from backend.memory.transfer.prefetch_runtime import retained_transfer_bytes
-    slot.capture_margin = max(_HEADROOM, getattr(prefetch, "krea_live_margin", 0)) + retained_transfer_bytes()
+    slot.capture_margin = max(_HEADROOM, getattr(prefetch, "activation_memory_margin", 0)) + retained_transfer_bytes()
     if slot.graph is None:
         if cuda_free_bytes(x.device) < slot.budget - slot.external_bytes + slot.capture_margin:
             return decline()
@@ -186,7 +186,7 @@ def _run(model, block, index, x, options, prepare, invoke, geometry, prefetch=No
             return decline()
     elif cuda_free_bytes(x.device) < slot.capture_margin:
         return decline()
-    from backend.model_specific.krea.krea_batch_policy import try_readonly_optional
+    from backend.execution.workspace.batch_runtime import try_readonly_optional
 
     def build_inputs():
         values = prepare()
@@ -249,7 +249,7 @@ def _run(model, block, index, x, options, prepare, invoke, geometry, prefetch=No
         from backend.execution.stages.cross_model_invariants import wan_context_scope
         current_options = dict(metadata)
         current_options.update({name[7:]: value for name, value in inputs.items() if name.startswith("option:")})
-        with (suppress_features((*_INCOMPATIBLE_FLAGS, "memory_safeguards", "krea_comfy_memory", "anima_shared_modulation")),
+        with (suppress_features((*_INCOMPATIBLE_FLAGS, "memory_safeguards", "experimental_memory_optimizations", "anima_shared_modulation")),
               sampling_invariant_scope(0), suspend_weight_prefetch(), wan_context_scope(None, None)):
             # Qwen's block updates residuals in place. Warmup/capture and
             # recoverable allocation failures must not mutate caller storage.

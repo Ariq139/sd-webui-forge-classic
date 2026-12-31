@@ -34,7 +34,7 @@ from typing import TYPE_CHECKING
 import psutil
 import torch
 
-from backend.args import args, resolve_all_cuda_devices, use_single_gpu_if_secondary_unavailable
+from backend.args import args, resolve_all_cuda_devices, disable_unavailable_auto_multi_gpu
 from backend.multi_gpu.devices import secondary_indices
 from backend.logging import setup_logger
 from backend.performance.preparation_timing import timed
@@ -261,7 +261,7 @@ if any(value is not None for value in (args.multi_gpu_devices, args.parallel_cfg
     cuda_devices = torch.cuda.device_count() if primary_index is not None else 0
     if resolve_all_cuda_devices(args, primary_index, cuda_devices):
         logger.info("Multi-GPU found no additional visible CUDA device. Using one device.")
-    elif args.multi_gpu_auto and use_single_gpu_if_secondary_unavailable(args, primary_index, cuda_devices):
+    elif args.multi_gpu_auto and disable_unavailable_auto_multi_gpu(args, primary_index, cuda_devices):
         logger.info("Automatic multi-GPU found an unavailable or conflicting CUDA device. Using one device.")
     if args.multi_gpu_devices is not None:
         logger.info("Multi-GPU selected primary %s and additional CUDA indexes %s",
@@ -822,7 +822,7 @@ def free_memory(memory_required: float, device: torch.device, keep_loaded: list[
     bulk = current_bulk()
     if device.type == "cuda":
         from backend.single_gpu_fastpaths import single_gpu_flag
-        if single_gpu_flag("krea_comfy_memory"):
+        if single_gpu_flag("experimental_memory_optimizations"):
             from backend.memory.residency.resident_denoiser_graph import release_graph_for_pressure
             release_graph_for_pressure(device, memory_required, get_free_memory)
     if bulk is not None and bulk.graph is not None and device.type == "cuda":
@@ -959,7 +959,7 @@ def _load_models_gpu_once(models, memory_required=0, force_patch_weights=False, 
 
     models = models_temp
     from backend.single_gpu_fastpaths import single_gpu_flag
-    if single_gpu_flag("krea_comfy_memory") and models:
+    if single_gpu_flag("experimental_memory_optimizations") and models:
         from backend.vae.vae_phase_policy import phase_kind
         if all(phase_kind(m.model) == "auxiliary" and m.load_device.type == "cuda" for m in models):
             from backend.memory.placement.pipeline_transition import drain_auxiliary_transfers
@@ -1115,7 +1115,7 @@ def _load_models_gpu_once(models, memory_required=0, force_patch_weights=False, 
             loaded_memory = loaded_model.model_loaded_memory()
             current_free_mem = get_free_memory(torch_dev) + loaded_memory
 
-            from backend.model_specific.krea.krea_batch_policy import batch_guard_active
+            from backend.execution.workspace.batch_runtime import batch_guard_active
             if strict_minimum_memory:
                 from backend.memory.placement.placement_recovery import strict_resident_delta
                 lowvram_model_memory = strict_resident_delta(current_free_mem - loaded_memory, loaded_memory,
@@ -2044,7 +2044,7 @@ def encoder_spill_eligible(patcher):
 def idle_denoiser_spill_eligible(patcher):
     """Only inactive exact native denoisers, never force a full unload."""
     from backend.single_gpu_fastpaths import single_gpu_flag
-    if not single_gpu_flag("krea_comfy_memory"):
+    if not single_gpu_flag("experimental_memory_optimizations"):
         return False
     from backend.patcher.base import ModelPatcher
     from backend.patcher.unet import UnetPatcher
@@ -2078,7 +2078,7 @@ def idle_spill_eligible(patcher):
     from backend.single_gpu_fastpaths import single_gpu_flag
     from backend.patcher.base import ModelPatcher
     from backend.vae.vae_phase_policy import phase_kind
-    if (not single_gpu_flag("krea_comfy_memory") or type(patcher) is not ModelPatcher
+    if (not single_gpu_flag("experimental_memory_optimizations") or type(patcher) is not ModelPatcher
             or phase_kind(patcher.model) != "auxiliary" or patcher.offload_device.type != "cpu"
             or patcher.model.training or patcher.patches or patcher.weight_wrapper_patches
             or patcher.backup or patcher.object_patches or patcher.object_patches_backup

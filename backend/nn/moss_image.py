@@ -128,7 +128,7 @@ class Block(nn.Module):
         y = modulate(x, self.norm2, mod, 3, ref)
         from backend.single_gpu_fastpaths import single_gpu_flag
         bounded = None
-        if type(self) is Block and ref is None and ref_kv is None and kv_out is None and single_gpu_flag("krea_comfy_memory"):
+        if type(self) is Block and ref is None and ref_kv is None and kv_out is None and single_gpu_flag("experimental_memory_optimizations"):
             from backend.ops.bounded_native_mlp import try_mlp
             bounded = try_mlp(self, y, (self.proj["ffn_up_gate"],), self.proj["ffn_down"],
                               lambda value: situ(*value.chunk(2, dim=-1)),
@@ -260,7 +260,7 @@ class MOSSImage(nn.Module):
 
         from backend.execution.stages.cross_model_invariants import native_text_cache
         from backend.single_gpu_fastpaths import single_gpu_flag
-        if (single_gpu_flag("krea_comfy_memory") and type(self) is MOSSImage
+        if (single_gpu_flag("experimental_memory_optimizations") and type(self) is MOSSImage
                 and getattr(self.forward, "__func__", None) is _NATIVE_MOSS_FORWARD
                 and getattr(self.rope, "__func__", None) is _NATIVE_MOSS_ROPE
                 and not ref_latents and native_text_cache(self, x, context, transformer_options, kwargs)):

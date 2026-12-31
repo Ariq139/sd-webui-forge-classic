@@ -64,7 +64,7 @@ class SwiGLUFeedForward(nn.Module):
 
     def forward(self, x):
         from backend.single_gpu_fastpaths import single_gpu_flag
-        if type(self) is SwiGLUFeedForward and single_gpu_flag("krea_comfy_memory"):
+        if type(self) is SwiGLUFeedForward and single_gpu_flag("experimental_memory_optimizations"):
             from backend.ops.bounded_native_mlp import try_mlp
             if self.fused:
                 def gate_up(value):

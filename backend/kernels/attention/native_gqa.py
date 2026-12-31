@@ -113,7 +113,7 @@ def try_compact_gqa(q, k, v, mask, options, *, flash=True, rectangular=False):
             out = torch.nn.functional.scaled_dot_product_attention(q, k, v, dropout_p=0.0,
                                                                    enable_gqa = True)
         return out.transpose(1, 2).reshape(q.shape[0], q.shape[2], -1)
-    from backend.model_specific.krea.krea_batch_policy import batch_guard_active
+    from backend.execution.workspace.batch_runtime import batch_guard_active
     # The native Flash/efficient kernels above remain eligible. Avoid
     # serial head-group execution for the constrained batched Krea path.
     if batch_guard_active():

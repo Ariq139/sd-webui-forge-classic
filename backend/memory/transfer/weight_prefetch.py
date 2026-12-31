@@ -100,7 +100,7 @@ class WeightPrefetch:
         # graphs can be rebuilt between denoiser calls without stale entries.
         self._module_snapshots = {}
         self.krea_offloaded = None
-        self.krea_live_margin = 0  # live native activation reserve, also used by other denoisers
+        self.activation_memory_margin = 0  # live native activation reserve, also used by other denoisers
         self.keep_native_contents = False
         # A native model may identify weights whose invariant outputs are
         # already cached. This is a look-ahead hint, not a compute shortcut.
@@ -109,10 +109,10 @@ class WeightPrefetch:
     def reserve_activations(self, rows, width, hidden, element):
         if not self.keep_native_contents:
             return
-        from backend.model_specific.krea.krea_batch_policy import workspace_margin
+        from backend.execution.workspace.batch_runtime import workspace_margin
         margin = workspace_margin(rows, width, hidden, element)
         if margin is not None:
-            self.krea_live_margin = max(self.krea_live_margin, margin)
+            self.activation_memory_margin = max(self.activation_memory_margin, margin)
 
     def reserve_stage_activations(self, block, activation):
         """Conservative token-workspace estimate for registered nonlegacy stages.
@@ -307,7 +307,7 @@ class WeightPrefetch:
             # declines, the ordinary block may cast its canonical weights.
             if native_graph_block_ready(block):
                 return
-        from backend.model_specific.krea.krea_batch_policy import batch_guard_active, batch_workspace_ready, batch_optional_allowance, decline_batch_acceleration
+        from backend.execution.workspace.batch_runtime import batch_guard_active, batch_workspace_ready, batch_optional_allowance, decline_batch_acceleration
         guarded = batch_guard_active()
         if guarded and not batch_workspace_ready(self.device):
             return
@@ -409,7 +409,7 @@ class WeightPrefetch:
                     if checked_memory:
                         from backend.memory.pressure.physical_vram import cuda_free_bytes
                         margin = self.headroom.margin if self.headroom is not None else _MIN_HEADROOM
-                        allowance = min(allowance, max(0, cuda_free_bytes(self.device) - max(margin, self.krea_live_margin)))
+                        allowance = min(allowance, max(0, cuda_free_bytes(self.device) - max(margin, self.activation_memory_margin)))
                 # Adapter reuse is optional. Do not let it starve a valid
                 # native base transfer that otherwise fits the same budget.
                 deficit = size - allowance
@@ -422,7 +422,7 @@ class WeightPrefetch:
                         if checked_memory:
                             from backend.memory.pressure.physical_vram import cuda_free_bytes
                             margin = self.headroom.margin if self.headroom is not None else _MIN_HEADROOM
-                            allowance = min(allowance, max(0, cuda_free_bytes(self.device) - max(margin, self.krea_live_margin)))
+                            allowance = min(allowance, max(0, cuda_free_bytes(self.device) - max(margin, self.activation_memory_margin)))
                     else:
                         allowance += reclaimed
                 deficit = size - allowance
@@ -434,7 +434,7 @@ class WeightPrefetch:
                         if checked_memory:
                             from backend.memory.pressure.physical_vram import cuda_free_bytes
                             margin = self.headroom.margin if self.headroom is not None else _MIN_HEADROOM
-                            allowance = min(allowance, max(0, cuda_free_bytes(self.device) - max(margin, self.krea_live_margin)))
+                            allowance = min(allowance, max(0, cuda_free_bytes(self.device) - max(margin, self.activation_memory_margin)))
                 if size > allowance:
                     continue
             # Fully resident blocks should not create a stream or query VRAM.
@@ -445,7 +445,7 @@ class WeightPrefetch:
                     from backend.memory.pressure.physical_vram import cuda_free_bytes
                     free = cuda_free_bytes(self.device)
                     margin = self.headroom.margin if self.headroom is not None else _MIN_HEADROOM
-                    allowance = min(allowance, max(0, free - max(margin, self.krea_live_margin)))
+                    allowance = min(allowance, max(0, free - max(margin, self.activation_memory_margin)))
                 checked_memory = True
                 if allowance <= 0:
                     if self.pool is not None:
@@ -633,7 +633,7 @@ def weight_prefetch_scope(device, options, enabled=True, *, owner=None, signatur
     from backend.performance.performance_profile import feature_value
     from backend import memory_management
     budget = memory_management.runtime_prefetch_budget(feature_value(args, "weight_prefetch_mib", 0) * 1024 * 1024)
-    from backend.model_specific.krea.krea_batch_policy import batch_guard_active, batch_workspace_ready
+    from backend.execution.workspace.batch_runtime import batch_guard_active, batch_workspace_ready
     if batch_guard_active() and not batch_workspace_ready(device):
         budget = 0
     enabled = (enabled and budget > 0 and device.type == "cuda"
@@ -666,7 +666,7 @@ def weight_prefetch_scope(device, options, enabled=True, *, owner=None, signatur
     if state is not None:
         from backend.single_gpu_fastpaths import single_gpu_flag
         state.keep_native_contents = bool(shared and not batch_guard_active()
-                                          and single_gpu_flag("krea_comfy_memory"))
+                                          and single_gpu_flag("experimental_memory_optimizations"))
     token = _ACTIVE.set(state)
     completed = clean = False
     try:
@@ -677,7 +677,7 @@ def weight_prefetch_scope(device, options, enabled=True, *, owner=None, signatur
             if state is not None:
                 state.close(preserve_pool=completed and pool is not None)
             if shared and completed:
-                session.trim_idle(activation_margin=state.krea_live_margin)
+                session.trim_idle(activation_margin=state.activation_memory_margin)
             clean = True
         finally:
             # Even when cleanup itself raises, do not leak this request's

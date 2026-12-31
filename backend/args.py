@@ -232,22 +232,26 @@ def resolve_all_cuda_devices(parsed, primary, device_count):
     return False
 
 
-def use_single_gpu_if_secondary_unavailable(parsed, primary, device_count):
+def disable_unavailable_auto_multi_gpu(parsed, primary, device_count):
     """Drop automatic multi-GPU when a requested device cannot be used."""
-    secondary = parsed.multi_gpu_devices
-    if not parsed.multi_gpu_auto or secondary is None:
+    selection = parsed.multi_gpu_devices
+    if not parsed.multi_gpu_auto or selection is None:
         return False
-    if valid_indices(secondary, primary, device_count):
+    if valid_indices(selection, primary, device_count):
         return False
     parsed.multi_gpu_auto = False
     parsed.multi_gpu_devices = None
     for name in ("parallel_cfg", "parallel_batch"):
-        if getattr(parsed, name) == secondary:
+        if getattr(parsed, name) == selection:
             setattr(parsed, name, None)
     if parsed.parallel_cfg is None and parsed.parallel_batch is None:
         parsed.parallel_batch_adaptive = False
         parsed.parallel_cfg_keep_resident = False
     return True
+
+
+# Legacy Python helper name; all internal callers use the N-device helper.
+use_single_gpu_if_secondary_unavailable = disable_unavailable_auto_multi_gpu
 
 
 args, _ = parser.parse_known_args()

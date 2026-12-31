@@ -151,7 +151,7 @@ class PrefetchSession:
                 restore_timing(owner, self.profile_key, self.timing, self.headroom)
             if persistent:
                 from backend.single_gpu_fastpaths import single_gpu_flag
-                self.pool = StagingBufferPool(budget, content_slots=2 if device.type == "cuda" and single_gpu_flag("krea_comfy_memory") else 1)
+                self.pool = StagingBufferPool(budget, content_slots=2 if device.type == "cuda" and single_gpu_flag("experimental_memory_optimizations") else 1)
         return self.timing, self.pool
 
     def trim_idle(self, *, activation_margin=0):
@@ -178,7 +178,7 @@ class PrefetchSession:
                     device = self.key[1]
                     cap = optional_budget(cap, 0, cuda_free_bytes(device), self.headroom.margin)
             if (self.pool.bytes and self.key is not None and self.key[1].type == "cuda"
-                    and self.headroom is not None and single_gpu_flag("krea_comfy_memory")):
+                    and self.headroom is not None and single_gpu_flag("experimental_memory_optimizations")):
                 from backend import memory_management
                 from backend.memory.pressure.physical_vram import cuda_free_bytes
                 # No new cache allocation: tighten idle capacity when host
@@ -354,7 +354,7 @@ def transfer_budget_with_activations(budget, *, consumer=None):
     # Preserve the default path. In the experimental native policy, a
     # transfer owner also charges every other retained transfer pool.
     other_bytes = streamed_bytes
-    shared = consumer is not None and single_gpu_flag("krea_comfy_memory")
+    shared = consumer is not None and single_gpu_flag("experimental_memory_optimizations")
     if shared:
         from backend.memory.transfer.weight_prefetch import current_prefetch_charge
         active_bytes, active_pool = current_prefetch_charge()
@@ -363,7 +363,7 @@ def transfer_budget_with_activations(budget, *, consumer=None):
     # legacy streamed charge there, and apply competing pools to the shared
     # capacity below (in particular the ordinary pool's 32 MiB limit).
     allowed = remaining_workspace_budget(allowed, streamed_bytes)
-    from backend.model_specific.krea.krea_batch_policy import batch_guard_active, batch_workspace_ready
+    from backend.execution.workspace.batch_runtime import batch_guard_active, batch_workspace_ready
     if batch_guard_active():
         if not batch_workspace_ready():
             return 0

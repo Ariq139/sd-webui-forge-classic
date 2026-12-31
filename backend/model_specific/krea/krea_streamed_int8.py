@@ -51,7 +51,7 @@ def try_streamed_int8(layer, x):
             or torch.is_grad_enabled() or torch.compiler.is_compiling()
             or torch.cuda.is_current_stream_capturing() or torch.is_autocast_enabled(x.device.type)):
         return None
-    from backend.model_specific.krea.krea_batch_policy import batch_guard_active
+    from backend.execution.workspace.batch_runtime import batch_guard_active
     from backend.ops.lora import native_weight_only_int8
     from backend.operations_mixed_precision import is_native_mixed_linear
     from backend.sampling.invariant_cache import cache_dependencies_safe

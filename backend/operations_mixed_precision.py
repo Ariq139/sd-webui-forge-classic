@@ -287,13 +287,13 @@ def _load_quantized_module(module: torch.nn.Module, super_load, state_dict: dict
         # A deferred native packed payload can be read as a normal versioned
         # tensor without a second large allocation. Clone only small
         # versionless companions; large eager payloads retain the old path.
-        generalized = single_gpu_flag("krea_comfy_memory")
+        generalized = single_gpu_flag("experimental_memory_optimizations")
         known_format = module.quant_format in (
             "int8_tensorwise", "float8_e4m3fn", "float8_e5m2", "nvfp4", "mxfp8",
             "convrot_w4a4", "awq_w4a16", *_GROUPED_INT8_FORMATS)
         small_inference = sum(t.numel() * t.element_size() for t in scales.values()
                               if isinstance(t, torch.Tensor) and t.is_inference()) if generalized else 0
-        versioned = (single_gpu_flag("krea_resident_transfers")
+        versioned = (single_gpu_flag("resident_weight_transfers")
                      and (module.quant_format == "int8_tensorwise" or generalized and known_format)
                      and device is not None and torch.device(device).type == "cpu"
                      and weight.device.type == "cpu" and weight.dtype == qconfig["storage_t"]
@@ -422,7 +422,7 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
 
             def _forward(self, input, *args, **kwargs):
                 aimdo_managed = aimdo_mapping_active(self)
-                if (not aimdo_managed and getattr(cli_args, "krea_comfy_memory", False)
+                if (not aimdo_managed and getattr(cli_args, "experimental_memory_optimizations", False)
                         and getattr(self.weight, "_layout_cls", None) == "AsymW4A8Int8Layout"):
                     from backend.quantization.packing.small_m_layout import try_small_m_linear
                     optimized = try_small_m_linear(self, input)
@@ -827,7 +827,7 @@ def linear_input_act(linear: torch.nn.Linear, x: torch.Tensor, input_act: str, a
         return torch.addcmul(residual, out, residual_scale)
 
     from backend.single_gpu_fastpaths import single_gpu_flag
-    if single_gpu_flag("krea_comfy_memory") and input_act in ("rms_norm", "situ"):
+    if single_gpu_flag("experimental_memory_optimizations") and input_act in ("rms_norm", "situ"):
         compound = try_native_int8_input_act(linear, x, input_act, act_weight=act_weight,
                                             act_eps = act_eps, residual=residual, residual_scale=residual_scale)
         if compound is not None:
@@ -846,7 +846,7 @@ def linear_input_act(linear: torch.nn.Linear, x: torch.Tensor, input_act: str, a
     # Keep the original module forward authoritative for tiled layouts.
     # Mixed-dtype dispatch is experimental and only for audited native leaves.
     if (getattr(weight._params, "tiled", False)
-            or (single_gpu_flag("krea_comfy_memory") and is_native_mixed_linear(linear)
+            or (single_gpu_flag("experimental_memory_optimizations") and is_native_mixed_linear(linear)
                 and weight.dtype != x.dtype and not linear.weight_function and not linear.bias_function)):
         return _residual_out(linear(_eager_input_act(x, input_act, act_weight, act_eps)))
     weight, bias, offload_stream = weights_manual_cast(linear, x)
@@ -893,7 +893,7 @@ def try_native_int8_input_act(linear, x, input_act, *, act_weight=None, act_eps=
     from backend.single_gpu_fastpaths import single_gpu_flag
     from backend.sampling.invariant_cache import cache_dependencies_safe
 
-    from backend.model_specific.krea.krea_batch_policy import optional_failed
+    from backend.execution.workspace.batch_runtime import optional_failed
     if (not single_gpu_flag("native_int8_mlp_activation") or torch.is_grad_enabled()
             or optional_failed("native_int8_mlp_activation")):
         return None
@@ -909,7 +909,7 @@ def try_native_int8_input_act(linear, x, input_act, *, act_weight=None, act_eps=
             or getattr(linear, "input_scale", None) is not None
             or QUANT_ALGOS.get(getattr(linear, "quant_format", None), {}).get("quantize_input", True)):
         return None
-    if extended and (not single_gpu_flag("krea_comfy_memory")
+    if extended and (not single_gpu_flag("experimental_memory_optimizations")
                      or torch.compiler.is_compiling() or torch.cuda.is_current_stream_capturing()):
         return None
     loras = mixed_int8_activation_lora(linear) if linear.weight_function else None
@@ -1002,7 +1002,7 @@ def try_native_int8_input_act(linear, x, input_act, *, act_weight=None, act_eps=
     # Keep all speculative allocations in the same read-only frame, so a
     # failed concatenation, projection or adapter releases its temporary
     # storage before the authoritative ordinary forward is attempted.
-    from backend.model_specific.krea.krea_batch_policy import try_readonly_optional
+    from backend.execution.workspace.batch_runtime import try_readonly_optional
 
     def project():
         if not capacity(sample.reshape(-1, sample.shape[-1]), k, 256):

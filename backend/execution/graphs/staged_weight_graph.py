@@ -20,7 +20,7 @@ def stage_plan(block, x, budget):
     if not enabled():
         return None
     from backend.execution.workspace.tokenwise_workspace import resident_plain
-    from backend.multi_gpu.krea_stage_pipeline import native_child_safe
+    from backend.multi_gpu.stage_pipeline import native_child_safe
     from backend.memory.transfer.transfer_arena import arena_offsets
     if (not resident_plain(block, x, allow_cpu=True)
             or not all(native_child_safe(child) for child in block.modules())):

@@ -87,7 +87,7 @@ def pack_offloaded_gate_up(patcher, offloaded):
     from backend.nn.llm.llama import Qwen3_06B, Qwen3_4B, Qwen3_8B, Attention as TextAttention, MLP as TextMLP
     from backend.nn.t5 import IntegratedT5, T5Attention, T5DenseGatedActDense
     text = type(patcher.model) is JointTextEncoder
-    from backend.model_specific.krea.krea_batch_policy import batch_guard_active
+    from backend.execution.workspace.batch_runtime import batch_guard_active
     if batch_guard_active():
         from backend import memory_management
         if (text or type(patcher.model) is not KModel
@@ -204,13 +204,13 @@ def pack_offloaded_gate_up(patcher, offloaded):
 
 
 def try_packed_gate_up(source, first, second, *, allow_lora=False):
-    from backend.model_specific.krea.krea_batch_policy import try_batch_optional
+    from backend.execution.workspace.batch_runtime import try_batch_optional
     return try_batch_optional(lambda: _try_packed(source, (first, second), "pack_int8_gate_up", equal_width=True, allow_lora=allow_lora),
                               feature="pack_int8_gate_up")
 
 
 def try_packed_projection_group(source, *layers, allow_lora=False):
-    from backend.model_specific.krea.krea_batch_policy import try_batch_optional
+    from backend.execution.workspace.batch_runtime import try_batch_optional
     return try_batch_optional(lambda: _try_packed(source, layers, "pack_int8_qkv", contiguous_outputs=True, allow_lora=allow_lora),
                               feature="pack_int8_qkv")
 
@@ -218,15 +218,15 @@ def try_packed_projection_group(source, *layers, allow_lora=False):
 def try_packed_rms_projection_group(source, norm, *layers):
     """Fuse an unmodulated norm only into an already coalesced native group."""
     from backend.single_gpu_fastpaths import single_gpu_flag
-    from backend.model_specific.krea.krea_batch_policy import batch_guard_active
+    from backend.execution.workspace.batch_runtime import batch_guard_active
     from backend.model_specific.krea.krea_txt2img import current_text_sampling
-    if (not single_gpu_flag("krea_comfy_memory") or batch_guard_active()
+    if (not single_gpu_flag("experimental_memory_optimizations") or batch_guard_active()
             or not source.is_cuda or torch.cuda.is_current_stream_capturing()):
         return None
     state = current_text_sampling()
     if state is None or not state.immutable():
         return None
-    from backend.model_specific.krea.krea_batch_policy import try_readonly_optional
+    from backend.execution.workspace.batch_runtime import try_readonly_optional
     return try_readonly_optional(
         lambda: _try_packed(source, layers, "pack_int8_qkv", contiguous_outputs=True, rms_norm=norm),
         feature="pack_int8_rms_qkv")
@@ -243,13 +243,13 @@ def _try_packed(source, layers, flag, *, equal_width=False, contiguous_outputs=F
         return None
     group = _group(layers, equal_width=equal_width, allow_lora=allow_lora)
     if group is None:
-        if (rms_norm is None and single_gpu_flag("krea_comfy_memory") and layers
+        if (rms_norm is None and single_gpu_flag("experimental_memory_optimizations") and layers
                 and getattr(layers[0], "layout_type", None) == "AsymW4A8Int8Layout"):
             from backend.quantization.packing.grouped_projection_packing import try_grouped_projections
             return try_grouped_projections(source, layers, equal_width=equal_width,
                                            contiguous_outputs = contiguous_outputs)
         return None
-    from backend.model_specific.krea.krea_batch_policy import batch_guard_active, batch_optional_allowance
+    from backend.execution.workspace.batch_runtime import batch_guard_active, batch_optional_allowance
     guarded = batch_guard_active()
     if guarded:
         from backend.memory.transfer.weight_prefetch import has_prefetched_weights
@@ -286,7 +286,7 @@ def _try_packed(source, layers, flag, *, equal_width=False, contiguous_outputs=F
     # Optional gathered destination: copy canonical CPU rows directly into
     # the combined GPU matrix. No second CPU coalescing or intermediate GPU
     # matrix is needed, and the original parameter owners remain unchanged.
-    direct = raw is None and single_gpu_flag("krea_comfy_memory") and not guarded
+    direct = raw is None and single_gpu_flag("experimental_memory_optimizations") and not guarded
     if direct:
         from backend.memory.transfer.weight_prefetch import has_prefetched_weights
         direct = (not has_prefetched_weights(layers)
@@ -325,7 +325,7 @@ def _try_packed(source, layers, flag, *, equal_width=False, contiguous_outputs=F
             return None
     reuse = cached = None
     if (not guarded and loras is None and rms_norm is None
-            and single_gpu_flag("krea_comfy_memory") and n * k <= 32 * 1024**2
+            and single_gpu_flag("experimental_memory_optimizations") and n * k <= 32 * 1024**2
             and (raw is not None or direct)):
         from backend.quantization.packing.packed_projection_reuse import reuse_context
         reuse = reuse_context(source, layers, group)

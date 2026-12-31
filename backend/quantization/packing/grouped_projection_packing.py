@@ -18,9 +18,9 @@ def group_geometry(rows, widths, k, bits, size, allowance):
 def try_grouped_projections(x, layers, *, equal_width=False, contiguous_outputs=False):
     import torch
     from backend.single_gpu_fastpaths import single_gpu_flag
-    from backend.model_specific.krea.krea_batch_policy import batch_guard_active
+    from backend.execution.workspace.batch_runtime import batch_guard_active
     from backend.quantization.layouts.kitchen_compat import native_abi_enabled, installed_release
-    if (not single_gpu_flag("krea_comfy_memory") or batch_guard_active()
+    if (not single_gpu_flag("experimental_memory_optimizations") or batch_guard_active()
             or not native_abi_enabled() or installed_release() not in ("0.2.43", "0.2.44")
             or type(x) is not torch.Tensor or not x.is_cuda or x.ndim < 2
             or not x.shape[-1] or x.dtype not in (torch.float16, torch.bfloat16)

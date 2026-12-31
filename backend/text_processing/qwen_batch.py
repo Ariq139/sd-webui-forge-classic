@@ -25,7 +25,7 @@ def _resident_encoder(encoder):
 def _offloaded_pair_device(encoder, count):
     # Equal-length batching amortizes ordinary per-layer transfers. Do not
     # run divergent-prefix replay across offloaded blocks (extra transfers).
-    if not 2 <= count <= 8 or not single_gpu_flag("krea_comfy_memory"):
+    if not 2 <= count <= 8 or not single_gpu_flag("experimental_memory_optimizations"):
         return None
     from backend.text_processing.embedding_residency import active_binding, patcher_safe, clean_encoder
     from backend.text_processing.prefix_reuse import prefix_arithmetic_safe
@@ -60,7 +60,7 @@ def encode_prompt_pairs(encoder, tokenizer, formatted_lines, format_condition, *
     if chunks is None:
         chunks = {line: tokenizer.tokenize_with_weights(line, disable_weights=True) for line in unique}
     cache = {}
-    if single_gpu_flag("krea_comfy_memory") and len(unique) <= 8:
+    if single_gpu_flag("experimental_memory_optimizations") and len(unique) <= 8:
         from backend.text_processing.token_cache import lookup
         for line in unique:
             _, cached = lookup(encoder, chunks[line])
@@ -82,7 +82,7 @@ def encode_prompt_pairs(encoder, tokenizer, formatted_lines, format_condition, *
                             or getattr(m, "forge_force_cast_weights", False)
                             for m in encoder.transformer.modules())
                 and len(unique) <= 8):
-            if single_gpu_flag("krea_comfy_memory"):
+            if single_gpu_flag("experimental_memory_optimizations"):
                 owners = {}
                 for line, row in tuple(tokens.items()):
                     if row is not None:

@@ -12,7 +12,7 @@ import torch
 
 from backend.quantization.packing.packed_weight_identity import TransferSource
 
-_TEMPORARY = ContextVar("forge_temporary_krea_stage", default=None)
+_TEMPORARY = ContextVar("forge_temporary_stage", default=None)
 _MIN_HEADROOM = 384 * 1024**2
 
 

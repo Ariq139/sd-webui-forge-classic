@@ -1,53 +1,11 @@
 """Bounded CPU persistence for exact, native txt2img denoiser invariants."""
-from collections import OrderedDict
-from hashlib import sha256
 from weakref import WeakKeyDictionary
 
 import torch
 
+from backend.sampling.cpu_cache import CpuOutputCache, tensor_key
+
 MIB = 1024**2
-
-
-def tensor_key(value, max_bytes=32 * MIB):
-    if (type(value) is not torch.Tensor or value.layout != torch.strided
-            or value.numel() * value.element_size() > max_bytes):
-        return None
-    # Include dtype and geometry, not only the payload. BF16 is hashed as bytes.
-    raw = value.detach().to("cpu").contiguous().reshape(-1).view(torch.uint8).numpy()
-    # hashlib consumes the contiguous buffer directly; avoid a second
-    # full host payload allocation while retaining the exact digest.
-    return (value.dtype, tuple(value.shape), sha256(raw).digest())
-
-
-class CpuOutputCache:
-    def __init__(self, max_bytes, max_entries):
-        self.max_bytes, self.max_entries = max_bytes, max_entries
-        self.entries = OrderedDict()
-        self.used = 0
-
-    def clear(self):
-        self.entries.clear()
-        self.used = 0
-
-    def get(self, key, device):
-        entry = self.entries.get(key)
-        if entry is None:
-            return None
-        self.entries.move_to_end(key)
-        return tuple(v.to(device=device, copy=True) for v in entry)
-
-    def put(self, key, values):
-        size = sum(v.numel() * v.element_size() for v in values)
-        if size <= 0 or size > self.max_bytes or self.max_entries < 1:
-            return
-        old = self.entries.pop(key, None)
-        if old is not None:
-            self.used -= sum(v.numel() * v.element_size() for v in old)
-        while self.entries and (self.used + size > self.max_bytes or len(self.entries) >= self.max_entries):
-            _, old = self.entries.popitem(last=False)
-            self.used -= sum(v.numel() * v.element_size() for v in old)
-        self.entries[key] = tuple(v.detach().to("cpu", copy=True).contiguous() for v in values)
-        self.used += size
 
 
 _CACHES = WeakKeyDictionary()
@@ -97,7 +55,7 @@ def persistent_outputs(model, kind, source, options, dependencies, compute, *, g
     from backend.args import args
     from modules.shared import opts
     state = current_text_sampling()
-    from backend.model_specific.krea.krea_batch_policy import batch_guard_active
+    from backend.execution.workspace.batch_runtime import batch_guard_active
     if batch_guard_active() or state is None or state.model is not model or (kind == "modulation" and not experiment("krea_txt2img_modulation_cache")):
         return compute()
     # Modulation inputs generally vary every step. Bound futile D2H hashes
@@ -119,11 +77,11 @@ def persistent_outputs(model, kind, source, options, dependencies, compute, *, g
     if weights is None:
         clear_persistent_krea_outputs(model)
         return compute()
-    from backend.text_processing.krea_text_cache import _cache_allocation_failure
+    from backend.memory.recovery.memory_errors import is_cpu_cache_allocation_failure
     try:
         key_input = tensor_key(source)
     except (MemoryError, RuntimeError) as error:
-        if not _cache_allocation_failure(error):
+        if not is_cpu_cache_allocation_failure(error):
             raise
         clear_persistent_krea_outputs(model)
         key_input = None
@@ -134,7 +92,7 @@ def persistent_outputs(model, kind, source, options, dependencies, compute, *, g
                  bool(getattr(args, "native_int8_mlp_activation", False)),
                  bool(getattr(args, "shared_activation_quantization", False)),
                  bool(getattr(args, "krea_fit_text_fusion", False)),
-                 bool(getattr(args, "krea_comfy_memory", False)))
+                 bool(getattr(args, "experimental_memory_optimizations", False)))
     namespace = (state.revision, source.device, precision)
     current = _CACHES.get(model)
     if current is None or current[0] != namespace:
@@ -158,7 +116,7 @@ def persistent_outputs(model, kind, source, options, dependencies, compute, *, g
             observe(True)
             return cached
         except (MemoryError, RuntimeError) as error:
-            if not _cache_allocation_failure(error):
+            if not is_cpu_cache_allocation_failure(error):
                 raise
             cache.clear()
         mm.soft_empty_cache(force=True)
@@ -169,7 +127,7 @@ def persistent_outputs(model, kind, source, options, dependencies, compute, *, g
         try:
             cache.put(key, result)
         except (MemoryError, RuntimeError) as error:
-            if not _cache_allocation_failure(error):
+            if not is_cpu_cache_allocation_failure(error):
                 raise
             cache.clear()
     return result

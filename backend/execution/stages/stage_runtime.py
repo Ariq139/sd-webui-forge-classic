@@ -112,13 +112,13 @@ def native_stage_scope(model, x, options, *, enabled):
             and not torch.cuda.is_current_stream_capturing() and _ACTIVE.get() is None
             and not dynamic_args.ref_latents and inactive_native_context(model, x)
             and type(options) is dict and options.keys() <= _SAFE_OPTIONS):
-        from backend.multi_gpu.krea_stage_pipeline import StagePipeline, model_hooks_safe
+        from backend.multi_gpu.stage_pipeline import StagePipeline, model_hooks_safe
         shard = getattr(model, "_multi_gpu_shard_devices", None)
         stages = ordered_stages(model, include_fixed=not shard)
         blocks = tuple(block for _, block in stages)
         if stages:
             if shard and getattr(args, "experimental_performance", False):
-                specs = getattr(model, "_forge_krea_stage_specs", None)
+                specs = getattr(model, "_forge_stage_specs", None)
                 if specs and all(0 <= index < len(blocks) for index in specs) and model_hooks_safe(model, specs, blocks):
                     from backend.memory.transfer.prefetch_runtime import current_prefetch_session
                     stage_session = current_prefetch_session()

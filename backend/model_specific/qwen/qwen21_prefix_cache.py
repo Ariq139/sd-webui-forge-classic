@@ -14,7 +14,7 @@ _FEATURE = "qwen21_prefix_block"
 
 def run_prefix_block(block, x, pe, attn_fn, prefix, options, context_info, compute, attention_function):
     from backend import attention
-    from backend.model_specific.krea.krea_batch_policy import optional_failed, try_readonly_optional
+    from backend.execution.workspace.batch_runtime import optional_failed, try_readonly_optional
     from backend.sampling.invariant_cache import (optional_invariant_slot, optional_invariant_room,
                                                    drop_optional_invariant)
     from backend.memory.pressure.physical_vram import cuda_free_bytes

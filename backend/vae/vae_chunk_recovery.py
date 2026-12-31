@@ -4,12 +4,12 @@ import torch
 
 def eligible(vae, samples, output_device, *, encode=False):
     from backend.single_gpu_fastpaths import single_gpu_flag
-    if (not single_gpu_flag("krea_comfy_memory") or type(samples) is not torch.Tensor
+    if (not single_gpu_flag("experimental_memory_optimizations") or type(samples) is not torch.Tensor
             or samples.ndim != (5 if vae.is_wan else 4) or samples.shape[0] < 2
             or torch.device(output_device).type != "cpu"):
         return False
     from backend.vae.placement.vae_phase_placement import native_vae_kind
-    kind = native_vae_kind(vae, samples, "krea_comfy_memory")
+    kind = native_vae_kind(vae, samples, "experimental_memory_optimizations")
     # The Integrated/Flux2 posterior draws random noise. Replaying just a
     # suffix with smaller batches/tiles does not preserve its RNG contract.
     # Deterministic causal and Qwen2D encoders can resume whole batch rows.

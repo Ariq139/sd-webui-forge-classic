@@ -882,7 +882,7 @@ def sampling_function(self, denoiser_params, cond_scale, cond_composition, extra
             diffusion_type = type(getattr(model, "diffusion_model", None))
             if ((diffusion_type is IntegratedFluxTransformer2DModel and single_gpu_flag("flux_reference_cache"))
                     or (diffusion_type is SingleStreamDiT and single_gpu_flag("krea_reference_cache"))
-                    or (diffusion_type is MOSSImage and single_gpu_flag("krea_comfy_memory")
+                    or (diffusion_type is MOSSImage and single_gpu_flag("experimental_memory_optimizations")
                         and dynamic_args.moss_reference_method not in ("index", "index_timestep_zero", None))):
                 ref_signature = reference_signature(dynamic_args.ref_latents)
         # Scheduled online wrappers mutate strength without changing patches_uuid.
@@ -909,7 +909,7 @@ def sampling_function(self, denoiser_params, cond_scale, cond_composition, extra
                 from backend.nn.unet import IntegratedUNet2DConditionModel
                 native = type(diffusion) in (WanModel, QwenImage21Transformer2DModel,
                                             IntegratedUNet2DConditionModel)
-                if not native and single_gpu_flag("krea_comfy_memory"):
+                if not native and single_gpu_flag("experimental_memory_optimizations"):
                     from backend.nn.chroma import IntegratedChromaTransformer2DModel
                     from backend.nn.qwen import QwenImageTransformer2DModel
                     from backend.nn.moss_image import MOSSImage
@@ -927,13 +927,13 @@ def sampling_function(self, denoiser_params, cond_scale, cond_composition, extra
                 invariant_revision_key = (revision, ref_signature) if ref_signature is not None else revision
         if (invariant_revision_key == revision and model is unet_patcher.model
                 and parallel_cfg is None and control is None and extra_concat_condition is None
-                and x.shape[0] == 1 and single_gpu_flag("krea_comfy_memory")):
+                and x.shape[0] == 1 and single_gpu_flag("experimental_memory_optimizations")):
             from backend.memory.pressure.native_pressure import evict_at_boundary
             evict_at_boundary(unet_patcher, x.device, revision)
         residency_capture = contextlib.nullcontext()
         lora_residency = getattr(unet_patcher, "_forge_lora_residency_revision", None) == unet_patcher.patches_uuid
         if (not scheduled and (single_gpu_flag("memory_safeguards") or getattr(args, "experimental_performance", False))
-                and single_gpu_flag("krea_hot_residency") and x.device.type == "cuda"
+                and single_gpu_flag("adaptive_weight_residency") and x.device.type == "cuda"
                 and not dynamic_args.ref_latents and not torch.is_grad_enabled()
                 and not torch.is_autocast_enabled(x.device.type) and not torch.compiler.is_compiling()
                 and getattr(model, "model_lowvram", False) and control is None and extra_concat_condition is None
@@ -1337,7 +1337,7 @@ def sampling_prepare(unet: "UnetPatcher", x: torch.Tensor, cfg_scale=None, cfg1_
         additional_model_patchers = unet.extra_model_patchers_during_sampling
 
         unet._forge_lora_residency_revision = None
-        if (not scheduled and single_gpu_flag("krea_hot_residency") and not krea_guarded
+        if (not scheduled and single_gpu_flag("adaptive_weight_residency") and not krea_guarded
                 and fallback is None and single_fallback is None and secondary_index is None
                 and unet.controlnet_linked_list is None and not additional_model_patchers
                 and not dynamic_args.ref_latents and dynamic_args.context_handler is None

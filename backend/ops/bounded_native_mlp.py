@@ -29,8 +29,8 @@ def tile_plan(tokens, result_width, temporary_width, element, offload, native_tr
 
 def safe_input(x):
     from backend.single_gpu_fastpaths import single_gpu_flag
-    from backend.model_specific.krea.krea_batch_policy import batch_guard_active, optional_failed
-    return (single_gpu_flag("krea_comfy_memory") and not batch_guard_active() and not optional_failed(_FEATURE)
+    from backend.execution.workspace.batch_runtime import batch_guard_active, optional_failed
+    return (single_gpu_flag("experimental_memory_optimizations") and not batch_guard_active() and not optional_failed(_FEATURE)
             and type(x) is torch.Tensor and x.is_cuda and x.is_contiguous() and x.ndim >= 2
             and x.numel() > 0 and x.shape[-1] > 0
             and x.dtype in (torch.float16, torch.bfloat16, torch.float32) and not x.requires_grad
@@ -224,7 +224,7 @@ def try_mlp(module, x, first, last, activation, temporary_width, *, allow_last_c
     rows = _rows(x, plans, last.out_features, temporary_width)
     if not rows:
         return None
-    from backend.model_specific.krea.krea_batch_policy import try_readonly_optional
+    from backend.execution.workspace.batch_runtime import try_readonly_optional
     from backend.performance import record_region
     from backend import memory_management as mm
 
@@ -258,7 +258,7 @@ def try_packed_modulated_projection(x, norm, scale, shift, linear, widths):
     rows = _rows(x, (plan,), linear.out_features, 3 * x.shape[-1] + linear.out_features)
     if not rows:
         return None
-    from backend.model_specific.krea.krea_batch_policy import try_readonly_optional
+    from backend.execution.workspace.batch_runtime import try_readonly_optional
     from backend.performance import record_region
     from backend import memory_management as mm
 
@@ -287,7 +287,7 @@ def try_segmented_projection(layer, a, b):
     rows = _rows(a, (plan,), layer.out_features, 2 * layer.in_features)
     if not rows:
         return None
-    from backend.model_specific.krea.krea_batch_policy import try_readonly_optional
+    from backend.execution.workspace.batch_runtime import try_readonly_optional
     from backend.performance import record_region
     from backend import memory_management as mm
 

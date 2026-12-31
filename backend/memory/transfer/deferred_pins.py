@@ -20,7 +20,7 @@ def pin_once(attempted, key, register, pinned):
 
 def _state():
     from backend.single_gpu_fastpaths import single_gpu_flag
-    if not single_gpu_flag("krea_comfy_memory") or not single_gpu_flag("pin_quantized_weights"):
+    if not single_gpu_flag("experimental_memory_optimizations") or not single_gpu_flag("pin_quantized_weights"):
         return None
     from backend.model_specific.krea.krea_txt2img import current_text_sampling
     state = current_text_sampling()
@@ -44,7 +44,7 @@ def defer_pin_job(patcher, name, parameter):
     from backend.execution.stages.stage_architectures import ordered_stages, residency_prefixes
     from backend.args import args
     if (parameter != "weight" or name + ".weight" in patcher.pinned
-            or not single_gpu_flag("krea_comfy_memory")
+            or not single_gpu_flag("experimental_memory_optimizations")
             or not single_gpu_flag("pin_quantized_weights")
             or not getattr(args, "weight_prefetch_mib", 0)):
         return False
@@ -95,7 +95,7 @@ def _generalized_owner(module):
     from backend.memory.transfer.prefetch_runtime import current_prefetch_session
     from backend.memory.transfer.weight_prefetch import active_weight_prefetch
     from backend.args import dynamic_args
-    if (not single_gpu_flag("krea_comfy_memory") or not single_gpu_flag("pin_quantized_weights")
+    if (not single_gpu_flag("experimental_memory_optimizations") or not single_gpu_flag("pin_quantized_weights")
             or dynamic_args.ref_latents or dynamic_args.is_referencing or dynamic_args.context_handler is not None):
         return None
     session = current_prefetch_session()

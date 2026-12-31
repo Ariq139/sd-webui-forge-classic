@@ -141,6 +141,8 @@ Actual stage counts and boundaries depend on the model, available VRAM, and rese
 4. On eligible experimental same-architecture configurations, may refine the partition using SM-count-based compute estimates within a small memory-utilization allowance.
 5. Validates parameter and buffer residency, installs supported staging hooks and tracks all participating devices for eviction and recovery.
 
+Before cold placement, the patcher reclaims idle models only on selected devices lacking inference/patch headroom. If resident placement still fails, the memory manager retries after reclaiming unused models on all participating devices before considering supported CPU staging.
+
 Sharding increases usable model capacity but is not simultaneous computation across all GPUs. Inter-device transfers, CPU staging and heterogeneous hardware may reduce throughput. A model fitting on one GPU can be faster there.
 
 ## Compatibility and memory
@@ -230,7 +232,7 @@ The multi-GPU subsystem lives in `backend/multi_gpu/`:
 | `batch_split_cache.py` | Reuse of validated adaptive allocation measurements. |
 | `patcher.py` | Stage placement, CPU staging, residency and shard lifecycle. |
 | `patches.py` / `residency.py` | Device-aware patch callbacks and parameter/buffer residency bookkeeping. |
-| `krea_stage_pipeline.py` | Ownership of supported temporary/offloaded stage execution. |
+| `stage_pipeline.py` | Shared ownership and read-only execution of supported temporarily staged/offloaded blocks. |
 
 Integration points include `backend/args.py`, `backend/loader.py`, `backend/memory_management.py`, `backend/patcher/unet.py`, `backend/sampling/sampling_function.py`, and the supported denoisers in `backend/nn/`. See the [CLI argument reference](arguments.md).
 

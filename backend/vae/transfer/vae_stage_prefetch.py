@@ -91,7 +91,7 @@ def vae_prefetch_scope(vae, samples, owner, kind, encode):
     from backend.operations import ForgeOperations, native_aimdo_consumer
     from backend.sampling.invariant_cache import cache_dependencies_safe
     configured_mib = feature_value(args, "weight_prefetch_mib", 0)
-    if (not single_gpu_flag("krea_comfy_memory") or not configured_mib
+    if (not single_gpu_flag("experimental_memory_optimizations") or not configured_mib
             or _ACTIVE.get() is not None or prefetch_active()
             or samples.ndim not in (4, 5) or samples.ndim == 5 and samples.shape[2] != 1
             or vae.vae_dtype != vae.vae_storage_dtype or mm.host_pressure_level()
@@ -124,7 +124,7 @@ def vae_prefetch_scope(vae, samples, owner, kind, encode):
         yield
         return
     state = WeightPrefetch(vae.device, budget)
-    state.krea_live_margin = workspace
+    state.activation_memory_margin = workspace
     state.cached_module_filter = lambda block: tuple(m for m in block.modules() if m not in eligible)
     token = _WEIGHTS.set(state)
     dispatch = VAEStageDispatch(stages, state, vae.vae_dtype)

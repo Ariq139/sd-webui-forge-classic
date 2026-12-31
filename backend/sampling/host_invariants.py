@@ -64,8 +64,8 @@ class HostEntry:
 
 def enabled(device):
     from backend.single_gpu_fastpaths import single_gpu_flag
-    from backend.model_specific.krea.krea_batch_policy import batch_guard_active
-    return (device.type == "cuda" and single_gpu_flag("krea_comfy_memory")
+    from backend.execution.workspace.batch_runtime import batch_guard_active
+    return (device.type == "cuda" and single_gpu_flag("experimental_memory_optimizations")
             and not batch_guard_active() and not torch.is_grad_enabled()
             and not torch.compiler.is_compiling()
             and not torch.cuda.is_current_stream_capturing())

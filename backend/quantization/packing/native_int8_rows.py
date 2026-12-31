@@ -57,7 +57,7 @@ def shared_rows(source, convrot, stream, cache, quantize, *, budget=None):
         return cache[key]
     m = source.numel() // source.shape[-1]
     size = source.numel() + 4 * m
-    from backend.model_specific.krea.krea_batch_policy import batch_workspace_ready
+    from backend.execution.workspace.batch_runtime import batch_workspace_ready
     # Larger row groups may reuse quantization only within the explicitly
     # admitted constrained Krea workspace, never as a global cache increase.
     ceiling = 64 * 1024**2 if batch_workspace_ready(source.device) else MAX_ROW_BYTES

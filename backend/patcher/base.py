@@ -656,7 +656,7 @@ class ModelPatcher:
         # Fresh, single-device loads only. Standard additive native patches
         # may use revision-specific evidence, with unchanged scratch reserves.
         from backend.single_gpu_fastpaths import single_gpu_flag
-        if ((single_gpu_flag("residency_plan") or single_gpu_flag("krea_hot_residency"))
+        if ((single_gpu_flag("residency_plan") or single_gpu_flag("adaptive_weight_residency"))
                 and not full_load and not force_patch_weights
                 and getattr(device_to, "type", None) == "cuda"
                 and not self.force_cast_weights and not self.object_patches
@@ -676,7 +676,7 @@ class ModelPatcher:
                 ordered = loading
                 if evidence:
                     ordered = fresh_load_order(loading, evidence)
-                elif single_gpu_flag("krea_hot_residency"):
+                elif single_gpu_flag("adaptive_weight_residency"):
                     from backend.nn.krea import SingleStreamDiT
                     if type(self.model.diffusion_model) is SingleStreamDiT:
                         ordered = hot_krea_load_order(loading)
@@ -693,7 +693,7 @@ class ModelPatcher:
                                 placement = placement_evidence(placement_owner, device_to, self.patches_uuid)
                             runtime_resident = adaptive_resident_set(ordered, measured, lowvram_model_memory,
                                                                      memory_management.NUM_STREAMS, prefixes, placement=placement,
-                                                                     group_swaps=single_gpu_flag("krea_comfy_memory"))
+                                                                     group_swaps=single_gpu_flag("experimental_memory_optimizations"))
                             if runtime_resident is not None:
                                 logger.info("Applying runtime-measured %s residency within the original memory budget",
                                             type(self.model.diffusion_model).__name__)
@@ -711,7 +711,8 @@ class ModelPatcher:
                         if single_gpu_flag("krea_fit_packing"):
                             from backend.memory.placement.fit_plan_cache import cached_fit_rows
                             fitted = cached_fit_rows(ordered, lowvram_model_memory, memory_management.NUM_STREAMS,
-                                                     selected = runtime_resident)
+                                                     selected=runtime_resident,
+                                                     stage_prefixes=("diffusion_model.blocks.",))
                             if fitted is not None:
                                 runtime_resident = fitted
                                 logger.info("Krea model fitting: improved fresh placement within existing reserve")
@@ -721,7 +722,7 @@ class ModelPatcher:
         # VAE evidence belongs only to the currently proved encoder or decoder.
         # Use the same fresh-placement budget replay, never a new reserve.
         if (not full_load and not force_patch_weights and getattr(device_to, "type", None) == "cuda"
-                and single_gpu_flag("krea_comfy_memory")):
+                and single_gpu_flag("experimental_memory_optimizations")):
             from backend.vae.placement.vae_phase_placement import vae_placement_plan
             phase_plan = vae_placement_plan(self)
             if phase_plan is not None:
@@ -818,8 +819,8 @@ class ModelPatcher:
         # The upstream backup registry would disable Neo's audited resident
         # shadow/AIMDO contracts. Use mmap backups only on ordinary placement.
         keep_weights = (lowvram_counter > 0 and not utils.DISABLE_MMAP and offload_to_cpu
-                        and not single_gpu_flag("krea_resident_transfers")
-                        and not single_gpu_flag("krea_comfy_memory")
+                        and not single_gpu_flag("resident_weight_transfers")
+                        and not single_gpu_flag("experimental_memory_optimizations")
                         and not aimdo_runtime.enabled(device_to))
         weight_uses = None
 

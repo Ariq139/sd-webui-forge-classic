@@ -455,7 +455,7 @@ def try_resident_graph(model, x, t, context, options, extra):
 
 def krea_graph_plan(model, x, options):
     from backend.model_specific.krea.krea_txt2img import current_text_sampling, experiment
-    from backend.model_specific.krea.krea_batch_policy import batch_guard_active
+    from backend.execution.workspace.batch_runtime import batch_guard_active
     from backend.nn.krea import SingleStreamBlock
     from backend.performance import profiler_enabled
     from backend import attention
@@ -481,11 +481,11 @@ def krea_graph_plan(model, x, options):
     from backend import memory_management
     from backend.memory.pressure.physical_vram import cuda_free_bytes
     from backend.execution.graphs.graph_span_policy import choose_span, enough_graph_memory, graph_span_limit
-    coexist = experiment("krea_comfy_memory")
+    coexist = experiment("experimental_memory_optimizations")
     budget = memory_management.runtime_prefetch_budget(feature_value(args, "weight_prefetch_mib", 0) * 1024**2)
     free = cuda_free_bytes(x.device)
     if coexist:
-        from backend.model_specific.krea.krea_batch_policy import workspace_margin
+        from backend.execution.workspace.batch_runtime import workspace_margin
         margin = workspace_margin(x.numel() // x.shape[-1], x.shape[-1],
                                   max(b.mlp.gate.out_features for b in model.blocks), x.element_size())
         # The graph is optional; preserve native activation and transfer reserves.

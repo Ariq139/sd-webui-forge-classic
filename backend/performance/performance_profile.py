@@ -15,13 +15,13 @@ _BOOLEAN_FIELDS = (
     "assembled_condition_cache", "conditioning_reconstruction_cache", "pin_quantized_weights",
     "nunchaku_rope_cache", "fused_flux_residual", "fused_flux_attention_assembly",
     "fused_flux_rms_rope_assembly", "pin_shared_memory", "adaptive_prefetch",
-    "krea_hot_residency", "krea_edit_prefetch", "remaining_experiments", "memory_safeguards",
+    "adaptive_weight_residency", "krea_edit_prefetch", "remaining_experiments", "memory_safeguards",
     "krea_text_pairs", "krea_text_weight_only_triton", "krea_text_int8_activations",
     "krea_txt2img_bounded_swiglu", "krea_txt2img_partial_graph", "krea_txt2img_modulation_cache",
     "krea_reference_preparation", "krea_streamed_int8", "krea_final_image_queries",
     "wan_decoder_residency", "wan_single_frame_conv2d", "vae_host_tile_transfer",
     "krea_norm_weight_cache", "krea_fit_packing", "krea_fit_text_fusion", "vae_phase_residency",
-    "krea_resident_transfers", "krea_comfy_memory", "anima_shared_modulation",
+    "resident_weight_transfers", "experimental_memory_optimizations", "anima_shared_modulation",
 )
 # Established non-JIT shortcuts. Promote on the NVIDIA Ampere+ class
 # used for the Krea/Anima stability report; retain native workload guards.
@@ -193,7 +193,7 @@ def configure_performance(args, *, backend, capability, vram_bytes, ram_bytes, g
     args.fast_image_postprocess = args.memory_safeguards
     transfer_mode = not any(getattr(args, key, False) for key in ("gpu_only", "highvram", "novram"))
     if transfer_mode and backend in ("cuda", "rocm", "xpu"):
-        args.krea_hot_residency = backend in ("cuda", "rocm")
+        args.adaptive_weight_residency = backend in ("cuda", "rocm")
         budget = prefetch_budget_mib(vram_bytes)
         if local["streams"] and backend == "cuda" and pin_supported and ram_bytes >= 12 * _GIB:
             args.pin_shared_memory = args.pin_quantized_weights = True
@@ -234,10 +234,10 @@ def configure_performance(args, *, backend, capability, vram_bytes, ram_bytes, g
         args.krea_norm_weight_cache = bool(ampere_plus and transfer_mode and not fp32)
         args.krea_fit_packing = args.krea_fit_text_fusion = bool(ampere_plus and transfer_mode and not fp32)
         args.vae_phase_residency = bool(ampere_plus and transfer_mode and not fp32)
-        args.krea_resident_transfers = bool(ampere_plus and transfer_mode and not fp32)
+        args.resident_weight_transfers = bool(ampere_plus and transfer_mode and not fp32)
         # Comfy-inspired memory and graph work uses the same opt-in as the
         # other new experiments; no second launch switch is required.
-        args.krea_comfy_memory = args.krea_resident_transfers
+        args.experimental_memory_optimizations = args.resident_weight_transfers
         args.nunchaku_rope_cache = bool(ampere_plus and not fp32)
         args.fused_flux_residual = True
         args.fused_denoiser_pointwise = bool(triton_supported and (ampere_plus or backend == "rocm") and not fp32)

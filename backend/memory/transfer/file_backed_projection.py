@@ -37,11 +37,11 @@ def project_rows(x, weight, bias, rows, stage):
 
 def try_file_backed_projection(layer, x):
     from backend.single_gpu_fastpaths import single_gpu_flag
-    from backend.model_specific.krea.krea_batch_policy import batch_guard_active, optional_failed
+    from backend.execution.workspace.batch_runtime import batch_guard_active, optional_failed
     from backend.operations import aimdo_mapping_active
     if aimdo_mapping_active(layer):
         return None
-    if (not single_gpu_flag("krea_comfy_memory") or batch_guard_active()
+    if (not single_gpu_flag("experimental_memory_optimizations") or batch_guard_active()
             or optional_failed("file_backed_projection")
             or type(x) is not torch.Tensor or not x.is_cuda or x.ndim < 2
             or not x.is_contiguous() or x.dtype not in (torch.float16, torch.bfloat16, torch.float32)
@@ -77,7 +77,7 @@ def try_file_backed_projection(layer, x):
     rows = row_plan(w.shape[0], w.shape[1], tokens, x.element_size(), mm.get_free_memory(x.device))
     if not rows:
         return None
-    from backend.model_specific.krea.krea_batch_policy import try_readonly_optional
+    from backend.execution.workspace.batch_runtime import try_readonly_optional
     from backend.performance import record_region
 
     def run():

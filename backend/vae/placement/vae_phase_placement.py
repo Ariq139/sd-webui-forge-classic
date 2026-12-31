@@ -155,7 +155,7 @@ def vae_residency_request(function):
     @wraps(function)
     def invoke(vae, *args, **kwargs):
         from backend.single_gpu_fastpaths import single_gpu_flag
-        if not single_gpu_flag("krea_comfy_memory") or _REQUEST.get() is not None:
+        if not single_gpu_flag("experimental_memory_optimizations") or _REQUEST.get() is not None:
             return function(vae, *args, **kwargs)
         from backend.memory.residency.runtime_residency import _SESSION, sampling_residency_scope
         from backend.performance import profiler_enabled
@@ -218,7 +218,7 @@ def vae_stage_capture(vae, samples, *, encode):
         return
     from backend.memory.residency.runtime_residency import capture_residency
     from backend.vae.transfer.vae_stage_prefetch import vae_prefetch_scope
-    kind = native_vae_kind(vae, samples, "krea_comfy_memory")
+    kind = native_vae_kind(vae, samples, "experimental_memory_optimizations")
     if kind is None:
         yield
         return

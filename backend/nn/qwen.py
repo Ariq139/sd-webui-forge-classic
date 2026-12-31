@@ -155,7 +155,7 @@ class FeedForward(nn.Module):
             from backend.sampling.invariant_cache import cache_dependencies_safe
             from backend.operations_mixed_precision import try_native_int8_input_act
             if cache_dependencies_safe(self):
-                if single_gpu_flag("krea_comfy_memory"):
+                if single_gpu_flag("experimental_memory_optimizations"):
                     from backend.ops.bounded_native_mlp import try_mlp
                     bounded = try_mlp(self, hidden_states, (self.net[0].proj,), self.net[2],
                                       lambda value: self.net[1](F.gelu(value, approximate="tanh")),
@@ -481,7 +481,7 @@ class QwenImageTransformer2DModel(nn.Module):
         hidden_states = self.img_in(hidden_states)
         from backend.execution.stages.cross_model_invariants import native_text_cache
         from backend.single_gpu_fastpaths import single_gpu_flag
-        if (single_gpu_flag("krea_comfy_memory") and type(self) is QwenImageTransformer2DModel
+        if (single_gpu_flag("experimental_memory_optimizations") and type(self) is QwenImageTransformer2DModel
                 and getattr(self.forward, "__func__", None) is _NATIVE_QWEN_FORWARD
                 and not ref_latents and attention_mask is None and control is None
                 and native_text_cache(self, x, encoder_hidden_states, transformer_options, kwargs)):

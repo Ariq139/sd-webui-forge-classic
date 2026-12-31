@@ -74,3 +74,14 @@ def is_device_allocation_oom(error, device):
     if device.type == "cpu":
         return kind in ("host", "unknown")
     return kind in ("accelerator", "unknown")
+
+
+def is_cpu_cache_allocation_failure(error):
+    """Recognize failure at an optional, known CPU-cache allocation site."""
+    import torch
+    # CPU torch.empty/clone may report a narrowly identified allocator error
+    # as RuntimeError rather than torch.OutOfMemoryError.
+    return (isinstance(error, (MemoryError, torch.OutOfMemoryError))
+            or isinstance(error, RuntimeError)
+            and "DefaultCPUAllocator" in str(error)
+            and ("can't allocate memory" in str(error) or "not enough memory" in str(error)))

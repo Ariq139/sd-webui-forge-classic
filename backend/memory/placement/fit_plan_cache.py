@@ -4,10 +4,12 @@ import json
 from math import isfinite
 
 MIB = 1024**2
-_SCHEMA = "krea-fit-v1"
+_SCHEMA = "stage-fit-v2"
 
 
-def geometry(loading, budget, streams):
+def geometry(loading, budget, streams, *, stage_prefixes=None):
+    from backend.memory.placement.model_fit import DEFAULT_STAGE_PREFIXES, fit_candidate
+    stage_prefixes = DEFAULT_STAGE_PREFIXES if stage_prefixes is None else stage_prefixes
     if not loading or len(loading) > 4096 or not isfinite(budget) or budget <= 0 or streams < 0:
         return None
     names = [r[2] for r in loading]
@@ -18,9 +20,7 @@ def geometry(loading, budget, streams):
     ids = [id(p) for r in loading for p in r[4].values()]
     if len(ids) != len(set(ids)):
         return None
-    return tuple((r[0], r[1], r[2], bool(r[1] > 0 and r[2].startswith("diffusion_model.blocks.")
-                 and hasattr(r[3], "parameters_manual_cast") and not getattr(r[3], "weight_function", None)
-                 and not getattr(r[3], "bias_function", None))) for r in loading)
+    return tuple((r[0], r[1], r[2], bool(fit_candidate(r, stage_prefixes))) for r in loading)
 
 
 def plan_key(rows, budget, streams):
@@ -67,25 +67,29 @@ def admit_cached_plan(rows, budget, streams, value, *, minimum_gain=MIB):
     return frozenset(wanted)
 
 
-def cached_fit_rows(loading, budget, streams, selected=None, *, records=None, planner=None):
+def cached_fit_rows(loading, budget, streams, selected=None, *, records=None, planner=None,
+                    stage_prefixes=None):
     if planner is None:
         from backend.memory.placement.model_fit import fit_rows as planner
     # Never replace a runtime-measured or phase-selected plan with disk data.
-    rows = geometry(loading, budget, streams) if selected is None else None
+    planner_options = {"selected": selected}
+    if stage_prefixes is not None:
+        planner_options["stage_prefixes"] = stage_prefixes
+    rows = geometry(loading, budget, streams, stage_prefixes=stage_prefixes) if selected is None else None
     if rows is None:
-        return planner(loading, budget, streams, selected=selected)
+        return planner(loading, budget, streams, **planner_options)
     key = plan_key(rows, budget, streams)
     try:
         if records is None:
             from modules.cache import cache
-            records = cache("krea-placement-v1")
+            records = cache("stage-placement-v2")
         result = admit_cached_plan(rows, budget, streams, records.get(key))
     except Exception:
         # Optional local cache failures must not change the native planner.
         records = result = None
     if result is not None:
         return result
-    result = planner(loading, budget, streams, selected=selected)
+    result = planner(loading, budget, streams, **planner_options)
     if result is not None and records is not None:
         try:
             records.set(key, sorted(result), expire=30 * 86400)

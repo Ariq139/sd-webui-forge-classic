@@ -150,7 +150,7 @@ class GPT2FeedForward(nn.Module):
         self.layer2 = nn.Linear(d_ff, d_model, bias=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if (type(self) is GPT2FeedForward and single_gpu_flag("krea_comfy_memory")
+        if (type(self) is GPT2FeedForward and single_gpu_flag("experimental_memory_optimizations")
                 and type(self.activation) is nn.GELU
                 and getattr(self.activation.forward, "__func__", None) is _NATIVE_ANIMA_GELU):
             from backend.ops.bounded_native_mlp import try_mlp

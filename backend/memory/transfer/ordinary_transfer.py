@@ -68,7 +68,7 @@ class OrdinaryTransferPool:
         if values is None:
             self.pool.trim(budget - self.charged - size)
             from backend.single_gpu_fastpaths import single_gpu_flag
-            if single_gpu_flag("krea_comfy_memory"):
+            if single_gpu_flag("experimental_memory_optimizations"):
                 from backend.memory.pressure.physical_vram import cuda_free_bytes
                 free = min(free, cuda_free_bytes(device))
             if free < size + 384 * 1024**2:

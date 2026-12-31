@@ -61,7 +61,7 @@ def retained_activation_bytes():
 def _activation_budget(source):
     from backend.model_specific.krea.krea_txt2img import retained_txt2img_scratch_bytes
     scratch = retained_txt2img_scratch_bytes()
-    from backend.model_specific.krea.krea_batch_policy import batch_guard_active, batch_workspace_ready
+    from backend.execution.workspace.batch_runtime import batch_guard_active, batch_workspace_ready
     if batch_guard_active():
         if not batch_workspace_ready(source.device):
             return 0
@@ -106,7 +106,7 @@ def shared_activation_scope(source, modules=(), *, allow_lora=False):
                            for m in modules)
                and not any(getattr(args, key, None) is not None
                            for key in ("multi_gpu_anima", "parallel_cfg", "parallel_batch")))
-    from backend.model_specific.krea.krea_batch_policy import batch_guard_active, batch_workspace_ready
+    from backend.execution.workspace.batch_runtime import batch_guard_active, batch_workspace_ready
     guarded = batch_guard_active()
     if enabled and guarded:
         from backend.operations_mixed_precision import is_native_mixed_linear
@@ -398,7 +398,7 @@ def try_shared_int8_linear(source, weight, weight_scale, bias, *, convrot=False,
             return None
     except NoCapableBackendError:
         return None
-    from backend.model_specific.krea.krea_batch_policy import batch_guard_active, batch_optional_allowance, try_batch_optional
+    from backend.execution.workspace.batch_runtime import batch_guard_active, batch_optional_allowance, try_batch_optional
     guarded = batch_guard_active()
     if guarded and selected != "cuda":
         return None
