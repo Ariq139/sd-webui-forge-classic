@@ -50,15 +50,28 @@ def prepare_input(mode, source, foreground=None, *, invert=False, fix_image=Imag
             raise ValueError("The drawing and source sizes differ. Clear the drawing and paint it again.")
         drawing = drawing.convert("RGBA")
         image = Image.alpha_composite(source.convert("RGBA"), drawing) if mode in (1, 3) else source
+        # Apply the same EXIF transform to the drawing when the source is
+        # normalized. A 180-degree rotation or mirror may retain dimensions.
+        orientation = image.getexif().get(274, 1)
+        transform = {
+            2: Image.Transpose.FLIP_LEFT_RIGHT, 3: Image.Transpose.ROTATE_180,
+            4: Image.Transpose.FLIP_TOP_BOTTOM, 5: Image.Transpose.TRANSPOSE,
+            6: Image.Transpose.ROTATE_270, 7: Image.Transpose.TRANSVERSE,
+            8: Image.Transpose.ROTATE_90,
+        }.get(orientation)
         image = fix_image(image)
         if mode in (2, 3):
             alpha = drawing.getchannel("A")
+            if transform is not None:
+                alpha = alpha.transpose(transform)
             if not alpha.getbbox():
                 raise ValueError("The mask is empty. Paint the area to edit, or use img2img for the whole image.")
             if mode == 3:
                 # Preserve the existing color-sketch dilation.
                 alpha = alpha.filter(ImageFilter.MaxFilter(int(0.015 * min(alpha.size)) * 2 + 1))
             mask = _binary(alpha)
+            if not mask.getbbox():
+                raise ValueError("The mask is empty after thresholding. Paint a visible area before inpainting.")
             if mask.size != image.size:
                 raise ValueError("The image orientation changed. Reload the image and paint a new mask.")
 

@@ -21,6 +21,59 @@ Use the model-specific download table before combining components. A filename
 match does not guarantee compatibility; a wrong VAE or text encoder can cause a
 state-dict/tensor mismatch or incorrect output.
 
+## Straightforward img2img and inpainting
+
+1. Select a compatible image model and open **img2img**. Add a source image by
+   uploading, dropping, pasting or sending an image from a gallery. Use **Use
+   source size** in the Resize to controls when you want to match the input
+   resolution, rounded to the current UI resolution step and range.
+2. For a whole-image edit, stay in img2img, describe the result and choose
+   **Subtle**, **Restyle**, **Strong**, or manually set Denoising Strength.
+   These shortcuts only change that slider. Instruction/edit checkpoints
+   may need their own recommended high-denoising settings.
+3. For a local edit, send the source to **Inpaint**, then brush over the area
+   to change. Use the Eraser toggle (or Shift), Undo/Redo, or Clear mask.
+   Replacing the source clears the previous drawing, even at the same size.
+4. Choose **Retouch** (original content, 0.35 denoising) or **Replace** (latent
+   noise, 0.85 denoising) as starting points, or set the controls yourself.
+   **Only masked** samples the selected crop at Width × Height and pastes it
+   back into the original; **Whole picture** uses the output resolution.
+   Only masked uses Resize to rather than Resize by. Mask blur and padding
+   are adjustable; the original fill and inversion choices remain available.
+5. Optionally click **Preview selected area**. The red overlay shows the
+   effective selection, including inversion and color-sketch dilation,
+   **before** blur. The preview is a snapshot, not a model prediction; refresh
+   it after editing. Generate always validates the actual current input.
+6. Describe the replacement, select your sampling settings and click
+   **Generate**. Use the existing gallery actions to send the result back
+   for further editing.
+
+Inpaint upload supports a separate black/white or transparent PNG mask.
+For transparent inputs the alpha channel defines the mask; otherwise
+luminance is thresholded. Same-aspect masks at a different resolution are
+aligned to source coordinates with nearest-neighbor resizing. Different
+aspect ratios, missing sources/masks and empty effective selections are
+rejected with a message instead of silently processing the wrong image.
+These input changes apply to the shared single-image UI path, not the API
+or directory batch interface.
+
+## Shared video workflow
+
+Select an existing video-capable preset, then use **txt2img** for text-to-video
+or **img2img** for image-to-video. The video workflow panel provides shortcuts
+between the tabs, approximate 1/3/5/10-second length buttons, and an export
+duration readout. The buttons update the ordinary Frames control using the
+preset's existing frame-count range and increments, rounded/clamped when
+necessary; the actual resulting frame count is displayed. They do not
+start generation, reset the checkpoint, or change sampler/steps.
+
+Native Forge video export currently uses 16 FPS; LTX uses its configured
+FPS. Wan image-to-video generally needs full denoising (the **Use full
+denoising** button sets 1.0). The LTX preset hides unsupported mask input
+tabs and exposes its advanced audio and performance controls on LTX Video.
+The same duration controls are available directly on that page. These
+workflow changes do not add support for new model architectures.
+
 ## Wan 2.2 text-to-video and image-to-video
 
 Neo uses the normal generation pages for Wan; there is no separate Wan page.

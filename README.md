@@ -186,6 +186,10 @@ The bundled Windows and Linux user launch scripts opt into the experimental memo
 - [X] Improve reference/edit workflows and model-aware controls
     - selectable reference behavior, reference resize options and architecture-aware model detection
     - include an in-app guide and [combined reference and video instructions](docs/guides/instructions.md)
+- [X] Streamline img2img, inpainting and video workflows
+    - direct edit-strength and inpaint starting points, effective mask previews and validated source/mask handling
+    - source replacement clears old masks; visible eraser and normal gallery-to-editor actions
+    - preset-aware text-to-video/image-to-video navigation and clip-duration shortcuts for shared video presets and LTX Video
 
 ### Presets and interface
 

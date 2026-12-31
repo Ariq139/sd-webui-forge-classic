@@ -514,12 +514,13 @@ def create_ui():
                 def add_copy_image_controls(tab_name, elem):
                     with gr.Row(variant="compact", elem_id=f"img2img_copy_to_{tab_name}"):
                         for title, name in zip(["to img2img", "to sketch", "to inpaint", "to inpaint sketch"], ["img2img", "sketch", "inpaint", "inpaint_sketch"]):
+                            button = gr.Button(title, interactive=name != tab_name,
+                                               visible=opts.forge_preset != "ltx2" or name not in ("inpaint", "inpaint_sketch"))
+                            if name in ("inpaint", "inpaint_sketch"):
+                                ui_generation_workflow.register_mask_control(button)
                             if name == tab_name:
-                                gr.Button(title, interactive=False)
                                 copy_image_destinations[name] = elem
                                 continue
-
-                            button = gr.Button(title)
                             copy_image_buttons.append((button, name, elem))
 
                 scripts.scripts_img2img.prepare_ui()
@@ -741,7 +742,7 @@ def create_ui():
 
             check_mask.click(
                 fn=check_current_mask,
-                js="(...args) => {const mode = forgeImg2imgModes.indexOf(forgeSelectedTabId('mode_img2img')); if (mode >= 0) args[0] = mode; const resize = forgeSelectedTabId('img2img_tabs_resize'); if (resize === 'to' || resize === 'by') args[args.length - 3] = resize === 'by' ? 1 : 0; return args;}",
+                js="(...args) => {args = args.slice(0, 17); const mode = forgeImg2imgModes.indexOf(forgeSelectedTabId('mode_img2img')); if (mode >= 0) args[0] = mode; const resize = forgeSelectedTabId('img2img_tabs_resize'); if (resize === 'to' || resize === 'by') args[14] = resize === 'by' ? 1 : 0; return args;}",
                 inputs=[img2img_selected_tab, init_img.background, sketch.background, sketch.foreground,
                         init_img_with_mask.background, init_img_with_mask.foreground,
                         inpaint_color_sketch.background, inpaint_color_sketch.foreground,

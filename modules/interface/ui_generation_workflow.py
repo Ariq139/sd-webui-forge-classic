@@ -28,10 +28,24 @@ def preset_updates(architecture, cadence, capabilities):
         if kind == "image":
             result.append(gr.update(visible=geometry is None and capabilities["img2img"] and capabilities["img2img_denoising"]))
             continue
+        if kind == "video_motion":
+            result.append(gr.update(visible=geometry is not None and capabilities["img2img"] and capabilities["img2img_denoising"]))
+            continue
+        if kind == "mask_control":
+            result.append(gr.update(visible=architecture != "ltx2" and capabilities["img2img"]))
+            continue
         tab = kind
         visible = geometry is not None and capabilities[tab] and capabilities[f"{tab}_batch_size"]
         spec = json.dumps([architecture, *geometry]) if visible else ""
-        result.extend((gr.update(visible=visible), spec))
+        if architecture == "wan":
+            guide = ("For first/last-frame video, use ImageStitch Integrated with a compatible checkpoint. "
+                     "Use Refiner for models with separate high-noise and low-noise checkpoints."
+                     if tab == "img2img" else "Use a compatible text-to-video checkpoint. For split high/low-noise models, configure Refiner.")
+        elif architecture == "ltx2":
+            guide = "Choose the complete LTX Diffusers model. Audio, FPS and advanced workflows are on the LTX Video page."
+        else:
+            guide = "Use a video-capable checkpoint and its recommended sampling settings."
+        result.extend((gr.update(visible=visible), spec, guide))
     return result
 
 
@@ -83,12 +97,16 @@ def build_shared_video(tab, frames):
             gr.Markdown("**Text to video** · Describe the scene, motion and camera movement. Set the clip length, resolution and sampling settings, then Generate.")
         else:
             gr.Markdown("**Image to video** · Use the img2img tab with a starting image. Describe the motion you want, set the length and resolution, then Generate. Use a checkpoint that supports image conditioning.")
+        guide = gr.Markdown()
+        navigate = gr.Button("Open image-to-video" if tab == "txt2img" else "Open text-to-video", size="sm")
         gr.Markdown("**Clip length** — shortcuts update the existing Frames control.")
         with gr.Row():
             buttons = [(seconds, gr.Button(f"{seconds} s", size="sm")) for seconds in (1, 3, 5, 10)]
         summary = gr.Markdown()
         config = gr.Textbox(value="", visible=False)
-    _panels.append((tab, (group, config)))
+    _panels.append((tab, (group, config, guide)))
+    navigate.click(fn=None, js="switch_to_img2img" if tab == "txt2img" else "switch_to_txt2img",
+                   inputs=[], outputs=[], queue=False, show_progress="hidden", api_name=False)
     for seconds, button in buttons:
         button.click(lambda raw, seconds=seconds: _shared_apply(raw, seconds), inputs=[config],
                      outputs=[frames, summary], queue=False, show_progress="hidden", api_name=False)
@@ -108,6 +126,15 @@ def build_strength(denoise):
     for value, button in buttons:
         button.click(lambda value=value: value, outputs=[denoise],
                      queue=False, show_progress="hidden", api_name=False)
+    with gr.Group(visible=False, elem_id="img2img_video_motion_workflow") as motion:
+        gr.Markdown("**Video denoising** — video models such as Wan generally need full denoising. This shortcut leaves the sampler and other settings unchanged.")
+        full_motion = gr.Button("Use full denoising · 1.0", size="sm")
+    _panels.append(("video_motion", (motion,)))
+    full_motion.click(lambda: 1.0, outputs=[denoise], queue=False, show_progress="hidden", api_name=False)
+
+
+def register_mask_control(component):
+    _panels.append(("mask_control", (component,)))
 
 
 def bind_inpaint_actions(group, retouch, replace, denoise, fill):

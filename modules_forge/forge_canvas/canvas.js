@@ -227,7 +227,6 @@ class ForgeCanvas {
         });
 
         removeButton.addEventListener("click", () => {
-            self.resetImage();
             self.removeImage();
         });
 
@@ -680,7 +679,7 @@ class ForgeCanvas {
             this.pendingDrawing = undefined;
             this.loadingSource = false;
             this.saveState();
-            if (pending) this.loadDrawing(pending);
+            if (pending !== undefined) this.loadDrawing(pending);
             document.getElementById(`imageInput_${this.uuid}`).value = null;
             document.getElementById(`uploadHint_${this.uuid}`).style.display = "none";
         };
@@ -712,7 +711,7 @@ class ForgeCanvas {
             if (revision !== this.drawingRevision || sourceRevision !== this.sourceRevision) return;
             // The drawing is always in source-image coordinates. A late
             // drawing for a different image must not be applied silently.
-            if (image.width !== canvas.width || image.height !== canvas.height) {
+            if (this.resetDrawingOnSourceChange && (image.width !== canvas.width || image.height !== canvas.height)) {
                 this.updateDrawingData();
                 return;
             }
