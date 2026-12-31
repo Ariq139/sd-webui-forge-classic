@@ -1356,7 +1356,7 @@ def unet_initial_load_device(parameters: int, dtype: torch.dtype) -> torch.devic
 
 
 def maximum_vram_for_weights(device: torch.device = None) -> float:
-    return get_total_memory(device) * 0.88 - minimum_inference_memory()
+    return get_total_memory(device) * 0.88 - minimum_inference_memory(device)
 
 
 def unet_dtype(device: torch.device = None, model_params: int = 0, supported_dtypes: list[torch.dtype] = [torch.float16, torch.bfloat16, torch.float32], weight_dtype: torch.dtype = None) -> torch.dtype:

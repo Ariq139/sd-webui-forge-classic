@@ -45,8 +45,8 @@ def configured_stream_count(budget_mib, ram_bytes, copy_engines=None):
     baseline = 1 if budget_mib <= 32 or ram_bytes < 12 * gib else 2
     if type(copy_engines) is not int or copy_engines <= baseline:
         return min(baseline, copy_engines) if type(copy_engines) is int and copy_engines > 0 else baseline
-    return min(copy_engines, max(baseline, budget_mib // 128),
-               max(baseline, ram_bytes // (8 * gib)))
+    return int(min(copy_engines, max(baseline, budget_mib // 128),
+                   max(baseline, ram_bytes // (8 * gib))))
 
 
 def active_stream_count(configured, copy_ms, compute_ms, wait_ms, samples, wait_samples):

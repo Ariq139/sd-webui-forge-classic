@@ -117,7 +117,10 @@ class FakeRuntimeTests(unittest.TestCase):
         modules.sd_models = fake_sd_models
         fakes = {"backend.memory_management": self.mm,
                  "backend.args": NS(args=self.args, dynamic_args=self.dynamic),
-                 "backend.performance.performance_profile": NS(distributed_execution=self.distributed),
+                 "backend.performance.performance_profile": NS(
+                     distributed_execution=self.distributed,
+                     denoiser_distribution_requested=self.distributed,
+                     execution_component_scope=lambda *args, **kwargs: nullcontext()),
                  "backend.memory.transfer.weight_prefetch": NS(prefetch_active=self.prefetch),
                  "backend.memory.transfer.prefetch_runtime": NS(current_prefetch_session=self.session),
                  "backend.single_gpu_fastpaths": NS(single_gpu_flag=self.profile),
@@ -151,7 +154,8 @@ class FakeRuntimeTests(unittest.TestCase):
         self.session.return_value.ordinary.borrowed_bytes = 0
         self.assertTrue(oom.retry_environment(CUDA))
         self.capture.side_effect = RuntimeError("context lost")
-        self.assertFalse(oom.cleanup_environment(CUDA))
+        with self.assertRaisesRegex(RuntimeError, "context lost"):
+            oom.cleanup_environment(CUDA)
 
     def test_placement_admission_requires_successful_rollback(self):
         patcher = NS(load_device=CUDA, offload_device=CPU, model=object(),

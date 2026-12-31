@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 from backend.performance.performance_profile import (
     component_scope, configure_performance, feature_value, single_component_execution, suppress_features,
-    current_component, execution_component_scope,
+    current_component, execution_component_scope, denoiser_distribution_requested,
 )
 
 
@@ -55,6 +55,14 @@ class ComponentPerformanceTests(unittest.TestCase):
                     raise RuntimeError("sample failure")
         self.assertIsNone(current_component())
         self.assertEqual(events, [("enter", "cuda:1"), ("exit", "cuda:1")])
+
+    def test_auxiliary_placement_is_not_denoiser_distribution(self):
+        args = self.make_args()
+        self.assertFalse(denoiser_distribution_requested(args))
+        args.vae_device = "cuda:1"
+        self.assertFalse(denoiser_distribution_requested(args))
+        args.parallel_cfg = "auto"
+        self.assertTrue(denoiser_distribution_requested(args))
 
     def test_replica_and_suppression_keep_owner_flags_disabled(self):
         args = self.make_args()

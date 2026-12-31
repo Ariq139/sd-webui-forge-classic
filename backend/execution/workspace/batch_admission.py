@@ -46,18 +46,19 @@ def request_batch_guard(model, enabled, *, placement=False):
 @contextmanager
 def native_forward_batch_guard(model, x, *, mode):
     import torch
-    if (mode != "single" or not x.is_cuda or x.shape[0] <= 1
-            or is_krea(model.diffusion_model) or torch.is_grad_enabled()
-            or torch.compiler.is_compiling() or torch.cuda.is_current_stream_capturing()
-            or torch.is_autocast_enabled(x.device.type)):
+    if mode != "single" or not x.is_cuda or x.shape[0] <= 1 or is_krea(model.diffusion_model):
         yield
         return
     from backend.modules.k_model import KModel
     from backend.execution.stages.stage_architectures import stage_roots
     from backend.single_gpu_fastpaths import single_gpu_flag
-    guarded = (type(model) is KModel and single_gpu_flag("memory_safeguards")
-               and bool(stage_roots(model.diffusion_model))
-               and native_batch_guarded(model.diffusion_model, x.shape, x.device,
-                                        model.memory_required(list(x.shape))))
+    if (type(model) is not KModel or not single_gpu_flag("memory_safeguards")
+            or not stage_roots(model.diffusion_model) or torch.is_grad_enabled()
+            or torch.compiler.is_compiling() or torch.cuda.is_current_stream_capturing()
+            or torch.is_autocast_enabled(x.device.type)):
+        yield
+        return
+    guarded = native_batch_guarded(model.diffusion_model, x.shape, x.device,
+                                    model.memory_required(list(x.shape)))
     with request_batch_guard(model.diffusion_model, guarded):
         yield

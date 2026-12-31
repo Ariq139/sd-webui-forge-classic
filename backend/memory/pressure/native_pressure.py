@@ -108,7 +108,8 @@ MIN_EVICTION = 64 * MIB
 
 
 def pressure_retryable(failed, target, amount):
-    return failed is None or target > failed[0] or amount >= failed[1] + MIN_EVICTION
+    return (failed is None or target >= failed[0] + MIN_EVICTION
+            or amount >= failed[1] + MIN_EVICTION)
 
 
 def observe_pressure(session, revision, device, free, required, margin):

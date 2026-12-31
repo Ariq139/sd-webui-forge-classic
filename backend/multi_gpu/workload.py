@@ -59,7 +59,10 @@ def inference_workspace(unet, shape, device, text_tokens=None, *, replica=False)
         guarded = (device.type == "cuda" and shape[0] > 1
                    and not any(getattr(args, key, False) for key in ("gpu_only", "highvram", "novram")))
     else:
-        available = max(0, mm.get_free_memory(device) - missing_weights(unet)) if device.type == "cuda" and shape[0] > 1 else None
+        from backend.single_gpu_fastpaths import single_gpu_flag
+        available = (max(0, mm.get_free_memory(device) - missing_weights(unet))
+                     if device.type == "cuda" and shape[0] > 1 and single_gpu_flag("memory_safeguards")
+                     else None)
         guarded = limited_krea_batch(dit, shape, device, text_tokens=text_tokens or 1024,
                                      element_size=element, available=available)
     if guarded:

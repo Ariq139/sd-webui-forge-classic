@@ -225,7 +225,7 @@ class IntegrationBudgetTests(unittest.TestCase):
     def test_adaptive_wrapper_uses_current_capacity_and_failure(self):
         root = torch.nn.Linear(2, 2)
         owner = NS(model=root, load_device=torch.device("cuda"), patches_uuid="rev")
-        mm = NS(extra_reserved_memory=lambda: 256*M, minimum_inference_memory=lambda: G,
+        mm = NS(extra_reserved_memory=lambda: 256*M, minimum_inference_memory=lambda device=None: G,
                 logger=NS(info=lambda *args: None))
         sample = budget.MemorySample(3*G, 8*G, 0, 0)
         with patch.dict(sys.modules, {"backend.memory_management": mm}), \

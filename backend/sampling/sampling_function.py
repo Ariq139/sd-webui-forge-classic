@@ -1569,7 +1569,12 @@ def sampling_prepare(unet: "UnetPatcher", x: torch.Tensor, cfg_scale=None, cfg1_
 
             from backend.multi_gpu.workload import inference_workspace
             from backend.execution.workspace.batch_admission import request_batch_guard, is_krea
-            with component_scope(unet.load_device, "denoiser"):
+            # A planned ordinary fallback needs the full single-device
+            # floor. Do not apply single-device batch admission to a forced
+            # sharded owner with no ordinary fallback.
+            reserve_mode = ("single" if unet._forge_replica_counts or fallback is not None
+                            or single_fallback is not None else placement_mode)
+            with component_scope(unet.load_device, "denoiser", reserve_mode):
                 unet_inference_memory, batch_guarded, live = inference_workspace(
                     unet, mem_shape, unet.load_device, text_tokens)
             krea_guarded = batch_guarded and is_krea(unet.model.diffusion_model)
