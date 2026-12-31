@@ -2365,6 +2365,14 @@ def get_offload_stream(device: torch.device):
         return None
     configured = min(NUM_STREAMS, device_stream_count(args, device, NUM_STREAMS))
     count = transfer_limits(host_pressure_level(), configured, 0)[0]
+    if count > 2:
+        from backend.memory.transfer.prefetch_runtime import current_prefetch_session
+        from backend.memory.transfer.prefetch_lookahead_policy import active_stream_count
+        session = current_prefetch_session()
+        timing = session.timing if session is not None and session.key is not None and session.key[1] == device else None
+        count = (min(count, 2) if timing is None else
+                 active_stream_count(count, timing.copy_ms, timing.compute_ms, timing.wait_ms,
+                                     timing.samples, timing.wait_samples))
     if count == 0:
         return None
     if torch.compiler.is_compiling():

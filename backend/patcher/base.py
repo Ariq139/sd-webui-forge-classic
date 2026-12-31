@@ -716,6 +716,21 @@ class ModelPatcher:
                             if fitted is not None:
                                 runtime_resident = fitted
                                 logger.info("Krea model fitting: improved fresh placement within existing reserve")
+                if (not evidence and runtime_resident is None and single_gpu_flag("stage_fit_packing")
+                        and not self.patches and not self.weight_wrapper_patches):
+                    from backend.args import dynamic_args
+                    from backend.execution.stages.stage_architectures import ordered_stages
+                    if not dynamic_args.ref_latents and dynamic_args.context_handler is None:
+                        prefixes = tuple("diffusion_model." + name + "." for name, _ in
+                                         ordered_stages(self.model.diffusion_model, include_fixed=True))
+                        if prefixes:
+                            from backend.memory.placement.fit_plan_cache import cached_fit_rows
+                            fitted = cached_fit_rows(ordered, lowvram_model_memory, memory_management.NUM_STREAMS,
+                                                     stage_prefixes=prefixes)
+                            if fitted is not None:
+                                runtime_resident = fitted
+                                logger.info("Native stage fitting: improved %s placement within existing reserve",
+                                            type(self.model.diffusion_model).__name__)
                 if [item[2] for item in ordered] != [item[2] for item in loading]:
                     logger.info("Applying %s residency priority within equal-size groups", "measured" if evidence else "Krea frequency")
                     loading = ordered

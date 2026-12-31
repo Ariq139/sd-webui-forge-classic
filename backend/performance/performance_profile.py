@@ -21,7 +21,7 @@ _BOOLEAN_FIELDS = (
     "krea_txt2img_bounded_swiglu", "krea_txt2img_partial_graph", "krea_txt2img_modulation_cache",
     "krea_reference_preparation", "krea_streamed_int8", "krea_final_image_queries",
     "wan_decoder_residency", "wan_single_frame_conv2d", "vae_host_tile_transfer",
-    "krea_norm_weight_cache", "krea_fit_packing", "krea_fit_text_fusion", "vae_phase_residency",
+    "krea_norm_weight_cache", "krea_fit_packing", "stage_fit_packing", "krea_fit_text_fusion", "vae_phase_residency",
     "resident_weight_transfers", "experimental_memory_optimizations", "anima_shared_modulation",
 )
 # Established non-JIT shortcuts. Promote on the NVIDIA Ampere+ class
@@ -67,6 +67,9 @@ def detect_hardware(torch, ck, device, *, vram_bytes, ram_bytes):
     api = torch.cuda if backend in ("cuda", "rocm") else getattr(torch, "xpu", None) if backend == "xpu" else None
     count = _probe(lambda: int(api.device_count()), 0) if api is not None else int(backend == "mps")
     cap = _probe(lambda: tuple(api.get_device_capability(device)), None) if backend == "cuda" else None
+    properties = _probe(lambda: api.get_device_properties(device), None) if backend == "cuda" else None
+    engines = getattr(properties, "async_engine_count", getattr(properties, "asyncEngineCount", None))
+    copy_engines = engines if type(engines) is int and engines >= 0 else None
     if cap is not None and (len(cap) != 2 or not all(type(n) is int and n >= 0 for n in cap)):
         cap = None
     streams = api is not None and all(callable(getattr(api, name, None)) for name in ("Stream", "Event", "current_stream"))
@@ -83,25 +86,19 @@ def detect_hardware(torch, ck, device, *, vram_bytes, ram_bytes):
     return dict(backend=backend, capability=cap, vram_bytes=vram_bytes, ram_bytes=ram_bytes,
                 gpu_count = count, stream_supported=streams, pin_supported=pin,
                 flash_supported = flash, cuda_kernels=native_cuda, triton_supported=triton,
-                graph_supported = graph)
+                graph_supported = graph, copy_engines=copy_engines)
 
 
-def prefetch_budget_mib(vram_bytes):
-    # Allow for driver-reserved memory; these are ceilings, not allocations.
+def prefetch_budget_mib(vram_bytes, ram_bytes=None):
+    from backend.memory.pressure.adaptive_policy import optional_transfer_capacity
     gib = vram_bytes / _GIB
-    if gib < 2:
-        return 0
-    if gib < 3.5:
-        return 16
-    if gib < 5.5:
-        return 32
-    if gib < 7.5:
-        return 64
-    if gib < 11.5:
-        return 128
-    if gib < 15.5:
-        return 256
-    return 512
+    legacy = (0 if gib < 2 else 16 if gib < 3.5 else 32 if gib < 5.5 else
+              64 if gib < 7.5 else 128 if gib < 11.5 else 256 if gib < 15.5 else 512)
+    budget = optional_transfer_capacity(vram_bytes, legacy, host_total=ram_bytes)
+    if ram_bytes is not None and ram_bytes < 24 * _GIB:
+        budget = min(budget, 64 + max(0, int((ram_bytes - 12 * _GIB) // (32 * 1024**2))))
+    return budget
+
 
 
 _DEVICE_LOCAL = frozenset(("native_krea_gqa", "native_lumina_gqa", "qwen_intermediate_only"))
@@ -253,12 +250,13 @@ def _local_policy(args, hw):
     supported = backend in ("cuda", "rocm", "xpu", "mps") and hw["gpu_count"] > 0
     fp32 = getattr(args, "force_fp32", False) or getattr(args, "fp32_unet", False)
     flash = supported and hw.get("flash_supported", False) and not fp32
-    budget = prefetch_budget_mib(hw["vram_bytes"])
+    budget = prefetch_budget_mib(hw["vram_bytes"], hw["ram_bytes"])
     transfer = not any(getattr(args, key, False) for key in ("gpu_only", "highvram", "novram"))
     streams = 0
     if (supported and transfer and backend in ("cuda", "rocm", "xpu")
             and hw.get("stream_supported", False) and budget and hw["ram_bytes"] >= 8 * _GIB):
-        streams = 1 if budget <= 32 or hw["ram_bytes"] < 12 * _GIB else 2
+        from backend.memory.transfer.prefetch_lookahead_policy import configured_stream_count
+        streams = configured_stream_count(budget, hw["ram_bytes"], hw.get("copy_engines"))
     return {"backend": backend, "capability": hw["capability"], "streams": streams,
             "native_krea_gqa": bool(flash), "native_lumina_gqa": bool(flash),
             "qwen_intermediate_only": supported}
@@ -266,7 +264,8 @@ def _local_policy(args, hw):
 
 def _configure_device(args, *, backend, capability, vram_bytes, ram_bytes, gpu_count,
                       stream_supported=False, pin_supported=False, flash_supported=False,
-                      cuda_kernels=False, triton_supported=False, graph_supported=False):
+                      cuda_kernels=False, triton_supported=False, graph_supported=False,
+                      copy_engines=None):
     """Build a complete single-owner policy without publishing global state."""
     initialize_performance_fields(args)
     if (args.disable_auto_performance or backend not in ("cuda", "rocm", "xpu", "mps")
@@ -277,7 +276,8 @@ def _configure_device(args, *, backend, capability, vram_bytes, ram_bytes, gpu_c
     ampere_plus = backend == "cuda" and capability is not None and capability >= (8, 0)
     tensor_int8 = backend == "cuda" and capability is not None and capability >= (7, 5)
     hw = dict(backend=backend, capability=capability, vram_bytes=vram_bytes, ram_bytes=ram_bytes,
-              gpu_count=gpu_count, stream_supported=stream_supported, flash_supported=flash_supported)
+              gpu_count=gpu_count, stream_supported=stream_supported, flash_supported=flash_supported,
+              copy_engines=copy_engines)
     local = _local_policy(args, hw)
     args.cuda_stream = local["streams"] or None
     for name in _DEVICE_LOCAL:
@@ -292,11 +292,11 @@ def _configure_device(args, *, backend, capability, vram_bytes, ram_bytes, gpu_c
     transfer_mode = not any(getattr(args, key, False) for key in ("gpu_only", "highvram", "novram"))
     if transfer_mode and backend in ("cuda", "rocm", "xpu"):
         args.adaptive_weight_residency = backend in ("cuda", "rocm")
-        budget = prefetch_budget_mib(vram_bytes)
+        budget = prefetch_budget_mib(vram_bytes, ram_bytes)
         if local["streams"] and backend == "cuda" and pin_supported and ram_bytes >= 12 * _GIB:
             args.pin_shared_memory = args.pin_quantized_weights = True
             args.pin_memory_limit_bytes = ram_bytes * (25 if ram_bytes < 24 * _GIB else 45) // 100
-            args.weight_prefetch_mib = min(budget, 64) if ram_bytes < 24 * _GIB else budget
+            args.weight_prefetch_mib = budget
             args.reuse_prefetch_buffers = args.adaptive_prefetch = True
 
     # Do not automatically promote to other device classes based on a
@@ -330,7 +330,7 @@ def _configure_device(args, *, backend, capability, vram_bytes, ram_bytes, gpu_c
         args.wan_decoder_residency = args.wan_single_frame_conv2d = bool(ampere_plus and transfer_mode and not fp32)
         args.vae_host_tile_transfer = bool(ampere_plus and transfer_mode and not fp32)
         args.krea_norm_weight_cache = bool(ampere_plus and transfer_mode and not fp32)
-        args.krea_fit_packing = args.krea_fit_text_fusion = bool(ampere_plus and transfer_mode and not fp32)
+        args.stage_fit_packing = args.krea_fit_packing = args.krea_fit_text_fusion = bool(ampere_plus and transfer_mode and not fp32)
         args.vae_phase_residency = bool(ampere_plus and transfer_mode and not fp32)
         args.resident_weight_transfers = bool(ampere_plus and transfer_mode and not fp32)
         # Comfy-inspired memory and graph work uses the same opt-in as the
@@ -352,14 +352,14 @@ def _configure_device(args, *, backend, capability, vram_bytes, ram_bytes, gpu_c
 def configure_performance(args, *, backend, capability, vram_bytes, ram_bytes, gpu_count,
                           stream_supported=False, pin_supported=False, flash_supported=False,
                           cuda_kernels=False, triton_supported=False, graph_supported=False,
-                          device_key=None, additional_devices=None):
+                          device_key=None, additional_devices=None, copy_engines=None):
     """Publish independent component/device profiles; keep legacy global flags safe."""
     initialize_performance_fields(args)
     primary_hw = dict(backend=backend, capability=capability, vram_bytes=vram_bytes,
                       ram_bytes=ram_bytes, gpu_count=gpu_count, stream_supported=stream_supported,
                       pin_supported=pin_supported, flash_supported=flash_supported,
                       cuda_kernels=cuda_kernels, triton_supported=triton_supported,
-                      graph_supported=graph_supported)
+                      graph_supported=graph_supported, copy_engines=copy_engines)
     primary = copy(args)
     mode = _configure_device(primary, **primary_hw)
     if mode is None:

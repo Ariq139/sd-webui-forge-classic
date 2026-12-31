@@ -8,7 +8,7 @@ class StagingBufferPool:
     def __init__(self, budget, *, content_slots=1):
         self.budget = max(0, int(budget))
         self.bytes = 0
-        self.content_slots = max(1, min(2, int(content_slots)))
+        self.content_slots = None if content_slots is None else max(1, int(content_slots))
         self.entries = OrderedDict()
         # Optional content identity, not additional tensor storage.
         self.contents = {}
@@ -63,7 +63,7 @@ class StagingBufferPool:
         limit = min(self.budget, max(0, available))
         while self.entries and self.bytes > limit:
             key = next(iter(self.entries))
-            if self.content_slots > 1:
+            if self.content_slots != 1:
                 key = next((k for k in self.entries if k not in self.contents), key)
             self._drop(key)
 
@@ -93,12 +93,13 @@ class StagingBufferPool:
             return False
         geometry = (values[0].device, self.key(values))
         key = geometry
-        if self.content_slots > 1:
+        if self.content_slots != 1:
             key = (*geometry, id(content[0].source) if content is not None else None)
         self._drop(key)
-        if self.content_slots > 1:
+        if self.content_slots != 1:
             keys = self._compatible(geometry)
-            while len(keys) >= self.content_slots:
+            slots = self.content_slots if self.content_slots is not None else max(1, limit // max(1, size))
+            while len(keys) >= slots:
                 self._drop(next((k for k in keys if k not in self.contents), keys[0]))
                 keys = self._compatible(geometry)
         self.trim(limit - size)

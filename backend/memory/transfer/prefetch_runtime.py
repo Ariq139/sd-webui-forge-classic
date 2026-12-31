@@ -153,7 +153,7 @@ class PrefetchSession:
                 restore_timing(owner, self.profile_key, self.timing, self.headroom)
             if persistent:
                 from backend.single_gpu_fastpaths import single_gpu_flag
-                self.pool = StagingBufferPool(budget, content_slots=2 if device.type == "cuda" and single_gpu_flag("experimental_memory_optimizations") else 1)
+                self.pool = StagingBufferPool(budget, content_slots=None if device.type == "cuda" and single_gpu_flag("experimental_memory_optimizations") else 1)
         return self.timing, self.pool
 
     def trim_idle(self, *, activation_margin=0):
@@ -172,6 +172,10 @@ class PrefetchSession:
             cap = min(_MAX_IDLE, self.pool.budget // 2)
             from backend.single_gpu_fastpaths import single_gpu_flag
             from backend.model_specific.krea.krea_txt2img import current_text_sampling
+            if (self.timing is not None and self.timing.samples >= 3 and self.timing.wait_samples >= 3
+                    and self.timing.deep and self.timing.wait_ms >= 0.25
+                    and single_gpu_flag("experimental_memory_optimizations")):
+                cap = self.pool.budget // 2
             if self.pool.bytes and self.key is not None and self.headroom is not None and single_gpu_flag("krea_fit_packing"):
                 state = current_text_sampling()
                 if state is not None and state.model is self.owner and state.immutable():

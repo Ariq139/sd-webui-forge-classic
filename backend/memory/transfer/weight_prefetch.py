@@ -236,14 +236,13 @@ class WeightPrefetch:
             return
         from backend.performance.performance_profile import feature_value, should_stage_second
         adaptive = deep and feature_value(args, "adaptive_prefetch")
-        distance = 3
-        if (adaptive and self.timing is not None and self.timing.wait_samples >= 3
-                and self.timing.wait_ms >= 0.25):
-            distance = 6
-            if getattr(args, "experimental_performance", False):
-                from backend.memory.transfer.prefetch_lookahead_policy import adaptive_distance
-                distance = adaptive_distance(self.timing.copy_ms, self.timing.compute_ms,
-                                             self.timing.wait_ms, self.timing.wait_samples)
+        remaining = len(blocks) - index - 1
+        distance = min(3, remaining)
+        if adaptive and self.timing is not None:
+            from backend.memory.transfer.prefetch_lookahead_policy import adaptive_distance
+            distance = adaptive_distance(self.timing.copy_ms, self.timing.compute_ms,
+                                         self.timing.wait_ms, self.timing.wait_samples,
+                                         maximum=remaining)
         if self.keep_native_contents:
             from backend import memory_management
             from backend.memory.transfer.prefetch_lookahead_policy import pressure_lookahead
