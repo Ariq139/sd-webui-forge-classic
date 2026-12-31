@@ -21,7 +21,7 @@ def preset_components():
     return [component for _, components in _panels for component in components]
 
 
-def preset_updates(architecture, cadence, capabilities):
+def preset_updates(architecture, cadence, capabilities, *, preset_name):
     geometry = frame_range(architecture, cadence)
     result = []
     for kind, _ in _panels:
@@ -36,7 +36,7 @@ def preset_updates(architecture, cadence, capabilities):
             continue
         tab = kind
         visible = geometry is not None and capabilities[tab] and capabilities[f"{tab}_batch_size"]
-        spec = json.dumps([architecture, *geometry]) if visible else ""
+        spec = json.dumps([architecture, preset_name, *geometry]) if visible else ""
         if architecture == "wan":
             guide = ("For first/last-frame video, use ImageStitch Integrated with a compatible checkpoint. "
                      "Use Refiner for models with separate high-noise and low-noise checkpoints."
@@ -60,9 +60,10 @@ def _spec(raw):
     if not raw:
         return None
     try:
-        architecture, minimum, maximum, step = json.loads(raw)
+        architecture, preset_name, minimum, maximum, step = json.loads(raw)
         from modules.shared import opts
-        if architecture != opts.forge_preset:
+        from modules_forge.main_entry import selected_preset_name
+        if architecture != opts.forge_preset or preset_name != selected_preset_name():
             return None
         # The values are only used for UI shortcuts. Still refuse malformed
         # schemas and a stale browser preset instead of setting image batches.
@@ -100,7 +101,7 @@ def build_shared_video(tab, frames):
         guide = gr.Markdown()
         navigate = gr.Button("Open image-to-video" if tab == "txt2img" else "Open text-to-video", size="sm")
         gr.Markdown("**Clip length** — shortcuts update the existing Frames control.")
-        with gr.Row():
+        with gr.Row(elem_classes=["forge-workflow-actions"]):
             buttons = [(seconds, gr.Button(f"{seconds} s", size="sm")) for seconds in (1, 3, 5, 10)]
         summary = gr.Markdown()
         config = gr.Textbox(value="", visible=False)
@@ -118,7 +119,7 @@ def build_shared_video(tab, frames):
 def build_strength(denoise):
     with gr.Group(elem_id="img2img_edit_strength_workflow") as group:
         gr.Markdown("**Edit strength** — choose a starting point, or adjust Denoising Strength above.")
-        with gr.Row():
+        with gr.Row(elem_classes=["forge-workflow-actions"]):
             buttons = [(value, gr.Button(label, size="sm")) for label, value in
                        (("Subtle · 0.25", 0.25), ("Restyle · 0.55", 0.55), ("Strong · 0.85", 0.85))]
         gr.Markdown("Lower values preserve more of the source. Instruction-based edit models may need high denoising; use their recommended settings.")
@@ -146,7 +147,7 @@ def bind_inpaint_actions(group, retouch, replace, denoise, fill):
 
 def build_direct_video(frames, fps, *, save_frames):
     gr.Markdown("**Clip length** — shortcuts update Frames at the selected FPS.")
-    with gr.Row():
+    with gr.Row(elem_classes=["forge-workflow-actions"]):
         buttons = [(seconds, gr.Button(f"{seconds} s", size="sm")) for seconds in (1, 3, 5, 10)]
     geometry = (frames.minimum, frames.maximum, frames.step)
 

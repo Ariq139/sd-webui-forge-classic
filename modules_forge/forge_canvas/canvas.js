@@ -57,6 +57,9 @@ class ForgeCanvas {
         this.loadingSource = false;
         this.pendingDrawing = undefined;
         this.eraseMode = false;
+        this.panMode = false;
+        this.strokePointer = null;
+        this.panPointer = null;
         this.uuid = uuid;
 
         this.no_upload = no_upload;
@@ -113,6 +116,7 @@ class ForgeCanvas {
         const imageContainer = document.getElementById(`imageContainer_${self.uuid}`);
         const drawingCanvas = document.getElementById(`drawingCanvas_${self.uuid}`);
         const toolbar = document.getElementById(`toolbar_${self.uuid}`);
+        if (self.resetDrawingOnSourceChange) container.classList.add("forge-touch-editor");
 
         const maxButton = document.getElementById(`maxButton_${self.uuid}`);
         const minButton = document.getElementById(`minButton_${self.uuid}`);
@@ -203,12 +207,21 @@ class ForgeCanvas {
             scribbleIndicator.style.top = `${e.clientY - rect.top - indicatorSize / 2}px`;
         }
 
-        function endStroke() {
-            if (!self.drawing) return;
+        function endStroke(event) {
+            if (!self.drawing || (event && event.pointerId !== self.strokePointer)) return;
             self.drawing = false;
+            self.strokePointer = null;
+            self.temp_draw_bg = null;
+            self.temp_draw_points = [];
             drawingCanvas.style.cursor = "";
             scribbleIndicator.style.display = "none";
             self.saveState();
+        }
+
+        function endPan(event) {
+            if (!self.dragging || event.pointerId !== self.panPointer) return;
+            self.panPointer = null;
+            self.handleDragEnd(event, false);
         }
 
         const resizeObserver = new ResizeObserver(() => {
@@ -253,6 +266,34 @@ class ForgeCanvas {
             });
             resetButton.after(erase);
         }
+        if (self.resetDrawingOnSourceChange) {
+            const tools = document.createElement("div");
+            tools.className = "forge-touch-canvas-tools";
+            const makeButton = (label, title, action) => {
+                const button = document.createElement("button");
+                button.type = "button";
+                button.className = "forge-btn";
+                button.textContent = label;
+                button.title = title;
+                button.setAttribute("aria-label", title);
+                button.addEventListener("click", action);
+                tools.appendChild(button);
+                return button;
+            };
+            if (!self.no_scribbles) {
+                const pan = makeButton("Pan", "Toggle panning instead of drawing", () => {
+                    endStroke();
+                    self.panMode = !self.panMode;
+                    pan.textContent = self.panMode ? "Draw" : "Pan";
+                    pan.setAttribute("aria-pressed", String(self.panMode));
+                });
+                pan.setAttribute("aria-pressed", "false");
+            }
+            makeButton("−", "Zoom out", () => self.zoomBy(1 / 1.25));
+            makeButton("+", "Zoom in", () => self.zoomBy(1.25));
+            makeButton("Fit", "Fit image to canvas", () => centerButton.click());
+            toolbar.appendChild(tools);
+        }
 
         undoButton.addEventListener("click", () => {
             self.undo();
@@ -286,9 +327,11 @@ class ForgeCanvas {
         });
 
         drawingCanvas.addEventListener("pointerdown", (e) => {
-            if (!self.img || self.loadingSource || e.button !== 0 || self.no_scribbles) return;
+            if (!self.img || self.loadingSource || e.button !== 0 || self.no_scribbles
+                    || self.panMode || !e.isPrimary || self.drawing || self.dragging) return;
             e.preventDefault();
             drawingCanvas.setPointerCapture(e.pointerId);
+            self.strokePointer = e.pointerId;
             self.drawing = true;
             drawingCanvas.style.cursor = "crosshair";
             scribbleIndicator.style.display = "none";
@@ -298,8 +341,8 @@ class ForgeCanvas {
         });
 
         drawingCanvas.addEventListener("pointermove", (e) => {
-            if (self.drawing) self.handleDraw(e);
-            if (self.img && !self.drawing && !self.dragging && !self.no_scribbles) {
+            if (self.drawing && e.pointerId === self.strokePointer) self.handleDraw(e);
+            if (e.pointerType === "mouse" && self.img && !self.drawing && !self.dragging && !self.no_scribbles && !self.panMode) {
                 const rect = container.getBoundingClientRect();
                 resetScribble(e, rect);
                 scribbleIndicator.style.display = "inline-block";
@@ -310,28 +353,26 @@ class ForgeCanvas {
             e.stopPropagation();
         });
 
-        drawingCanvas.addEventListener("pointerup", (e) => {
-            if (drawingCanvas.hasPointerCapture(e.pointerId)) drawingCanvas.releasePointerCapture(e.pointerId);
-            endStroke();
-        });
-
-        drawingCanvas.addEventListener("pointercancel", (e) => {
-            if (drawingCanvas.hasPointerCapture(e.pointerId)) drawingCanvas.releasePointerCapture(e.pointerId);
-            endStroke();
-        });
-
-        drawingCanvas.addEventListener("pointerout", (e) => {
+        for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
+            drawingCanvas.addEventListener(type, event => endStroke(event));
+        }
+        drawingCanvas.addEventListener("pointerout", event => {
             scribbleIndicator.style.display = "none";
-            if (!drawingCanvas.hasPointerCapture(e.pointerId)) return;
-            endStroke();
+            if (!drawingCanvas.hasPointerCapture(event.pointerId)) endStroke(event);
         });
 
         container.addEventListener("pointerdown", (e) => {
+            if (!e.isPrimary || self.loadingSource || self.drawing || self.dragging) return;
             const rect = container.getBoundingClientRect();
             const x = e.clientX - rect.left;
             const y = e.clientY - rect.top;
-            if (e.button === 2 && self.isInsideImage(x, y)) {
+            const touchPan = self.resetDrawingOnSourceChange && e.button === 0 &&
+                (self.panMode || self.no_scribbles && e.pointerType !== "mouse");
+            if (self.img && (e.button === 2 || touchPan) && self.isInsideImage(x, y)) {
+                e.preventDefault();
                 self.dragging = true;
+                self.panPointer = e.pointerId;
+                container.setPointerCapture(e.pointerId);
                 self.offsetX = x - self.imgX;
                 self.offsetY = y - self.imgY;
                 imageContainer.style.cursor = "grabbing";
@@ -343,23 +384,19 @@ class ForgeCanvas {
         });
 
         container.addEventListener("pointermove", (e) => {
-            if (self.dragging) {
+            if (self.dragging && e.pointerId === self.panPointer) {
                 const rect = container.getBoundingClientRect();
-                const x = e.clientX - rect.left;
-                const y = e.clientY - rect.top;
-                self.imgX = x - self.offsetX;
-                self.imgY = y - self.offsetY;
+                self.imgX = e.clientX - rect.left - self.offsetX;
+                self.imgY = e.clientY - rect.top - self.offsetY;
                 self.drawImage();
                 self.dragged_just_now = true;
             }
         });
-
-        container.addEventListener("pointerup", (e) => {
-            if (self.dragging) self.handleDragEnd(e, false);
-        });
-
-        container.addEventListener("pointerout", (e) => {
-            if (self.dragging) self.handleDragEnd(e, true);
+        for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
+            container.addEventListener(type, endPan);
+        }
+        container.addEventListener("pointerout", event => {
+            if (!container.hasPointerCapture(event.pointerId)) endPan(event);
         });
 
         container.addEventListener("wheel", (e) => {
@@ -561,6 +598,7 @@ class ForgeCanvas {
         ctx.globalCompositeOperation = "source-over";
 
         if (this.contrast_scribbles) {
+            ctx.globalAlpha = 1;
             ctx.strokeStyle = this.contrast_pattern;
             ctx.stroke();
             return;
@@ -632,6 +670,11 @@ class ForgeCanvas {
         ++this.drawingRevision;
         if (!freshUpload) ++this.uploadRevision;
         this.drawing = false;
+        this.dragging = false;
+        this.strokePointer = null;
+        this.panPointer = null;
+        this.temp_draw_bg = null;
+        this.temp_draw_points = [];
         this.loadingSource = Boolean(base64);
         const binding = this.foreground_gradio_bind;
         this.pendingDrawing = !freshUpload && binding.target.value !== binding.previousValue
@@ -715,8 +758,12 @@ class ForgeCanvas {
                 this.updateDrawingData();
                 return;
             }
+            ctx.save();
+            ctx.globalAlpha = 1;
+            ctx.globalCompositeOperation = "source-over";
             ctx.clearRect(0, 0, canvas.width, canvas.height);
             ctx.drawImage(image, 0, 0);
+            ctx.restore();
             this.saveState();
         };
         image.src = base64;
@@ -750,20 +797,43 @@ class ForgeCanvas {
         }
     }
 
+    zoomBy(factor) {
+        if (!this.img || this.loadingSource || this.drawing) return;
+        const container = document.getElementById(`container_${this.uuid}`);
+        const x = container.clientWidth / 2, y = container.clientHeight / 2;
+        const old = this.imgScale;
+        if (!(old > 0)) return;
+        this.imgScale = Math.min(16, Math.max(0.025, old * factor));
+        const ratio = this.imgScale / old;
+        this.imgX = x - (x - this.imgX) * ratio;
+        this.imgY = y - (y - this.imgY) * ratio;
+        this.drawImage();
+    }
+
     adjustInitialPositionAndScale() {
         const container = document.getElementById(`container_${this.uuid}`);
-        const containerWidth = container.clientWidth - 20;
-        const containerHeight = container.clientHeight - 20;
+        if (!container.clientWidth || !container.clientHeight || !this.orgWidth || !this.orgHeight) return;
+        const toolbar = document.getElementById(`toolbar_${this.uuid}`);
+        const touch = this.resetDrawingOnSourceChange && window.matchMedia("(max-width: 700px), (pointer: coarse)").matches;
+        const top = touch ? Math.min(toolbar.offsetHeight + 6, container.clientHeight / 2) : 0;
+        const containerWidth = Math.max(1, container.clientWidth - 20);
+        const containerHeight = Math.max(1, container.clientHeight - top - 20);
         const scaleX = containerWidth / this.orgWidth;
         const scaleY = containerHeight / this.orgHeight;
         this.imgScale = Math.min(scaleX, scaleY);
         const scaledWidth = this.orgWidth * this.imgScale;
         const scaledHeight = this.orgHeight * this.imgScale;
         this.imgX = (container.clientWidth - scaledWidth) / 2;
-        this.imgY = (container.clientHeight - scaledHeight) / 2;
+        this.imgY = top + (container.clientHeight - top - scaledHeight) / 2;
     }
 
     resetImage() {
+        ++this.drawingRevision;
+        this.pendingDrawing = undefined;
+        this.drawing = false;
+        this.strokePointer = null;
+        this.temp_draw_bg = null;
+        this.temp_draw_points = [];
         const canvas = document.getElementById(`drawingCanvas_${this.uuid}`);
         const ctx = canvas.getContext("2d");
         ctx.clearRect(0, 0, canvas.width, canvas.height);
@@ -784,7 +854,11 @@ class ForgeCanvas {
         this.history = this.history.slice(0, this.historyIndex + 1);
         this.history.push(imageData);
         this.historyIndex++;
-        if (this.history.length > HISTORY_LIMIT) {
+        // On touch-first editors, bound snapshot bytes as well as the
+        // count. Keep at least current + previous for one undo operation.
+        const touch = this.resetDrawingOnSourceChange && window.matchMedia("(max-width: 700px), (pointer: coarse)").matches;
+        const limit = touch ? Math.min(HISTORY_LIMIT, Math.max(2, Math.floor(64 * 1024**2 / imageData.data.byteLength))) : HISTORY_LIMIT;
+        while (this.history.length > limit) {
             this.history.shift();
             this.historyIndex--;
         }
@@ -874,6 +948,7 @@ class ForgeCanvas {
         maxButton.style.display = "none";
         minButton.style.display = "inline-block";
         this.maximized = true;
+        container.classList.add("forge-canvas-maximized");
     }
 
     minimize() {
@@ -891,6 +966,7 @@ class ForgeCanvas {
         maxButton.style.display = "inline-block";
         minButton.style.display = "none";
         this.maximized = false;
+        container.classList.remove("forge-canvas-maximized");
     }
 
     handleDragEnd(e, isPointerOut) {

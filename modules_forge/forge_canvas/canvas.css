@@ -159,3 +159,27 @@
     height: 30%;
     transform: translate(-50%, -50%);
 }
+
+/* Touch controls are opt-in for the native img2img canvases. */
+.forge-touch-canvas-tools { display: none; }
+@media (max-width: 700px), (pointer: coarse) {
+    .forge-touch-editor { max-height: 65svh; min-height: 260px; }
+    .forge-touch-editor.forge-canvas-maximized { height: 100dvh !important; max-height: none; min-height: 0; }
+    .forge-touch-editor .forge-toolbar,
+    .forge-touch-editor .forge-toolbar-static {
+        opacity: 1 !important;
+        max-width: 100%;
+        box-sizing: border-box;
+        padding: 4px;
+    }
+    .forge-touch-editor .forge-toolbar-box-a,
+    .forge-touch-editor .forge-touch-canvas-tools {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 3px;
+    }
+    .forge-touch-editor .forge-btn { min-height: 38px; min-width: 38px; }
+    .forge-touch-editor .forge-toolbar-box-b { justify-content: flex-start; }
+    .forge-touch-editor .forge-range-row { min-width: 0; flex: 1 1 96px; }
+    .forge-touch-editor .forge-toolbar-range { width: 100%; min-width: 0; height: 28px; }
+}

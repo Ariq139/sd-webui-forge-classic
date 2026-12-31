@@ -698,7 +698,7 @@ def create_ui():
                         with FormGroup(elem_id="inpaint_controls", visible=False) as inpaint_controls:
                             gr.Markdown("**2. Choose how to edit the mask**")
                             with gr.Group(elem_id="img2img_inpaint_quick_actions") as inpaint_quick_actions:
-                                with gr.Row():
+                                with gr.Row(elem_classes=["forge-workflow-actions"]):
                                     retouch = gr.Button("Retouch · original / 0.35", size="sm")
                                     replace_mask = gr.Button("Replace · latent noise / 0.85", size="sm")
                                 gr.Markdown("These starting points update Masked content and Denoising Strength only.")
@@ -742,7 +742,7 @@ def create_ui():
 
             check_mask.click(
                 fn=check_current_mask,
-                js="(...args) => {args = args.slice(0, 17); const mode = forgeImg2imgModes.indexOf(forgeSelectedTabId('mode_img2img')); if (mode >= 0) args[0] = mode; const resize = forgeSelectedTabId('img2img_tabs_resize'); if (resize === 'to' || resize === 'by') args[14] = resize === 'by' ? 1 : 0; return args;}",
+                js="forgeMaskPreviewArgs",
                 inputs=[img2img_selected_tab, init_img.background, sketch.background, sketch.foreground,
                         init_img_with_mask.background, init_img_with_mask.foreground,
                         inpaint_color_sketch.background, inpaint_color_sketch.foreground,

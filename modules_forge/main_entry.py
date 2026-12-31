@@ -691,8 +691,10 @@ def forge_main_entry():
                 updates.append(gr.update(value=value) if checkpoint is None and value else gr.skip())
         defaults = _presets[selected_preset_name()]
         cadence = defaults.fps or _default_presets[preset].fps or 0
-        selected = checkpoint or getattr(shared.opts, f"forge_checkpoint_{preset}", "")
-        updates.extend(ui_generation_workflow.preset_updates(preset, cadence, get_capabilities(preset, selected)))
+        selected = checkpoint or checkpoint_value_for_preset(
+            preset, checkpoint_choices(preset, shared_items.list_checkpoint_tiles(shared.opts.sd_checkpoint_dropdown_use_short)))
+        updates.extend(ui_generation_workflow.preset_updates(
+            preset, cadence, get_capabilities(preset, selected), preset_name=selected_preset_name()))
         updates.append(f'<span data-forge-architecture="{html.escape(preset, quote=True)}"></span>')
         return updates
 

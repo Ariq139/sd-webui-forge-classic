@@ -202,6 +202,19 @@ function forgeImg2imgSubmitArgs(args, positions) {
     return res;
 }
 
+function forgeMaskPreviewArgs(...args) {
+    const values = args.slice(0, 17);
+    const mode = forgeImg2imgModes.indexOf(forgeSelectedTabId("mode_img2img"));
+    if (mode >= 0) values[0] = mode;
+    const resize = forgeSelectedTabId("img2img_tabs_resize");
+    if (resize === "to" || resize === "by") values[14] = resize === "by" ? 1 : 0;
+    // Preview needs only the current source/mask, not all other canvases.
+    // This substantially reduces the request payload on mobile.
+    const active = {0:[1], 1:[2,3], 2:[4,5], 3:[6,7], 4:[8,9]}[values[0]] || [];
+    for (let i = 1; i <= 9; i++) if (!active.includes(i)) values[i] = null;
+    return values;
+}
+
 function create_tab_index_args(tabId, args) {
     const res = Array.from(args);
     res[0] = get_tab_index(tabId);
