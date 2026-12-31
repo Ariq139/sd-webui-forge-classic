@@ -1,522 +1,249 @@
-<h1 align="center">Stable Diffusion WebUI Forge - Neo</h1>
-
-<p align="center"><sup>
-[ <b>Neo</b> | <a href="https://github.com/Haoming02/sd-webui-forge-classic/tree/classic#stable-diffusion-webui-forge---classic">Classic</a> ]
-</sup></p>
-
-<p align="center"><img src="html\ui.webp" width=768 alt="UI"></p>
-
-<blockquote><i>
-<b>Stable Diffusion WebUI Forge</b> is a platform on top of the original <a href="https://github.com/AUTOMATIC1111/stable-diffusion-webui">Stable Diffusion WebUI</a> by <ins>AUTOMATIC1111</ins>, to make development easier, optimize resource management, speed up inference, and study experimental features.<br>
-The name "Forge" is inspired by "Minecraft Forge". This project aims to become the Forge of Stable Diffusion WebUI.<br>
-<p align="right">- <b>lllyasviel</b><br>
-<sup>(paraphrased)</sup></p>
-</i></blockquote>
-
-<br>
-
-"**Neo**" mainly serves as an continuation for the "`latest`" version of Forge, which was built on [Gradio](https://github.com/gradio-app/gradio) `4.40.0` before lllyasviel became too busy... Additionally, this fork is focused on optimization and usability, with the main goal of being able to run the latest popular models via an easy-to-use GUI.
-
-> [!Note]
-> ### Neo additions created by Codex
-> These additions were created by Codex at the maintainer's request. They are Neo-specific and may change:
->
-> - **Gradio UI migration:** Migrated to Gradio 5.29, while keeping the UI's functionality and behaviour.
-
-> - **Settings navigation:** searchable and clickable settings panels, collapsible category groups, open/close-all controls, restored option descriptions, and safer handling of inactive controls.
-> - **LTX-2.3 Video:** `ltx2` UI preset integration for text-to-video and image-to-video generation, optional audio, CPU offload, VAE tiling, and PrunaVAED decoder support. See the [LTX Video guide](docs/LTX_VIDEO.md).
-> - **Ideogram 4:** native Diffusers text-to-image page and `ideogram` UI preset with flow scheduling, prompt upsampling, offload, and VAE tiling. See the [Ideogram 4 guide](docs/IDEOGRAM4.md).
-> - **Extra Networks:** simple-list mode, optional cards and grouping, preset-aware group priority/open state, automatic search, improved LoRA metadata/category detection, metadata view/edit handling, and safer default LoRA insertion weights.
-> - **Backend improvements:** additional GGUF dequantization coverage and Comfy-inspired VAE/offload handling.
->
-> For baseline model downloads and parameters, use the upstream [Download Models](https://github.com/Haoming02/sd-webui-forge-classic/wiki/Download-Models) and [Inference References](https://github.com/Haoming02/sd-webui-forge-classic/wiki/Inference-References) pages. For the basic role of text encoders and VAEs, see the [Transformers Qwen3 documentation](https://huggingface.co/docs/transformers/main/en/model_doc/qwen3) and [Diffusers VAE documentation](https://huggingface.co/docs/diffusers/main/en/api/models/autoencoderkl).
-
-> [!Tip]
-> [How to Install](#installation)
-
-<br>
-
-## Features [Dec.]
-> Most base features of the original [Automatic1111 Webui](https://github.com/AUTOMATIC1111/stable-diffusion-webui) should still function
-
-#### New Features
-
-- [X] Support [Moss-Image](https://huggingface.co/OpenMOSS-Team/MOSS-Image-SFT)
-- [X] JSON Builder (for `Moss-Image`)
-- [X] Support **Moss-Image-Edit**
-    - require specific [LoRA](https://huggingface.co/chinoll/Moss-Image-Edit)
-- [X] Support [Qwen-Image-2.1](https://huggingface.co/Qwen/Qwen-Image-2.1)
-- [X] Support [Krea 2](https://huggingface.co/krea/Krea-2-Turbo)
-- [X] Support **Krea 2 Identity Edit**
-    - require specific [LoRA](https://civitai.com/models/2761113/krea-2-identity-edit)
-- [X] Support [Anima 2B](https://huggingface.co/circlestone-labs/Anima) / [Anima 2.9B](https://huggingface.co/Gazingstars123/Anima-2.9B) / [Anima 3.8B](https://huggingface.co/lylogummy/Anima-3.8B)
-    - automatically map LoRA / Controllllite for 2.9B & 3.8B
-    - `qwen35_4b` adapter requires [Extension](https://github.com/GumGum10/forge-anima-3.8B)
-- [X] Support **Anima Edit**
-    - require specific [LoRA](https://civitai.com/models/2650553/anima-edit)
-- [X] Support [Flux.2-Klein](https://huggingface.co/black-forest-labs/FLUX.2-klein-4B)
-    - `4B` / `9B` (**not** `FLUX.2-Dev`)
-
-> [!Note]
-> To toggle between `img2img` and `reference` for Models with Edit capability, refer to **Settings/Stable Diffusion**
-
-- [X] Support **Anima RGBA**
-    - require specific [LoRA & VAE](https://huggingface.co/localai0301/Anima-RGBA)
-
-> [!Tip]
-> Set `img2img_background_color` to `(255, 255, 255)` to support `img2img` for transparent image
-
-- [X] Support [PiD 1.5](https://huggingface.co/nvidia/PiD)
-    - `sdxl` / `qwen` / `flux1` / `flux2` (**not** `PixelDiT`)
-    - use `PiD Integrated` to automatically upscale after generation
-- [X] Support [Z-Image](https://huggingface.co/Tongyi-MAI/Z-Image)
-- [X] Support [Wan 2.2](https://github.com/Wan-Video/Wan2.2)
-    - `14B` (**not** `5B`)
-    - use `Refiner` to achieve **High Noise** / **Low Noise** switching
-
-> [!Important]
-> To export a video, you need to have **[FFmpeg](https://ffmpeg.org/)** installed
-
-- [X] Support [Mugen](https://huggingface.co/CabalResearch/Mugen)
-    - display the `Shift` slider for `xl` preset in **Settings/Preset Editor**
-- [X] Support advanced **SDXL** models
-
-> [!Note]
-> - **v-prediction:** `state_dict` must include "`v_pred`"
-> - **Zero Terminal SNR:** `state_dict` must include "`ztsnr`"
-> - **Rectified Flow:** the model must include "`rectified`" in its path *(**e.g.** file name or folder name)*
-
-- [X] Support [Qwen-Image](https://huggingface.co/Qwen/Qwen-Image) / [Qwen-Image-Edit](https://huggingface.co/Qwen/Qwen-Image-Edit-2509)
-
-> [!Note]
-> To be detected as an **Edit** model, the model must include both "`qwen`" and "`edit`" in its path *(**e.g.** file name or folder name)*
-
-- [X] Support [Flux Kontext](https://huggingface.co/black-forest-labs/FLUX.1-Kontext-dev)
-
-> [!Note]
-> To be detected as a **Kontext** model, the model must include "`kontext`" in its path *(**e.g.** file name or folder name)*
-
-- [X] Implement `ImageStitch Integrated`
-    - support multi-image inputs for **Edit** models
-    - support FirstLastFrameToVideo for `Wan 2.2`
-- [X] Enforce Reference Resize
-    - **Edit** models resize image inputs to 1 megapixel by default
-    - adjust in **Settings/Stable Diffusion**
-- [X] Support [Nunchaku](https://github.com/nunchaku-tech/nunchaku) (`SVDQ`) Models (**Deprecated**)
-    - `flux-dev`, `flux-krea`, `flux-kontext`, `qwen-image`, `qwen-image-edit`, `z-image-turbo`
-    - only `Flux` and `Qwen` support LoRA currently
-    - see [Commandline](#by-neo)
-- [X] Support [Lumina-Image-2.0](https://huggingface.co/Alpha-VLLM/Lumina-Image-2.0)
-- [X] Support [Chroma1-HD](https://huggingface.co/lodestones/Chroma1-HD)
-- [X] Support **MixedPrecision** Models
-    - `fp4mixed` / `fp8mixed` / `mxfp8` / `nvfp4` / `fp8_scaled` / `int8_convrot` / `convrot_w4a4` / `asym_w4a8_int8` / `w6a8_int8`
-- [X] Support [Flux.2-Small-Decoder](https://huggingface.co/black-forest-labs/FLUX.2-small-decoder/blob/main/full_encoder_small_decoder.safetensors) & [Qwen2D VAE](https://huggingface.co/Anzhc/Qwen2D-VAE/blob/main/Qwen2D_VAE.safetensors)
-
-<br>
-
-> [!Tip]
-> Check out [Download Models](https://github.com/Haoming02/sd-webui-forge-classic/wiki/Download-Models) for where to get each model and the accompanying modules
-
-> [!Tip]
-> Check out [Inference References](https://github.com/Haoming02/sd-webui-forge-classic/wiki/Inference-References) for how to use each model and the recommended parameters
-
-<br>
-
-- [X] **[New]** Rewrite Preset System
-    - now save the checkpoint/module selection and parameters for each Preset
-    - support multiple Presets per architecture
-        - **e.g.** `Turbo` vs `Base`
-    - modify with **Settings/Preset Editor**
-
-> [!Note]
-> This overrides the `UI Defaults` for the controlled parameters
-
-- [X] Enforce Resolution Steps
-    - dimensions must be multiples of `64` by default
-    - adjust in **Settings/System**
-- [X] Support [uv](https://github.com/astral-sh/uv) package manager
-    - drastically speed up installation
-    - require **manually** installing [uv](https://github.com/astral-sh/uv/releases)
-    - see [Commandline](#by-neo)
-- [X] Support [SageAttention](https://github.com/thu-ml/SageAttention), [FlashAttention](https://github.com/Dao-AILab/flash-attention), [ComfyKitchenAttention](https://github.com/Comfy-Org/comfy-kitchen), `fp16_accumulation`
-    - see [Commandline](#by-neo)
-- [X] Implement [Radial Attention](https://github.com/mit-han-lab/radial-attention)
-    - speed up `Wan 2.2`
-    - require **manually** installing [SpargeAttn](https://github.com/thu-ml/SpargeAttn)
-- [X] Implement [Sol-Attn](https://arxiv.org/abs/2607.24027), [Spark-Attn](https://arxiv.org/abs/2611.24256)
-    - speed up `Wan 2.2`
-- [X] Implement fast `state_dict` switching for Refiner
-    - enable in **Settings/Refiner**
-- [X] Implement RescaleCFG
-    - reduce burnt colors; mainly for `v-pred` checkpoints
-    - enable in **Settings/UI Alternatives**
-- [X] Implement MaHiRo
-    - alternative CFG calculation; improve prompt adherence
-    - enable in **Settings/UI Alternatives**
-- [X] Implement DeGrid
-    - remove VAE artifacts
-- [X] Implement [Spectrum](https://github.com/hanjq17/Spectrum)
-    - speed up inference
-- [X] Implement [Epsilon Scaling](https://github.com/comfyanonymous/ComfyUI/pull/10132)
-    - enable in **Settings/Stable Diffusion**
-- [X] Implement `torch.compile`
-    - speed up inference after compilation
-    - require `triton`
-- [X] Implement alternative Prompt Box layouts
-- [X] Implement tiled `Conv2d` for VAE
-    - reduce memory usage; reduce speed
-    - see [Commandline](#by-neo)
-- [X] Implement full precision calculation for `Mask blur` blending
-    - enable in **Settings/img2img**
-- [X] Support TAESD / TAEHV live preview for all models
-- [X] Support video previews for ExtraNetworks
-- [X] Support loading upscalers in `half` precision
-    - speed up; reduce quality
-    - enable in **Settings/Upscaling**
-- [X] Support running tile composition on GPU
-    - enable in **Settings/Upscaling**
-- [X] Support (short) videos in **Extras** tab
-- [X] Add support for `.avif`, `.heif`, and `.jxl` image formats
-- [X] Checkpoint cards now also apply preferred Text Encoder & VAE
-- [X] Automatically determine the optimal row count for `X/Y/Z Plot`
-- [X] Update **LLLite** Controlnet
-    - [SDXL](https://huggingface.co/kohya-ss/controlnet-lllite/tree/main) / [Anima](https://huggingface.co/kohya-ss/Anima-LLLite/tree/main)
-    - support `MultiDiffusion`
-- [X] Support **Union** Controlnet
-    - [SDXL](https://huggingface.co/xinsir/controlnet-union-sdxl-1.0) / [Chenkin](https://civitai.com/models/2527960/chenkin-unicontrol-xl)
-- [X] Support **Region** Controlnet
-    - [Anima](https://huggingface.co/Sen-sou/Anima-LLLite-Regional-Controlnet)
-    - use the **Region** mode to create color masks
-- [X] Implement **LoRA Control**
-    - require **on-the-fly** LoRA
-    - require syntax `<lora:name:[w1@t1, w2@t2, ...]>`
-    - see [comment](https://github.com/Haoming02/sd-webui-forge-classic/issues/1439#issuecomment-5539099537) for example
-
-#### Removed Features
-
-- [X] SD2
-- [X] SD3
-- [X] Forge Spaces
-- [X] Hypernetworks
-- [X] CLIP Interrogator
-- [X] Deepbooru Interrogator
-- [X] Textual Inversion Training
-- [X] Some built-in Extensions
-- [X] Some built-in Scripts
-- [X] Some Samplers & Schedulers
-- [X] Some Compatibility Settings
-- [X] Stealth Infotext
-- [X] `spandrel-extra-arches` Support
-    - manually install the package to use `CodeFormer`
-- [X] `bitsandbytes` Support
-- [X] `DirectML` Support
-- [ ] `Nunchaku` Support
-
-#### Optimizations
-
-- [X] **[Comfy]** Rewrite the Backend *(`memory_management.py`, `ModelPatcher`, `attention.py`, etc.)*
-- [X] No longer `git` `clone` any repository on fresh install
-- [X] No longer create the UI twice when using `--api`
-- [X] No longer install `open-clip`
-- [X] No longer reinstall `onnxruntime`
-- [X] Fix memory leak when switching checkpoints
-- [X] Restore the ability to drag-and-drop images onto `gr.Image` that already contains image
-- [X] Speed up launch time
-- [X] Speed up model loading
-- [X] Improve timer logs
-- [X] Remove unused `cmd_args`
-- [X] Remove unused `args_parser`
-- [X] Remove unused `shared_options`
-- [X] Remove legacy codes
-- [X] Fix some typos
-- [X] Fix automatic `Tiled VAE` fallback
-- [X] Fix `Tiling` for SD1 and SDXL
-- [X] Pad conditioning for SDXL
-- [X] Remove duplicated upscaler codes
-- [X] Update [spandrel](https://github.com/chaiNNer-org/spandrel)
-    - support new upscaler architectures
-
-> [!Note]
-> Put every upscaler (`.pth` / `.safetensors`) inside the `ESRGAN` folder
-
-> [!Tip]
-> Check out [OpenModelDB](https://openmodeldb.info/) for where to get upscalers
-
-- [X] Improve `ForgeCanvas`
-    - brush adjustments
-    - customization
-    - deobfuscate
-    - eraser
-    - hotkeys
-    - mobile friendly
-- [X] Optimize upscaler logics
-- [X] Optimize certain operations in `Spandrel`
-- [X] Optimize certain operations for `VAE`
-- [X] Speed up model loading
-- [X] Streamline model sorting
-- [X] Improve color correction
-- [X] Improve memory management
-- [X] Unload all models on `OutOfMemory`
-- [X] Update the implementation for `X/Y/Z Plot`
-- [X] Update the implementation for `Soft Inpainting`
-- [X] Update the implementation for `MultiDiffusion`
-- [X] Update the implementation for `uni_pc` and `LCM` samplers
-- [X] Update the implementation of LoRAs
-- [X] Streamline Model Refresh
-    - clicking refresh in Quicksettings will now also update `Hires. fix`, `Refiner`, and `X/Y/Z Plot` dropdowns
-- [X] Revamp settings
-    - improve formatting
-    - update descriptions
-- [X] Revamp extensions
-    - improve formatting
-    - now pull from 3rd-party index
-- [X] Check for Extension updates in parallel
-- [X] Move `embeddings` folder into `models` folder
-- [X] Infotext Rewrite
-    - allow switching Models and Modules
-    - save `emphasis` properly
-    - correct default values
-- [X] ControlNet Rewrite
-    - change Units to `gr.Tab`
-    - improve `masks` & `buttons`
-    - remove multi-inputs, as they are "[misleading](https://github.com/lllyasviel/stable-diffusion-webui-forge/discussions/932)"
-- [X] Checkpoint Merger Rewrite
-    - update ui
-    - support modern models
-- [X] Refiner Rewrite
-    - update ui
-    - improve tooltips
-    - implement `Refiner CFG Scale`
-- [X] Improve inference speed
-- [X] Improve non-Nvidia support
-- [X] Lint & Format
-- [X] Update `Pillow`
-    - faster image processing
-- [X] Update `protobuf`
-    - faster `insightface` loading
-- [X] Update `gguf`
-    - support new quant types
-- [X] Update to latest PyTorch
-    - `torch==2.15.0+cu134`
-
-> [!Note]
-> If your GPU does not support the latest PyTorch, manually [install](https://github.com/Haoming02/sd-webui-forge-classic/wiki/Extra-Installations#older-pytorch) older version of PyTorch
-
-- [X] Update some packages to newer versions
-- [X] Update recommended Python to `3.13.15`
-- [X] many more... :tm:
-
-<br>
-
-## Commandline
-> These flags can be added after the `set COMMANDLINE_ARGS=` line in the `webui-user.bat` *(in the same line ; separate each flag with space)*
-
-> [!Tip]
-> Use `python launch.py --help` to see all available flags
-
-- `--xformers`: Install the `xformers` package to speed up generation
-
-> [!Warning]
-> `xformers` does **not** support `RTX 50s`
-
-- `--port`: Specify a server port to use
-    - defaults to `7860`
-- `--api`: Enable [API](https://github.com/AUTOMATIC1111/stable-diffusion-webui/wiki/API) access
-
-#### by. Neo
-
-- Automatic optimizations are selected independently by backend, compute capability, runtime facilities, VRAM and RAM (including older CUDA GPUs). Multiple visible GPUs do not disable single-device optimizations; selected multi-GPU jobs use device-local policies and existing placement planning.
-- `--disable-auto-performance`: Disable the automatic profile if it causes memory pressure, compatibility issues or slower generation.
-- `--experimental-performance`: Enable compatible experimental optimizations; hardware and workload resolve competing implementations.
-- `--cuda-allocator {native,async,expandable}`: Choose one allocator override; default leaves PyTorch's allocator unchanged.
-- `--residency-plan PATH`: Optional checkpoint-specific GPU-trace residency plan. See [Single-GPU performance](docs/single_gpu_performance.md).
-
-<br>
-
-- `--uv`: Replace the `python -m pip` calls with `uv pip` to massively speed up package installation
-    - require **uv** to be installed first *(see [Extra Installations](https://github.com/Haoming02/sd-webui-forge-classic/wiki/Extra-Installations))*
-- `--uv-symlink`: Same as above; but additionally pass `--link-mode symlink` to the commands
-    - significantly reduce installation size (`~7 GB` to `~100 MB`)
-- `--uv-local-cache`: Same as above; but additionally set `UV_CACHE_DIR` to a `.uv-cache` folder within WebUI directory
-    - speed up installation on non-default drive *(**i.e.** not `C:` on Windows)*
-    - allow clean uninstallation by simply deleting the WebUI directory
-
-> [!Important]
-> `symlink` means it will directly access the packages from the cache folder instead of copying the packages over ; refrain from clearing the cache when using this option
-
-<br>
-
-- `--model-ref`: Points to a central `models` folder that contains all your models
-    - said folder should contain subfolders like `Stable-diffusion`, `Lora`, `VAE`, `ESRGAN`, etc.
-
-> [!Important]
-> This simply **replaces** the `models` folder rather than adding on top of it
-
-<br>
-
-- `--forge-ref-a1111-home`: Point to an Automatic1111 installation to load its `models` folders
-    - **i.e.** `Stable-diffusion`, `text_encoder`, etc.
-
-- `--forge-ref-comfy-home`: Point to a ComfyUI installation to load its `models` folders
-    - **i.e.** `diffusion_models`, `clip`, etc.
-- `--forge-ref-comfy-yaml`: Point to the ComfyUI `extra_model_paths.yaml` to load its configurations
-    - **i.e.** `base_path`, `checkpoints`, etc.
-
-<br>
-
-- `--sage`: Install the `sageattention` package to speed up generation
-    - will also attempt to install `triton` automatically
-- `--flash`: Install the `flash_attn` package to speed up generation
-- `--nunchaku`: Install the `nunchaku` package to inference SVDQ models
-
-<br>
-
-- `--fast-fp8`: Use the `torch._scaled_mm` function when the model type is `float8_e4m3fn`
-- `--fast-fp16`: Enable the `allow_fp16_accumulation` option
-- `--fast-fp16-excl-bf16`: Same as above; Does not cast `bf16` models into `fp16`
-- `--autotune`: Enable the `torch.backends.cudnn.benchmark` option
-    - this is slower in my experience...
-- `--tiled-conv2d`: Replace `Conv2d` ops with tiled variants
-    - has greater reduction for **SD1** and **SDXL** VAE; less for **Wan** VAE
-    - `64` / `128` / `256` / `512`
-- `--fp8_e4m3fn-vae` / `--fp8_e5m2-vae`: Store VAE weights in FP8
-    - weight-only; computation stays in the selected FP32/BF16/FP16 dtype
-    - reduces VAE weight memory, not compute time
-    - also available in Settings > VAE
-- `--force-w4a8`: Always load `convrot_w4a4` models in `w4a8` format instead
-    - improve quality
-
-<br>
-
-- `--disable-preset`: Remove the specified Preset(s) from the dropdown and editor
-- `--sort-preset`: Sort the Preset dropdown alphabetically
-
-<br>
-
-- `--use-ck-attention`: Use the Comfy-Kitchen attention to speed up generation
-    - override other attention packages
-- `--enable-triton-backend`: Enable the use of Triton backend in `comfy-kitchen` and `gguf`
-    - *might* speed up inference
-- `--pynvml`: Use the NVIDIA Management Library to determine the actual amount of free VRAM
-    - prevent system freeze when running other programs
-
-<br>
+# Stable Diffusion WebUI Forge — Neo
+
+An optimization-focused fork of [Haoming02's Forge Neo](https://github.com/Haoming02/sd-webui-forge-classic/tree/neo), built on the familiar AUTOMATIC1111 interface. Run modern image, reference-editing and video models with a shared UI, hardware-aware inference, and memory management designed for constrained GPUs as well as larger systems.
+
+<p align="center">
+  <img src="html/ui.webp" width="900" alt="Forge Neo WebUI preview">
+</p>
+
+[Installation](#installation) · [Supported models](#supported-models) · [Performance](#performance-and-memory) · [Launch arguments](#launch-arguments) · [Workflows](#generation-and-interface) · [Documentation](#documentation)
+
+## Highlights
+
+- **Modern models:** SD 1.x, SDXL, FLUX, Z-Image, Anima, Krea 2, Qwen-Image, MOSS-Image, Wan, and more, plus native Diffusers pages for Ideogram 4 and LTX-2.3.
+- **Unified memory:** shared model placement, offloading, prefetch, adaptive CUDA OOM recovery, and phase-aware text encoder, denoiser and VAE execution.
+- **Dynamic VRAM:** optional AIMDO/VBAR residency for eligible offloaded native weights, coordinated with the existing PyTorch allocator.
+- **Quantized inference:** native mixed-precision and GGUF loading, packed-weight kernels and bounded low-memory fallback paths.
+- **Generation workflow:** per-model presets, reference editing, prompt randomization, scheduled LoRA, infinite generation, resumable result delivery and mobile-friendly galleries.
+- **Upstream-friendly development:** Haoming's original file locations are retained; fork-specific implementations live in dedicated subsystem packages.
+
+## Supported models
+
+| Family | Available workflows / variants |
+| --- | --- |
+| Stable Diffusion | SD 1.x, SDXL, SDXL refiner; advanced SDXL prediction and noise schedules |
+| FLUX | FLUX.1, including Kontext; FLUX.2-Klein 4B and 9B, including reference editing (not FLUX.2-Dev) |
+| Z-Image | Z-Image family |
+| Anima | 2B, 2.9B and 3.8B; compatible edit/RGBA adapters and LLLite ControlNet |
+| Krea 2 | Image generation and Identity Edit with the required adapter |
+| Qwen-Image | Qwen-Image, Qwen-Image-Edit and Qwen-Image-2.1 |
+| MOSS-Image | MOSS-Image, JSON builder and adapter-based editing |
+| Lumina / Chroma / Mugen | Lumina-Image-2.0, Chroma1-HD and Mugen |
+| PiD 1.5 | Image upscaling for supported SDXL, Qwen, FLUX.1 and FLUX.2 variants; integrated post-generation upscale (not PixelDiT) |
+| Wan 2.2 | 14B text-to-video and image-to-video, first/last-frame input and high/low-noise refiner switching (not 5B) |
+| Ideogram 4 | Native Diffusers text-to-image; optional prompt upsampling |
+| LTX-2.3 | Native Diffusers text-to-video and image-to-video; optional audio and PrunaVAED decoder |
+
+Use the matching checkpoint, text encoder and VAE for each architecture. Edit variants may require specific LoRAs or model-path naming conventions. Some Anima 3.8B adapters require an additional extension.
+
+- [Download Models](https://github.com/Haoming02/sd-webui-forge-classic/wiki/Download-Models) — model files and matching components
+- [Inference References](https://github.com/Haoming02/sd-webui-forge-classic/wiki/Inference-References) — example parameters and workflows
+- [Reference editing and video instructions](docs/guides/INSTRUCTIONS.md) — Neo-specific usage
+
+Ideogram and LTX use separate native Diffusers pipelines, not Forge's standard checkpoint execution path. Their generic VAE, text-encoder, quantization and sampler controls are restricted accordingly. Model support does not imply that every model, resolution, frame count or checkpoint format fits in 8 GB VRAM.
 
 ## Installation
 
-0. Install **[git](https://git-scm.com/downloads)**
-1. Clone the Repo
-    ```bash
-    git clone https://github.com/Haoming02/sd-webui-forge-classic sd-webui-forge-neo --branch neo
-    ```
+### Windows
 
-2. Setup Python
+Install [Git](https://git-scm.com/downloads), a compatible GPU driver and Python 3.13 (or use [uv](https://docs.astral.sh/uv/getting-started/installation/) to install Python and create the virtual environment).
 
-<br>
+```bash
+git clone --branch neo https://github.com/Ariq139/sd-webui-forge-classic.git sd-webui-forge-neo
+cd sd-webui-forge-neo
+```
 
-<details>
-<summary>Recommended Method</summary>
+Optional uv environment setup:
 
-- Install **[uv](https://github.com/astral-sh/uv#installation)**
-- Set up **venv**
-    ```bash
-    cd sd-webui-forge-neo
-    uv venv venv --python 3.13 --seed
-    ```
-- Add the `--uv` flag to `webui-user.bat`
+```bash
+uv venv venv --python 3.13 --seed
+```
 
-</details>
+Run `webui-user.bat`. The launcher prepares the environment and installs the required packages. Open the local URL printed in the console (normally `http://127.0.0.1:7860`).
 
-<br>
+To use uv for dependency installation on Windows, add `--uv` to the launch arguments.
 
-<details>
-<summary>Deprecated Method</summary>
+### Linux
 
-- Install **[Python 3.13.12](https://www.python.org/downloads/release/python-31312/)**
-    - Remember to enable `Add Python to PATH`
+Install Git, uv and the appropriate GPU runtime/driver, then:
 
-</details>
+```bash
+git clone --branch neo https://github.com/Ariq139/sd-webui-forge-classic.git sd-webui-forge-neo
+cd sd-webui-forge-neo
+uv venv venv --python 3.13 --seed
+./webui-user.sh
+```
 
-<br>
+The Linux user script includes `--uv`. If using pip instead, remove that flag and configure a compatible Python environment.
 
-3. **(Optional)** Configure [Commandline](#commandline)
-4. Launch the WebUI via `webui-user.bat`
-5. During the first launch, it will automatically install all the requirements
-6. Once the installation is finished, the WebUI will start in a browser automatically
+**Platform notes:** the current launcher targets Python 3.13 and defaults to a CUDA 13.4 PyTorch build. Older NVIDIA GPUs and non-CUDA platforms may require a different PyTorch installation. See the upstream [Unix guide](https://github.com/Haoming02/sd-webui-forge-classic/wiki/Unix), [Extra Installations](https://github.com/Haoming02/sd-webui-forge-classic/wiki/Extra-Installations), and [Docker instructions](docker/README.md). Install [FFmpeg](https://ffmpeg.org/) for video export.
 
-<br>
+### Models and updates
 
-> [!Tip]
-> - For **AMD**, refer to <a href="https://github.com/CS1o/Stable-Diffusion-Info/wiki/Webui-Installation-Guides#amd-forge-neo-with-rocm"><ins>CS1o</ins> 's Guide</a>
-> - For **Linux** and **macOS**, refer to [Wiki](https://github.com/Haoming02/sd-webui-forge-classic/wiki/Unix)
-> - For **Docker** (`Nvidia` / `AMD`), refer to [Docker](docker/)
+| Folder | Files |
+| --- | --- |
+| `models/Stable-diffusion/` | Checkpoints, UNets, DiTs, complete native Diffusers model directories |
+| `models/text_encoder/` | External text encoders |
+| `models/VAE/` | VAEs and compatible optional decoders |
+| `models/Lora/` | LoRA adapters |
+| `models/ESRGAN/` | Upscalers |
 
-<br>
+Existing A1111 and ComfyUI model libraries can also be referenced through the supported model-path arguments. See the [workflow guide](docs/guides/INSTRUCTIONS.md) before mixing components.
 
-> [!Tip]
-> Check out [Extra Installations](https://github.com/Haoming02/sd-webui-forge-classic/wiki/Extra-Installations) for how to install `git`, `uv`, and `FFmpeg`
+Update a clean checkout with `git pull --ff-only` and restart the launcher. Preserve your custom launch arguments and settings when updating.
 
-<br>
+## Performance and memory
 
-## Attention Functions
+Neo selects compatible paths using the active device, GPU capability, VRAM, host RAM, runtime features, model layout and workload. The main development target is single-GPU inference, especially GPUs in the 8 GB class such as the RTX 3060 Ti.
 
-> [!Note]
-> The `--xformers`, `--flash`, and `--sage` args are only responsible for installing the packages, **not** whether its respective attention is used *(this also means you can remove them once the packages are successfully installed)*
+### Native memory and execution
 
-> [!Caution]
-> Do **not** just blindly install all of them <br>
-> Nowadays the native PyTorch `scaled_dot_product_attention` is usually as fast, and also more stable
+| Subsystem | Implemented features |
+| --- | --- |
+| Checkpoint loading | Metadata-first safetensors planning, consuming component loading, bounded direct reads, ordered/parallel pread, native quantization recognition and lower-peak GGUF conversion |
+| Text encoders | Selective CPU embedding rows for dense and supported packed tables, preserved embedding storage dtype, scoped placement, prefix reuse and guarded intermediate-layer shortcuts |
+| Denoisers | Adaptive group residency, bounded lookahead and reusable staging buffers, shared invariants, projection packing, eligible fused kernels and model-specific attention/MLP paths |
+| VAEs | Encode/decode phase placement, bounded batch retry, tiled execution, stripe-based blending, optional stage prefetch and direct CPU pixel output |
+| LoRA | Bounded merge workspaces, activation-space execution for eligible adapters, request-scoped caching, scheduled/randomized adapter support and revision-aware invalidation |
+| Model transitions | Shared cache invalidation, transfer ownership, safe teardown, CPU-initial checkpoint retry and adaptive placement recovery |
 
-**Forge Neo** tries to import the packages and automatically choose the first available attention function in the following order:
+The automatic profile includes established guarded optimizations. Newer paths such as stage prefetch, expanded residency, tiled workspaces, graph capture and optional kernels are admitted individually by the experimental profile. Unsupported layouts and execution modes retain ordinary implementations.
 
-1. `SageAttention`
-2. `FlashAttention`
-3. `xformers`
-4. `PyTorch`
-5. `Basic`
+### Adaptive CUDA OOM recovery
 
-> [!Tip]
-> To skip a specific attention, add the respective disable arg such as `--disable-sage`
+Recovery is shared across eligible native model loading and conditioning paths rather than tied to one architecture. The retry budget considers model/request geometry, observed workspace usage, failed allocation size and live memory accounting, including reclaimable AIMDO pages. It preserves required reserve floors rather than imposing a universal 4 GiB workspace.
 
-<br>
+Eligible allocation failures receive bounded cleanup and a conservative retry. Failed sampling is **not** automatically restarted; unsafe extension, mutable-adapter and distributed paths retain their existing restrictions. Fatal CUDA context or uncertain transfer-ownership errors are surfaced rather than treated as ordinary recoverable OOMs.
 
-## Issues & Requests
+### AIMDO / Dynamic VRAM
 
-- **Issues** about removed features will simply be ignored
-- **Issues** that is obviously user-error will simply be ignored
-- **Issues** regarding **AMD** GPU will simply be ignored
-- **Issues** running non-official models will simply be ignored
-    - do not just randomly download every single finetune/quant you find
-- **Issues** about 3rd-party Extensions will simply be ignored
-    - extension should support the UI, not the other way around
-- **Issues** caused by [StabilityMatrix](https://github.com/LykosAI/StabilityMatrix) will simply be ignored
-    - only open an Issue if you can reproduce it on a clean install following the official [Installation](#installation) instruction
+`--aimdo` enables an optional VBAR residency manager for eligible CPU-offloaded native weights. It maps and reuses resident pages on demand, reclaims idle mappings under pressure, and retires mappings safely on model changes. Fully resident weights and unsupported layouts continue through the normal backend.
 
-> [!Caution]
-> - If you post **NSFW** images/videos, you will immediately be banned
->     - the sole discretion is on me ; if you are unsure, just generate `cats` and `dogs`...
+Requirements: a compatible single NVIDIA CUDA device, PyTorch 2.8+, CUDA 12.8+, and an audited `comfy-aimdo` 0.6.x release. The documented version is 0.6.2.
 
-<hr>
+Install into the existing Forge virtual environment:
 
-> [!Tip]
-> Check out the [Wiki](https://github.com/Haoming02/sd-webui-forge-classic/wiki) & [FAQ](https://github.com/Haoming02/sd-webui-forge-classic/issues/414)
+**Windows**
 
-<br>
+```bat
+venv\Scripts\python.exe -m pip install comfy-aimdo==0.6.2
+```
 
-<p align="center">
-Special thanks to <b>AUTOMATIC1111</b>, <b>lllyasviel</b>, and <b>comfyanonymous</b>, <b>kijai</b>, <b>city96</b>, <br>
-along with the rest of the contributors, <br>
-for their invaluable efforts in the open-source image generation community
-</p>
+**Linux**
 
-<br>
+```bash
+venv/bin/python -m pip install comfy-aimdo==0.6.2
+```
 
-<p align="right">
-<sub><i>
-Buy me a <a href="https://ko-fi.com/Haoming">Coffee</a> ☕~
-</i></sub>
-<br>
-<sub><i>
-<a href="https://paypal.me/hmgamingdonation">PayPal</a> me 💳~
-</i></sub>
-</p>
+AIMDO is not a mandatory dependency. Startup performs a real device feasibility probe; if the package or supported runtime is unavailable, Forge falls back to its native memory path. Successful admission does not guarantee a performance improvement. VBAR pages still use physical VRAM, and CPU source weights still consume host memory.
+
+[Detailed AIMDO implementation and limitations](docs/architecture/BATCH_E_AIMDO.md)
+
+### Quantization and compute
+
+- GGUF and native mixed precision, including supported FP8, MXFP8, NVFP4, INT8, ConvRot, AWQ W4A16 and asymmetric W4A8 layouts. Supported kernels and fallbacks depend on the exact format and GPU.
+- Bounded packed-weight decoding and linear fallbacks reduce large intermediate allocations without requiring a checkpoint conversion.
+- Native PyTorch SDPA and optional SageAttention, FlashAttention, xformers, Comfy-Kitchen and Triton paths.
+- Optional FP8 VAE **weight storage** precision, with computation in the selected VAE compute dtype.
+- Optional multi-GPU replication/sharding, separate text encoder/VAE devices, and experimental parallel CFG/batch execution. Single-device optimizations are not universally available in distributed mode.
+- Legacy Nunchaku/SVDQ support is deprecated; it is not the focus of the new native memory paths.
+
+Precision selection remains explicit. Optimizations that change kernel or batch shapes may change floating-point rounding. No universal speedup, VRAM saving, or bitwise parity is claimed.
+
+## Launch arguments
+
+The repository's user launch scripts enable the recommended experimental configuration:
+
+**Windows — `webui-user.bat`**
+
+```bat
+set COMMANDLINE_ARGS=--experimental --aimdo --pynvml --cuda-allocator native
+```
+
+**Linux — `webui-user.sh`**
+
+```bash
+export COMMANDLINE_ARGS="--uv --experimental --aimdo --pynvml --cuda-allocator native"
+```
+
+| Argument | Purpose |
+| --- | --- |
+| `--experimental` | Admit compatible newer memory and execution optimizations |
+| `--aimdo` | Opt in to optional VBAR weight residency |
+| `--pynvml` | NVIDIA physical VRAM telemetry |
+| `--cuda-allocator native` | Explicit native PyTorch CUDA allocator |
+| `--disable-auto-performance` | Disable automatic performance optimizations for troubleshooting |
+| `--residency-plan PATH` | Optional checkpoint-specific trace-guided residency |
+| `--cuda-allocator async` / `expandable` | Alternative allocator overrides; choose only one |
+| `--multi-gpu [CUDA_ID]` | Request a second CUDA device |
+| `--text-enc-device DEVICE` / `--vae-device DEVICE` | Explicit component placement |
+
+For troubleshooting, first remove `--experimental` and `--aimdo`. Leaving performance flags unset uses the automatic profile. For a baseline comparison, also add `--disable-auto-performance`. Keep only the installer and platform-specific arguments you need.
+
+Additional **opt-in experiments** (not enabled by the bundled user scripts):
+
+- `--experimental-resident-stage-graphs` — additional supported resident block graphs.
+- `--experimental-staged-weight-graphs` — bounded fixed-address staged graphs; requires the resident stage graph option and experimental profile.
+- `--experimental-complex-adapter-bypass` — alternative factorized LoHa/LoKr execution.
+- `--enable-triton-backend` — supported Comfy-Kitchen and GGUF kernels.
+- `--experimental-gds-checkpoint` — optional Linux GPU-direct checkpoint reads with KvikIO/cuFile.
+
+Do not enable every experimental backend indiscriminately. Use `python launch.py --help` in the Forge environment for the complete current argument list. Legacy performance switches may be accepted as compatibility aliases; the automatic policy now manages most per-feature budgets.
+
+[Performance profiles and hardware admission](docs/performance/single_gpu_performance.md)
+
+## Generation and interface
+
+- **Presets:** save checkpoint, modules and generation parameters per architecture, with multiple custom presets for a model family.
+- **Reference/edit workflows:** ImageStitch Integrated, multiple image inputs, reference resize controls and model-specific edit adapters.
+- **Prompt Randomizer:** nested choices, weighted/numbered selection, local wildcards, preset insertion and per-image LoRA randomization. [Syntax and examples](extensions-builtin/sd_forge_prompt_randomizer/README.md).
+- **LoRA Control:** scheduled strengths using `<lora:name:[w1@t1,w2@t2]>` with on-the-fly LoRA.
+- **Batch and infinite generation:** memory-aware batch planning, bounded gallery/grid handling, optional prompt lookahead, and stop-after-current-batch controls where supported.
+- **Workspace recovery:** browser-local workspace persistence, private task recovery, completed-image delivery, and paged or full galleries. Recovery data is bounded, expires, and does not survive a server restart.
+- **Live previews:** normal Haoming-style results or a separate completed-images gallery, overall/current-batch progress and reduced redundant polling.
+- **Settings and Extra Networks:** Gradio 5.29, searchable collapsible settings, model/LoRA list and card views, filtering, metadata editing and preset-aware model grouping.
+- **Integrated tools:** ControlNet/LLLite, region and union variants, Spectrum with Forecast Cache, PiD upscale, MultiDiffusion, Hires fix, refiner, inpainting, Extras and checkpoint merging.
+
+The native Ideogram and LTX workflows have their own limits; not every standard generation control or extension applies. Neo retains upstream API/import compatibility where supported, but third-party extension compatibility is not guaranteed. Inherited removals such as SD2/SD3, Forge Spaces, Hypernetworks, textual-inversion training, bitsandbytes and DirectML remain outside the supported scope.
+
+## Documentation
+
+| Guide | Description |
+| --- | --- |
+| [General instructions](docs/guides/INSTRUCTIONS.md) | Model folders, editing and video workflows |
+| [Edit models](docs/guides/EDIT_MODELS.md) | Reference-based image generation |
+| [Ideogram 4](docs/guides/IDEOGRAM4.md) | Native image pipeline |
+| [LTX-2.3 video](docs/guides/LTX_VIDEO.md) | Native video pipeline and optional decoder |
+| [Automatic memory safeguards](docs/performance/automatic_memory_safeguards.md) | Guarded memory behavior |
+| [Single-GPU performance](docs/performance/single_gpu_performance.md) | Profiles, flags and validation |
+| [AIMDO / VBAR](docs/architecture/BATCH_E_AIMDO.md) | Runtime integration and ownership |
+| [Unified memory roadmap](docs/development/unified_memory_roadmap_progress.md) | Batch A–E implementation history |
+| [Architecture and relocation map](docs/architecture/module_map.md) | Upstream-compatible package layout |
+| [Upstream synchronization](docs/development/upstream_merge_2026_12_30.md) | Most recent merged Haoming changes and conflict resolutions |
+
+### Project structure
+
+```text
+backend/            Inference, model loading, kernels, memory and execution
+modules/            Generation, application, UI and API integration
+modules_forge/      Forge initialization and native pipeline integrations
+extensions-builtin/ Bundled generation and postprocessing extensions
+javascript/         Browser UI and workspace logic
+docs/               Guides, architecture, performance and validation
+tools/              Benchmarks, diagnostics and maintenance
+tests/              Regression fixtures
+```
+
+Fork-specific code is grouped under subsystem packages while upstream-owned paths remain intact. Legacy moved-module imports resolve to canonical implementations rather than separate copies of runtime state.
+
+## Development status and reporting issues
+
+This fork contains active experimental work. Batch A–E and AIMDO implementations are present, but full RTX 3060 Ti acceptance, cross-model numerical parity, extension coverage and performance benchmarks remain outstanding. Earlier AIMDO GPU feasibility checks were reported on an RTX 4050 Laptop GPU; they do not establish target-GPU or full-pipeline performance. The recent upstream merge was source-reviewed, not runtime-validated.
+
+When reporting a problem, include the commit, GPU/VRAM, driver, PyTorch version, model and component formats, launch arguments, generation settings and complete traceback. Compare against the automatic profile with AIMDO disabled when investigating experimental-path failures. Use this fork's [issue tracker](https://github.com/Ariq139/sd-webui-forge-classic/issues) for fork-specific regressions.
+
+## Credits and license
+
+Based on [Haoming02's Forge Neo](https://github.com/Haoming02/sd-webui-forge-classic), [lllyasviel's Stable Diffusion WebUI Forge](https://github.com/lllyasviel/stable-diffusion-webui-forge), and [AUTOMATIC1111's Stable Diffusion WebUI](https://github.com/AUTOMATIC1111/stable-diffusion-webui). Thanks to ComfyUI, Comfy-Org, kijai, city96, and the open-source model, kernel and extension contributors whose work powers these integrations.
+
+See [LICENSE](LICENSE) for repository licensing. Models, optional native packages and extensions may have their own licenses.
