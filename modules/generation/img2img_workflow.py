@@ -75,12 +75,13 @@ def preview_selection(image, mask, *, invert=False, only_masked=True, width=None
         raise ValueError("Select an inpainting mode to preview a mask.")
     effective = ImageOps.invert(mask) if invert else mask
     coverage = effective.histogram()[255] * 100 / (effective.width * effective.height)
-    preview = image.convert("RGB")
+    preview = image.copy()
     preview.thumbnail((preview_side, preview_side), Image.Resampling.LANCZOS)
+    preview = preview.convert("RGB")
     selection = effective.resize(preview.size, Image.Resampling.NEAREST).point(lambda value: 115 if value else 0)
     overlay = Image.composite(Image.new("RGB", preview.size, (255, 45, 45)), preview, selection)
     area = "Only masked: the selected crop is sampled, then pasted back into the source image." if only_masked else "Whole picture: the image is sampled at the requested output size."
-    geometry = f" Sampling size {int(width)} × {int(height)}." if width and height else ""
+    geometry = f" Requested sampling size {int(width)} × {int(height)}." if width and height else ""
     return overlay, f"Source {image.width} × {image.height}; selected {coverage:.1f}% before mask blur. {area}{geometry}"
 
 

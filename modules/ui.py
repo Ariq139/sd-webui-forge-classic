@@ -247,7 +247,8 @@ def create_ui():
                                 with gr.Column(elem_id="txt2img_column_batch"):
                                     batch_count = gr.Slider(minimum=0, maximum=128, step=1, label="Batch Count", info="0 = infinite", value=1, elem_id="txt2img_batch_count")
                                     batch_size = gr.Slider(minimum=1, maximum=8, step=1, label="Batch Size", value=1, elem_id="txt2img_batch_size")
-                                    ui_generation_workflow.build_shared_video("txt2img", batch_size)
+                        if opts.dimensions_and_batch_together:
+                            ui_generation_workflow.build_shared_video("txt2img", batch_size)
 
                     elif category == "cfg":
                         with gr.Row():
@@ -323,8 +324,8 @@ def create_ui():
                             with FormRow(elem_id="txt2img_column_batch"):
                                 batch_count = gr.Slider(minimum=0, maximum=128, step=1, label="Batch Count", info="0 = infinite", value=1, elem_id="txt2img_batch_count")
                                 batch_size = gr.Slider(minimum=1, maximum=8, step=1, label="Batch Size", value=1, elem_id="txt2img_batch_size")
-                                ui_generation_workflow.build_shared_video("txt2img", batch_size)
                                 batch_size.do_not_save_to_config = True
+                            ui_generation_workflow.build_shared_video("txt2img", batch_size)
 
                     elif category == "override_settings":
                         with FormRow(elem_id="txt2img_override_settings_row") as row:
@@ -533,22 +534,22 @@ def create_ui():
 
                             with gr.TabItem("img2img", id="img2img_image", elem_id="img2img_img2img_tab") as tab_img2img:
                                 gr.Markdown("**1. Add an image** · Describe the desired result in the prompt. For local edits, send the image to Inpaint.")
-                                init_img = ForgeCanvas(elem_id="img2img_image", no_scribbles=True)
+                                init_img = ForgeCanvas(elem_id="img2img_image", no_scribbles=True, reset_drawing_on_source_change=True)
                                 add_copy_image_controls("img2img", init_img)
 
                             with gr.TabItem("Sketch", id="img2img_sketch", elem_id="img2img_img2img_sketch_tab") as tab_sketch:
                                 gr.Markdown("Draw rough colors or shapes over the source; the whole resulting sketch is used as input.")
-                                sketch = ForgeCanvas(elem_id="img2img_sketch", scribble_color=opts.img2img_sketch_default_brush_color)
+                                sketch = ForgeCanvas(elem_id="img2img_sketch", scribble_color=opts.img2img_sketch_default_brush_color, reset_drawing_on_source_change=True)
                                 add_copy_image_controls("sketch", sketch)
 
                             with gr.TabItem("Inpaint", id="inpaint", elem_id="img2img_inpaint_tab", visible=opts.forge_preset != "ltx2") as tab_inpaint:
-                                gr.Markdown("**1. Paint the area to edit** · Brush over the target; use Shift to erase, undo to correct, or reset to clear the mask. Describe the replacement in the prompt.")
-                                init_img_with_mask = ForgeCanvas(elem_id="img2maskimg", contrast_scribbles=opts.img2img_inpaint_mask_high_contrast, scribble_color=opts.img2img_inpaint_mask_brush_color, scribble_color_fixed=True, scribble_alpha=opts.img2img_inpaint_mask_scribble_alpha, scribble_alpha_fixed=True, scribble_softness_fixed=True)
+                                gr.Markdown("**1. Paint the area to edit** · Brush over the target; use the Eraser button or Shift to erase, undo to correct, or reset to clear the mask. Describe the replacement in the prompt.")
+                                init_img_with_mask = ForgeCanvas(elem_id="img2maskimg", contrast_scribbles=opts.img2img_inpaint_mask_high_contrast, scribble_color=opts.img2img_inpaint_mask_brush_color, scribble_color_fixed=True, scribble_alpha=opts.img2img_inpaint_mask_scribble_alpha, scribble_alpha_fixed=True, scribble_softness_fixed=True, reset_drawing_on_source_change=True)
                                 add_copy_image_controls("inpaint", init_img_with_mask)
 
                             with gr.TabItem("Inpaint sketch", id="inpaint_sketch", elem_id="img2img_inpaint_sketch_tab", visible=opts.forge_preset != "ltx2") as tab_inpaint_color:
                                 gr.Markdown("Paint replacement colors and shapes; the painted area becomes the mask with the existing sketch dilation.")
-                                inpaint_color_sketch = ForgeCanvas(elem_id="inpaint_sketch", scribble_color=opts.img2img_inpaint_sketch_default_brush_color)
+                                inpaint_color_sketch = ForgeCanvas(elem_id="inpaint_sketch", scribble_color=opts.img2img_inpaint_sketch_default_brush_color, reset_drawing_on_source_change=True)
                                 add_copy_image_controls("inpaint_sketch", inpaint_color_sketch)
 
                             with gr.TabItem("Inpaint upload", id="inpaint_upload", elem_id="img2img_inpaint_upload_tab", visible=opts.forge_preset != "ltx2") as tab_inpaint_upload:
@@ -585,7 +586,7 @@ def create_ui():
 
                         def copyCanvas_img2img(background, foreground, source):
                             if background is None:
-                                return gr.skip(), gr.skip()
+                                raise gr.Error("Add a source image before sending it to another mode.")
                             if source in (1, 3) and foreground is not None:
                                 if background.size != foreground.size:
                                     raise gr.Error("The drawing and source sizes differ. Clear the drawing before copying.")
@@ -600,7 +601,7 @@ def create_ui():
                                 inputs = [elem.background, elem.foreground],
                                 outputs = [copy_image_destinations[name].background, copy_image_destinations[name].foreground],
                                 show_progress = "hidden",
-                            ).then(fn=None, _js=f"switch_to_{name.replace(' ', '_')}", queue=False)
+                            ).success(fn=None, _js=f"switch_to_{name.replace(' ', '_')}", queue=False)
 
                         with FormRow():
                             resize_mode = gr.Radio(label="Resize Mode", elem_id="resize_mode", choices=["Just Resize", "Crop and Resize", "Resize and Fill", "Latent Upscale", "Preserve Aspect Ratio"], type="index", value="Crop and Resize")
@@ -657,7 +658,8 @@ def create_ui():
                                 with gr.Column(elem_id="img2img_column_batch"):
                                     batch_count = gr.Slider(minimum=0, maximum=128, step=1, label="Batch Count", info="0 = infinite", value=1, elem_id="img2img_batch_count")
                                     batch_size = gr.Slider(minimum=1, maximum=8, step=1, label="Batch Size", value=1, elem_id="img2img_batch_size")
-                                    ui_generation_workflow.build_shared_video("img2img", batch_size)
+                        if opts.dimensions_and_batch_together:
+                            ui_generation_workflow.build_shared_video("img2img", batch_size)
 
                     elif category == "denoising":
                         denoising_strength = gr.Slider(minimum=0.0, maximum=1.0, step=0.01, label="Denoising Strength", value=0.6, elem_id="img2img_denoising_strength")
@@ -680,8 +682,8 @@ def create_ui():
                             with FormRow(elem_id="img2img_column_batch"):
                                 batch_count = gr.Slider(minimum=0, maximum=128, step=1, label="Batch Count", info="0 = infinite", value=1, elem_id="img2img_batch_count")
                                 batch_size = gr.Slider(minimum=1, maximum=8, step=1, label="Batch Size", value=1, elem_id="img2img_batch_size")
-                                ui_generation_workflow.build_shared_video("img2img", batch_size)
                                 batch_size.do_not_save_to_config = True
+                            ui_generation_workflow.build_shared_video("img2img", batch_size)
 
                     elif category == "override_settings":
                         with FormRow(elem_id="img2img_override_settings_row") as row:
@@ -722,12 +724,16 @@ def create_ui():
             def check_current_mask(mode, *values):
                 from modules.generation.img2img_workflow import prepare_input, preview_selection, source_pair
                 from modules import images
-                *sources, invert, only_masked, w, h = values
+                *sources, invert, only_masked, w, h, scale_mode, factor, resize = values
                 try:
                     if mode not in (2, 3, 4):
                         raise ValueError("Select an inpaint tab first.")
                     source, foreground = source_pair(mode, *sources)
                     image, mask = prepare_input(mode, source, foreground, invert=bool(invert), fix_image=images.fix_image)
+                    if scale_mode == 1:
+                        if only_masked or resize >= 4:
+                            raise ValueError("Use Resize to for Only masked or Preserve Aspect Ratio; otherwise choose Whole picture and another resize mode.")
+                        w, h = sRound(image.width * factor), sRound(image.height * factor)
                     preview, message = preview_selection(image, mask, invert=bool(invert), only_masked=bool(only_masked), width=w, height=h)
                     return gr.update(value=preview, visible=True), message
                 except ValueError as error:
@@ -735,11 +741,12 @@ def create_ui():
 
             check_mask.click(
                 fn=check_current_mask,
-                js="(...args) => {const mode = forgeImg2imgModes.indexOf(forgeSelectedTabId('mode_img2img')); if (mode >= 0) args[0] = mode; return args;}",
+                js="(...args) => {const mode = forgeImg2imgModes.indexOf(forgeSelectedTabId('mode_img2img')); if (mode >= 0) args[0] = mode; const resize = forgeSelectedTabId('img2img_tabs_resize'); if (resize === 'to' || resize === 'by') args[args.length - 3] = resize === 'by' ? 1 : 0; return args;}",
                 inputs=[img2img_selected_tab, init_img.background, sketch.background, sketch.foreground,
                         init_img_with_mask.background, init_img_with_mask.foreground,
                         inpaint_color_sketch.background, inpaint_color_sketch.foreground,
-                        init_img_inpaint, init_mask_inpaint, inpainting_mask_invert, inpaint_full_res, width, height],
+                        init_img_inpaint, init_mask_inpaint, inpainting_mask_invert, inpaint_full_res, width, height,
+                        selected_scale_tab, scale_by, resize_mode],
                 outputs=[mask_preview, mask_status], queue=False, show_progress="hidden", api_name=False,
             )
             inpaint_full_res.change(lambda only: gr.update(visible=bool(only)), inputs=[inpaint_full_res],

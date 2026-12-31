@@ -48,8 +48,15 @@ class ForgeCanvas {
         scribbleAlphaFixed = false,
         scribbleSoftness = 0,
         scribbleSoftnessFixed = false,
+        resetDrawingOnSourceChange = false,
     ) {
-        this.gradio_config = gradio_config;
+        this.resetDrawingOnSourceChange = resetDrawingOnSourceChange;
+        this.sourceRevision = 0;
+        this.drawingRevision = 0;
+        this.uploadRevision = 0;
+        this.loadingSource = false;
+        this.pendingDrawing = undefined;
+        this.eraseMode = false;
         this.uuid = uuid;
 
         this.no_upload = no_upload;
@@ -232,6 +239,21 @@ class ForgeCanvas {
         resetButton.addEventListener("click", () => {
             self.resetImage();
         });
+        if (self.resetDrawingOnSourceChange && !self.no_scribbles) {
+            resetButton.title = "Clear drawing / mask (Ctrl+X)";
+            const erase = document.createElement("button");
+            erase.type = "button";
+            erase.className = "forge-btn";
+            erase.title = "Toggle eraser; Shift also temporarily erases";
+            erase.textContent = "Eraser: off";
+            erase.setAttribute("aria-pressed", "false");
+            erase.addEventListener("click", () => {
+                self.eraseMode = !self.eraseMode;
+                erase.textContent = self.eraseMode ? "Eraser: on" : "Eraser: off";
+                erase.setAttribute("aria-pressed", String(self.eraseMode));
+            });
+            resetButton.after(erase);
+        }
 
         undoButton.addEventListener("click", () => {
             self.undo();
@@ -265,7 +287,7 @@ class ForgeCanvas {
         });
 
         drawingCanvas.addEventListener("pointerdown", (e) => {
-            if (!self.img || e.button !== 0 || self.no_scribbles) return;
+            if (!self.img || self.loadingSource || e.button !== 0 || self.no_scribbles) return;
             e.preventDefault();
             drawingCanvas.setPointerCapture(e.pointerId);
             self.drawing = true;
@@ -530,7 +552,7 @@ class ForgeCanvas {
         ctx.lineJoin = "round";
         ctx.lineWidth = (this.scribbleWidth / (this.scribbleWidthConsistent ? this.imgScale : 1.0)) * 4;
 
-        if (this.scribbleAlpha <= 0) {
+        if (this.eraseMode || this.scribbleAlpha <= 0) {
             ctx.globalCompositeOperation = "destination-out";
             ctx.globalAlpha = 1.0;
             ctx.stroke();
@@ -583,9 +605,10 @@ class ForgeCanvas {
 
     handleFileUpload(file) {
         if (file && !this.no_upload) {
+            const revision = ++this.uploadRevision;
             const reader = new FileReader();
             reader.onload = (e) => {
-                this.loadImage(e.target.result);
+                if (revision === this.uploadRevision) this.loadImage(e.target.result, true);
             };
             reader.readAsDataURL(file);
         }
@@ -603,63 +626,101 @@ class ForgeCanvas {
         }
     }
 
-    loadImage(base64) {
-        if (typeof this.gradio_config !== "undefined") {
-            if (!this.gradio_config.version.startsWith("4.")) return;
-        } else {
+    loadImage(base64, freshUpload = false) {
+        // The canvas binds to native textareas, including Gradio 5. The
+        // old Gradio-4-only version check prevented uploads on newer UIs.
+        const revision = ++this.sourceRevision;
+        ++this.drawingRevision;
+        if (!freshUpload) ++this.uploadRevision;
+        this.drawing = false;
+        this.loadingSource = Boolean(base64);
+        const binding = this.foreground_gradio_bind;
+        this.pendingDrawing = !freshUpload && binding.target.value !== binding.previousValue
+            ? binding.target.value : undefined;
+        const canvas = this.drawingCanvas_;
+
+        const resetHistory = () => {
+            this.history = [];
+            this.historyIndex = -1;
+        };
+
+        if (!base64) {
+            this.img = null;
+            this.orgWidth = this.orgHeight = 1;
+            canvas.width = canvas.height = 1;
+            resetHistory();
+            this.pendingDrawing = undefined;
+            this.adjustInitialPositionAndScale();
+            this.drawImage();
+            this.updateBackgroundImageData();
+            this.saveState();
+            document.getElementById(`imageInput_${this.uuid}`).value = null;
+            document.getElementById(`uploadHint_${this.uuid}`).style.display = this.no_upload ? "none" : "inline-block";
             return;
         }
 
         const image = new Image();
         image.onload = () => {
+            if (revision !== this.sourceRevision) return;
             this.img = base64;
             this.orgWidth = image.width;
             this.orgHeight = image.height;
-            const canvas = document.getElementById(`drawingCanvas_${this.uuid}`);
-            if (canvas.width !== image.width || canvas.height !== image.height) {
+            const changedSize = canvas.width !== image.width || canvas.height !== image.height;
+            if (changedSize || this.resetDrawingOnSourceChange) {
                 canvas.width = image.width;
                 canvas.height = image.height;
+                resetHistory();
             }
             this.adjustInitialPositionAndScale();
             this.drawImage();
-            this.updateBackgroundImageData();
+            // Use the already decoded image, not a second asynchronous
+            // <img> element whose pixels may still belong to the old source.
+            this.updateBackgroundImageData(image);
+            const pending = this.pendingDrawing;
+            this.pendingDrawing = undefined;
+            this.loadingSource = false;
             this.saveState();
-            this.updateUndoRedoButtons();
+            if (pending) this.loadDrawing(pending);
             document.getElementById(`imageInput_${this.uuid}`).value = null;
             document.getElementById(`uploadHint_${this.uuid}`).style.display = "none";
         };
-
-        if (base64) {
-            image.src = base64;
-        } else {
-            this.img = null;
-            const canvas = document.getElementById(`drawingCanvas_${this.uuid}`);
-            canvas.width = 1;
-            canvas.height = 1;
-            this.adjustInitialPositionAndScale();
-            this.drawImage();
-            this.saveState();
-            this.updateUndoRedoButtons();
-        }
+        image.onerror = () => {
+            if (revision !== this.sourceRevision) return;
+            this.loadingSource = false;
+            this.pendingDrawing = undefined;
+        };
+        image.src = base64;
     }
 
     loadDrawing(base64) {
+        if (this.loadingSource) {
+            this.pendingDrawing = base64;
+            return;
+        }
+        const revision = ++this.drawingRevision;
+        const sourceRevision = this.sourceRevision;
+        const canvas = this.drawingCanvas_;
+        const ctx = canvas.getContext("2d");
+        if (!this.img) return;
+        if (!base64) {
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            this.saveState();
+            return;
+        }
         const image = new Image();
         image.onload = () => {
-            const canvas = document.getElementById(`drawingCanvas_${this.uuid}`);
-            const ctx = canvas.getContext("2d");
+            if (revision !== this.drawingRevision || sourceRevision !== this.sourceRevision) return;
+            // The drawing is always in source-image coordinates. A late
+            // drawing for a different image must not be applied silently.
+            if (image.width !== canvas.width || image.height !== canvas.height) {
+                this.updateDrawingData();
+                return;
+            }
             ctx.clearRect(0, 0, canvas.width, canvas.height);
             ctx.drawImage(image, 0, 0);
             this.saveState();
         };
-        if (base64) {
-            image.src = base64;
-        } else {
-            const canvas = document.getElementById(`drawingCanvas_${this.uuid}`);
-            const ctx = canvas.getContext("2d");
-            ctx.clearRect(0, 0, canvas.width, canvas.height);
-            this.saveState();
-        }
+        image.src = base64;
     }
 
     isInsideImage(x, y) {
@@ -713,19 +774,8 @@ class ForgeCanvas {
     }
 
     removeImage() {
-        this.img = null;
-        const image = document.getElementById(`image_${this.uuid}`);
-        const canvas = document.getElementById(`drawingCanvas_${this.uuid}`);
-        const ctx = canvas.getContext("2d");
-        ctx.clearRect(0, 0, canvas.width, canvas.height);
-        image.src = "";
-        image.style.width = "0";
-        image.style.height = "0";
-        this.saveState();
-        if (!this.no_upload) {
-            document.getElementById(`uploadHint_${this.uuid}`).style.display = "inline-block";
-        }
-        this.loadImage(null);
+        ++this.uploadRevision;
+        this.loadImage(null, true);
     }
 
     saveState() {
@@ -776,12 +826,12 @@ class ForgeCanvas {
         redoButton.style.opacity = redoButton.disabled ? "0.5" : "1";
     }
 
-    updateBackgroundImageData() {
+    updateBackgroundImageData(decodedImage = null) {
         if (!this.img) {
             this.background_gradio_bind.set_value("");
             return;
         }
-        const image = document.getElementById(`image_${this.uuid}`);
+        const image = decodedImage || document.getElementById(`image_${this.uuid}`);
         const tempCanvas = this.temp_canvas;
         const tempCtx = tempCanvas.getContext("2d");
         tempCanvas.width = this.orgWidth;
