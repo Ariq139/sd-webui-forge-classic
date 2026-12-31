@@ -6,7 +6,7 @@ from math import isfinite
 from pathlib import Path
 
 import gradio as gr
-from PIL import Image, ImageFilter, ImageOps, UnidentifiedImageError
+from PIL import Image, ImageOps, UnidentifiedImageError
 
 import modules.processing as processing
 import modules.scripts
@@ -14,6 +14,7 @@ import modules.shared as shared
 from modules import conditioning_batch, images
 from modules.generation.batch.batch_gallery import BatchGallery
 from modules.generation.batch.grid_policy import grid_request_scope
+from modules.generation.img2img_workflow import prepare_input, source_pair
 from modules.infotext_utils import (
     create_override_settings_dict,
     parse_generation_parameters,
@@ -242,32 +243,14 @@ def img2img_function(id_task: str, request: gr.Request, mode: int, prompt: str, 
     image = None
     mask = None
 
-    if mode == 0:  # img2img
-        image = init_img
-        mask = None
-    elif mode == 1:  # img2img sketch
-        mask = None
-        image = Image.alpha_composite(sketch, sketch_fg)
-    elif mode == 2:  # inpaint
-        image = init_img_with_mask
-        mask = init_img_with_mask_fg.getchannel("A").convert("L")
-        mask = Image.merge("RGBA", (mask, mask, mask, Image.new("L", mask.size, 255)))
-    elif mode == 3:  # inpaint sketch
-        image = Image.alpha_composite(inpaint_color_sketch, inpaint_color_sketch_fg)
-        mask = inpaint_color_sketch_fg.getchannel("A").convert("L")
-        short_side = min(mask.size)
-        dilation_size = int(0.015 * short_side) * 2 + 1
-        mask = mask.filter(ImageFilter.MaxFilter(dilation_size))
-        mask = Image.merge("RGBA", (mask, mask, mask, Image.new("L", mask.size, 255)))
-    elif mode == 4:  # inpaint upload mask
-        image = init_img_inpaint
-        mask = init_mask_inpaint
-
-    if mask and isinstance(mask, Image.Image):
-        mask = mask.point(lambda v: 255 if v > 128 else 0)
-
-    image = images.fix_image(image)
-    mask = images.fix_image(mask)
+    if not is_batch:
+        if opts.forge_preset == "ltx2" and mode not in (0, 1):
+            raise ValueError("LTX image-to-video uses img2img or Sketch; inpainting masks are not supported.")
+        source, drawing = source_pair(mode, init_img, sketch, sketch_fg, init_img_with_mask,
+                                      init_img_with_mask_fg, inpaint_color_sketch, inpaint_color_sketch_fg,
+                                      init_img_inpaint, init_mask_inpaint)
+        image, mask = prepare_input(mode, source, drawing, invert=bool(inpainting_mask_invert),
+                                    fix_image=images.fix_image)
 
     if opts.forge_preset == "ltx2":
         if is_batch or requested_n_iter != 1:
@@ -316,10 +299,12 @@ def img2img_function(id_task: str, request: gr.Request, mode: int, prompt: str, 
         processing.logger.warning("Resize by 4x is recommended for PiD")
 
     if selected_scale_tab == 1 and not is_batch:
-        assert image, 'Failed to "Resize by" because no input image is provided'
-        assert resize_mode < 4, '"Preserve Aspect Ratio" does not support "Resize by"'
-        if mode in (2, 3, 4):
-            assert not inpaint_full_res, '"Only masked" does not support "Resize by"'
+        if image is None:
+            raise ValueError("Add a source image before using Resize by.")
+        if resize_mode >= 4:
+            raise ValueError("Use Resize to with Preserve Aspect Ratio, or select a different resize mode.")
+        if mode in (2, 3, 4) and inpaint_full_res:
+            raise ValueError("Only masked uses the width and height as crop sampling resolution. Select Resize to, or choose Whole picture to use Resize by.")
 
         width = sRound(image.width * scale_by)
         height = sRound(image.height * scale_by)
