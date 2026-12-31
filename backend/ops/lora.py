@@ -5,6 +5,7 @@ import torch.nn.functional as functional
 from backend import memory_management
 from backend.sampling.invariant_cache import cached_adapter_cast
 from backend.performance import record_region
+from backend.performance.performance_profile import feature_value
 
 _activation_lora_logged = False
 
@@ -14,7 +15,7 @@ def activation_space_lora_patches(weight_functions, bias_functions, in_features,
     global _activation_lora_logged
     from backend.args import args
 
-    if not args.activation_space_lora or not weight_functions or bias_functions:
+    if not feature_value(args, "activation_space_lora") or not weight_functions or bias_functions:
         return None
 
     from backend.patcher.base import LowVramPatch, OnlineLoRAPatch
@@ -84,7 +85,7 @@ def native_weight_only_int8(layer):
 def mixed_int8_activation_lora(layer):
     """Audit the native weight-only INT8 path for packing and fusion."""
     from backend.args import args
-    if not args.activation_space_lora or not native_weight_only_int8(layer):
+    if not feature_value(args, "activation_space_lora") or not native_weight_only_int8(layer):
         return None
     return linear_activation_lora(layer, allow_low_vram=True)
 
@@ -149,7 +150,7 @@ def native_lora_residency_eligible(patcher):
     from backend.patcher.base import LowVramPatch
     from backend.operations_mixed_precision import is_native_mixed_linear
     from backend.sampling.invariant_cache import cache_dependencies_safe
-    if (not args.activation_space_lora or patcher.force_cast_weights
+    if (not feature_value(args, "activation_space_lora") or patcher.force_cast_weights
             or patcher.object_patches or getattr(patcher, "weight_inplace_update", False)
             or getattr(patcher, "extra_model_patchers_during_sampling", None)):
         return False

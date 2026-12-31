@@ -5,7 +5,7 @@ from statistics import median
 
 import torch
 
-from backend.multi_gpu.parallel import ParallelCFG, ParallelBatch, _run_prediction
+from backend.multi_gpu.parallel import ParallelCFG, ParallelBatch, _run_prediction, _worker_scope, _join_failed_workers
 
 
 from backend.multi_gpu.selection import balanced_counts, cfg_counts
@@ -84,7 +84,7 @@ class _ReplicaWorkers:
     def _run_shard(self, worker, cond, x, timestep, model_options, cache, unconditional, timed):
         from backend.sampling.sampling_function import calc_cond_uncond_batch
         device = self.devices[worker]
-        with torch.cuda.device(device):
+        with torch.cuda.device(device), _worker_scope(device):
             events = None
             if timed:
                 events = (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))
@@ -130,20 +130,8 @@ class _ReplicaWorkers:
             for job in jobs:
                 futures.append(self._executor.submit(_run_prediction, self._run_shard, job))
             results = [future.result() for future in futures]
-        except BaseException:
-            # Join Python workers and drain their asynchronous CUDA work
-            # before the caller releases replica weights or retries placement.
-            for future in futures:
-                try:
-                    future.result()
-                except BaseException:
-                    pass
-            for device in self.devices:
-                try:
-                    torch.cuda.synchronize(device)
-                except Exception:
-                    # Preserve the original exception; recovery handles it.
-                    pass
+        except BaseException as error:
+            _join_failed_workers(futures, self.devices, error)
             raise
         outputs, offset = [], 0
         for length in lengths:
@@ -194,11 +182,14 @@ class MultiDeviceBatch(_ReplicaWorkers, ParallelBatch):
             return (len(split) == len(self.devices) and sum(split) == x.shape[0]
                     and min(split) > 0
                     and all(memory_management.get_free_memory(device) >=
-                            (self._reserve_for_count(count, device == self.devices[0], x)
+                            (self._reserve_for_count(count, device == self.devices[0], x, device)
                              if self._reserve_for_count is not None else
                              model.memory_required([count, *x.shape[1:]]) + memory_management.minimum_inference_memory())
                             for model, device, count in zip(self.models, self.devices, split)))
-        except Exception:
+        except Exception as error:
+            from backend.memory.recovery.memory_errors import fatal_cuda_error
+            if fatal_cuda_error(error):
+                raise
             return False
 
     def _choose_split(self, x, cond):
@@ -246,8 +237,8 @@ class MultiDeviceBatch(_ReplicaWorkers, ParallelBatch):
         try:
             outputs, events = run(split)
         except Exception as error:
-            from backend import memory_management
-            if self._adaptive and memory_management.is_oom(error):
+            from backend.memory.recovery.memory_errors import is_device_allocation_oom
+            if self._adaptive and is_device_allocation_oom(error, self.devices[0]):
                 if self._split_cache is not None:
                     self._split_cache.discard(self._workload_key)
                 retry = split != self._profile.balanced

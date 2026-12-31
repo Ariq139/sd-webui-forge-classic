@@ -56,33 +56,59 @@ def checkpoint_subset(devices, free, model_bytes, host_free, reserve):
     return (devices[0], *(devices[i] for i in eligible)) if eligible else ()
 
 
-def choose_workers(devices, available, batch, batch_mode, reserve, *, host_slots):
-    """Return (ordered devices, counts) for the largest viable balanced group.
+def choose_workers(devices, available, batch, batch_mode, reserve, *, host_slots,
+                   max_workers=None, device_reserve=None):
+    """Find the largest feasible balanced group containing the primary.
 
-    available is per-device free bytes AFTER the missing replica weights
-    have been charged. reserve(count, primary) returns the per-worker
-    workspace requirement. Match largest secondary workloads first to
-    greatest headroom, but preserve the scheduler's branch/slice order.
+    Device-specific reserves can differ for identical image counts. Match
+    eligible workers to devices instead of assuming their costs are identical.
     """
     devices = tuple(devices)
     if len(devices) < 2 or batch < 1 or host_slots < 1:
         return (), ()
     maximum = min(len(devices), 1 + host_slots, batch * (1 if batch_mode else 2))
+    if max_workers is not None:
+        maximum = min(maximum, max_workers)
+
+    def fits(device, count, primary):
+        free = available.get(device, -1)
+        if not isfinite(free) or free < 0:
+            return False
+        needed = (device_reserve(device, count, primary) if device_reserve is not None
+                  else reserve(count, primary))
+        return isfinite(needed) and 0 <= needed <= free
+
+    secondaries = sorted(devices[1:], key=lambda d: -available.get(d, -1))
     for count in range(maximum, 1, -1):
         counts = worker_counts(batch, count, batch_mode)
-        primary_free, primary_required = available.get(devices[0], -1), reserve(counts[0], True)
-        if (not isfinite(primary_free) or not isfinite(primary_required)
-                or primary_required < 0 or primary_free < primary_required):
+        if not fits(devices[0], counts[0], True):
             continue
-        remaining = sorted((d for d in devices[1:] if isfinite(available.get(d, -1))),
-                           key=lambda d: -available.get(d, -1))
-        assignment = [devices[0]] + [None] * (count - 1)
-        for index in sorted(range(1, count), key=lambda i: -reserve(counts[i], False)):
-            required = reserve(counts[index], False)
-            if (not remaining or not isfinite(required) or required < 0
-                    or available[remaining[0]] < required):
-                break
-            assignment[index] = remaining.pop(0)
-        if all(d is not None for d in assignment):
-            return tuple(assignment), counts
+        candidates = {i: tuple(d for d in secondaries if fits(d, counts[i], False))
+                      for i in range(1, count)}
+        if any(not ds for ds in candidates.values()):
+            continue
+        assigned = {}
+
+        def assign(index, seen):
+            # Prefer unused devices before displacing an existing assignment.
+            for device in candidates[index]:
+                if device not in seen and device not in assigned:
+                    seen.add(device)
+                    assigned[device] = index
+                    return True
+            for device in candidates[index]:
+                if device in seen:
+                    continue
+                seen.add(device)
+                if assign(assigned[device], seen):
+                    assigned[device] = index
+                    return True
+            return False
+
+        order = sorted(candidates, key=lambda i: (len(candidates[i]), -counts[i], i))
+        if all(assign(i, set()) for i in order):
+            allocation = [devices[0]] + [None] * (count - 1)
+            for device, index in assigned.items():
+                allocation[index] = device
+            return tuple(allocation), counts
     return (), ()

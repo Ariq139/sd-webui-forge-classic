@@ -30,6 +30,22 @@ class ReplicaSelectionTests(unittest.TestCase):
         self.assertEqual(devices, (0, 2, 1))
         self.assertEqual(counts, (2, 2, 1))
 
+    def test_device_specific_workspace_uses_feasible_assignment(self):
+        devices, counts = choose_workers(
+            (0, 1, 2), {0: 100, 1: 100, 2: 60}, 5, True,
+            lambda n, primary: 10*n, host_slots=2,
+            device_reserve=lambda d, n, primary: (
+                120 if d == 1 and n > 1 else 25*n))
+        self.assertEqual(devices, (0, 2, 1))
+        self.assertEqual(counts, (2, 2, 1))
+
+    def test_smaller_retry_never_reintroduces_failed_worker_count(self):
+        devices, counts = choose_workers(
+            (0, 1, 2, 3), {d: 100 for d in range(4)}, 6, True,
+            lambda n, primary: 10*n, host_slots=3, max_workers=2)
+        self.assertEqual(len(devices), 2)
+        self.assertEqual(counts, (3, 3))
+
     def test_nonfinite_primary_is_never_admitted(self):
         self.assertEqual(choose_workers(
             (0, 1), {0: float("nan"), 1: 100}, 2, True,

@@ -33,7 +33,10 @@ def device_supports_dtype(device, dtype):
                 return bool(torch.cuda.is_bf16_supported(including_emulation=False))
         if dtype == torch.float16:
             return torch.cuda.get_device_capability(device) >= (5, 3)
-    except (RuntimeError, TypeError, AttributeError, ValueError, AssertionError):
+    except (RuntimeError, TypeError, AttributeError, ValueError, AssertionError) as error:
+        from backend.memory.recovery.memory_errors import fatal_cuda_error
+        if fatal_cuda_error(error):
+            raise
         return False
     return False
 

@@ -15,6 +15,7 @@ from backend.ops.lora import activation_space_lora_patches, apply_activation_spa
 from backend.memory.transfer.weight_prefetch import take_prefetched_weight
 from backend.memory.residency.runtime_residency import begin_transfer
 from backend.performance import record_region, record_module_region
+from backend.performance.performance_profile import feature_value
 from backend.memory.transfer.transfer_ownership import ensure_transfer_healthy, quarantine, synchronize_owned
 
 
@@ -243,7 +244,7 @@ def weights_manual_cast(
             deficit = required - memory_management.get_free_memory(target_device)
             if deficit > 0:
                 aimdo_runtime.reclaim(target_device, deficit)
-    if (needs_offload_transfer and target_device.type == "cuda" and getattr(args, "experimental_memory_optimizations", False)
+    if (needs_offload_transfer and target_device.type == "cuda" and feature_value(args, "experimental_memory_optimizations")
             and weight is None and layer.weight is not None and layer.weight.device.type == "cpu"
             and not weight_has_function and not bias_has_function):
         from backend.memory.pressure.native_pressure import required_bytes, relieve
@@ -418,7 +419,7 @@ class ForgeOperations:
                     return result
             native = False
             activation_loras = None
-            if self.weight_function and args.activation_space_lora:
+            if self.weight_function and feature_value(args, "activation_space_lora"):
                 from backend.sampling.invariant_cache import cache_dependencies_safe
                 native = (type(self) in (ForgeOperations.Linear, ForgeOperationsFP8.Linear)
                           and torch.nn.functional.linear is _NATIVE_TORCH_LINEAR
@@ -426,12 +427,12 @@ class ForgeOperations:
                           and not torch.is_grad_enabled() and cache_dependencies_safe(self))
                 activation_loras = linear_activation_lora(self, allow_low_vram=native
                         and not getattr(self, "forge_force_cast_weights", False))
-            if not aimdo_managed and self.parameters_manual_cast and getattr(args, "experimental_memory_optimizations", False):
+            if not aimdo_managed and self.parameters_manual_cast and feature_value(args, "experimental_memory_optimizations"):
                 from backend.memory.transfer.file_backed_projection import try_file_backed_projection
                 streamed = try_file_backed_projection(self, x)
                 if streamed is not None:
                     return streamed
-            if not aimdo_managed and self.parameters_manual_cast and getattr(args, "remaining_experiments", False):
+            if not aimdo_managed and self.parameters_manual_cast and feature_value(args, "remaining_experiments"):
                 from backend.memory.transfer.ordinary_transfer import try_pooled_dense_linear
                 pooled = try_pooled_dense_linear(self, x, allow_lora=activation_loras is not None and native)
                 if pooled is not None:
@@ -450,7 +451,7 @@ class ForgeOperations:
                     output = torch.nn.functional.linear(x, weight, bias)
             if activation_loras is not None:
                 output = apply_activation_space_lora(output, x, activation_loras, owned_output=native)
-            if (getattr(args, "reuse_prefetch_buffers", False) and type(self) is ForgeOperations.Linear
+            if (feature_value(args, "reuse_prefetch_buffers") and type(self) is ForgeOperations.Linear
                     and getattr(self.forward, "__func__", None) is ForgeOperations.Linear._forge_native_forward
                     and weights_manual_cast is _NATIVE_WEIGHTS_MANUAL_CAST
                     and torch.nn.functional.linear is _NATIVE_TORCH_LINEAR
@@ -714,7 +715,7 @@ class ForgeOperationsGGUF(ForgeOperations):
                 self.weight = utils.tensor2parameter(self.weight.to(x.dtype))
 
             activation_loras = None
-            if (args.activation_space_lora and self.weight is not None and len(self.weight.shape) == 2
+            if (feature_value(args, "activation_space_lora") and self.weight is not None and len(self.weight.shape) == 2
                     and not getattr(self, "forge_force_cast_weights", False)
                     and not isinstance(x, QuantizedTensor)):
                 activation_loras = activation_space_lora_patches(

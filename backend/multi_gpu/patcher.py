@@ -26,7 +26,11 @@ class ShardedModelPatcher(UnetPatcher):
         from backend.multi_gpu.precision import compatible_devices
         compatible = compatible_devices(self.shard_devices, self.model.computation_dtype)
         if args.multi_gpu_auto:
-            self.shard_devices = compatible
+            admitted = getattr(self.model.diffusion_model, "_forge_replica_candidate_indices", None)
+            self.shard_devices = tuple(d for d in compatible
+                                       if admitted is None or d.index in admitted)
+            if self.shard_devices and self.shard_devices[0] != self.load_device:
+                self.shard_devices = ()
         elif compatible != self.shard_devices:
             raise ValueError("A selected GPU does not support the model's compute precision")
         if len(self.shard_devices) < 2:

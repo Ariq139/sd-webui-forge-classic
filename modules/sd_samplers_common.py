@@ -603,10 +603,10 @@ class Sampler:
         from backend.memory.transfer.prefetch_runtime import sampling_prefetch_scope
         from backend.memory.residency.runtime_residency import sampling_residency_scope
         from contextlib import nullcontext
-        from backend.performance.performance_profile import component_scope, patcher_execution_mode
+        from backend.performance.performance_profile import execution_component_scope, patcher_execution_mode
         inner = getattr(getattr(self, "model_wrap", None), "inner_model", None)
         patcher = getattr(getattr(inner, "forge_objects", None), "unet", None)
-        scope = (component_scope(patcher.load_device, "denoiser", patcher_execution_mode(patcher))
+        scope = (execution_component_scope(patcher.load_device, "denoiser", patcher_execution_mode(patcher))
                  if patcher is not None else nullcontext())
         state.sampling_active = True
         try:

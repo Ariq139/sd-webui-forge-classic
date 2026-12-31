@@ -83,6 +83,9 @@ def clone_unet_patcher(unet, secondary):
         replica.patches_uuid = unet.patches_uuid
         replica.force_cast_weights = unet.force_cast_weights
     except Exception as error:
+        from backend.memory.recovery.memory_errors import fatal_cuda_error
+        if fatal_cuda_error(error):
+            raise
         raise UnsupportedReplica("Model or LoRA state cannot be copied independently") from error
     return replica
 

@@ -1,7 +1,7 @@
 """Native execution boundaries for the component-local performance policy."""
 from functools import wraps
 
-from backend.performance.performance_profile import component_scope, current_component, patcher_execution_mode
+from backend.performance.performance_profile import execution_component_scope, current_component, patcher_execution_mode
 
 
 def denoiser_forward_scope(function):
@@ -10,7 +10,7 @@ def denoiser_forward_scope(function):
         outer = current_component()
         mode = ("sharded" if getattr(self.diffusion_model, "_multi_gpu_shard_devices", None) else
                 "replica" if outer is not None and outer[2] == "replica" else "single")
-        with component_scope(x.device, "denoiser", mode):
+        with execution_component_scope(x.device, "denoiser", mode):
             return function(self, x, *args, **kwargs)
     return run
 
@@ -18,7 +18,7 @@ def denoiser_forward_scope(function):
 def sampling_prepare_scope(function):
     @wraps(function)
     def run(unet, x, *args, **kwargs):
-        with component_scope(unet.load_device, "denoiser", patcher_execution_mode(unet, preparing=True)):
+        with execution_component_scope(unet.load_device, "denoiser", patcher_execution_mode(unet, preparing=True)):
             return function(unet, x, *args, **kwargs)
     return run
 
@@ -27,7 +27,7 @@ def sampling_step_scope(function):
     @wraps(function)
     def run(self, denoiser_params, *args, **kwargs):
         patcher = self.inner_model.inner_model.forge_objects.unet
-        with component_scope(denoiser_params.x.device, "denoiser", patcher_execution_mode(patcher)):
+        with execution_component_scope(denoiser_params.x.device, "denoiser", patcher_execution_mode(patcher)):
             return function(self, denoiser_params, *args, **kwargs)
     return run
 
@@ -53,6 +53,6 @@ def placement_component_scope(function):
             if not distributed_execution(forge_args):
                 return function(loaded, *args, **kwargs)
             component, mode = "unknown", "unknown"
-        with component_scope(loaded.device, component, mode):
+        with execution_component_scope(loaded.device, component, mode):
             return function(loaded, *args, **kwargs)
     return run

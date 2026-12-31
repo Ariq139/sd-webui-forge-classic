@@ -11,6 +11,11 @@ import torch
 import torch.nn.functional as F
 
 
+def _worker_scope(device):
+    from backend.performance.performance_profile import component_scope
+    return component_scope(device, "denoiser", "replica")
+
+
 def _run_prediction(function, arguments):
     from backend.performance.performance_profile import component_scope
     # CUDA device-specific admission happens in KModel.apply_model; mark this
@@ -19,29 +24,47 @@ def _run_prediction(function, arguments):
         return function(*arguments)
 
 
+def _join_failed_workers(futures, devices, original):
+    """Preserve a fatal device error from any worker and drain healthy OOMs."""
+    from backend.memory.recovery.memory_errors import fatal_cuda_error
+    fatal = original if fatal_cuda_error(original) else None
+    for future in futures:
+        try:
+            future.result()
+        except BaseException as error:
+            if fatal is None and fatal_cuda_error(error):
+                fatal = error
+    if fatal is not None:
+        from backend.memory.transfer.transfer_ownership import quarantine
+        quarantine((tuple(futures), tuple(devices)), fatal, "Parallel prediction lost CUDA ownership")
+    for device in devices:
+        try:
+            torch.cuda.synchronize(device)
+        except BaseException as error:
+            # Preserve owners until restart: a failed drain cannot authorize
+            # either replica deallocation or a smaller-group retry.
+            from backend.memory.transfer.transfer_ownership import quarantine
+            quarantine((tuple(futures), tuple(devices)), error, "Parallel CUDA work could not be drained safely")
+
+
 class ParallelPredictions:
     """Run two independent prediction callables concurrently."""
 
-    def __init__(self, conditional, unconditional):
+    def __init__(self, conditional, unconditional, devices=()):
         self.conditional = conditional
         self.unconditional = unconditional
+        self.devices = tuple(devices)
         self._workers = ThreadPoolExecutor(max_workers=2, thread_name_prefix="forge-cfg")
 
     def predict(self, conditional_args, unconditional_args):
-        first = self._workers.submit(_run_prediction, self.conditional, conditional_args)
-        second = self._workers.submit(_run_prediction, self.unconditional, unconditional_args)
-        # Always join both branches before exposing errors or returning. This
-        # prevents a failed branch from leaving another running after cleanup.
+        futures = []
         try:
-            conditional = first.result()
-        except BaseException:
-            try:
-                second.result()
-            except BaseException:
-                pass
+            futures.append(self._workers.submit(_run_prediction, self.conditional, conditional_args))
+            futures.append(self._workers.submit(_run_prediction, self.unconditional, unconditional_args))
+            return futures[0].result(), futures[1].result()
+        except BaseException as error:
+            _join_failed_workers(futures, self.devices, error)
             raise
-        unconditional = second.result()
-        return conditional, unconditional
 
     def close(self):
         self._workers.shutdown(wait=True)
@@ -68,7 +91,7 @@ class ParallelCFG:
         self._unconditional_cache = {}
         self._conditional_sources = ()
         self._unconditional_sources = ()
-        self._executor = ParallelPredictions(self._conditional, self._unconditional)
+        self._executor = ParallelPredictions(self._conditional, self._unconditional, self.devices)
 
     @staticmethod
     def eligible(cond, uncond, model_options, x):
@@ -101,13 +124,13 @@ class ParallelCFG:
 
     def _conditional(self, cond, x, timestep, model_options):
         from backend.sampling.sampling_function import calc_cond_uncond_batch
-        with torch.cuda.device(self.devices[0]):
+        with torch.cuda.device(self.devices[0]), _worker_scope(self.devices[0]):
             cache = self._condition_cache(cond, "conditional")
             return calc_cond_uncond_batch(self.primary, cond, None, x, timestep, model_options, cache, materialize_uncond=False)[0]
 
     def _unconditional(self, uncond, x, timestep, model_options):
         from backend.sampling.sampling_function import calc_cond_uncond_batch
-        with torch.cuda.device(self.devices[1]):
+        with torch.cuda.device(self.devices[1]), _worker_scope(self.devices[1]):
             options = model_options.get("transformer_options", {})
             options = {key: value.to(self.devices[1]) for key, value in options.items()}
             cache = self._condition_cache(uncond, "unconditional")
@@ -214,7 +237,7 @@ class ParallelBatch:
         self._profile = None
         self._profile_shape = None
         self._pending_timings = []
-        self._executor = ParallelPredictions(self._primary, self._secondary)
+        self._executor = ParallelPredictions(self._primary, self._secondary, self.devices)
 
     @staticmethod
     def eligible(cond, uncond, model_options, x):
@@ -242,7 +265,7 @@ class ParallelBatch:
 
     def _run(self, model, device, cond, x, timestep, model_options, cache):
         from backend.sampling.sampling_function import calc_cond_uncond_batch
-        with torch.cuda.device(device):
+        with torch.cuda.device(device), _worker_scope(device):
             options = {key: value.to(device) for key, value in model_options.get("transformer_options", {}).items()}
             return calc_cond_uncond_batch(model, cond, None, x.to(device), timestep.to(device), {"transformer_options": options}, cache, materialize_uncond=False)[0]
 
@@ -267,13 +290,16 @@ class ParallelBatch:
         try:
             for model, device, count in zip((self.primary, self.secondary), self.devices, (split, x.shape[0] - split)):
                 shape = [count, *x.shape[1:]]
-                required = (self._reserve_for_count(count, device == self.devices[0], x)
+                required = (self._reserve_for_count(count, device == self.devices[0], x, device)
                             if self._reserve_for_count is not None else
                             model.memory_required(shape) + memory_management.minimum_inference_memory())
                 if memory_management.get_free_memory(device) < required:
                     return False
             return True
-        except Exception:
+        except Exception as error:
+            from backend.memory.recovery.memory_errors import fatal_cuda_error
+            if fatal_cuda_error(error):
+                raise
             return False
 
     def _choose_split(self, x, cond=None):
@@ -333,10 +359,11 @@ class ParallelBatch:
         try:
             (left, left_time), (right, right_time) = run(split)
         except Exception as error:
-            from backend import memory_management
-            if self._adaptive and self._split_cache is not None and memory_management.is_oom(error):
+            from backend.memory.recovery.memory_errors import is_device_allocation_oom
+            recoverable = is_device_allocation_oom(error, self.devices[0])
+            if self._adaptive and self._split_cache is not None and recoverable:
                 self._split_cache.discard(self._workload_key)
-            if not self._adaptive or split == self._profile.balanced or not memory_management.is_oom(error):
+            if not self._adaptive or split == self._profile.balanced or not recoverable:
                 raise
             retry = True
         if retry:

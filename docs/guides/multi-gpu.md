@@ -84,7 +84,11 @@ At model load, automatic mode estimates checkpoint storage plus inference reserv
 
 At sampling time, the planner rechecks live model and patch size, available VRAM and host RAM, device precision and the number of independent predictions. It selects the largest feasible balanced worker group containing the primary, preferring spare VRAM among secondary candidates and retaining a matching warm group when feasible. It charges each worker for its actual image slice, with extra gather/CFG workspace on the primary. The full group is loaded with individual device reserves, then residency and headroom are checked again. If the replica path is declined, the full ordinary sampling reserve is restored before normal execution.
 
-If replica creation or placement is declined, automatic mode can try sharding. If automatic sharding cannot fit, ordinary single-device CPU offloading is the fallback. Forced sharding may report a placement failure instead of silently changing mode. Memory estimates are conservative, not a guarantee that a later generation will fit.
+Worker admission includes architecture-specific activation and conditioning floors. Compiled conditioning token bounds and changed workload geometry are checked before prediction. Incompatible cached replicas are released before a fresh cold-memory admission check. If cloning or placement fails recoverably, progressively smaller viable worker groups are attempted before automatic sharding or ordinary offloading. No denoiser forward or extension callback is replayed by the placement retry.
+
+Replica-capable automatic models retain an ordinary patcher owner even if their initial memory snapshot favors sharding. A later request can reconsider replica placement; a working shard is kept if even reclaiming it would not make a replica group feasible. Switching requires successful shard teardown and a fresh live-memory check. Forced sharding stays forced, and architectures without the replica contract keep their existing placement path.
+
+If the replica path is declined after conditioning changes, the ordinary full-workload reservation is restored before any native prediction. Fatal device or transfer-ownership errors propagate rather than authorizing a fallback. If automatic sharding cannot fit, ordinary single-device CPU offloading is the fallback. Memory estimates are conservative, not a guarantee that a later generation will fit.
 
 ### Replicas: parallel predictions
 
@@ -163,7 +167,7 @@ Sharding increases usable model capacity but is not simultaneous computation acr
 - CFG-1 batching and N-way CFG require eligible condition shapes and compatible model options. Complex conditioning uses the ordinary sampler.
 - Explicit FP32/FP16/BF16 choices are respected for multi-device compute. BF16 requires native support on each participating GPU; automatic selection can omit incompatible secondaries. Forced sharding rejects a precision-incompatible device group instead of silently changing an explicit dtype. For non-explicit choices the loader negotiates a common supported compute dtype, independent of quantized storage.
 - Warm replicas can be retained across matching requests and reused while their model/patch revision and selected device group match. They remain subject to normal eviction; a changed device count or patch revision can rebuild the group.
-- Replica selection maximizes the feasible worker count under the current balanced slice geometry, not measured throughput across every possible subset. Adaptive split profiling remains a separate policy. Sharding still uses the selected compatible stage devices; the loader's replica-versus-sharding decision is not a full per-request mode optimizer.
+- Replica selection maximizes the feasible worker count under the current balanced slice geometry, not measured throughput across every possible subset. Adaptive split profiling remains a separate policy. Sharding still uses the selected compatible stage devices. Runtime replanning is limited to native replica-capable models and the precision/quantization contract established at loading; it does not benchmark every possible execution mode.
 
 ## Example launch configurations
 

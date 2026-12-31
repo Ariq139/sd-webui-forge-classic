@@ -1,9 +1,12 @@
 """Component policy scoping and replica isolation."""
 import unittest
+from unittest.mock import patch
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 from backend.performance.performance_profile import (
     component_scope, configure_performance, feature_value, single_component_execution, suppress_features,
+    current_component, execution_component_scope,
 )
 
 
@@ -32,6 +35,26 @@ class ComponentPerformanceTests(unittest.TestCase):
                 self.assertFalse(feature_value(args, "shared_activation_quantization"))
             self.assertTrue(feature_value(args, "shared_activation_quantization"))
         self.assertFalse(feature_value(args, "shared_activation_quantization"))
+
+    def test_execution_device_context_unwinds_with_profile(self):
+        import torch
+        events = []
+
+        @contextmanager
+        def device_scope(device):
+            events.append(("enter", str(device)))
+            try:
+                yield
+            finally:
+                events.append(("exit", str(device)))
+
+        with patch.object(torch.cuda, "device", side_effect=device_scope):
+            with self.assertRaisesRegex(RuntimeError, "sample failure"):
+                with execution_component_scope("cuda:1", "text"):
+                    self.assertEqual(current_component(), ("cuda:1", "text", "single"))
+                    raise RuntimeError("sample failure")
+        self.assertIsNone(current_component())
+        self.assertEqual(events, [("enter", "cuda:1"), ("exit", "cuda:1")])
 
     def test_replica_and_suppression_keep_owner_flags_disabled(self):
         args = self.make_args()

@@ -254,14 +254,14 @@ def native_text_oom_retry(function):
     """
     @wraps(function)
     def run(engine, prompt, *args, **kwargs):
-        from backend.performance.performance_profile import component_scope
+        from backend.performance.performance_profile import execution_component_scope
         patcher = getattr(getattr(getattr(engine, "forge_objects", None), "clip", None), "patcher", None)
         exact = (type(engine).__module__ == function.__module__
                  and type(engine).__qualname__ == function.__qualname__.rsplit(".", 1)[0]
                  and getattr(engine.get_learned_conditioning, "__func__", None) is run)
         if patcher is None or not exact:
             return invoke(engine, prompt, *args, **kwargs)
-        with component_scope(patcher.load_device, "text"):
+        with execution_component_scope(patcher.load_device, "text"):
             return invoke(engine, prompt, *args, **kwargs)
 
     def invoke(engine, prompt, *args, **kwargs):

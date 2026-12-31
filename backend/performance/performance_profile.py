@@ -51,7 +51,10 @@ def initialize_performance_fields(args):
 def _probe(fn, default):
     try:
         return fn()
-    except (AttributeError, RuntimeError, TypeError, ValueError, OSError, ImportError, KeyError):
+    except (AttributeError, RuntimeError, TypeError, ValueError, OSError, ImportError, KeyError) as error:
+        from backend.memory.recovery.memory_errors import fatal_cuda_error
+        if fatal_cuda_error(error):
+            raise
         return default
 
 
@@ -116,8 +119,10 @@ def _device_key(device):
         try:
             import torch
             return f"{key}:{getattr(torch, key).current_device()}"
-        except (AttributeError, RuntimeError, AssertionError):
-            pass
+        except (AttributeError, RuntimeError, AssertionError) as error:
+            from backend.memory.recovery.memory_errors import fatal_cuda_error
+            if fatal_cuda_error(error):
+                raise
     return key
 
 
@@ -133,6 +138,17 @@ def component_scope(device, component, mode="single"):
         yield
     finally:
         _COMPONENT.reset(token)
+
+
+@contextmanager
+def execution_component_scope(device, component, mode="single"):
+    """Select the execution device as well as its logical performance profile."""
+    from contextlib import nullcontext
+    import torch
+    target = torch.device(device) if device is not None else None
+    cuda_scope = torch.cuda.device(target) if target is not None and target.type == "cuda" else nullcontext()
+    with cuda_scope, component_scope(target, component, mode):
+        yield
 
 
 def current_component():

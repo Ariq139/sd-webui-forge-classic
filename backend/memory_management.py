@@ -295,7 +295,10 @@ if not args.disable_auto_performance and not args.deterministic and primary_devi
                 continue
             additional_devices[str(device)] = detect_hardware(
                 torch, ck, device, vram_bytes = get_total_memory(device), ram_bytes=int(total_ram * 1024**2))
-        except (RuntimeError, AttributeError, TypeError, ValueError, AssertionError):
+        except (RuntimeError, AttributeError, TypeError, ValueError, AssertionError) as error:
+            from backend.memory.recovery.memory_errors import fatal_cuda_error
+            if fatal_cuda_error(error):
+                raise
             logger.warning("Performance capability probe unavailable for %s; retaining baseline on that device", value)
 profile = configure_performance(args, **hardware, device_key=str(primary_device), additional_devices=additional_devices)
 if profile is not None:
@@ -1245,8 +1248,9 @@ def _load_models_gpu_once(models, memory_required=0, force_patch_weights=False, 
     for loaded in models_to_load:
         patcher = loaded.model
         if patcher is not None and aimdo_runtime.enabled(patcher.load_device):
-            aimdo_runtime.activate_patcher(patcher, patcher.load_device,
-                                           reserve=max(extra_mem, minimum_memory_required))
+            reserve = (device_reserve(patcher.load_device) if memory_required_by_device is not None
+                       else max(extra_mem, minimum_memory_required))
+            aimdo_runtime.activate_patcher(patcher, patcher.load_device, reserve=reserve)
 
     if (moving_time := time.perf_counter() - execution_start_time) > 0.1:
         logger.info(f"Moving model(s) has taken {moving_time:.2f} seconds")

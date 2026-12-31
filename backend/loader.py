@@ -700,7 +700,10 @@ def load_huggingface_component(guess, component_name, lib_name, cls_name, repo_p
                         replica_memory_requirement(state_dict, 0),
                         memory_management.get_free_memory(torch.device("cpu")),
                         memory_management.minimum_inference_memory())
-                except Exception:
+                except Exception as error:
+                    from backend.memory.recovery.memory_errors import fatal_cuda_error
+                    if fatal_cuda_error(error):
+                        raise
                     logger.exception("Automatic replica memory check failed")
                 parallel_model = bool(replica_devices)
             else:
@@ -806,6 +809,14 @@ def load_huggingface_component(guess, component_name, lib_name, cls_name, repo_p
             model = pre_func(model)
             if auto_mode is not None:
                 model._forge_auto_multi_gpu_mode = auto_mode
+                # A compatible automatic model keeps an ordinary ownership
+                # patcher even if its first memory snapshot favored sharding.
+                # The sampler may re-evaluate the placement on each request.
+                model._forge_auto_runtime_replicas = (
+                    cls_name in batch_classes and not guess.nunchaku
+                    and not options.multi_gpu_sharding and len(replica_candidates) >= 2
+                    and (explicit_compute is None or explicit_compute == torch.float32
+                         or explicit_compute in supported))
             if multi_device_model:
                 model._forge_replica_candidate_indices = tuple(d.index for d in quant_participants)
             model.storage_dtype = storage_dtype
