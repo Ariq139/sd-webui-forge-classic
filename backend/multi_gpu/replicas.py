@@ -79,7 +79,7 @@ def clone_unet_patcher(unet, secondary):
 
 
 class ReplicaPair:
-    """Own two independent inference replicas created from a CPU model.
+    """Own independent inference replicas created from a CPU model.
 
     This loader deliberately accepts only ordinary floating-point parameters.
     Quantized parameters, shared extension state and Forge patchers need their
@@ -89,8 +89,8 @@ class ReplicaPair:
     def __init__(self, model, devices, reserve_bytes=0):
         self.models = []
         self.devices = tuple(torch.device(device) for device in devices)
-        if len(self.devices) != 2 or self.devices[0] == self.devices[1]:
-            raise UnsupportedReplica("Two distinct CUDA devices are required")
+        if len(self.devices) < 2 or len(set(self.devices)) != len(self.devices):
+            raise UnsupportedReplica("At least two distinct CUDA devices are required")
         if reserve_bytes < 0:
             raise ValueError("reserve_bytes must be non-negative")
         for device in self.devices:

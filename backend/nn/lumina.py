@@ -5,6 +5,8 @@ import math
 from contextlib import nullcontext
 
 import torch
+
+from backend.multi_gpu.layout import shard_boundary_device
 from backend.execution.stages.stage_runtime import run_stage
 import torch.nn as nn
 import torch.nn.functional as F
@@ -562,11 +564,11 @@ class NextDiT(nn.Module):
                         continue
                 if prefetch is not None:
                     prefetch.stage_ahead(self.layers, i, x.dtype)
-                if shard and i == shard[2]:
-                    x = x.to(shard[1])
-                    mask = mask.to(shard[1]) if mask is not None else None
-                    freqs_cis = freqs_cis.to(shard[1])
-                    adaln_input = adaln_input.to(shard[1])
+                if shard and (shard_target := shard_boundary_device(shard, i)) is not None:
+                    x = x.to(shard_target)
+                    mask = mask.to(shard_target) if mask is not None else None
+                    freqs_cis = freqs_cis.to(shard_target)
+                    adaln_input = adaln_input.to(shard_target)
                 with torch.cuda.device(x.device) if shard else nullcontext():
                     with prefetch.compute_scope() if prefetch is not None else nullcontext():
                         x = run_stage(layer, x, x, mask, freqs_cis, adaln_input, transformer_options=transformer_options)

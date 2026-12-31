@@ -233,7 +233,7 @@ class ParallelBatch:
         for key in ("cross_attn", "pooled_output"):
             if sliced.get(key) is not None:
                 sliced[key] = sliced[key] if sliced[key].shape[0] == 1 else sliced[key][start:end]
-        sliced["model_conds"] = {key: type(value)(value.cond if value.cond.shape[0] == 1 else value.cond[start:end], cache_key=value.cache_key) for key, value in item["model_conds"].items()}
+        sliced["model_conds"] = {key: type(value)(value.cond if value.cond.shape[0] == 1 else value.cond[start:end], cache_key=(value.cache_key, start, end) if value.cache_key is not None and value.cond.shape[0] != 1 else value.cache_key) for key, value in item["model_conds"].items()}
         return [sliced]
 
     def _run(self, model, device, cond, x, timestep, model_options, cache):
@@ -373,15 +373,15 @@ class SplitLinear(torch.nn.Module):
         if weight.ndim != 2 or not weight.is_floating_point():
             raise ValueError("weight must be a floating-point matrix")
         self.devices = tuple(torch.device(device) for device in devices)
-        if len(self.devices) != 2 or self.devices[0] == self.devices[1]:
-            raise ValueError("two distinct devices are required")
+        if len(self.devices) < 2 or len(set(self.devices)) != len(self.devices):
+            raise ValueError("at least two distinct devices are required")
         dimension = 0 if partition == "column" else 1
-        if weight.shape[dimension] < 2:
-            raise ValueError("partitioned dimension must contain at least two elements")
+        if weight.shape[dimension] < len(self.devices):
+            raise ValueError("partitioned dimension must contain an element per device")
         if bias is not None and (bias.ndim != 1 or bias.shape[0] != weight.shape[0]):
             raise ValueError("bias must match the output dimension")
         self.partition = partition
-        parts = torch.tensor_split(weight.detach(), 2, dim=dimension)
+        parts = torch.tensor_split(weight.detach(), len(self.devices), dim=dimension)
         self.weights = torch.nn.ParameterList([
             torch.nn.Parameter(part.to(device).contiguous(), requires_grad=False)
             for part, device in zip(parts, self.devices)
@@ -397,5 +397,7 @@ class SplitLinear(torch.nn.Module):
         else:
             inputs = torch.split(x, [weight.shape[1] for weight in self.weights], dim=-1)
             outputs = [F.linear(part.to(device), weight) for part, device, weight in zip(inputs, self.devices, self.weights)]
-            result = outputs[0] + outputs[1].to(self.devices[0])
+            result = outputs[0]
+            for output in outputs[1:]:
+                result = result + output.to(self.devices[0])
         return result if self.bias is None else result + self.bias

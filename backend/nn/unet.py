@@ -2,6 +2,8 @@ import math
 from contextlib import nullcontext
 
 import torch
+
+from backend.multi_gpu.layout import shard_boundary_device
 from backend.execution.stages.stage_runtime import run_stage
 from einops import rearrange, repeat
 from torch import nn
@@ -756,9 +758,9 @@ class IntegratedUNet2DConditionModel(nn.Module):
         del t_emb
         h = x
         for id, module in enumerate(self.input_blocks):
-            if shard and id == shard[2]:
-                h, emb = h.to(shard[1]), emb.to(shard[1])
-                context = context.to(shard[1]) if context is not None else None
+            if shard and (shard_target := shard_boundary_device(shard, id)) is not None:
+                h, emb = h.to(shard_target), emb.to(shard_target)
+                context = context.to(shard_target) if context is not None else None
             transformer_options["block"] = ("input", id)
             for block_modifier in block_modifiers:
                 h = block_modifier(h, "before", transformer_options)
@@ -777,9 +779,9 @@ class IntegratedUNet2DConditionModel(nn.Module):
                 for p in patch:
                     h = p(h, transformer_options)
         transformer_options["block"] = ("middle", 0)
-        if shard and len(self.input_blocks) == shard[2]:
-            h, emb = h.to(shard[1]), emb.to(shard[1])
-            context = context.to(shard[1]) if context is not None else None
+        if shard and (shard_target := shard_boundary_device(shard, len(self.input_blocks))) is not None:
+            h, emb = h.to(shard_target), emb.to(shard_target)
+            context = context.to(shard_target) if context is not None else None
         for block_modifier in block_modifiers:
             h = block_modifier(h, "before", transformer_options)
         with torch.cuda.device(h.device) if shard else nullcontext():
@@ -788,9 +790,9 @@ class IntegratedUNet2DConditionModel(nn.Module):
         for block_modifier in block_modifiers:
             h = block_modifier(h, "after", transformer_options)
         for id, module in enumerate(self.output_blocks):
-            if shard and len(self.input_blocks) + 1 + id == shard[2]:
-                h, emb = h.to(shard[1]), emb.to(shard[1])
-                context = context.to(shard[1]) if context is not None else None
+            if shard and (shard_target := shard_boundary_device(shard, len(self.input_blocks) + 1 + id)) is not None:
+                h, emb = h.to(shard_target), emb.to(shard_target)
+                context = context.to(shard_target) if context is not None else None
             transformer_options["block"] = ("output", id)
             hsp = hs.pop()
             if shard:

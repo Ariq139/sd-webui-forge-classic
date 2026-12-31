@@ -3,13 +3,13 @@ from itertools import accumulate
 import math
 
 
-def estimate_compute_rates(cuda, primary, secondary):
+def estimate_compute_rates(cuda, primary, secondary, *additional):
     """Same-architecture SM-count proxy, not a measured performance ratio."""
     try:
-        a, b = (cuda.get_device_properties(device) for device in (primary, secondary))
-        if (a.major, a.minor) != (b.major, b.minor):
+        properties = [cuda.get_device_properties(device) for device in (primary, secondary, *additional)]
+        if len({(p.major, p.minor) for p in properties}) != 1:
             return None
-        rates = (a.multi_processor_count, b.multi_processor_count)
+        rates = tuple(p.multi_processor_count for p in properties)
         if min(rates) <= 0 or max(rates) < 1.15 * min(rates):
             return None
         return rates

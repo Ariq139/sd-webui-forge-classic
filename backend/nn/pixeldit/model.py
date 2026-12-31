@@ -4,6 +4,8 @@ from abc import abstractmethod
 from contextlib import nullcontext
 
 import torch
+
+from backend.multi_gpu.layout import shard_boundary_device
 from backend.execution.stages.stage_runtime import run_stage
 import torch.nn as nn
 import torch.nn.functional as F
@@ -243,8 +245,8 @@ class PixDiT_T2I(nn.Module):
         x_pixels = self.pixel_embedder(x, patch_size=self.patch_size)
         shard = getattr(self, "_anima_shard_devices", None)
         for i, blk in enumerate(self.pixel_blocks):
-            if shard and i == shard[2]:
-                x_pixels, s_cond = x_pixels.to(shard[1]), s_cond.to(shard[1])
+            if shard and (shard_target := shard_boundary_device(shard, i)) is not None:
+                x_pixels, s_cond = x_pixels.to(shard_target), s_cond.to(shard_target)
             with torch.cuda.device(x_pixels.device) if shard else nullcontext():
                 x_pixels = run_stage(blk, x_pixels, x_pixels, s_cond, H, W, self.patch_size, mask=None, transformer_options=transformer_options)
 

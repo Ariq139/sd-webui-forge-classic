@@ -10,6 +10,8 @@ from contextlib import nullcontext
 from typing import Callable, Final, Optional
 
 import torch
+
+from backend.multi_gpu.layout import shard_boundary_device
 from backend.execution.stages.stage_runtime import run_stage
 from einops import rearrange, repeat
 from einops.layers.torch import Rearrange
@@ -690,8 +692,8 @@ class Anima(nn.Module):
                         continue
                 if prefetch is not None:
                     prefetch.stage_ahead(self.blocks, index, t_embedding_B_T_D.dtype)
-                if shard and index == shard[2]:
-                    secondary = shard[1]
+                if shard and (shard_target := shard_boundary_device(shard, index)) is not None:
+                    secondary = shard_target
                     x_B_T_H_W_D = x_B_T_H_W_D.to(secondary)
                     t_embedding_B_T_D = t_embedding_B_T_D.to(secondary)
                     crossattn_emb = crossattn_emb.to(secondary)

@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from contextlib import ExitStack, nullcontext
 
 import torch
+
+from backend.multi_gpu.layout import shard_boundary_device
 from backend.execution.stages.stage_runtime import run_stage
 from einops import rearrange, repeat
 from torch import nn
@@ -836,8 +838,8 @@ class IntegratedFluxTransformer2DModel(nn.Module):
             for i, block in enumerate(self.double_blocks):
                 if prefetch is not None:
                     prefetch.stage_ahead(prefetch_blocks, i, img.dtype)
-                if shard and i == shard[2]:
-                    img, txt, vec, pe, attn_mask = (_shard_to(v, shard[1]) for v in (img, txt, vec, pe, attn_mask))
+                if shard and (shard_target := shard_boundary_device(shard, i)) is not None:
+                    img, txt, vec, pe, attn_mask = (_shard_to(v, shard_target) for v in (img, txt, vec, pe, attn_mask))
                 transformer_options["block_index"] = i
                 if ("double_block", i) in blocks_replace:
 
@@ -899,8 +901,8 @@ class IntegratedFluxTransformer2DModel(nn.Module):
                 if prefetch is not None:
                     prefetch.stage_ahead(prefetch_blocks if bridge_prefetch else self.single_blocks,
                                          len(self.double_blocks) + i if bridge_prefetch else i, img.dtype)
-                if shard and len(self.double_blocks) + i == shard[2]:
-                    img, vec, pe, attn_mask = (_shard_to(v, shard[1]) for v in (img, vec, pe, attn_mask))
+                if shard and (shard_target := shard_boundary_device(shard, len(self.double_blocks) + i)) is not None:
+                    img, vec, pe, attn_mask = (_shard_to(v, shard_target) for v in (img, vec, pe, attn_mask))
                 transformer_options["block_index"] = i
                 if ("single_block", i) in blocks_replace:
 

@@ -6,6 +6,8 @@ from contextlib import nullcontext
 from typing import Optional, Tuple
 
 import torch
+
+from backend.multi_gpu.layout import shard_boundary_device
 from backend.execution.stages.stage_runtime import run_stage
 import torch.nn as nn
 import torch.nn.functional as F
@@ -511,9 +513,9 @@ class QwenImageTransformer2DModel(nn.Module):
                     encoder_hidden_states, hidden_states = graphed
                     del graphed
                     continue
-            if shard and i == shard[2]:
+            if shard and (shard_target := shard_boundary_device(shard, i)) is not None:
                 hidden_states, encoder_hidden_states, encoder_hidden_states_mask, temb, image_rotary_emb = (
-                    _shard_to(value, shard[1]) for value in (hidden_states, encoder_hidden_states, encoder_hidden_states_mask, temb, image_rotary_emb)
+                    _shard_to(value, shard_target) for value in (hidden_states, encoder_hidden_states, encoder_hidden_states_mask, temb, image_rotary_emb)
                 )
             if ("double_block", i) in blocks_replace:
 

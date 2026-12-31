@@ -12,7 +12,8 @@ def _release_shards_after_oom(shard):
     # MOSS keeps per-block reference keys and values outside the model. They
     # must be dropped before reclaiming VRAM; the next attempt can rebuild them.
     args.dynamic_args.moss_ref_kv = None
-    for device in shard[:2]:
+    from backend.multi_gpu.layout import shard_devices
+    for device in shard_devices(shard):
         try:
             memory_management.free_memory(float("inf"), device)
         except Exception:

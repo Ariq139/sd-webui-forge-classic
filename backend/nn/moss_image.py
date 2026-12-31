@@ -3,6 +3,8 @@
 from contextlib import nullcontext
 
 import torch
+
+from backend.multi_gpu.layout import shard_boundary_device
 from backend.execution.stages.stage_runtime import run_stage
 import torch.nn as nn
 
@@ -188,8 +190,8 @@ class MOSSImage(nn.Module):
             from backend.model_specific.moss.moss_reference_tier import allocate_reference_page
             page = allocate_reference_page(kv[:, 0], x.device)
         for i, block in enumerate(self.layers):
-            if shard and i == shard[2]:
-                x, mod, pe = (_shard_to(value, shard[1]) for value in (x, mod, pe))
+            if shard and (shard_target := shard_boundary_device(shard, i)) is not None:
+                x, mod, pe = (_shard_to(value, shard_target) for value in (x, mod, pe))
             with torch.cuda.device(x.device) if shard else nullcontext():
                 if host:
                     # One writable slot on the current stream; blocking
@@ -281,8 +283,8 @@ class MOSSImage(nn.Module):
             from backend.model_specific.moss.moss_reference_tier import allocate_reference_page
             page = allocate_reference_page(ref_kv[:, 0], x.device)
         for i, block in enumerate(self.layers):
-            if shard and i == shard[2]:
-                x, mod, pe, ref, vec = (_shard_to(value, shard[1]) for value in (x, mod, pe, ref, vec))
+            if shard and (shard_target := shard_boundary_device(shard, i)) is not None:
+                x, mod, pe, ref, vec = (_shard_to(value, shard_target) for value in (x, mod, pe, ref, vec))
             transformer_options["block_index"] = i
             if stage_graph and ref is None and ref_kv is None:
                 graphed = try_stage_graph(block, x, lambda prefetch:

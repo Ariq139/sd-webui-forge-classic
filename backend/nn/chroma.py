@@ -4,6 +4,8 @@ from dataclasses import dataclass
 from contextlib import nullcontext
 
 import torch
+
+from backend.multi_gpu.layout import shard_boundary_device
 from backend.execution.stages.stage_runtime import run_stage
 from einops import rearrange, repeat
 from torch import nn
@@ -198,8 +200,8 @@ class IntegratedChromaTransformer2DModel(nn.Module):
         transformer_options["block_type"] = "double"
         shard = getattr(self, "_anima_shard_devices", None)
         for i, block in enumerate(self.double_blocks):
-            if shard and i == shard[2]:
-                img, txt, mod_vectors, pe, attn_mask = (_shard_to(value, shard[1]) for value in (img, txt, mod_vectors, pe, attn_mask))
+            if shard and (shard_target := shard_boundary_device(shard, i)) is not None:
+                img, txt, mod_vectors, pe, attn_mask = (_shard_to(value, shard_target) for value in (img, txt, mod_vectors, pe, attn_mask))
             transformer_options["block_index"] = i
             if i not in self.skip_mmdit:
                 double_mod = (
@@ -236,8 +238,8 @@ class IntegratedChromaTransformer2DModel(nn.Module):
         transformer_options["total_blocks"] = len(self.single_blocks)
         transformer_options["block_type"] = "single"
         for i, block in enumerate(self.single_blocks):
-            if shard and len(self.double_blocks) + i == shard[2]:
-                img, txt, mod_vectors, pe, attn_mask = (_shard_to(value, shard[1]) for value in (img, txt, mod_vectors, pe, attn_mask))
+            if shard and (shard_target := shard_boundary_device(shard, len(self.double_blocks) + i)) is not None:
+                img, txt, mod_vectors, pe, attn_mask = (_shard_to(value, shard_target) for value in (img, txt, mod_vectors, pe, attn_mask))
             transformer_options["block_index"] = i
             if i not in self.skip_dit:
                 single_mod = self.get_modulations(mod_vectors, "single", idx=i)

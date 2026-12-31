@@ -673,23 +673,22 @@ def load_huggingface_component(guess, component_name, lib_name, cls_name, repo_p
                              "MOSSImageTransformer", "QwenImageTransformer2DModel", "QwenImage21Transformer2DModel")
             batch_device = backend.args.args.parallel_batch if cls_name in batch_classes else None
             cfg_device = backend.args.args.parallel_cfg if backend.args.args.parallel_cfg is not None else batch_device
-            parallel_model = (not guess.nunchaku and cfg_device is not None and 0 <= cfg_device < torch.cuda.device_count()
-                              and torch.device("cuda", cfg_device) != load_device and not backend.args.args.bf16_unet
-                              and override_dtype != torch.bfloat16)
+            from backend.multi_gpu.devices import selected_cuda_devices
+            shard_devices = selected_cuda_devices(load_device, backend.args.args.multi_gpu_anima)
+            replica_devices = selected_cuda_devices(load_device, cfg_device)
+            parallel_model = (not guess.nunchaku and bool(replica_devices)
+                              and not backend.args.args.bf16_unet and override_dtype != torch.bfloat16)
             auto_mode = None
             if auto_multi_gpu:
                 from backend.multi_gpu.precision import automatic_multi_gpu_mode
-                secondary_index = backend.args.args.multi_gpu_anima
-                valid_devices = (load_device.type == "cuda" and 0 <= secondary_index < torch.cuda.device_count()
-                                 and torch.device("cuda", secondary_index) != load_device)
+                valid_devices = bool(shard_devices)
                 can_shard = bool(sharded_model and valid_devices and not guess.nunchaku)
                 can_replicate = bool(parallel_model and cls_name in batch_classes and valid_devices
-                                     and cfg_device == secondary_index)
+                                     and replica_devices == shard_devices)
                 try:
                     if not valid_devices:
-                        raise ValueError("two distinct CUDA devices are required")
-                    free_gpu = [memory_management.get_free_memory(load_device),
-                                memory_management.get_free_memory(torch.device("cuda", secondary_index))]
+                        raise ValueError("distinct available CUDA devices are required")
+                    free_gpu = [memory_management.get_free_memory(device) for device in shard_devices]
                     free_host = memory_management.get_free_memory(torch.device("cpu"))
                     auto_mode = automatic_multi_gpu_mode(state_dict, free_gpu, free_host, memory_management.minimum_inference_memory(),
                                                          replicas_supported = can_replicate, sharding_supported=can_shard)
@@ -704,7 +703,7 @@ def load_huggingface_component(guess, component_name, lib_name, cls_name, repo_p
                 # cannot fit even before activation memory is considered.
                 from backend.multi_gpu.precision import replica_fits_memory
                 try:
-                    free_bytes = memory_management.get_free_memory(torch.device("cuda", cfg_device))
+                    free_bytes = min(memory_management.get_free_memory(device) for device in replica_devices[1:])
                 except Exception:
                     logger.exception("Could not check replica device memory; retaining single-device precision")
                     parallel_model = False
@@ -724,7 +723,7 @@ def load_huggingface_component(guess, component_name, lib_name, cls_name, repo_p
                 elif parallel_model:
                     from backend.multi_gpu.precision import replica_compute_dtype
                     preferred = torch.float16 if backend.args.args.force_fp16 or backend.args.args.fp16_unet else torch.bfloat16
-                    storage_dtype = replica_compute_dtype(torch.float32 if sharded_fp32 else preferred, guess.supported_inference_dtypes, (load_device, torch.device("cuda", cfg_device)))
+                    storage_dtype = replica_compute_dtype(torch.float32 if sharded_fp32 else preferred, guess.supported_inference_dtypes, replica_devices)
                 else:
                     storage_dtype = torch.bfloat16
                 logger.info(f"Using {quant_config.pop('layout')} for Model")
@@ -753,7 +752,7 @@ def load_huggingface_component(guess, component_name, lib_name, cls_name, repo_p
                 computation_dtype = sharded_compute_dtype(torch.float32 if sharded_fp32 else computation_dtype, guess.supported_inference_dtypes)
             elif parallel_model:
                 from backend.multi_gpu.precision import replica_compute_dtype
-                computation_dtype = replica_compute_dtype(torch.float32 if sharded_fp32 else computation_dtype, guess.supported_inference_dtypes, (load_device, torch.device("cuda", cfg_device)))
+                computation_dtype = replica_compute_dtype(torch.float32 if sharded_fp32 else computation_dtype, guess.supported_inference_dtypes, replica_devices)
                 logger.info("Replica compute dtype selected: %s", computation_dtype)
 
             backend.args.dynamic_args.ops = None
@@ -772,8 +771,7 @@ def load_huggingface_component(guess, component_name, lib_name, cls_name, repo_p
                 to_args = dict(device=initial_device, dtype=storage_dtype)
 
                 with no_init_weights():
-                    second_index = backend.args.args.multi_gpu_anima if sharded_model else cfg_device
-                    quant_devices = (torch.device("cuda", second_index),) if multi_device_model else ()
+                    quant_devices = (shard_devices if sharded_model else replica_devices)[1:] if multi_device_model else ()
                     with using_forge_operations(
                         **to_args, manual_cast_enabled=need_manual_cast, sd_dtype=state_dict_dtype,
                         extra_dtype = quant_config, quant_compute_dtype=computation_dtype if multi_device_model else None,

@@ -7,6 +7,9 @@ from backend import memory_management as mm
 from backend.args import args
 from backend.multi_gpu.planner import Budget, InsufficientDeviceMemory, contiguous_split, contiguous_split_with_offload
 from backend.multi_gpu.residency import Residency
+from backend.multi_gpu.devices import selected_cuda_devices
+from backend.multi_gpu.layout import make_shard_layout, stage_owner
+from backend.multi_gpu.nd_planner import plan_contiguous, expand_windows
 from backend.multi_gpu.placement_policy import estimate_compute_rates, expand_staging_window, peer_access
 from backend.patcher.base import key_param_name_to_key, low_vram_patch_estimate_vram, wipe_lowvram_weight
 from backend.patcher.unet import UnetPatcher
@@ -19,15 +22,14 @@ class ShardedModelPatcher(UnetPatcher):
 
     def __init__(self, *args_, **kwargs):
         super().__init__(*args_, **kwargs)
-        self.secondary_device = torch.device("cuda", args.multi_gpu_anima)
-        if self.load_device.type != "cuda" or self.load_device.index is None:
-            raise ValueError("Multi-GPU requires an indexed CUDA primary device")
-        if self.secondary_device == self.load_device or self.secondary_device.index >= torch.cuda.device_count():
-            raise ValueError("Select a distinct, available secondary CUDA device")
+        self.shard_devices = selected_cuda_devices(self.load_device, args.multi_gpu_anima)
+        if not self.shard_devices:
+            raise ValueError("Select distinct, available CUDA devices")
+        self.secondary_device = self.shard_devices[1]  # compatibility
         if self.offload_device.type != "cpu":
             raise ValueError("Multi-GPU requires CPU model offloading")
         if self.model.computation_dtype == torch.bfloat16:
-            for device in (self.load_device, self.secondary_device):
+            for device in self.shard_devices:
                 with torch.cuda.device(device):
                     if not torch.cuda.is_bf16_supported(including_emulation=False):
                         raise ValueError(f"{device} does not support BF16; select FP16 computation")
@@ -37,7 +39,7 @@ class ShardedModelPatcher(UnetPatcher):
             self.model._anima_shard = None
         self._planned_split = None
         self._planned_offloaded = frozenset()
-        self._planned_staging = (0, 0)
+        self._planned_staging = (0,) * len(self.shard_devices)
         self._offload_retry_margin = 0
 
     def enable_cpu_offload_retry(self):
@@ -46,7 +48,7 @@ class ShardedModelPatcher(UnetPatcher):
             return False
         self._planned_split = None
         self._planned_offloaded = frozenset()
-        self._planned_staging = (0, 0)
+        self._planned_staging = (0,) * len(self.shard_devices)
         self._offload_retry_margin = 512 * 1024 ** 2
         return True
     def _supports_cpu_offload(self):
@@ -115,7 +117,7 @@ class ShardedModelPatcher(UnetPatcher):
             readonly = tuple(stages) == ordered_stages(self.model.diffusion_model)
         for index in offloaded:
             block = stages[index][1]
-            device = self.load_device if index < split else self.secondary_device
+            device = self.shard_devices[stage_owner(split, index)]
 
             def load_block(module, inputs, target=device):
                 if is_temporary_stage(module):
@@ -141,7 +143,7 @@ class ShardedModelPatcher(UnetPatcher):
             post = block.register_forward_hook(unload_block, always_call=True)
             handles.append(post)
             if readonly:
-                specs[index] = StageSpec(device, self._planned_staging[0 if index < split else 1], pre.id, post.id)
+                specs[index] = StageSpec(device, self._planned_staging[stage_owner(split, index)], pre.id, post.id)
         if specs:
             self.model.diffusion_model._forge_krea_stage_specs = specs
             mm.logger.info("Experimental read-only %s staging available for %d CPU-offloaded stages",
@@ -168,11 +170,11 @@ class ShardedModelPatcher(UnetPatcher):
             relative = name[len(prefix):]
             for index, (path, _) in enumerate(stages):
                 if relative == path or relative.startswith(path + "."):
-                    return self.load_device if index < split else self.secondary_device
+                    return self.shard_devices[stage_owner(split, index)]
         return self.load_device
 
     def resident_devices(self):
-        return {self.load_device, self.secondary_device} if self.model._anima_shard else {self.load_device}
+        return set(self.shard_devices) if self.model._anima_shard else {self.load_device}
 
     def _runtime_scratch(self):
         wrapper_reserve = max((low_vram_patch_estimate_vram(self.model, key) for key in self.weight_wrapper_patches), default=0)
@@ -209,8 +211,8 @@ class ShardedModelPatcher(UnetPatcher):
                     reason = f"invalid residency: {error}"
             if reason is None:
                 scratch = self._runtime_scratch()
-                staging = getattr(self.model, "_multi_gpu_offload_staging", (0, 0))
-                for device, stage_bytes in zip((self.load_device, self.secondary_device), staging):
+                staging = getattr(self.model, "_multi_gpu_offload_staging", (0,) * len(self.shard_devices))
+                for device, stage_bytes in zip(self.shard_devices, staging):
                     free = mm.get_free_memory(device)
                     required = reserve + scratch + stage_bytes + self._offload_retry_margin
                     if free < required:
@@ -225,7 +227,7 @@ class ShardedModelPatcher(UnetPatcher):
                 mm.logger.debug("Rebuilding sharded model: %s", reason)
                 self.detach()
             else:
-                mm.logger.debug("Reusing sharded model with verified residency on %s and %s", self.load_device, self.secondary_device)
+                mm.logger.debug("Reusing sharded model with verified residency on %s", self.shard_devices)
         if isinstance(self.model.diffusion_model, SingleStreamDiT) and not self.model._anima_shard:
             # Krea's text encoder can otherwise occupy several GiB while the
             # denoiser is resident. Release it before budgeting both cards.
@@ -234,42 +236,48 @@ class ShardedModelPatcher(UnetPatcher):
     def device_memory_requirements(self, reserve, allow_offload=False):
         runtime_reserve = self._runtime_scratch()
         if self.model._anima_shard:
-            staging = getattr(self.model, "_multi_gpu_offload_staging", (0, 0))
-            return {self.load_device: runtime_reserve + staging[0] + self._offload_retry_margin,
-                    self.secondary_device: runtime_reserve + staging[1] + self._offload_retry_margin}
+            staging = getattr(self.model, "_multi_gpu_offload_staging", (0,) * len(self.shard_devices))
+            return {device: runtime_reserve + staged + self._offload_retry_margin
+                    for device, staged in zip(self.shard_devices, staging)}
         dit = self.model.diffusion_model
         sizes = [mm.module_size(block) for _, block in self._stages()]
         fixed = mm.module_size(self.model) - sum(sizes)
-        primary_free = mm.get_free_memory(self.load_device)
-        secondary_free = mm.get_free_memory(self.secondary_device)
         patch_reserve = max((low_vram_patch_estimate_vram(self.model, key) for key in self.patches), default=0)
         scratch = max(runtime_reserve, patch_reserve)
-        primary_budget = Budget(primary_free, int(reserve) + scratch + self._offload_retry_margin)
-        secondary_budget = Budget(secondary_free, int(reserve) + scratch + self._offload_retry_margin)
+        budgets = tuple(Budget(mm.get_free_memory(device), int(reserve) + scratch + self._offload_retry_margin)
+                        for device in self.shard_devices)
         compute_rates = None
         if getattr(args, "experimental_performance", False) and not getattr(args, "disable_auto_performance", False):
-            compute_rates = estimate_compute_rates(torch.cuda, self.load_device, self.secondary_device)
+            compute_rates = estimate_compute_rates(torch.cuda, *self.shard_devices)
         if not getattr(self, "_peer_access_reported", False):
-            access = peer_access(torch.cuda, self.load_device, self.secondary_device)
-            mm.logger.info("Multi-GPU peer access %s -> %s / reverse: %s", self.load_device, self.secondary_device, access)
+            for first, second in zip(self.shard_devices, self.shard_devices[1:]):
+                access = peer_access(torch.cuda, first, second)
+                mm.logger.info("Multi-GPU peer access %s -> %s / reverse: %s", first, second, access)
             self._peer_access_reported = True
         try:
             if self._offload_retry_margin:
                 raise InsufficientDeviceMemory("Retrying with CPU-offloaded stages")
-            split = contiguous_split(sizes, primary_budget, secondary_budget, first_fixed=fixed, policy=args.multi_gpu_split, compute_rates=compute_rates)
-            offloaded, staging = frozenset(), (0, 0)
+            if len(budgets) == 2:
+                split = (contiguous_split(sizes, *budgets, first_fixed=fixed, policy=args.multi_gpu_split, compute_rates=compute_rates),)
+                offloaded, staging = frozenset(), (0, 0)
+            else:
+                split, offloaded, staging = plan_contiguous(sizes, budgets, first_fixed=fixed, policy=args.multi_gpu_split, compute_rates=compute_rates)
         except InsufficientDeviceMemory:
             if not (allow_offload or self._offload_retry_margin) or not self._supports_cpu_offload():
                 raise
-            split, offloaded, staging = contiguous_split_with_offload(sizes, primary_budget, secondary_budget, first_fixed=fixed, policy=args.multi_gpu_split, compute_rates=compute_rates)
+            if len(budgets) == 2:
+                boundary, offloaded, staging = contiguous_split_with_offload(sizes, *budgets, first_fixed=fixed, policy=args.multi_gpu_split, compute_rates=compute_rates)
+                split = (boundary,)
+            else:
+                split, offloaded, staging = plan_contiguous(sizes, budgets, first_fixed=fixed, policy=args.multi_gpu_split, compute_rates=compute_rates, allow_offload=True)
             if self._offload_retry_margin and not offloaded:
                 raise InsufficientDeviceMemory("CPU offloading could not increase the available GPU headroom")
             if offloaded:
                 self._check_offload_aliases(self._stages(), split, offloaded)
                 if self._readonly_staging_enabled():
-                    expanded = expand_staging_window(
-                        sizes, split, offloaded,
-                        (primary_budget.available - fixed, secondary_budget.available), staging)
+                    available = tuple(b.available - (fixed if i == 0 else 0) for i, b in enumerate(budgets))
+                    expanded = (expand_staging_window(sizes, split[0], offloaded, available, staging)
+                                if len(budgets) == 2 else expand_windows(sizes, split, offloaded, available, staging))
                     if expanded != staging:
                         mm.logger.info("Experimental staging window %s -> %s bytes (no additional CPU offload)", staging, expanded)
                     staging = expanded
@@ -279,11 +287,15 @@ class ShardedModelPatcher(UnetPatcher):
                 host_required = sum(sizes[index] for index in offloaded) + 512 * 1024 ** 2
                 if mm.get_free_memory(torch.device("cpu")) < host_required:
                     raise InsufficientDeviceMemory("Not enough system memory for offloaded patched blocks")
+        if len(self.shard_devices) > 2:
+            self._check_offload_aliases(self._stages(), split, offloaded)
         self._planned_split = split
         self._planned_offloaded = offloaded
         self._planned_staging = staging
-        return {self.load_device: fixed + sum(size for i, size in enumerate(sizes[:split]) if i not in offloaded) + scratch + staging[0] + self._offload_retry_margin,
-                self.secondary_device: sum(sizes[i] for i in range(split, len(sizes)) if i not in offloaded) + scratch + staging[1] + self._offload_retry_margin}
+        return {device: (fixed if gpu == 0 else 0)
+                + sum(size for i, size in enumerate(sizes) if i not in offloaded and stage_owner(split, i) == gpu)
+                + scratch + staging[gpu] + self._offload_retry_margin
+                for gpu, device in enumerate(self.shard_devices)}
 
     def partially_load(self, device_to, extra_memory=0, force_patch_weights=False):
         active = self.model._anima_shard
@@ -359,17 +371,17 @@ class ShardedModelPatcher(UnetPatcher):
                 if name not in stage_roots:
                     child.to(self.load_device)
             for index, (_, block) in enumerate(stages):
-                block.to(self.offload_device if index in offloaded else (self.load_device if index < split else self.secondary_device))
-            torch.cuda.synchronize(self.load_device)
-            torch.cuda.synchronize(self.secondary_device)
+                block.to(self.offload_device if index in offloaded else (self.shard_devices[stage_owner(split, index)]))
+            for device in self.shard_devices:
+                torch.cuda.synchronize(device)
             expected = {}
             for name, _ in list(self.model.named_parameters(remove_duplicate=False)) + list(self.model.named_buffers(remove_duplicate=False)):
                 expected[name] = self.offload_device if is_offloaded(name) else self._device_for_name(name, split, stages)
             residency = Residency(expected)
             residency.validate(self.model)
             self._install_offload_hooks(stages, split, offloaded)
-            dit._anima_shard_devices = (self.load_device, self.secondary_device, split)
-            self.model._anima_shard = (self.load_device, self.secondary_device, split)
+            dit._anima_shard_devices = make_shard_layout(self.shard_devices, split)
+            self.model._anima_shard = make_shard_layout(self.shard_devices, split)
             self.model._anima_residency = residency
             self.model._multi_gpu_offload_staging = self._planned_staging
             self.model._multi_gpu_force_cast_weights = self.force_cast_weights
@@ -378,7 +390,8 @@ class ShardedModelPatcher(UnetPatcher):
             self.model.model_lowvram = bool(offloaded)
             self.model.current_weight_patches_uuid = self.patches_uuid
             self.current_device = self.load_device
-            mm.logger.info("%s multi-GPU: stages 0-%d on %s, %d-%d on %s", type(dit).__name__, split - 1, self.load_device, split, len(stages) - 1, self.secondary_device)
+            for device, start, end in zip(self.shard_devices, (0, *split), (*split, len(stages))):
+                mm.logger.info("%s multi-GPU: stages %d-%d on %s", type(dit).__name__, start, end - 1, device)
             if offloaded:
                 mm.logger.info("CPU offloading enabled for %d multi-GPU stages (%.2f GiB)", len(offloaded), offload_size / 1024 ** 3)
             return self.model.model_loaded_weight_memory
@@ -390,7 +403,7 @@ class ShardedModelPatcher(UnetPatcher):
                 # Some tensors may still live on either device. Keep a
                 # conservative residency record so the manager can retry.
                 mm.logger.exception("Failed to roll back a partial multi-GPU load")
-                self.model._anima_shard = (self.load_device, self.secondary_device, split)
+                self.model._anima_shard = make_shard_layout(self.shard_devices, split)
                 self.model.model_loaded_weight_memory = self.model_size()
             self.model._anima_residency = None
             self.model._multi_gpu_force_cast_weights = None
@@ -413,7 +426,7 @@ class ShardedModelPatcher(UnetPatcher):
             self.model._anima_shard = None
             self.model._anima_residency = None
             self.model._multi_gpu_force_cast_weights = None
-            self.model._multi_gpu_offload_staging = (0, 0)
+            self.model._multi_gpu_offload_staging = (0,) * len(self.shard_devices)
         return super().unpatch_model(device_to, unpatch_weights)
 
     def detach(self, unpatch_all=True):
@@ -426,7 +439,7 @@ class ShardedModelPatcher(UnetPatcher):
         self.model._anima_shard = None
         self._planned_split = None
         self._planned_offloaded = frozenset()
-        self._planned_staging = (0, 0)
+        self._planned_staging = (0,) * len(self.shard_devices)
         self._offload_retry_margin = 0
         try:
             self.model_patches_to(self.offload_device)

@@ -3,6 +3,8 @@
 from contextlib import nullcontext
 
 import torch
+
+from backend.multi_gpu.layout import shard_boundary_device
 from backend.execution.stages.stage_runtime import run_stage
 import torch.nn as nn
 import torch.nn.functional as F
@@ -310,9 +312,9 @@ class QwenImage21Transformer2DModel(nn.Module):
         for i, block in enumerate(self.transformer_blocks):
             if i < skip_until:
                 continue
-            if shard and i == shard[2]:
-                hidden_states, pe, mod = (_shard_to(value, shard[1]) for value in (hidden_states, pe, mod))
-                segments = [_shard_to(segment, shard[1]) for segment in segments]
+            if shard and (shard_target := shard_boundary_device(shard, i)) is not None:
+                hidden_states, pe, mod = (_shard_to(value, shard_target) for value in (hidden_states, pe, mod))
+                segments = [_shard_to(segment, shard_target) for segment in segments]
             transformer_options["block_index"] = i
             attn_fn = block_causal_attention(segments, transformer_options)
             if ("single_block", i) in blocks_replace:

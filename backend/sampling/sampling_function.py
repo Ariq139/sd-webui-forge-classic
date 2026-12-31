@@ -17,6 +17,7 @@ import torch
 
 from backend import memory_management, utils
 from backend.args import args, dynamic_args
+from backend.multi_gpu.devices import selected_cuda_devices
 from backend.sampling.condition import (
     Condition,
     ConditionCrossAttn,
@@ -40,22 +41,53 @@ from modules import shared
 _parallel_cfg_cache = None
 
 
+def _replicas(value):
+    if value is None:
+        return ()
+    return value if isinstance(value, tuple) else (value,)
+
+
+def _replica_value(replicas):
+    replicas = tuple(replicas)
+    return replicas[0] if len(replicas) == 1 else replicas or None
+
+
+def _replica_revision_matches(value, unet):
+    group = _replicas(value)
+    return bool(group) and all(replica.patches_uuid == unet.patches_uuid for replica in group)
+
+
+def _replica_devices(value):
+    return tuple(replica.load_device for replica in _replicas(value))
+
+
+def _unload_replica_group(value, rollback=False):
+    failed = []
+    for replica in _replicas(value):
+        tracked = False
+        try:
+            for loaded in list(memory_management.current_loaded_models):
+                if loaded.model is replica:
+                    tracked = True
+                    if not loaded.model_unload():
+                        raise RuntimeError("Replica was not fully unloaded")
+                    memory_management.current_loaded_models.remove(loaded)
+            if not tracked and rollback:
+                replica.detach()
+        except Exception:
+            failed.append(replica)
+            memory_management.logger.exception("Failed to release a parallel replica on %s", replica.load_device)
+    return _replica_value(failed)
+
+
 def _discard_parallel_cfg_cache():
     global _parallel_cfg_cache
     cached = _parallel_cfg_cache
     if cached is None:
         return True
-    replica = cached[1]
-    for loaded in list(memory_management.current_loaded_models):
-        if loaded.model is replica:
-            try:
-                loaded.model_unload()
-            except Exception:
-                memory_management.logger.exception("Failed to release the cached parallel CFG replica")
-                return False
-            memory_management.current_loaded_models.remove(loaded)
-    _parallel_cfg_cache = None
-    return True
+    failed = _unload_replica_group(cached[1], rollback=True)
+    _parallel_cfg_cache = (cached[0], failed) if failed is not None else None
+    return failed is None
 
 
 def _clear_parallel_cfg_cache(reference):
@@ -750,7 +782,7 @@ def sampling_function_inner(model, x, timestep, uncond, cond, cond_scale, model_
         cond_pred, uncond_pred = dynamic_args.context_handler.execute(calc_cond_uncond_batch, model, [cond, uncond_], x, timestep, model_options)
     elif parallel_cfg is not None and parallel_cfg.primary is model and parallel_cfg.eligible(cond, uncond_, model_options, x):
         from backend.multi_gpu.parallel import ParallelBatch
-        if direct_cond and type(parallel_cfg) is ParallelBatch:
+        if direct_cond and isinstance(parallel_cfg, ParallelBatch):
             cond_pred = parallel_cfg.predict_cond(cond, uncond_, x, timestep, model_options)
             uncond_pred = None
         else:
@@ -828,7 +860,7 @@ def sampling_function(self, denoiser_params, cond_scale, cond_composition, extra
                   and cond_scale == 1.0 and _parallel_batch_callbacks_safe())
     if parallel_cfg is not None:
         replica = getattr(unet_patcher, "_experimental_cfg_replica", None)
-        if (scheduled or replica is None or replica.patches_uuid != unet_patcher.patches_uuid
+        if (scheduled or not _replica_revision_matches(replica, unet_patcher)
                 or parallel_cfg.primary is not model or isinstance(parallel_cfg, ParallelBatch) != batch_mode
                 or (not batch_mode and math.isclose(cond_scale, 1.0))
                 or not _parallel_cfg_patcher_eligible(unet_patcher)
@@ -951,38 +983,24 @@ def _release_parallel_cfg(unet, preserve_cpu=False):
     if adapter is not None:
         adapter.close()
         unet._experimental_parallel_cfg = None
-    replica = getattr(unet, "_experimental_cfg_replica", None)
-    if replica is None:
+    replicas = getattr(unet, "_experimental_cfg_replica", None)
+    if replicas is None:
         return
-    if (preserve_cpu and adapter is not None and args.parallel_cfg_keep_resident
-            and replica.patches_uuid == unet.patches_uuid
-            and any(loaded.model is replica for loaded in memory_management.current_loaded_models)
+    group = _replicas(replicas)
+    reusable = preserve_cpu and adapter is not None and _replica_revision_matches(replicas, unet)
+    if (reusable and args.parallel_cfg_keep_resident
+            and all(any(loaded.model is replica for loaded in memory_management.current_loaded_models) for replica in group)
             and _discard_parallel_cfg_cache()):
         unet._experimental_cfg_replica = None
         unet._experimental_cfg_needs_rollback = False
-        _parallel_cfg_cache = (weakref.ref(unet.model, _clear_parallel_cfg_cache), replica)
+        _parallel_cfg_cache = (weakref.ref(unet.model, _clear_parallel_cfg_cache), replicas)
         return
-    tracked = False
-    for loaded in list(memory_management.current_loaded_models):
-        if loaded.model is replica:
-            tracked = True
-            try:
-                loaded.model_unload()
-            except Exception:
-                memory_management.logger.exception("Failed to unload the parallel CFG replica")
-                return
-            memory_management.current_loaded_models.remove(loaded)
-    if not tracked and (getattr(unet, "_experimental_cfg_loading", False) or getattr(unet, "_experimental_cfg_needs_rollback", False)):
-        try:
-            replica.detach()
-        except Exception:
-            unet._experimental_cfg_needs_rollback = True
-            memory_management.logger.exception("Failed to roll back the parallel CFG replica")
-            return
-    unet._experimental_cfg_needs_rollback = False
-    unet._experimental_cfg_replica = None
-    if preserve_cpu and adapter is not None and replica.patches_uuid == unet.patches_uuid and _discard_parallel_cfg_cache():
-        _parallel_cfg_cache = (weakref.ref(unet.model, _clear_parallel_cfg_cache), replica)
+    failed = _unload_replica_group(replicas, rollback=bool(getattr(unet, "_experimental_cfg_loading", False)
+                                                         or getattr(unet, "_experimental_cfg_needs_rollback", False)))
+    unet._experimental_cfg_replica = failed
+    unet._experimental_cfg_needs_rollback = failed is not None
+    if failed is None and reusable and _discard_parallel_cfg_cache():
+        _parallel_cfg_cache = (weakref.ref(unet.model, _clear_parallel_cfg_cache), replicas)
 
 
 def _auto_sharded_fallback(unet):
@@ -1120,56 +1138,65 @@ def _fallback_after_replica_load_failure(unet, x):
 
 def _load_parallel_cfg(unet, cond, uncond, model_options, x, batch_mode=False):
     from backend.multi_gpu.parallel import ParallelBatch, ParallelCFG
+    from backend.multi_gpu.nd_parallel import MultiDeviceBatch, MultiDeviceCFG
 
-    replica = getattr(unet, "_experimental_cfg_replica", None)
-    adapter_type = ParallelBatch if batch_mode else ParallelCFG
-    if replica is None or getattr(unet, "_experimental_cfg_needs_rollback", False):
+    value = getattr(unet, "_experimental_cfg_replica", None)
+    replicas = _replicas(value)
+    if not replicas or getattr(unet, "_experimental_cfg_needs_rollback", False):
         return None
+    multiple = len(replicas) > 1
+    adapter_type = (MultiDeviceBatch if batch_mode else MultiDeviceCFG) if multiple else (ParallelBatch if batch_mode else ParallelCFG)
     if not adapter_type.eligible(cond, uncond, model_options, x):
         if batch_mode and not getattr(unet, "_experimental_batch_fallback_reported", False):
             memory_management.logger.info("Parallel batch unavailable for this conditioning; using the normal sampler")
             unet._experimental_batch_fallback_reported = True
         return None
-    if (replica.patches_uuid != unet.patches_uuid or not _parallel_cfg_patcher_eligible(unet)
+    if (not _replica_revision_matches(value, unet) or not _parallel_cfg_patcher_eligible(unet)
             or unet.model.model_lowvram or unet.loaded_size() < unet.model_size()):
         _fallback_after_replica_load_failure(unet, x)
         return None
     try:
-        resident = replica.loaded_size() if getattr(replica, "current_device", None) == replica.load_device else 0
-        required = max(0, replica.model_size() - resident) + memory_management.minimum_inference_memory() + unet.memory_required(list(x.shape))
-        try:
-            available = memory_management.get_free_memory(replica.load_device)
-        except Exception:
-            memory_management.logger.exception("Could not check replica memory")
-            _fallback_after_replica_load_failure(unet, x)
-            return None
-        if available < required:
-            _fallback_after_replica_load_failure(unet, x)
-            return None
+        inference = unet.memory_required(list(x.shape))
+        for replica in replicas:
+            resident = replica.loaded_size() if getattr(replica, "current_device", None) == replica.load_device else 0
+            required = max(0, replica.model_size() - resident) + memory_management.minimum_inference_memory() + inference
+            try:
+                available = memory_management.get_free_memory(replica.load_device)
+            except Exception:
+                memory_management.logger.exception("Could not check replica memory on %s", replica.load_device)
+                _fallback_after_replica_load_failure(unet, x)
+                return None
+            if available < required:
+                _fallback_after_replica_load_failure(unet, x)
+                return None
         unet._experimental_cfg_loading = True
-        memory_management.load_models_gpu([unet, replica], memory_required=unet.memory_required(list(x.shape)), force_full_load=True)
-        unet._experimental_cfg_loading = False
-        if replica.model.model_lowvram or replica.loaded_size() < replica.model_size():
+        memory_management.load_models_gpu([unet, *replicas], memory_required=inference, force_full_load=True)
+        if any(replica.model.model_lowvram or replica.loaded_size() < replica.model_size() for replica in replicas):
             _fallback_after_replica_load_failure(unet, x)
             return None
+        devices = (unet.load_device, *_replica_devices(value))
+        kwargs = {}
         if batch_mode:
             split_cache = None
             if args.parallel_batch_adaptive:
                 from backend.multi_gpu.batch_split_cache import BatchSplitCache
-                revision = (unet.patches_uuid, str(unet.load_device), str(replica.load_device))
-                if getattr(replica, "_batch_split_revision", None) != revision:
-                    replica._batch_split_cache = BatchSplitCache()
-                    replica._batch_split_revision = revision
-                split_cache = replica._batch_split_cache
-            adapter = adapter_type(unet.model, replica.model, (unet.load_device, replica.load_device), adaptive=args.parallel_batch_adaptive, split_cache=split_cache)
+                owner = replicas[0]
+                revision = (unet.patches_uuid, tuple(map(str, devices)))
+                if getattr(owner, "_batch_split_revision", None) != revision:
+                    owner._batch_split_cache = BatchSplitCache()
+                    owner._batch_split_revision = revision
+                split_cache = owner._batch_split_cache
+            kwargs = dict(adaptive=args.parallel_batch_adaptive, split_cache=split_cache)
+        if multiple:
+            adapter = adapter_type((unet.model, *(r.model for r in replicas)), devices, **kwargs)
         else:
-            adapter = adapter_type(unet.model, replica.model, (unet.load_device, replica.load_device))
+            adapter = adapter_type(unet.model, replicas[0].model, devices, **kwargs)
         unet._experimental_parallel_cfg = adapter
-        memory_management.logger.info("Parallel %s replicas ready on %s and %s", "batch" if batch_mode else "CFG", unet.load_device, replica.load_device)
+        memory_management.logger.info("Parallel %s replicas ready on %s", "batch" if batch_mode else "CFG", devices)
         return adapter
     except BaseException as error:
         if isinstance(error, Exception) and memory_management.is_oom(error):
-            memory_management.logger.warning("Parallel CFG replica could not fit; trying automatic sharding")
+            memory_management.logger.warning("Parallel replicas could not fit; trying automatic sharding")
             _fallback_after_replica_load_failure(unet, x)
             return None
         _release_parallel_cfg(unet)
@@ -1214,52 +1241,59 @@ def sampling_prepare(unet: "UnetPatcher", x: torch.Tensor, cfg_scale=None, cfg1_
     if secondary_index is None or (cfg_scale is not None and math.isclose(cfg_scale, 1.0) and not batch_mode):
         cached = _parallel_cfg_cache
         retained_index = args.parallel_batch if cfg_scale is not None and math.isclose(cfg_scale, 1.0) and args.parallel_batch is not None else secondary_index
-        keep_cached = (not scheduled and args.parallel_cfg_keep_resident and retained_index is not None and retained_index >= 0 and cached
-                       and cached[0]() is unet.model and cached[1].patches_uuid == unet.patches_uuid
-                       and cached[1].load_device == torch.device("cuda", retained_index)
+        retained = selected_cuda_devices(unet.load_device, retained_index)
+        keep_cached = (not scheduled and args.parallel_cfg_keep_resident and retained and cached
+                       and cached[0]() is unet.model and _replica_revision_matches(cached[1], unet)
+                       and set(_replica_devices(cached[1])).issubset(retained[1:])
                        and _parallel_cfg_patcher_eligible(unet))
         if not keep_cached:
             _discard_parallel_cfg_cache()
     if secondary_index is not None and (batch_mode or cfg_scale is None or not math.isclose(cfg_scale, 1.0)):
         from backend.multi_gpu.replicas import UnsupportedReplica, clone_unet_patcher
         try:
-            if secondary_index < 0:
-                raise UnsupportedReplica("A non-negative CUDA device index is required")
-            secondary = torch.device("cuda", secondary_index)
-            if unet.load_device.type != "cuda" or secondary == unet.load_device or secondary.index >= torch.cuda.device_count():
-                raise UnsupportedReplica("A distinct available secondary CUDA device is required")
+            devices = selected_cuda_devices(unet.load_device, secondary_index)
+            if not devices:
+                raise UnsupportedReplica("Distinct available CUDA devices are required")
+            # A CFG-1 image is one independent job; CFG has two jobs per image.
+            # Never allocate idle replicas or create empty image slices.
+            active_count = min(len(devices), x.shape[0] * (1 if batch_mode else 2))
+            secondaries = devices[1:active_count]
+            if not secondaries:
+                raise UnsupportedReplica("Not enough independent predictions for multiple GPUs")
             if not _parallel_cfg_patcher_eligible(unet):
                 raise UnsupportedReplica("Control networks and object patches are unsupported")
             cached = _parallel_cfg_cache
-            reusable = cached and cached[0]() is unet.model and cached[1].patches_uuid == unet.patches_uuid and cached[1].load_device == secondary
+            reusable = (cached and cached[0]() is unet.model and _replica_revision_matches(cached[1], unet)
+                        and _replica_devices(cached[1]) == secondaries)
             if cached and not reusable:
                 if not _discard_parallel_cfg_cache():
-                    raise UnsupportedReplica("The previous replica could not be released")
+                    raise UnsupportedReplica("The previous replicas could not be released")
                 cached = None
-            resident = cached[1].loaded_size() if reusable and cached[1].current_device == secondary else 0
-            try:
-                secondary_free = memory_management.get_free_memory(secondary)
-            except Exception as error:
-                _discard_parallel_cfg_cache()
-                raise UnsupportedReplica("Unable to check secondary-device memory") from error
-            if secondary_free < max(0, unet.model_size() - resident) + memory_management.minimum_inference_memory():
-                _discard_parallel_cfg_cache()
-                raise UnsupportedReplica("Not enough free memory for a secondary replica")
+            for i, secondary in enumerate(secondaries):
+                previous = _replicas(cached[1])[i] if reusable else None
+                resident = previous.loaded_size() if previous is not None and previous.current_device == secondary else 0
+                try:
+                    free = memory_management.get_free_memory(secondary)
+                except Exception as error:
+                    _discard_parallel_cfg_cache()
+                    raise UnsupportedReplica("Unable to check replica-device memory") from error
+                if free < max(0, unet.model_size() - resident) + memory_management.minimum_inference_memory():
+                    _discard_parallel_cfg_cache()
+                    raise UnsupportedReplica(f"Not enough free memory for a replica on {secondary}")
             if reusable:
                 _parallel_cfg_cache = None
                 unet._experimental_cfg_replica = cached[1]
-                memory_management.logger.info("Reusing the cached parallel CFG replica")
+                memory_management.logger.info("Reusing cached parallel replicas on %s", secondaries)
             else:
-                # A previous non-parallel request can leave this model resident,
-                # possibly through another patcher sharing the same model. Undo
-                # its patches before making the independent CPU replica.
+                # Offload the original once. Clone each replica independently;
+                # the host-memory admission check runs before every copy.
                 for loaded in list(memory_management.current_loaded_models):
                     owner = loaded.model
                     if owner is not None and owner.model is unet.model:
                         if not loaded.model_unload():
                             raise UnsupportedReplica("The source model could not be fully offloaded")
                         memory_management.current_loaded_models.remove(loaded)
-                unet._experimental_cfg_replica = clone_unet_patcher(unet, secondary)
+                unet._experimental_cfg_replica = _replica_value(clone_unet_patcher(unet, device) for device in secondaries)
         except UnsupportedReplica as error:
             memory_management.logger.info("Parallel %s unavailable: %s", "batch" if batch_mode else "CFG", error)
             fallback = _auto_sharded_fallback(unet)

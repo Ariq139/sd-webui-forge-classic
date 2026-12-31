@@ -4,6 +4,8 @@ import argparse
 import enum
 import warnings
 
+from backend.multi_gpu.devices import parse_cuda_indices, valid_indices
+
 parser = argparse.ArgumentParser(add_help=False)
 
 parser.add_argument("--loglevel", type=str, default=None, choices=["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"], help="Set the logging level")
@@ -23,12 +25,12 @@ parser.add_argument("--aimdo", action="store_true", help="Use optional comfy-aim
 
 parser.add_argument("--text-enc-device", type=str, default=None, metavar="DEVICE", help='Set the device to load text encoder (e.g. "cuda:1")')
 parser.add_argument("--vae-device", type=str, default=None, metavar="DEVICE", help='Set the device to load VAE (e.g. "cuda:1")')
-parser.add_argument("--multi-gpu", "--multi-gpu-anima", dest="multi_gpu_anima", type=int, nargs="?", const=1, default=None, metavar="CUDA_ID", help="Automatically use a second CUDA device (default: 1)")
+parser.add_argument("--multi-gpu", "--multi-gpu-anima", dest="multi_gpu_anima", type=parse_cuda_indices, nargs="?", const=1, default=None, metavar="CUDA_IDS", help="Use comma-separated additional CUDA devices (default: 1)")
 parser.add_argument("--multi-gpu-auto", action="store_true", help="Choose replicas or model sharding when the model loads")
 parser.add_argument("--multi-gpu-sharding", action="store_true", help="Use model sharding instead of automatic multi-GPU selection")
 parser.add_argument("--multi-gpu-split", choices=("balanced_memory", "prefer_primary"), default="balanced_memory", help="Choose a memory-balanced or primary-biased multi-GPU split")
-parser.add_argument("--parallel-cfg", type=int, default=None, metavar="CUDA_ID", help="Experimentally evaluate CFG branches on independent GPU replicas")
-parser.add_argument("--parallel-batch", type=int, default=None, metavar="CUDA_ID", help="Experimentally split eligible CFG 1 image batches across independent GPU replicas")
+parser.add_argument("--parallel-cfg", type=parse_cuda_indices, default=None, metavar="CUDA_IDS", help="Experimentally evaluate CFG branches on independent GPU replicas")
+parser.add_argument("--parallel-batch", type=parse_cuda_indices, default=None, metavar="CUDA_IDS", help="Experimentally split eligible CFG 1 image batches across independent GPU replicas")
 parser.add_argument("--parallel-batch-adaptive", action="store_true", help="Experimentally measure and adjust the parallel batch split during sampling")
 parser.add_argument("--parallel-cfg-keep-resident", action="store_true", help="Keep an idle parallel CFG replica on its GPU when possible; it remains eligible for memory eviction")
 
@@ -215,11 +217,11 @@ def configure_multi_gpu(parsed):
 
 
 def use_single_gpu_if_secondary_unavailable(parsed, primary, device_count):
-    """Drop the automatic second device when it cannot be used."""
+    """Drop automatic multi-GPU when a requested device cannot be used."""
     secondary = parsed.multi_gpu_anima
     if not parsed.multi_gpu_auto or secondary is None:
         return False
-    if primary is not None and 0 <= secondary < device_count and secondary != primary:
+    if valid_indices(secondary, primary, device_count):
         return False
     parsed.multi_gpu_auto = False
     parsed.multi_gpu_anima = None

@@ -8,6 +8,8 @@ from contextlib import nullcontext
 from weakref import WeakKeyDictionary
 
 import torch
+
+from backend.multi_gpu.layout import shard_boundary_device
 import torch.nn as nn
 import torch.nn.functional as F
 from einops import rearrange
@@ -705,10 +707,10 @@ class SingleStreamDiT(nn.Module):
                         continue
                 if prefetch is not None:
                     prefetch.stage_ahead(self.blocks, index, combined.dtype)
-                if shard and index == shard[2]:
-                    combined = combined.to(shard[1])
-                    tvec = tvec.to(shard[1])
-                    freqs = freqs.to(shard[1])
+                if shard and (shard_target := shard_boundary_device(shard, index)) is not None:
+                    combined = combined.to(shard_target)
+                    tvec = tvec.to(shard_target)
+                    freqs = freqs.to(shard_target)
                 with torch.cuda.device(combined.device) if shard else nullcontext():
                     with prefetch.compute_scope() if prefetch is not None else nullcontext():
                         if image_only and index == len(self.blocks) - 1:

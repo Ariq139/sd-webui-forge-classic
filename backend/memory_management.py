@@ -35,6 +35,7 @@ import psutil
 import torch
 
 from backend.args import args, use_single_gpu_if_secondary_unavailable
+from backend.multi_gpu.devices import secondary_indices
 from backend.logging import setup_logger
 from backend.performance.preparation_timing import timed
 from backend.memory.placement.placement_scope import applied_scope, requested_scope, placement_size
@@ -259,7 +260,7 @@ if args.multi_gpu_auto:
     primary_index = _primary_device.index if _primary_device.type == "cuda" else None
     cuda_devices = torch.cuda.device_count() if primary_index is not None else 0
     if use_single_gpu_if_secondary_unavailable(args, primary_index, cuda_devices):
-        logger.info("Automatic multi-GPU found no usable second CUDA device. Using one device.")
+        logger.info("Automatic multi-GPU found an unavailable or conflicting CUDA device. Using one device.")
 total_vram = get_total_memory(_primary_device) / (1024 * 1024)
 total_ram = psutil.virtual_memory().total / (1024 * 1024)
 logger.info("Total VRAM {:0.0f} MB, total RAM {:0.0f} MB".format(total_vram, total_ram))
@@ -274,8 +275,8 @@ hardware = detect_hardware(torch, ck, primary_device,
 additional_devices = {}
 if not args.disable_auto_performance and not args.deterministic and primary_device.type in ("cuda", "xpu"):
     # Probe only the devices selected for this job, never enlist an idle GPU.
-    requested = [("cuda", index) for index in (args.multi_gpu_anima, args.parallel_cfg, args.parallel_batch)
-                 if index is not None]
+    requested = [("cuda", index) for selection in (args.multi_gpu_anima, args.parallel_cfg, args.parallel_batch)
+                 for index in secondary_indices(selection)]
     requested.extend(value for value in (args.text_enc_device, args.vae_device) if value is not None)
     for value in requested:
         try:
@@ -1056,7 +1057,7 @@ def _load_models_gpu_once(models, memory_required=0, force_patch_weights=False, 
                 requirements = loaded_model.model.device_memory_requirements(extra_mem)
             except InsufficientDeviceMemory:
                 cleanup_errors = []
-                for device in (loaded_model.model.load_device, loaded_model.model.secondary_device):
+                for device in loaded_model.model.shard_devices:
                     try:
                         free_memory(float("inf"), device, keep_loaded=models_to_load)
                     except Exception as error:

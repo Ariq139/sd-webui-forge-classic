@@ -6,6 +6,8 @@ import math
 from contextlib import nullcontext
 
 import torch
+
+from backend.multi_gpu.layout import shard_boundary_device
 from backend.execution.stages.stage_runtime import run_stage
 import torch.nn as nn
 from einops import repeat
@@ -456,8 +458,8 @@ class WanModel(nn.Module):
             for i, block in enumerate(self.blocks):
                 if i < skip_until:
                     continue
-                if shard and i == shard[2]:
-                    x, context, e0, freqs = (_shard_to(value, shard[1]) for value in (x, context, e0, freqs))
+                if shard and (shard_target := shard_boundary_device(shard, i)) is not None:
+                    x, context, e0, freqs = (_shard_to(value, shard_target) for value in (x, context, e0, freqs))
                 transformer_options["block_index"] = i
                 if ("double_block", i) in blocks_replace:
     
