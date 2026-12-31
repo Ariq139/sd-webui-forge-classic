@@ -169,6 +169,9 @@ def txt2img_upscale_function(id_task: str, request: gr.Request, gallery, gallery
 
     shared.total_tqdm.clear()
 
+    if not processed.images:
+        return gallery, generation_info, plaintext_to_html(processed.info), plaintext_to_html(processed.comments, classname="comments")
+
     insert = getattr(shared.opts, "hires_button_gallery_insert", False)
     first = processed.index_of_first_image
     new_images = processed.images[first:]

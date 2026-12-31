@@ -203,15 +203,14 @@ function get_img2img_tab_index() {
     return res;
 }
 
-function create_submit_args(args) {
-    // Currently, txt2img and img2img also send the output args (gallery / player / generation_info / infotext / html_log) whenever you generate a new image.
+function create_submit_args(args, outputCount) {
     const res = Array.from(args);
-
-    if (Array.isArray(res[res.length - 5])) return res.slice(0, res.length - 5);
-    else if (Array.isArray(res[res.length - 4])) return res.slice(0, res.length - 4);
-    else if (Array.isArray(res[res.length - 3])) return res.slice(0, res.length - 3);
-
-    // NOTE: If gradio at some point stops sending outputs, this may break something
+    // Native handlers know their output count even after a video clears
+    // the gallery. Preserve the legacy one-argument extension helper.
+    if (Number.isInteger(outputCount) && outputCount > 0) return res.slice(0, -outputCount);
+    if (Array.isArray(res[res.length - 5])) return res.slice(0, -5);
+    if (Array.isArray(res[res.length - 4])) return res.slice(0, -4);
+    if (Array.isArray(res[res.length - 3])) return res.slice(0, -3);
     return res;
 }
 
@@ -616,7 +615,7 @@ function legacyGenerationSubmit(tab, args, upscale = false) {
     const id = randomId();
     const container = gradioApp().getElementById(tab + "_gallery_container");
     if (container) requestProgress(id, container, gradioApp().getElementById(tab + "_gallery"), () => showSubmitButtons(tab, true));
-    const res = create_submit_args(args);
+    const res = create_submit_args(args, upscale ? 4 : 5);
     res[0] = id;
     if (upscale) res[2] = selected_gallery_index();
     return res;
@@ -639,7 +638,7 @@ function submit_extras() {
         },
     );
 
-    const res = create_submit_args(arguments);
+    const res = create_submit_args(arguments, 3);
     res[0] = id;
     return res;
 }
@@ -1059,7 +1058,7 @@ function modelmerger() {
     const id = randomId();
     requestProgress(id, gradioApp().getElementById("modelmerger_results_panel"), null, function () { });
 
-    const res = create_submit_args(arguments);
+    const res = create_submit_args(arguments, 5);
     res[0] = id;
     return res;
 }
@@ -1274,3 +1273,13 @@ function onEdit(editId, elem, afterMs, func) {
 
     return edited;
 }
+
+onOptionsAvailable(function () {
+    const value = opts.gallery_height || "";
+    const height = typeof value === "number" ? `${value}px` : value;
+    if (typeof height === "string" && height.trim().toLowerCase() !== "auto" && CSS.supports("min-height", height)) {
+        document.documentElement.style.setProperty("--gallery-height", height);
+    } else {
+        document.documentElement.style.removeProperty("--gallery-height");
+    }
+});

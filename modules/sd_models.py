@@ -133,7 +133,7 @@ def setup_model():
     os.makedirs(model_path, exist_ok=True)
 
 
-def checkpoint_tiles(use_short=False):
+def checkpoint_titles(use_short=False) -> list[str]:
     with checkpoints_lock:
         checkpoints = list(checkpoints_list.values())
     checkpoints.sort(key=lambda info: model_path_sort_key(info.filename))
@@ -330,7 +330,7 @@ def _retire_forge_model(*, reset_references=False):
 
     def unload():
         memory_management.unload_all_models()
-        for device in sorted(devices - {primary}, key=str):
+        for device in sorted(devices - set(memory_management.get_all_torch_devices()), key=str):
             memory_management.unload_models_except([], device=device)
         if reset_references:
             dynamic_args.reset()  # Refiner deliberately preserves live inputs.
@@ -502,3 +502,6 @@ def forge_model_reload():
     model_data.forge_hash = current_hash
 
     return sd_model, True
+
+
+checkpoint_tiles = checkpoint_titles

@@ -36,7 +36,7 @@ from modules.generation.conditioning.latent_retention import retain_latents, scr
 from modules import forge_prompt_metadata, lora_schedule
 from modules.generation.batch.grid_policy import DEFAULT_THRESHOLD, requested_images, completed_images, skip_automatic_grid
 from modules import infinite_generation as inf
-from modules import batch_planning, grouped_inputs, devices, errors, extra_networks, images, infotext_utils, masking, profiling, prompt_parser, rng, scripts, script_callbacks, sd_samplers, sd_samplers_common, sd_unet, sd_vae_approx
+from modules import batch_planning, grouped_inputs, conditioning_batch, devices, errors, extra_networks, images, infotext_utils, masking, profiling, prompt_parser, rng, scripts, script_callbacks, sd_samplers, sd_samplers_common, sd_unet, sd_vae_approx
 from modules.sd_models import apply_token_merging, forge_model_reload
 from modules.sd_samplers_common import approximation_indexes, decode_first_stage, images_tensor_to_samples
 from modules.shared import cmd_opts, opts, state
@@ -204,6 +204,7 @@ class StableDiffusionProcessing:
     script_args_value: list = field(default=None, init=False)
     scripts_setup_complete: bool = field(default=False, init=False)
 
+    _conditioning_batch = None
     cached_uc = [None, None, None]
     cached_c = [None, None, None]
 
@@ -441,7 +442,7 @@ class StableDiffusionProcessing:
             opts.sdxl_crop_top,
             opts.emphasis,
             opts.moss_do_reference if args.dynamic_args.moss and self.sd_model.has_vision else None,
-            hash_tensor(self.init_latent) if isinstance(self, StableDiffusionProcessingImg2Img) else None,
+            hash_tensor(self.init_latent) if isinstance(self, StableDiffusionProcessingImg2Img) and not (self._conditioning_batch and self._conditioning_batch.preparing) else None,
         )
 
     def get_conds_with_caching(self, function: prompt_parser.get_learned_conditioning | prompt_parser.get_multicond_learned_conditioning, required_prompts, steps, caches, extra_network_data, hires_steps=None):
@@ -459,7 +460,7 @@ class StableDiffusionProcessing:
 
         cached_params = self.cached_params(required_prompts, steps, extra_network_data, hires_steps)
         from modules.generation.conditioning.bulk_conditioning import condition_key, recall_condition, remember_condition
-        bulk_key = condition_key(self, function, required_prompts, cached_params, extra_network_data)
+        bulk_key = None if self._conditioning_batch is not None else condition_key(self, function, required_prompts, cached_params, extra_network_data)
 
         for cache in caches:
             if cache[0] is not None and cached_params == cache[0]:
@@ -479,7 +480,7 @@ class StableDiffusionProcessing:
         shared.sd_model.set_clip_skip(int(opts.CLIP_stop_at_last_layers))
 
         with phase("conditioning/text encode and scheduling"):
-            cache[1] = function(shared.sd_model, required_prompts, steps, hires_steps)
+            cache[1] = function(self._conditioning_batch or shared.sd_model, required_prompts, steps, hires_steps)
 
         last_extra_generation_params = args.dynamic_args.last_extra_generation_params
 
@@ -505,7 +506,8 @@ class StableDiffusionProcessing:
 
         if self.cfg_scale == 1:
             self.uc = None
-            logger.info("Negative Prompts are Ignored when CFG = 1.0")
+            if self._conditioning_batch is None or not self._conditioning_batch.preparing:
+                logger.info("Negative Prompts are Ignored when CFG = 1.0")
         else:
             self.uc = self.get_conds_with_caching(prompt_parser.get_learned_conditioning, negative_prompts, total_steps, [self.cached_uc], self.extra_network_data)
 
@@ -1060,12 +1062,12 @@ _overridden_modules: Optional[list[str]] = None
 
 @recover_failed_generation
 @preparation_request
-def process_images(p: StableDiffusionProcessing) -> Processed:
+def process_images(p: StableDiffusionProcessing, *, conditioning_group: Optional[conditioning_batch.ConditioningBatch] = None) -> Processed:
     """applies settings overrides (if any) before processing images, then restores settings as applicable."""
     if p.scripts is not None:
         p.scripts.before_process(p)
 
-    stored_opts = {k: opts.data[k] if k in opts.data else opts.get_default(k) for k in p.override_settings.keys() if k in opts.data}
+    stored_opts = {k: opts.data.get(k, opts.get_default(k)) for k in p.override_settings if k in opts.data_labels}
     _vae_override = None
 
     try:
@@ -1080,7 +1082,7 @@ def process_images(p: StableDiffusionProcessing) -> Processed:
         set_config(p.override_settings, is_api=True, run_callbacks=False, save_config=False, disable_log=hasattr(p, "is_xyz_pass"))
 
         # load/reload model and manage prompt cache as needed
-        if getattr(p, "txt2img_upscale", False):
+        if getattr(p, "txt2img_upscale", False) and not (getattr(p, "hr_checkpoint_name", None) is None or args.dynamic_args.pid):
             # avoid model load from hiresfix quickbutton, as it could be redundant
             pass
         else:
@@ -1100,7 +1102,7 @@ def process_images(p: StableDiffusionProcessing) -> Processed:
         sd_samplers.fix_p_invalid_sampler_and_scheduler(p)
 
         with profiling.Profiler():
-            res = process_images_inner(p)
+            res = process_images_inner(p, conditioning_group=conditioning_group) if conditioning_group is not None else process_images_inner(p)
 
     finally:
         # restore original options
@@ -1113,7 +1115,7 @@ def process_images(p: StableDiffusionProcessing) -> Processed:
     return res
 
 
-def process_images_inner(p: StableDiffusionProcessing) -> Processed:
+def process_images_inner(p: StableDiffusionProcessing, conditioning_group: Optional[conditioning_batch.ConditioningBatch] = None) -> Processed:
     retain_all = bool(getattr(opts, "forge_retain_all_latents", False) or getattr(p, "retain_all_latents", False))
     if p.scripts is not None:
         retain_all = retain_all or scripts_require_latents(p.scripts, p.script_args)
@@ -1131,7 +1133,7 @@ def process_images_inner(p: StableDiffusionProcessing) -> Processed:
             and not p.refiner_checkpoint_info)
     with (inf.generation_state(state, p.infinite_generation), retain_latents(p, retain_all),
           batch_planning.restore_grouped_batch_settings(p), bulk_scope(bulk), lora_schedule.request_scope(p)):
-        return _process_images_inner(p)
+        return _process_images_inner(p, conditioning_group=conditioning_group)
 
 
 def _bulk_plain_txt2img(p, attribute, *, require_bulk=True, allow_krea_gallery=False):
@@ -1242,7 +1244,7 @@ def _bulk_keep_models(p, shape):
         logger.info("Bulk native denoiser/VAE co-residency admitted by memory estimate")
 
 
-def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
+def _process_images_inner(p: StableDiffusionProcessing, conditioning_group: Optional[conditioning_batch.ConditioningBatch] = None) -> Processed:
     """this is the main loop that both txt2img and img2img use; it calls func_init once inside all the scopes and func_sample once per batch"""
 
     _times = 1
@@ -1432,6 +1434,11 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
         if state.job_count == -1 and not p.infinite_generation:
             state.job_count = p.n_iter
 
+        skipped_indices = set()
+        # Do not share speculative conditioning with reordered/microbatched,
+        # infinite or grouped-image execution.
+        group_size = conditioning_batch.group_size(p) if batch_plan is None and not grouped_img2img else 1
+        group = conditioning_group if group_size > 1 else None
         batch_iterator = itertools.count() if p.infinite_generation else range(p.n_iter)
         for n in batch_iterator:
             p.iteration = n
@@ -1549,7 +1556,23 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
                     p, "negative_prompts", batch_indices, batch_negative_prompts)
 
             with phase("request/conditioning"):
-                p.setup_conds()
+                if conditioning_group is None and group_size > 1 and p.n_iter > 1 and n % group_size == 0:
+                    upcoming = range(n + 1, min(n + group_size, p.n_iter))
+                    group = conditioning_batch.ConditioningBatch((p, i) for i in upcoming) if upcoming else None
+                if group is None:
+                    p.setup_conds()
+                else:
+                    group.setup_conds(p)
+            if state.interrupted:
+                break
+            if state.skipped:
+                if not p.infinite_generation and batch_plan is None:
+                    skipped_indices.update(batch_indices)
+                state.current_latent = None
+                state.nextjob()
+                if getattr(p, "enable_hr", False):
+                    state.nextjob()
+                continue
             if n == 0:
                 _bulk_keep_models(p, _shape)
             p.extra_generation_params.update(p.sd_model.extra_generation_params)
@@ -1563,42 +1586,44 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
                 shared.state.job = f"Batch {n+1} out of {p.n_iter}"
 
             sigmas_backup = None
-            if (opts.sd_noise_schedule == "Zero Terminal SNR" or getattr(p.sd_model.model_config, "ztsnr", False)) and p is not None:
-                p.extra_generation_params["Noise Schedule"] = "Zero Terminal SNR"
-                sigmas_backup = p.sd_model.forge_objects.unet.model.predictor.sigmas
-                p.sd_model.forge_objects.unet.model.predictor.set_sigmas(rescale_zero_terminal_snr_sigmas(p.sd_model.forge_objects.unet.model.predictor.sigmas))
+            try:
+                if (opts.sd_noise_schedule == "Zero Terminal SNR" or getattr(p.sd_model.model_config, "ztsnr", False)) and p is not None:
+                    p.extra_generation_params["Noise Schedule"] = "Zero Terminal SNR"
+                    predictor = p.sd_model.forge_objects.unet.model.predictor
+                    sigmas_backup = predictor.sigmas
+                    predictor.set_sigmas(rescale_zero_terminal_snr_sigmas(sigmas_backup))
 
-            from backend.sampling.krea_cache import sampling_krea_cache_scope
-            from backend.sampling.invariant_cache import sampling_invariant_scope
-            from backend.args import args as backend_args
+                from backend.sampling.krea_cache import sampling_krea_cache_scope
+                from backend.sampling.invariant_cache import sampling_invariant_scope
+                from backend.args import args as backend_args
 
-            unet_patcher = getattr(getattr(p.sd_model, "forge_objects", None), "unet", None)
-            model = getattr(unet_patcher, "model", None)
-            cache_namespace = (
-                id(model),
-                id(unet_patcher),
-                getattr(unet_patcher, "patches_uuid", None),
-            )
-            position_embedder = getattr(getattr(model, "diffusion_model", None), "pe_embedder", None)
-            invariant_mib = getattr(backend_args, "invariant_cache_mib", 0)
-            if any(getattr(backend_args, key, None) is not None for key in ("multi_gpu_anima", "parallel_cfg", "parallel_batch")):
-                invariant_mib = 0
-            invariant_bytes = invariant_mib * 1024 * 1024
-            adaptive_adapters = bool(invariant_bytes and getattr(backend_args, "activation_space_lora", False)
-                    and (getattr(unet_patcher, "patches", None) or getattr(unet_patcher, "weight_wrapper_patches", None)))
-            adapter_reserve = invariant_bytes // 2 if adaptive_adapters else 0
-            with sampling_krea_cache_scope(cache_namespace, position_embedder=position_embedder), sampling_invariant_scope(
-                    invariant_bytes, adapter_reserve = adapter_reserve, adaptive_adapters=adaptive_adapters):
-                samples_ddim = p.sample(conditioning=p.c, unconditional_conditioning=p.uc, seeds=p.seeds, subseeds=p.subseeds, subseed_strength=p.subseed_strength, prompts=p.prompts)
+                unet_patcher = getattr(getattr(p.sd_model, "forge_objects", None), "unet", None)
+                model = getattr(unet_patcher, "model", None)
+                cache_namespace = (
+                    id(model),
+                    id(unet_patcher),
+                    getattr(unet_patcher, "patches_uuid", None),
+                )
+                position_embedder = getattr(getattr(model, "diffusion_model", None), "pe_embedder", None)
+                invariant_mib = getattr(backend_args, "invariant_cache_mib", 0)
+                if any(getattr(backend_args, key, None) is not None for key in ("multi_gpu_anima", "parallel_cfg", "parallel_batch")):
+                    invariant_mib = 0
+                invariant_bytes = invariant_mib * 1024 * 1024
+                adaptive_adapters = bool(invariant_bytes and getattr(backend_args, "activation_space_lora", False)
+                        and (getattr(unet_patcher, "patches", None) or getattr(unet_patcher, "weight_wrapper_patches", None)))
+                adapter_reserve = invariant_bytes // 2 if adaptive_adapters else 0
+                with sampling_krea_cache_scope(cache_namespace, position_embedder=position_embedder), sampling_invariant_scope(
+                        invariant_bytes, adapter_reserve = adapter_reserve, adaptive_adapters=adaptive_adapters):
+                    samples_ddim = p.sample(conditioning=p.c, unconditional_conditioning=p.uc, seeds=p.seeds, subseeds=p.subseeds, subseed_strength=p.subseed_strength, prompts=p.prompts)
 
-            for sample_index, x_sample in enumerate(samples_ddim):
-                p.latents_after_sampling.append(x_sample)
-                if batch_plan is not None and p._retain_all_latents:
-                    original_index = batch_indices[min(sample_index, len(batch_indices) - 1)]
-                    latent_order_records.append((original_index, len(latent_order_records), x_sample))
-
-            if sigmas_backup is not None:
-                p.sd_model.forge_objects.unet.model.predictor.set_sigmas(sigmas_backup)
+                for sample_index, x_sample in enumerate(samples_ddim):
+                    p.latents_after_sampling.append(x_sample)
+                    if batch_plan is not None and p._retain_all_latents:
+                        original_index = batch_indices[min(sample_index, len(batch_indices) - 1)]
+                        latent_order_records.append((original_index, len(latent_order_records), x_sample))
+            finally:
+                if sigmas_backup is not None:
+                    predictor.set_sigmas(sigmas_backup)
 
             if p.scripts is not None:
                 ps = scripts.PostSampleArgs(samples_ddim)
@@ -1746,23 +1771,23 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
                 if batch_plan is not None and p._retain_all_pixels:
                     pixel_order_records.append((original_index, len(pixel_order_records), image))
 
+                pp = scripts.PostprocessImageArgs(image, script_image_index)
                 if p.scripts is not None:
-                    pp = scripts.PostprocessImageArgs(image, script_image_index)
                     p.scripts.postprocess_image_after_composite(p, pp)
                     image = pp.image
 
-                text = infotext(sample_index)
+                text = pp.infotext or infotext(sample_index)
                 if save_samples:
                     if async_save:
-                        images.save_image(image, p.outpath_samples, "", p.seeds[sample_index], image_prompt, opts.samples_format, info=text, p=p, allow_async=True)
+                        images.save_image(image, p.outpath_samples, "", p.seeds[sample_index], image_prompt, opts.samples_format, info=text, p=p, suffix=pp.suffix, allow_async=True)
                     else:
-                        images.save_image(image, p.outpath_samples, "", p.seeds[sample_index], image_prompt, opts.samples_format, info=text, p=p,
+                        images.save_image(image, p.outpath_samples, "", p.seeds[sample_index], image_prompt, opts.samples_format, info=text, p=p, suffix=pp.suffix,
                                           **({"retained_gallery": output_images} if file_gallery else {}))
 
                 # Legacy save hooks can mutate generation metadata. Retain
                 # their post-save infotext semantics; reuse only the native
                 # callback-free result.
-                if save_samples and (images.save_image is not images._NATIVE_SAVE_IMAGE
+                if pp.infotext is None and save_samples and (images.save_image is not images._NATIVE_SAVE_IMAGE
                         or script_callbacks.callback_map.get("callbacks_before_image_saved")
                         or script_callbacks.callback_map.get("callbacks_image_saved")):
                     text = infotext(sample_index)
@@ -1787,7 +1812,7 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
                             output_images.append(image_mask)
 
                     if opts.return_mask_composite or opts.save_mask_composite:
-                        image_mask_composite = Image.composite(original_denoised_image.convert("RGBA").convert("RGBa"), Image.new("RGBa", image.size), images.resize_image(2, mask_for_overlay, image.width, image.height).convert("L")).convert("RGBA")
+                        image_mask_composite = Image.composite(original_denoised_image.convert("RGBA").convert("RGBa"), Image.new("RGBa", original_denoised_image.size), images.resize_image(2, mask_for_overlay, *original_denoised_image.size).convert("L")).convert("RGBA")
                         if save_samples and opts.save_mask_composite:
                             images.save_image(image_mask_composite, p.outpath_samples, "", p.seeds[sample_index], image_prompt, opts.samples_format, info=infotext(sample_index), p=p, suffix="-mask-composite")
                         if opts.return_mask_composite:
@@ -1908,6 +1933,16 @@ def _process_images_inner(p: StableDiffusionProcessing) -> Processed:
                 p.pixels_after_sampling[:] = [pixel for _, _, pixel in sorted(pixel_order_records)]
             p._current_batch_indices = None
             p._current_output_index = None
+
+        if skipped_indices and output_images and batch_plan is None and not p.infinite_generation:
+            for attr in ("all_prompts", "all_negative_prompts", "all_seeds", "all_subseeds",
+                         "_all_prompts_c", "_all_negative_prompts_c",
+                         "_all_prompts_stripped_c", "_all_negative_prompts_stripped_c"):
+                values = getattr(p, attr, None)
+                if isinstance(values, list):
+                    setattr(p, attr, [v for i, v in enumerate(values) if i not in skipped_indices])
+            if p.all_prompts:
+                p.main_prompt, p.main_negative_prompt = p.all_prompts[0], p.all_negative_prompts[0]
 
         if not infotexts:
             infotexts.append(Processed(p, []).infotext(p, 0))
