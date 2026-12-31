@@ -331,7 +331,7 @@ The name "Forge" is inspired by "Minecraft Forge". This project aims to become t
 - `--cuda-allocator {native,async,expandable}`: Choose one allocator override; default leaves PyTorch's allocator unchanged.
 - `--residency-plan PATH`: Optional checkpoint-specific GPU-trace residency plan. See [Single-GPU performance](docs/performance/single-gpu-performance.md).
 - `--aimdo`: Optional AIMDO VBAR weight residency for CPU-offloaded native weights on a supported single CUDA device.
-- Multi-GPU and parallel options: `--multi-gpu [CUDA_ID]` / `--multi-gpu-anima`, `--multi-gpu-auto`, `--multi-gpu-sharding`, `--multi-gpu-split`, `--parallel-cfg`, `--parallel-batch`, `--parallel-batch-adaptive` and `--parallel-cfg-keep-resident`.
+- Multi-GPU and parallel options: `--multi-gpu [CUDA_ID]` / `--multi-gpu-anima`, `--multi-gpu-auto`, `--multi-gpu-sharding`, `--multi-gpu-split`, `--parallel-cfg`, `--parallel-batch`, `--parallel-batch-adaptive` and `--parallel-cfg-keep-resident`. See the [Multi-GPU guide](docs/guides/multi-gpu.md).
 - Experimental feature flags: `--experimental-resident-stage-graphs`, `--experimental-staged-weight-graphs`, `--experimental-gds-checkpoint` and `--experimental-complex-adapter-bypass`.
 - VAE FP8 storage options: `--fp8_e4m3fn-vae` and `--fp8_e5m2-vae`.
 

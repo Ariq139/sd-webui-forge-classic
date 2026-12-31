@@ -2,6 +2,8 @@
 
 This page lists launch arguments added or changed by Forge Neo relative to the upstream Forge Classic CLI. Upstream arguments keep their upstream behavior and documentation.
 
+For a full guide to the multi-GPU options, automatic placement, sharding and replica execution, see [Multi-GPU guide](multi-gpu.md).
+
 ## Performance modes
 
 | Argument | Description |

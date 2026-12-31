@@ -11,6 +11,7 @@ General documentation for Forge Neo. See the upstream Forge wiki for model downl
 | --- | --- |
 | [guides/instructions.md](guides/instructions.md) | Neo instructions and workflows |
 | [guides/arguments.md](guides/arguments.md) | Fork-specific CLI arguments and feature flags |
+| [guides/multi-gpu.md](guides/multi-gpu.md) | Comprehensive multi-GPU and parallel execution guide |
 | [guides/editing-and-reference-models.md](guides/editing-and-reference-models.md) | Edit and reference model instructions |
 | [guides/ideogram4.md](guides/ideogram4.md) | Ideogram 4 guide |
 | [guides/ltx-video.md](guides/ltx-video.md) | LTX-2.3 video guide |
