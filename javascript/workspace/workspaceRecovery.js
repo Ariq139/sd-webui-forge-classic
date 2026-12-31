@@ -593,7 +593,7 @@ function forgeViewNodes() {
 function forgeSaveView() {
     if (!forgeWorkspaceEnabled() || !forgeViewReady || forgeViewRestoring) return;
     const button = get_uiCurrentTab();
-    const value = {tab: button?.textContent?.trim() || "", y: window.scrollY,
+    const value = {tab: button?.textContent?.trim() || "", tabId: get_uiCurrentTabContent()?.id || "", y: window.scrollY,
         scroll: forgeViewNodes().map(node => node?.scrollTop || 0)};
     forgeWorkspaceStore().write("view", value);
 }
@@ -621,18 +621,28 @@ function forgeRestoreView() {
     const selectTab = () => {
         if (!forgeViewRestoring) return;
         const wrapper = gradioApp().querySelector("#tabs > .tab-wrapper");
+        if (saved.tabId && get_uiCurrentTabContent()?.id === saved.tabId) {
+            forgeViewTimer = setTimeout(apply, 150);
+            return;
+        }
+        const id = saved.tabId?.startsWith("tab_") ? saved.tabId.slice(4) : null;
+        const matches = button => (id && button.dataset.tabId === id) || (saved.tab && button.textContent.trim() === saved.tab);
+        const allowed = button => !button.disabled && !button.hidden &&
+            button.getAttribute("aria-disabled") !== "true" &&
+            !button.classList.contains("forge-hidden-overflow-tab") && button.style.display !== "none";
         const tab = [...(wrapper?.querySelectorAll(":scope > .tab-container[role='tablist'] > button[role='tab']") || [])]
-            .find(button => button.textContent.trim() === saved.tab && !button.disabled && button.offsetParent);
+            .find(button => matches(button) && allowed(button) && button.offsetParent);
+        const overflow = [...(wrapper?.querySelectorAll(":scope > .overflow-menu > .overflow-dropdown > button") || [])]
+            .find(button => matches(button) && allowed(button));
         const measured = [...(wrapper?.querySelectorAll(":scope > .tab-container.visually-hidden > button") || [])]
-            .some(button => button.textContent.trim() === saved.tab);
-        if (!tab && measured && ++tabTries < 20) {
-            // The saved tab can initially be in Gradio's overflow slice.
-            // Wait for native scrollable buttons, not a synthetic duplicate.
+            .some(matches);
+        const target = tab || overflow;
+        if (!target && measured && ++tabTries < 20) {
             if (typeof forgeScheduleScrollableTabs === "function") forgeScheduleScrollableTabs();
             forgeViewTimer = setTimeout(selectTab, 100);
             return;
         }
-        if (tab && !tab.classList.contains("selected") && tab.getAttribute("aria-selected") !== "true") tab.click();
+        if (target && !target.classList.contains("selected") && target.getAttribute("aria-selected") !== "true") target.click();
         forgeViewTimer = setTimeout(apply, 150);
     };
     selectTab();

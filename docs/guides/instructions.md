@@ -44,6 +44,10 @@ scrolling and the Settings category sidebar are unchanged.
 3. For a local edit, send the source to **Inpaint**, then brush over the area
    to change. Use the Eraser toggle (or Shift), Undo/Redo, or Clear mask.
    Replacing the source clears the previous drawing, even at the same size.
+   On phones and touch-first tablets the toolbar stays visible. Use **Pan**
+   to move the image instead of painting, **Draw** to return to painting,
+   **+ / −** to zoom and **Fit** to reset the view. Scroll the page outside
+   the canvas; undo history is also byte-bounded on mobile to reduce memory use.
 4. Choose **Retouch** (original content, 0.35 denoising) or **Replace** (latent
    noise, 0.85 denoising) as starting points, or set the controls yourself.
    **Only masked** samples the selected crop at Width × Height and pastes it

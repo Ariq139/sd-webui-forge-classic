@@ -90,10 +90,12 @@ function forgeClickTabButton(containerId, tabId, fallbackLabel) {
     if (!tabs) return false;
     const native = tabs.querySelector(
         `:scope > .tab-wrapper > .tab-container[role='tablist'] > button[data-tab-id="${tabId}"]`);
+    const measured = tabs.querySelector(`:scope > .tab-wrapper > .tab-container.visually-hidden > button[data-tab-id="${tabId}"]`);
+    const label = (measured?.textContent?.trim() || fallbackLabel)?.toLowerCase();
     const overflow = Array.from(tabs.querySelectorAll(
         ":scope > .tab-wrapper > .overflow-menu > .overflow-dropdown > button")).find(button =>
         button.getAttribute("data-tab-id") === tabId ||
-        button.textContent?.trim().toLowerCase() === fallbackLabel?.toLowerCase());
+        button.textContent?.trim().toLowerCase() === label);
     const allowed = button => button && !button.disabled && !button.hidden &&
         button.getAttribute("aria-disabled") !== "true" &&
         !button.classList.contains("forge-hidden-overflow-tab") && button.style.display !== "none";
@@ -157,11 +159,19 @@ function get_tab_index(tabId) {
         const index = known[tabId].indexOf(forgeSelectedTabId(tabId));
         if (index >= 0) return index;
     }
-    const buttons = gradioApp().getElementById(tabId)?.querySelectorAll(":scope > .tab-wrapper > .tab-container[role='tablist'] > button[role='tab']") || [];
-    for (let i = 0; i < buttons.length; i++) {
-        if (buttons[i].classList.contains("selected")) {
-            return i;
-        }
+    const tabs = gradioApp().getElementById(tabId);
+    const panels = [...(tabs?.querySelectorAll(":scope > .tabitem, :scope > .tab-wrapper > .tabitem") || [])];
+    const shown = panels.findIndex(panel => !panel.hidden && getComputedStyle(panel).display !== "none" && panel.getClientRects().length);
+    if (shown >= 0 && panels.length > 1) return shown;
+    const buttons = [...(tabs?.querySelectorAll(":scope > .tab-wrapper > .tab-container[role='tablist'] > button[role='tab']") || [])];
+    const selected = buttons.find(button => button.classList.contains("selected") || button.getAttribute("aria-selected") === "true")
+        || tabs?.querySelector(":scope > .tab-wrapper > .overflow-menu > .overflow-dropdown > button.selected, :scope > .tab-wrapper > .overflow-menu > .overflow-dropdown > button[aria-selected='true']");
+    const measured = [...(tabs?.querySelectorAll(":scope > .tab-wrapper > .tab-container.visually-hidden > button") || [])];
+    if (selected) {
+        const index = measured.findIndex(button => selected.dataset.tabId && button.dataset.tabId === selected.dataset.tabId
+            || button.textContent.trim() === selected.textContent.trim());
+        if (index >= 0) return index;
+        return Math.max(0, buttons.indexOf(selected));
     }
     return 0;
 }

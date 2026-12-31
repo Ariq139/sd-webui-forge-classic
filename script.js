@@ -14,9 +14,17 @@ function gradioApp() {
  * Get the currently selected top-level UI tab button (e.g. the button that says "Extras").
  */
 function get_uiCurrentTab() {
-    return gradioApp().querySelector(
-        "#tabs > .tab-wrapper > .tab-container[role='tablist'] > button[role='tab'][aria-selected='true'], " +
-        "#tabs > .tab-wrapper > .tab-container[role='tablist'] > button[role='tab'].selected");
+    const wrapper = gradioApp().querySelector("#tabs > .tab-wrapper");
+    const selected = wrapper?.querySelector(":scope > .tab-container[role='tablist'] > button[aria-selected='true'], :scope > .tab-container[role='tablist'] > button.selected");
+    if (selected) return selected;
+    const overflow = [...(wrapper?.querySelectorAll(":scope > .overflow-menu > .overflow-dropdown > button") || [])];
+    const current = overflow.find(button => button.getAttribute("aria-selected") === "true" || button.classList.contains("selected"));
+    if (current) return current;
+    const panels = gradioApp().querySelectorAll("#tabs > .tab-wrapper > .tabitem[id^='tab_'], #tabs > .tabitem[id^='tab_']");
+    const panel = Array.from(panels).find(item => getComputedStyle(item).display !== "none" && item.getClientRects().length);
+    if (!panel) return null;
+    const id = panel.id.slice(4);
+    return overflow.find(button => button.dataset.tabId === id || button.getAttribute("aria-controls") === panel.id) || null;
 }
 
 /**
@@ -226,7 +234,7 @@ function setupUiMutationObserver() {
 
         executeCallbacks(uiUpdateCallbacks, m);
         scheduleAfterUiUpdateCallbacks();
-        const newTab = get_uiCurrentTab();
+        const newTab = get_uiCurrentTabContent() || get_uiCurrentTab();
         if (newTab && newTab !== uiCurrentTab) {
             uiCurrentTab = newTab;
             executeCallbacks(uiTabChangeCallbacks);
