@@ -18,8 +18,7 @@ class ReuseCandidates:
     def admit(self, module, source):
         old = self.seen.get(module)
         if old is None or old[0]() is not source:
-            if len(self.seen) >= 256:
-                return False
+            # Weak live native module identities bound this request metadata.
             self.seen[module] = (ref(source), False)
             return False
         if old[1]:
@@ -98,7 +97,10 @@ def try_small_m_linear(layer, x):
             return None
         try:
             output = _dispatch(optimized, x)
-        except torch.cuda.OutOfMemoryError:
+        except torch.cuda.OutOfMemoryError as error:
+            from backend.memory.recovery.memory_errors import is_device_allocation_oom
+            if not is_device_allocation_oom(error, x.device):
+                raise
             output = None
         if output is None:
             session.small_m_layout = None
@@ -121,7 +123,9 @@ def try_small_m_linear(layer, x):
     from backend.sampling.invariant_cache import retained_invariant_bytes
     allowance = remaining_workspace_budget(request_workspace_cap(), retained_transfer_bytes(),
                                            retained_activation_bytes(), retained_invariant_bytes())
-    if size + MIB > min(MAX_BYTES, allowance // 2):
+    from backend.execution.workspace.compute_capacity import device_compute_capacity
+    capacity = device_compute_capacity(x.device, MAX_BYTES)
+    if size + MIB > min(capacity, allowance // 2):
         return None
     from backend.memory.pressure.physical_vram import cuda_free_bytes
     if cuda_free_bytes(x.device) < 512 * MIB + 2 * size + MIB:
@@ -141,12 +145,15 @@ def try_small_m_linear(layer, x):
         p = optimized._params
         actual = owned_storage_bytes(tuple(t for t in (optimized._qdata, p.scale, p.s_channel, p.codebook, p.decode_lut)
                                           if t is not None))
-        if actual > min(MAX_BYTES, allowance) or not storage.matches(source):
+        if actual > min(capacity, allowance) or not storage.matches(source):
             return None
         output = _dispatch(optimized, x)
         if output is None:
             return None
         session.small_m_layout = (ref(layer), storage, optimized, x.device, stream.cuda_stream, actual)
         return output
-    except torch.cuda.OutOfMemoryError:
+    except torch.cuda.OutOfMemoryError as error:
+        from backend.memory.recovery.memory_errors import is_device_allocation_oom
+        if not is_device_allocation_oom(error, x.device):
+            raise
         return None

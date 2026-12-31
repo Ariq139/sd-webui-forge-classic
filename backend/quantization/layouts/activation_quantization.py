@@ -41,7 +41,7 @@ def _retained_bytes(cache, *, include_native=True):
     if include_native:
         values.extend(cache.get(_NATIVE_CACHE, {}).values())
     sizes = [_storage_bytes(value) for value in values]
-    return sum(sizes) if all(size is not None for size in sizes) else MAX_SHARED_BYTES
+    return sum(sizes) if all(size is not None for size in sizes) else 1 << 62
 
 
 def _destination_bytes(cache):
@@ -62,19 +62,22 @@ def _activation_budget(source):
     from backend.model_specific.krea.krea_txt2img import retained_txt2img_scratch_bytes
     scratch = retained_txt2img_scratch_bytes()
     from backend.execution.workspace.batch_runtime import batch_guard_active, batch_workspace_ready
+    from backend.execution.workspace.compute_capacity import device_compute_capacity
     if batch_guard_active():
         if not batch_workspace_ready(source.device):
             return 0
         from backend.memory.transfer.prefetch_runtime import request_workspace_cap, retained_transfer_bytes, remaining_workspace_budget
         from backend.sampling.invariant_cache import retained_invariant_bytes
-        return min(64 * 1024**2, remaining_workspace_budget(request_workspace_cap(), retained_transfer_bytes(),
+        return min(device_compute_capacity(source.device, 64 * 1024**2),
+                   remaining_workspace_budget(request_workspace_cap(), retained_transfer_bytes(),
                                                             retained_invariant_bytes(), scratch))
     if source.is_cuda and (feature_value(args, "remaining_experiments") or feature_value(args, "shared_activation_quantization")):
         from backend.memory.transfer.prefetch_runtime import request_workspace_cap, retained_transfer_bytes, remaining_workspace_budget
         from backend.sampling.invariant_cache import retained_invariant_bytes
         # Default native rows share the same live cap as transfer buffers.
         # Charge all retained invariants, including non-adaptive caches.
-        return min(MAX_SHARED_BYTES, remaining_workspace_budget(request_workspace_cap(), retained_transfer_bytes(),
+        return min(device_compute_capacity(source.device, MAX_SHARED_BYTES),
+                   remaining_workspace_budget(request_workspace_cap(), retained_transfer_bytes(),
                                                                  retained_invariant_bytes(), scratch))
     return max(0, MAX_SHARED_BYTES - scratch)
 
@@ -92,7 +95,8 @@ def _retain(cache, source, key, value):
 
 @contextmanager
 def shared_activation_scope(source, modules=(), *, allow_lora=False):
-    enabled = (feature_value(args, "shared_activation_quantization")
+    from backend.performance.performance_profile import single_component_execution
+    enabled = (single_component_execution(args) and feature_value(args, "shared_activation_quantization")
                and type(source) is torch.Tensor and source.is_cuda
                and not torch.is_grad_enabled()
                and not torch.is_autocast_enabled(source.device.type)
@@ -103,9 +107,7 @@ def shared_activation_scope(source, modules=(), *, allow_lora=False):
                and not any(m.training or m._forward_hooks or m._forward_pre_hooks
                            or any(name in vars(m) for name in ("forward", "_forward", "_call_impl"))
                            or getattr(m, "bias_function", None)
-                           for m in modules)
-               and not any(getattr(args, key, None) is not None
-                           for key in ("multi_gpu_anima", "parallel_cfg", "parallel_batch")))
+                           for m in modules))
     from backend.execution.workspace.batch_runtime import batch_guard_active, batch_workspace_ready
     guarded = batch_guard_active()
     if enabled and guarded:
@@ -141,7 +143,7 @@ def shared_activation_scope(source, modules=(), *, allow_lora=False):
                     counts[id(down)] = counts.get(id(down), 0) + 1
         cache[_LORA_PLANS] = plans
         cache[_LORA_REPEATED_DOWN] = {key for key, count in counts.items() if count > 1}
-    if (enabled and getattr(args, "native_shared_int8_rows", False) and modules
+    if (enabled and feature_value(args, "native_shared_int8_rows") and modules
             and all(type(m).__module__ == "backend.operations_mixed_precision"
                     and type(m).__qualname__ == "mixed_precision_ops.<locals>.MixedPrecisionOps.Linear"
                     and "forward" not in vars(m) and "_forward" not in vars(m)
@@ -202,9 +204,7 @@ def shared_lora_hidden(inputs, down, compute):
     value = compute()
     # Cache only genuinely repeated factors, with the same shared workspace
     # accounting as quantized activation rows; never across a denoising step.
-    if _storage_bytes(value) is not None and _storage_bytes(value) <= 4 * 1024**2:
-        return _retain(cache, inputs, key, value)
-    return value
+    return _retain(cache, inputs, key, value)
 
 
 def _source_version(source):
@@ -429,7 +429,7 @@ def try_shared_int8_linear(source, weight, weight_scale, bias, *, convrot=False,
                 lambda: try_native_cutlass(source, weight, weight_scale, bias, convrot, native_cache, cuda,
                                            destination_factory = None if destinations is None else destination, budget=budget),
                 cleanup = native_cache.clear)
-            if output is not None and getattr(args, "reuse_prefetch_buffers", False):
+            if output is not None and feature_value(args, "reuse_prefetch_buffers"):
                 from backend.memory.transfer.weight_prefetch import mark_native_int8_prefetch_consumed
                 mark_native_int8_prefetch_consumed(module, weight, weight_scale, torch.cuda.current_stream(source.device))
             return output

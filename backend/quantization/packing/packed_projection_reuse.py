@@ -4,7 +4,7 @@ MIB = 1024**2
 
 
 class PackedProjectionCache:
-    def __init__(self, limit=32 * MIB):
+    def __init__(self, limit=None):
         self.limit = limit
         self.entries = {}
         self.bytes = 0
@@ -22,8 +22,9 @@ class PackedProjectionCache:
         return operands
 
     def remember(self, key, stamp, sources, operands, size, allowance):
-        if (self.blocked or key in self.entries or len(self.entries) >= 2 or size <= 0
-                or self.bytes + size > self.limit or size > allowance // 2):
+        if (self.blocked or key in self.entries or size <= 0
+                or self.limit is not None and self.bytes + size > self.limit
+                or size > allowance // 2):
             return False
         self.entries[key] = (stamp, sources, operands, size)
         self.bytes += size
@@ -81,8 +82,6 @@ def reuse_context(source, layers, group):
         return None
     stream = torch.cuda.current_stream(source.device)
     key = (tuple(id(layer) for layer in layers), source.device, source.dtype, stream.cuda_stream)
-    if key not in cache.entries and len(cache.entries) >= 2:
-        return None
     return cache, key, stamp
 
 

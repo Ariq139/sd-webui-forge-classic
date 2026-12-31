@@ -125,9 +125,11 @@ def try_readonly_optional(run, *, feature=None, cleanup=None):
         return run()
     try:
         return run()
-    except torch.cuda.OutOfMemoryError:
+    except torch.cuda.OutOfMemoryError as error:
+        from backend.memory.recovery.memory_errors import memory_error_kind
+        if memory_error_kind(error) not in ("cuda", "unknown", "accelerator"):
+            raise
         # Drop the failed frame before the caller retries the ordinary path.
-        pass
     if feature is not None:
         from backend.memory.transfer.prefetch_runtime import current_prefetch_session
         session = current_prefetch_session()
@@ -147,9 +149,11 @@ def try_batch_optional(run, *, feature=None, cleanup=None):
     import torch
     try:
         return run()
-    except torch.cuda.OutOfMemoryError:
+    except torch.cuda.OutOfMemoryError as error:
+        from backend.memory.recovery.memory_errors import is_device_allocation_oom
+        if not is_device_allocation_oom(error, _WORKSPACE.get().device):
+            raise
         # The failed frame is unwound; do not swallow unrelated CUDA errors.
-        pass
     decline_batch_acceleration()
     if cleanup is not None:
         cleanup()

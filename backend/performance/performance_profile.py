@@ -303,8 +303,10 @@ def _configure_device(args, *, backend, capability, vram_bytes, ram_bytes, gpu_c
     # stability report for native Krea/Anima on Ampere. Compilation and
     # broad umbrella experiments remain separate from the default policy.
     established = ampere_plus and not fp32
+    from backend.execution.workspace.compute_capacity import scaled_compute_capacity
     if established or experimental:
-        args.invariant_cache_mib = 16 if vram_bytes < 6 * _GIB else 32
+        baseline = 16 if vram_bytes < 6 * _GIB else 32
+        args.invariant_cache_mib = scaled_compute_capacity(vram_bytes, baseline * 1024**2) // 1024**2
         for name in _GUARDED_SHORTCUTS:
             setattr(args, name, True)
         args.krea_edit_prefetch = bool(args.weight_prefetch_mib)
@@ -344,7 +346,8 @@ def _configure_device(args, *, backend, capability, vram_bytes, ram_bytes, gpu_c
         args.segmented_int8_linear = bool(ampere_plus and cuda_kernels and triton_supported and not fp32)
         # Actual graph admission requires a resident native CFG1 model. Its
         # forward temporarily suppresses incompatible paths without mutating args.
-        args.resident_denoiser_graph_mib = 512 if ampere_plus and graph_supported and not fp32 else 0
+        args.resident_denoiser_graph_mib = (scaled_compute_capacity(vram_bytes, 512 * 1024**2) // 1024**2
+                                            if ampere_plus and graph_supported and not fp32 else 0)
     return "experimental" if experimental else f"auto-{backend}"
 
 

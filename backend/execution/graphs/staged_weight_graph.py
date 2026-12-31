@@ -44,7 +44,7 @@ def stage_plan(block, x, budget):
     if not sources:
         return None
     offsets, size = arena_offsets(tuple(p.numel() * p.element_size() for p in sources))
-    if size > min(budget // 4, 128 * MIB):
+    if size > budget // 4:
         return None
     return tuple(names), tuple(sources), offsets, size
 

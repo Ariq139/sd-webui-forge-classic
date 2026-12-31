@@ -9,10 +9,10 @@ MIB = 1024**2
 
 
 def group_geometry(rows, widths, k, bits, size, allowance):
-    return (3 <= rows <= 512 and 2 <= len(widths) <= 4
+    return (rows >= 3 and len(widths) >= 2
             and k > 0 and k % 256 == 0 and bits in (4, 6)
             and all(n > 0 and n % 16 == 0 for n in widths)
-            and 0 < size <= min(64 * MIB, allowance))
+            and 0 < size <= allowance)
 
 
 def try_grouped_projections(x, layers, *, equal_width=False, contiguous_outputs=False):
@@ -28,10 +28,10 @@ def try_grouped_projections(x, layers, *, equal_width=False, contiguous_outputs=
             or torch.compiler.is_compiling() or torch.is_autocast_enabled(x.device.type)
             or torch.cuda.is_current_stream_capturing() or torch.version.hip is not None
             or torch.cuda.get_device_capability(x.device) < (8, 0)
-            or not 2 <= len(layers) <= 4):
+            or len(layers) < 2 or len({id(layer) for layer in layers}) != len(layers)):
         return None
     rows, k = x.numel() // x.shape[-1], x.shape[-1]
-    if not 3 <= rows <= 512 or k % 256:
+    if rows < 3 or k % 256:
         return None
     from backend.memory.transfer.prefetch_runtime import current_prefetch_session, request_workspace_cap, retained_transfer_bytes, remaining_workspace_budget
     from backend.memory.transfer.weight_prefetch import has_prefetched_weights, prefetch_active
@@ -96,7 +96,9 @@ def try_grouped_projections(x, layers, *, equal_width=False, contiguous_outputs=
     offsets, size = arena_offsets(sizes)
     allowance = remaining_workspace_budget(request_workspace_cap(), retained_transfer_bytes(),
                                            retained_activation_bytes(), retained_invariant_bytes())
-    if not group_geometry(rows, widths, k, bits, size, allowance):
+    from backend.execution.workspace.compute_capacity import device_compute_capacity
+    if not group_geometry(rows, widths, k, bits, size,
+                          min(allowance, device_compute_capacity(x.device, 64 * MIB))):
         return None
     from backend.memory.pressure.physical_vram import cuda_free_bytes
     # Native grouped GEMM may unpack weights, so charge more than compact bytes.
@@ -144,5 +146,10 @@ def try_grouped_projections(x, layers, *, equal_width=False, contiguous_outputs=
             output = w4a8_int8_linear(**kwargs)
         parts = output.split(widths, dim=-1)
         return tuple(part.contiguous() for part in parts) if contiguous_outputs else parts
-    except (torch.cuda.OutOfMemoryError, NoCapableBackendError):
+    except NoCapableBackendError:
+        return None
+    except torch.cuda.OutOfMemoryError as error:
+        from backend.memory.recovery.memory_errors import is_device_allocation_oom
+        if not is_device_allocation_oom(error, x.device):
+            raise
         return None
