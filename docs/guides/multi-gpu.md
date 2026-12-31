@@ -4,8 +4,8 @@ Forge Neo supports multi-GPU execution across an arbitrary number of visible CUD
 
 Multi-GPU execution is separate from normal single-GPU behavior:
 
-- Single-device automatic optimizations remain selected independently per device.
-- Model-wide caches, pinned-weight registration, prefetch/recycling, packing and graph capture stay disabled where incompatible with distributed or separate-device execution; participating devices receive device-local performance profiles.
+- Native denoiser, text-encoder and VAE execution use component-local performance profiles for their actual devices. Placing an auxiliary component elsewhere no longer blanket-disables the independent denoiser's guarded optimizations.
+- Actual sharded and replicated forwards retain conservative device-local paths. Process-wide pinned-weight registration and unscoped paths remain conservative for multi-device configurations; shared cross-device ownership is not assumed safe.
 - `--text-enc-device` and `--vae-device` independently place components and do not enable denoiser sharding or replication.
 
 ## Modes at a glance
@@ -22,7 +22,7 @@ Multi-GPU execution is separate from normal single-GPU behavior:
 - With `--multi-gpu` or `--multi-gpu all`, every visible CUDA device is selected. The current primary device is included automatically.
 - To restrict the group, pass additional CUDA indexes: `--multi-gpu 1,2,3` selects four devices if the primary is `cuda:0`. A single index such as `--multi-gpu 2` remains valid.
 - Indexes are logical CUDA indexes **after** visibility restrictions such as `CUDA_VISIBLE_DEVICES` or `--gpu-device-id`, not PCI bus numbers. The primary is normally `cuda:0` in the visible set.
-- Explicit indexes must be distinct, non-negative, available, and different from the primary. Their order determines the shard order and replica allocation order.
+- Explicit indexes must be distinct, non-negative, available, and different from the primary. Their order determines the shard order; replicas may be reordered by available memory and assigned workload.
 - An all-device request with no additional visible CUDA device falls back to normal execution. An invalid explicit selection is declined in automatic mode.
 - Selection does not guarantee utilization of every GPU for every request. Replica execution allocates only as many GPUs as there are independent predictions; sharding requires at least one stage per participating GPU.
 
@@ -80,7 +80,9 @@ Check model compatibility, VRAM on each GPU, host RAM
            `-- neither path eligible ------> ordinary single GPU
 ```
 
-At model load, automatic mode estimates the checkpoint storage size plus inference reserve on each selected GPU. Replica admission also checks host RAM for the additional model copies and a safety margin. At sampling time, the actual workload determines the number of replicas needed. The loader rechecks free VRAM, patch state, device capabilities and complete model residency before enabling concurrent work.
+At model load, automatic mode estimates checkpoint storage plus inference reserve on each selected GPU. The primary must fit a complete replica; other GPUs are candidates. A smaller viable subset can be used even if one selected GPU cannot fit a copy, and host RAM limits the number of additional copies.
+
+At sampling time, the planner rechecks live model and patch size, available VRAM and host RAM, device precision and the number of independent predictions. It selects the largest feasible balanced worker group containing the primary, preferring spare VRAM among secondary candidates and retaining a matching warm group when feasible. It charges each worker for its actual image slice, with extra gather/CFG workspace on the primary. The full group is loaded with individual device reserves, then residency and headroom are checked again. If the replica path is declined, the full ordinary sampling reserve is restored before normal execution.
 
 If replica creation or placement is declined, automatic mode can try sharding. If automatic sharding cannot fit, ordinary single-device CPU offloading is the fallback. Forced sharding may report a placement failure instead of silently changing mode. Memory estimates are conservative, not a guarantee that a later generation will fit.
 
@@ -159,9 +161,9 @@ Sharding increases usable model capacity but is not simultaneous computation acr
 - Independent CPU-first cloning requires enough host RAM for every additional active copy plus patch state and a safety margin.
 - The loader rejects unsupported patcher states, hooks, ControlNet links, additional model patchers, custom LoRA functions/wrappers, incompatible extensions and unsupported precision/quantization state rather than sharing mutable state.
 - CFG-1 batching and N-way CFG require eligible condition shapes and compatible model options. Complex conditioning uses the ordinary sampler.
-- Explicit FP32 is preserved. BF16 replica computation requires genuine support on every selected device; otherwise a common supported dtype is selected. Explicit BF16 UNet overrides decline automatic replica selection.
+- Explicit FP32/FP16/BF16 choices are respected for multi-device compute. BF16 requires native support on each participating GPU; automatic selection can omit incompatible secondaries. Forced sharding rejects a precision-incompatible device group instead of silently changing an explicit dtype. For non-explicit choices the loader negotiates a common supported compute dtype, independent of quantized storage.
 - Warm replicas can be retained across matching requests and reused while their model/patch revision and selected device group match. They remain subject to normal eviction; a changed device count or patch revision can rebuild the group.
-- The automatic mode currently checks all selected GPUs when choosing a replica plan; it does not search every possible subset of GPUs for a faster or more memory-efficient plan. Restrict the explicit selection if one GPU limits the configuration.
+- Replica selection maximizes the feasible worker count under the current balanced slice geometry, not measured throughput across every possible subset. Adaptive split profiling remains a separate policy. Sharding still uses the selected compatible stage devices; the loader's replica-versus-sharding decision is not a full per-request mode optimizer.
 
 ## Example launch configurations
 
@@ -214,7 +216,7 @@ Place arguments in `COMMANDLINE_ARGS` in `webui-user.bat` or `webui-user.sh`, or
 - **Precision fell back:** one selected GPU may not support the model's precision or quantization layout.
 - **Performance is lower:** compare warm end-to-end runs at the same model, resolution, batch size, CFG and steps. More GPUs do not guarantee higher throughput.
 - **Very high VRAM/GPU-only modes:** sharding needs CPU offload state; use ordinary single-device execution if offloading is disabled.
-- **Logs:** look for `Multi-GPU selected primary`, `Automatic multi-GPU selected`, replica readiness, stage-to-device placement, peer access and fallback messages.
+- **Logs:** look for `Multi-GPU selected primary`, `Automatic multi-GPU selected`, replica readiness, `Parallel worker memory plan` (device, assigned image count, workspace MiB), stage-to-device placement, peer access and fallback messages.
 
 ## Implementation map
 
@@ -226,7 +228,8 @@ The multi-GPU subsystem lives in `backend/multi_gpu/`:
 | `planner.py` / `nd_planner.py` | Two-device and N-device contiguous placement and optional CPU-offload planning. |
 | `layout.py` | Stage ownership and activation transfer boundaries. |
 | `placement_policy.py` | Memory-feasible split ranking, conservative compute-aware refinement, peer capability and staging-window sizing. |
-| `precision.py` | Common compute dtype selection and automatic mode admission from live memory. |
+| `precision.py` | Common compute dtype negotiation and native device capability checks. |
+| `selection.py` / `workload.py` | Checkpoint subset admission, live worker allocation and per-device workspace requirements. |
 | `replicas.py` | Independent CPU-first replica cloning. |
 | `parallel.py` / `nd_parallel.py` | Two-device and N-device prediction scheduling, batching and adaptive split profiling. |
 | `batch_split_cache.py` | Reuse of validated adaptive allocation measurements. |

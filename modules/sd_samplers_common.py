@@ -602,9 +602,15 @@ class Sampler:
         from backend.memory.residency.resident_denoiser_graph import sampling_graph_scope
         from backend.memory.transfer.prefetch_runtime import sampling_prefetch_scope
         from backend.memory.residency.runtime_residency import sampling_residency_scope
+        from contextlib import nullcontext
+        from backend.performance.performance_profile import component_scope, patcher_execution_mode
+        inner = getattr(getattr(self, "model_wrap", None), "inner_model", None)
+        patcher = getattr(getattr(inner, "forge_objects", None), "unet", None)
+        scope = (component_scope(patcher.load_device, "denoiser", patcher_execution_mode(patcher))
+                 if patcher is not None else nullcontext())
         state.sampling_active = True
         try:
-            with sampling_graph_scope(), sampling_prefetch_scope(), sampling_residency_scope():
+            with scope, sampling_graph_scope(), sampling_prefetch_scope(), sampling_residency_scope():
                 return func()
         except RecursionError:
             print("Encountered RecursionError during sampling; try to use a smaller rho value instead")

@@ -1596,6 +1596,7 @@ def _process_images_inner(p: StableDiffusionProcessing, conditioning_group: Opti
                 from backend.sampling.krea_cache import sampling_krea_cache_scope
                 from backend.sampling.invariant_cache import sampling_invariant_scope
                 from backend.args import args as backend_args
+                from backend.performance.performance_profile import component_scope, feature_value, patcher_execution_mode
 
                 unet_patcher = getattr(getattr(p.sd_model, "forge_objects", None), "unet", None)
                 model = getattr(unet_patcher, "model", None)
@@ -1605,16 +1606,15 @@ def _process_images_inner(p: StableDiffusionProcessing, conditioning_group: Opti
                     getattr(unet_patcher, "patches_uuid", None),
                 )
                 position_embedder = getattr(getattr(model, "diffusion_model", None), "pe_embedder", None)
-                invariant_mib = getattr(backend_args, "invariant_cache_mib", 0)
-                if any(getattr(backend_args, key, None) is not None for key in ("multi_gpu_devices", "parallel_cfg", "parallel_batch")):
-                    invariant_mib = 0
-                invariant_bytes = invariant_mib * 1024 * 1024
-                adaptive_adapters = bool(invariant_bytes and getattr(backend_args, "activation_space_lora", False)
-                        and (getattr(unet_patcher, "patches", None) or getattr(unet_patcher, "weight_wrapper_patches", None)))
-                adapter_reserve = invariant_bytes // 2 if adaptive_adapters else 0
-                with sampling_krea_cache_scope(cache_namespace, position_embedder=position_embedder), sampling_invariant_scope(
-                        invariant_bytes, adapter_reserve = adapter_reserve, adaptive_adapters=adaptive_adapters):
-                    samples_ddim = p.sample(conditioning=p.c, unconditional_conditioning=p.uc, seeds=p.seeds, subseeds=p.subseeds, subseed_strength=p.subseed_strength, prompts=p.prompts)
+                mode = patcher_execution_mode(unet_patcher, preparing=True)
+                with component_scope(getattr(unet_patcher, "load_device", None), "denoiser", mode):
+                    invariant_bytes = feature_value(backend_args, "invariant_cache_mib", 0) * 1024 * 1024
+                    adaptive_adapters = bool(invariant_bytes and feature_value(backend_args, "activation_space_lora")
+                            and (getattr(unet_patcher, "patches", None) or getattr(unet_patcher, "weight_wrapper_patches", None)))
+                    adapter_reserve = invariant_bytes // 2 if adaptive_adapters else 0
+                    with sampling_krea_cache_scope(cache_namespace, position_embedder=position_embedder), sampling_invariant_scope(
+                            invariant_bytes, adapter_reserve=adapter_reserve, adaptive_adapters=adaptive_adapters):
+                        samples_ddim = p.sample(conditioning=p.c, unconditional_conditioning=p.uc, seeds=p.seeds, subseeds=p.subseeds, subseed_strength=p.subseed_strength, prompts=p.prompts)
 
                 for sample_index, x_sample in enumerate(samples_ddim):
                     p.latents_after_sampling.append(x_sample)

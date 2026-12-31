@@ -18,6 +18,8 @@ import torch
 from backend import memory_management, utils
 from backend.args import args, dynamic_args
 from backend.multi_gpu.devices import selected_cuda_devices
+from backend.performance.component_runtime import sampling_prepare_scope, sampling_step_scope
+from backend.performance.performance_profile import component_scope, feature_value
 from backend.sampling.condition import (
     Condition,
     ConditionCrossAttn,
@@ -813,6 +815,7 @@ def sampling_function_inner(model, x, timestep, uncond, cond, cond_scale, model_
     return cfg_result
 
 
+@sampling_step_scope
 def sampling_function(self, denoiser_params, cond_scale, cond_composition, extra_model_options=None, condition_cache=None, cond_cache_key=None, uncond_cache_key=None, return_full=True):
     unet_patcher = self.inner_model.inner_model.forge_objects.unet
     model = unet_patcher.model
@@ -869,6 +872,8 @@ def sampling_function(self, denoiser_params, cond_scale, cond_composition, extra
             parallel_cfg = None
     if not scheduled and parallel_cfg is None and (batch_mode or (args.parallel_cfg is not None and not math.isclose(cond_scale, 1.0))):
         parallel_cfg = _load_parallel_cfg(unet_patcher, cond, uncond, model_options, x, batch_mode=batch_mode)
+    if parallel_cfg is None:
+        _restore_replica_fallback(unet_patcher, x)
     try:
         revision = (id(unet_patcher), unet_patcher.patches_uuid)
         from backend.execution.stages.cross_model_invariants import inactive_native_context
@@ -888,7 +893,7 @@ def sampling_function(self, denoiser_params, cond_scale, cond_composition, extra
         # Scheduled online wrappers mutate strength without changing patches_uuid.
         # A cached projection/KV may depend on that strength even when its text
         # conditioning is identical. Adapter factor casts have separate stamps.
-        if (not scheduled and getattr(args, "invariant_cache_mib", 0) > 0 and condition_cache is not None
+        if (not scheduled and feature_value(args, "invariant_cache_mib", 0) > 0 and condition_cache is not None
                 and cond_cache_key is not None and (uncond is None or math.isclose(cond_scale, 1.0) or uncond_cache_key is not None)
                 and parallel_cfg is None and control is None and extra_concat_condition is None
                 and not unet_patcher.object_patches and not unet_patcher.extra_model_patchers_during_sampling
@@ -1060,7 +1065,10 @@ def _load_auto_sharded_fallback(unet, fallback, memory_required, minimum_memory_
         if not getattr(unet.model, "_multi_gpu_shard", None):
             raise RuntimeError("The sharded model was not loaded")
         return True
-    except Exception:
+    except Exception as error:
+        from backend.memory.recovery.memory_errors import fatal_cuda_error
+        if fatal_cuda_error(error):
+            raise
         memory_management.logger.exception("Automatic sharding failed; restoring the normal model")
         tracked = False
         for loaded in list(memory_management.current_loaded_models):
@@ -1126,14 +1134,32 @@ def _auto_single_device_fallback(unet):
     return fallback
 
 
-def _fallback_after_replica_load_failure(unet, x):
+def _restore_replica_fallback(unet, x, *, try_sharding=False):
+    """A reduced primary reserve is valid only while the replica plan is active."""
+    full = getattr(unet, "_forge_replica_full_reserve", None)
+    if full is None and not try_sharding:
+        return
     _release_parallel_cfg(unet)
     if getattr(unet, "_experimental_cfg_replica", None) is not None:
-        return
-    fallback = _auto_sharded_fallback(unet)
-    if fallback is not None:
+        raise RuntimeError("Cannot resume ordinary sampling while replica cleanup is incomplete")
+    if full is None:
         required = unet.memory_required(list(x.shape)) + unet.extra_preserved_memory_during_sampling
-        _load_auto_sharded_fallback(unet, fallback, required)
+        full = (required, required)
+    if try_sharding:
+        fallback = _auto_sharded_fallback(unet)
+        if fallback is not None:
+            _load_auto_sharded_fallback(unet, fallback, *full)
+            unet._forge_replica_full_reserve = None
+            return
+    if not getattr(unet.model, "_multi_gpu_shard", None):
+        with component_scope(unet.load_device, "denoiser"):
+            memory_management.load_models_gpu([unet], memory_required=full[0],
+                                              minimum_memory_required=full[1], strict_minimum_memory=True)
+    unet._forge_replica_full_reserve = None
+
+
+def _fallback_after_replica_load_failure(unet, x):
+    _restore_replica_fallback(unet, x, try_sharding=True)
 
 
 def _load_parallel_cfg(unet, cond, uncond, model_options, x, batch_mode=False):
@@ -1151,30 +1177,39 @@ def _load_parallel_cfg(unet, cond, uncond, model_options, x, batch_mode=False):
             memory_management.logger.info("Parallel batch unavailable for this conditioning; using the normal sampler")
             unet._experimental_batch_fallback_reported = True
         return None
-    if (not _replica_revision_matches(value, unet) or not _parallel_cfg_patcher_eligible(unet)
-            or unet.model.model_lowvram or unet.loaded_size() < unet.model_size()):
+    if not _replica_revision_matches(value, unet) or not _parallel_cfg_patcher_eligible(unet):
         _fallback_after_replica_load_failure(unet, x)
         return None
     try:
-        inference = unet.memory_required(list(x.shape))
-        for replica in replicas:
-            resident = replica.loaded_size() if getattr(replica, "current_device", None) == replica.load_device else 0
-            required = max(0, replica.model_size() - resident) + memory_management.minimum_inference_memory() + inference
-            try:
-                available = memory_management.get_free_memory(replica.load_device)
-            except Exception:
-                memory_management.logger.exception("Could not check replica memory on %s", replica.load_device)
-                _fallback_after_replica_load_failure(unet, x)
-                return None
-            if available < required:
+        from backend.multi_gpu.selection import worker_counts
+        from backend.multi_gpu.workload import missing_weights, worker_workspace, worker_reserve
+        devices = (unet.load_device, *_replica_devices(value))
+        if len(devices) > x.shape[0] * (1 if batch_mode else 2):
+            _restore_replica_fallback(unet, x)
+            return None
+        counts = worker_counts(x.shape[0], len(devices), batch_mode)
+        group = (unet, *replicas)
+        workspaces = {device: worker_workspace(unet, x, count, i == 0, batch_mode)
+                      for i, (device, count) in enumerate(zip(devices, counts))}
+        for owner, device, count in zip(group, devices, counts):
+            required = 1.1 * missing_weights(owner) + worker_reserve(
+                unet, x, count, device == devices[0], batch_mode)
+            if memory_management.get_free_memory(device) < required:
                 _fallback_after_replica_load_failure(unet, x)
                 return None
         unet._experimental_cfg_loading = True
-        memory_management.load_models_gpu([unet, *replicas], memory_required=inference, force_full_load=True)
-        if any(owner.model.model_lowvram or owner.loaded_size() < owner.model_size() for owner in (unet, *replicas)):
+        with component_scope(unet.load_device, "denoiser", "replica"):
+            memory_management.load_models_gpu(list(group), force_full_load=True,
+                                              memory_required_by_device=workspaces)
+        if any(owner.model.model_lowvram or owner.loaded_size() < owner.model_size() for owner in group):
             _fallback_after_replica_load_failure(unet, x)
             return None
-        devices = (unet.load_device, *_replica_devices(value))
+        if any(memory_management.get_free_memory(d) <
+               worker_reserve(unet, x, n, d == devices[0], batch_mode) for d, n in zip(devices, counts)):
+            _fallback_after_replica_load_failure(unet, x)
+            return None
+        memory_management.logger.info("Parallel worker memory plan: %s", tuple(
+            (str(d), n, round(workspaces[d] / 1024**2)) for d, n in zip(devices, counts)))
         kwargs = {}
         if batch_mode:
             split_cache = None
@@ -1186,7 +1221,9 @@ def _load_parallel_cfg(unet, cond, uncond, model_options, x, batch_mode=False):
                     owner._batch_split_cache = BatchSplitCache()
                     owner._batch_split_revision = revision
                 split_cache = owner._batch_split_cache
-            kwargs = dict(adaptive=args.parallel_batch_adaptive, split_cache=split_cache)
+            kwargs = dict(adaptive=args.parallel_batch_adaptive, split_cache=split_cache,
+                          reserve_for_count=lambda count, primary, latents:
+                              worker_reserve(unet, latents, count, primary, True))
         if multiple:
             adapter = adapter_type((unet.model, *(r.model for r in replicas)), devices, **kwargs)
         else:
@@ -1195,6 +1232,9 @@ def _load_parallel_cfg(unet, cond, uncond, model_options, x, batch_mode=False):
         memory_management.logger.info("Parallel %s replicas ready on %s", "batch" if batch_mode else "CFG", devices)
         return adapter
     except BaseException as error:
+        from backend.memory.recovery.memory_errors import fatal_cuda_error
+        if fatal_cuda_error(error):
+            raise
         if isinstance(error, Exception) and memory_management.is_oom(error):
             memory_management.logger.warning("Parallel replicas could not fit; trying automatic sharding")
             _fallback_after_replica_load_failure(unet, x)
@@ -1208,12 +1248,15 @@ def _load_parallel_cfg(unet, cond, uncond, model_options, x, batch_mode=False):
 from backend.performance.preparation_timing import timed as _preparation_timed
 
 
+@sampling_prepare_scope
 @_preparation_timed("request/sampler placement")
 def sampling_prepare(unet: "UnetPatcher", x: torch.Tensor, cfg_scale=None, cfg1_single_condition=False):
     global _parallel_cfg_cache
     from backend.memory.transfer.prefetch_runtime import reset_sampling_prefetch
     reset_sampling_prefetch()
     _release_parallel_cfg(unet)
+    unet._forge_replica_full_reserve = None
+    unet._forge_replica_counts = ()
     from modules.generation.conditioning.lora_schedule import blocks_parallel
     scheduled = blocks_parallel()
     batch_mode = (not scheduled and cfg1_single_condition and cfg_scale == 1.0 and x.shape[0] > 1 and args.parallel_batch is not None
@@ -1254,32 +1297,23 @@ def sampling_prepare(unet: "UnetPatcher", x: torch.Tensor, cfg_scale=None, cfg1_
             devices = selected_cuda_devices(unet.load_device, secondary_index)
             if not devices:
                 raise UnsupportedReplica("Distinct available CUDA devices are required")
-            # A CFG-1 image is one independent job; CFG has two jobs per image.
-            # Never allocate idle replicas or create empty image slices.
-            active_count = min(len(devices), x.shape[0] * (1 if batch_mode else 2))
-            secondaries = devices[1:active_count]
-            if not secondaries:
-                raise UnsupportedReplica("Not enough independent predictions for multiple GPUs")
             if not _parallel_cfg_patcher_eligible(unet):
                 raise UnsupportedReplica("Control networks and object patches are unsupported")
             cached = _parallel_cfg_cache
-            reusable = (cached and cached[0]() is unet.model and _replica_revision_matches(cached[1], unet)
-                        and _replica_devices(cached[1]) == secondaries)
+            matching = (cached and cached[0]() is unet.model and _replica_revision_matches(cached[1], unet))
+            from backend.multi_gpu.workload import plan_live_workers
+            group, counts = plan_live_workers(unet, devices, x, batch_mode,
+                                             _replicas(cached[1]) if matching else ())
+            if not group:
+                raise UnsupportedReplica("No feasible replica subset for the current workload")
+            secondaries = group[1:]
+            reusable = matching and _replica_devices(cached[1]) == secondaries
             if cached and not reusable:
                 if not _discard_parallel_cfg_cache():
                     raise UnsupportedReplica("The previous replicas could not be released")
                 cached = None
-            for i, secondary in enumerate(secondaries):
-                previous = _replicas(cached[1])[i] if reusable else None
-                resident = previous.loaded_size() if previous is not None and previous.current_device == secondary else 0
-                try:
-                    free = memory_management.get_free_memory(secondary)
-                except Exception as error:
-                    _discard_parallel_cfg_cache()
-                    raise UnsupportedReplica("Unable to check replica-device memory") from error
-                if free < max(0, unet.model_size() - resident) + memory_management.minimum_inference_memory():
-                    _discard_parallel_cfg_cache()
-                    raise UnsupportedReplica(f"Not enough free memory for a replica on {secondary}")
+            # Releasing an incompatible cache changes free memory; clone and
+            # full-group placement perform fresh RAM/VRAM checks below.
             if reusable:
                 _parallel_cfg_cache = None
                 unet._experimental_cfg_replica = cached[1]
@@ -1293,8 +1327,21 @@ def sampling_prepare(unet: "UnetPatcher", x: torch.Tensor, cfg_scale=None, cfg1_
                         if not loaded.model_unload():
                             raise UnsupportedReplica("The source model could not be fully offloaded")
                         memory_management.current_loaded_models.remove(loaded)
-                unet._experimental_cfg_replica = _replica_value(clone_unet_patcher(unet, device) for device in secondaries)
+                created = []
+                try:
+                    for device in secondaries:
+                        created.append(clone_unet_patcher(unet, device))
+                except BaseException:
+                    unet._experimental_cfg_replica = _unload_replica_group(_replica_value(created), rollback=True)
+                    unet._experimental_cfg_needs_rollback = unet._experimental_cfg_replica is not None
+                    raise
+                unet._experimental_cfg_replica = _replica_value(created)
+            unet._forge_replica_counts = counts
+            memory_management.logger.info("Parallel %s selected %s for worker batch sizes %s",
+                                          "batch" if batch_mode else "CFG", group, counts)
         except UnsupportedReplica as error:
+            if getattr(unet, "_experimental_cfg_needs_rollback", False):
+                raise RuntimeError("Replica creation rollback is incomplete") from error
             memory_management.logger.info("Parallel %s unavailable: %s", "batch" if batch_mode else "CFG", error)
             fallback = _auto_sharded_fallback(unet)
     try:
@@ -1304,7 +1351,13 @@ def sampling_prepare(unet: "UnetPatcher", x: torch.Tensor, cfg_scale=None, cfg1_
 
         unet_inference_memory = unet.memory_required(mem_shape)
         from backend.model_specific.krea.krea_batch_policy import limited_krea_batch, estimate_extra, activation_reserve, batch_guard
-        krea_guarded = limited_krea_batch(getattr(unet.model, "diffusion_model", None), mem_shape, unet.load_device)
+        if unet._forge_replica_counts:
+            # Keep the single-owner activation floor even when the current
+            # scoped replica profile suppresses single-owner optimizations.
+            with component_scope(unet.load_device, "denoiser"):
+                krea_guarded = limited_krea_batch(getattr(unet.model, "diffusion_model", None), mem_shape, unet.load_device)
+        else:
+            krea_guarded = limited_krea_batch(getattr(unet.model, "diffusion_model", None), mem_shape, unet.load_device)
         from backend.model_specific.krea.krea_txt2img import current_text_sampling, live_reserve
         text_state = current_text_sampling()
         text_tokens = text_state.tokens if text_state is not None and text_state.patcher is unet else None
@@ -1354,7 +1407,23 @@ def sampling_prepare(unet: "UnetPatcher", x: torch.Tensor, cfg_scale=None, cfg1_
             lora_memory = utils.nested_compute_size(unet.weight_wrapper_patches, element_size=utils.dtype_to_element_size(unet.model.computation_dtype))
             additional_inference_memory += lora_memory
 
-        if fallback is not None:
+        if unet._forge_replica_counts and getattr(unet, "_experimental_cfg_replica", None) is not None:
+            # Keep the complete ordinary plan for a conditioning/adapter fallback.
+            # The actual replica group receives individual reserves at first use.
+            unet._forge_replica_full_reserve = (unet_inference_memory + additional_inference_memory,
+                                                placement_minimum + additional_inference_memory)
+            from backend.multi_gpu.workload import worker_workspace
+            required = worker_workspace(unet, x, unet._forge_replica_counts[0], True, batch_mode)
+            try:
+                with component_scope(unet.load_device, "denoiser", "replica"):
+                    memory_management.load_models_gpu([unet], memory_required=required,
+                                                      minimum_memory_required=required, strict_minimum_memory=True)
+            except Exception as error:
+                from backend.memory.recovery.memory_errors import fatal_cuda_error
+                if fatal_cuda_error(error) or not memory_management.is_oom(error):
+                    raise
+                _restore_replica_fallback(unet, x, try_sharding=True)
+        elif fallback is not None:
             _load_auto_sharded_fallback(unet, fallback, unet_inference_memory + additional_inference_memory,
                                         placement_minimum + additional_inference_memory)
         else:
@@ -1402,6 +1471,8 @@ def sampling_cleanup(unet: "UnetPatcher"):
     from backend.memory.transfer.prefetch_runtime import reset_sampling_prefetch
     reset_sampling_prefetch()
     _release_parallel_cfg(unet, preserve_cpu=True)
+    unet._forge_replica_full_reserve = None
+    unet._forge_replica_counts = ()
     for cnet in unet.list_controlnets():
         cnet.cleanup()
 

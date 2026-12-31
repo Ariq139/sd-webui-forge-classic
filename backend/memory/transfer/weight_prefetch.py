@@ -630,7 +630,7 @@ class WeightPrefetch:
 
 @contextmanager
 def weight_prefetch_scope(device, options, enabled=True, *, owner=None, signature=None):
-    from backend.performance.performance_profile import feature_value
+    from backend.performance.performance_profile import feature_value, single_component_execution
     from backend import memory_management
     budget = memory_management.runtime_prefetch_budget(feature_value(args, "weight_prefetch_mib", 0) * 1024 * 1024)
     from backend.execution.workspace.batch_runtime import batch_guard_active, batch_workspace_ready
@@ -642,8 +642,7 @@ def weight_prefetch_scope(device, options, enabled=True, *, owner=None, signatur
                and not torch.nn.modules.module._global_forward_hooks
                and not torch.nn.modules.module._global_forward_pre_hooks
                and isinstance(options, dict) and options.keys() <= _SAFE_OPTIONS
-               and not any(getattr(args, key, None) is not None
-                           for key in ("multi_gpu_devices", "parallel_cfg", "parallel_batch")))
+               and single_component_execution(args))
     if enabled:
         from backend.execution.stages.stage_architectures import speculative_prefetch_safe
         enabled = speculative_prefetch_safe(owner, device)

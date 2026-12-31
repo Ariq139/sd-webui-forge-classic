@@ -23,16 +23,17 @@ class ShardedModelPatcher(UnetPatcher):
     def __init__(self, *args_, **kwargs):
         super().__init__(*args_, **kwargs)
         self.shard_devices = selected_cuda_devices(self.load_device, args.multi_gpu_devices)
-        if not self.shard_devices:
-            raise ValueError("Select distinct, available CUDA devices")
+        from backend.multi_gpu.precision import compatible_devices
+        compatible = compatible_devices(self.shard_devices, self.model.computation_dtype)
+        if args.multi_gpu_auto:
+            self.shard_devices = compatible
+        elif compatible != self.shard_devices:
+            raise ValueError("A selected GPU does not support the model's compute precision")
+        if len(self.shard_devices) < 2:
+            raise ValueError("Select at least two distinct CUDA devices supporting the model precision")
         self.secondary_device = self.shard_devices[1]  # compatibility
         if self.offload_device.type != "cpu":
             raise ValueError("Multi-GPU requires CPU model offloading")
-        if self.model.computation_dtype == torch.bfloat16:
-            for device in self.shard_devices:
-                with torch.cuda.device(device):
-                    if not torch.cuda.is_bf16_supported(including_emulation=False):
-                        raise ValueError(f"{device} does not support BF16; select FP16 computation")
         if not hasattr(self.model, "_multi_gpu_shard"):
             self.model.to(self.offload_device)
             self.current_device = self.offload_device

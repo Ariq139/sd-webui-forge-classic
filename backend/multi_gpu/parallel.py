@@ -12,7 +12,10 @@ import torch.nn.functional as F
 
 
 def _run_prediction(function, arguments):
-    with torch.inference_mode():
+    from backend.performance.performance_profile import component_scope
+    # CUDA device-specific admission happens in KModel.apply_model; mark this
+    # thread as a replica worker before any conditioning/forward work.
+    with component_scope(None, "denoiser", "replica"), torch.inference_mode():
         return function(*arguments)
 
 
@@ -194,7 +197,7 @@ class BatchSplitProfile:
 class ParallelBatch:
     """Split a simple CFG 1 prediction across two independent replicas."""
 
-    def __init__(self, primary, secondary, devices, adaptive=False, split_cache=None):
+    def __init__(self, primary, secondary, devices, adaptive=False, split_cache=None, reserve_for_count=None):
         self.primary = primary
         self.secondary = secondary
         self.devices = tuple(torch.device(device) for device in devices)
@@ -206,6 +209,7 @@ class ParallelBatch:
         self._secondary_sources = ()
         self._adaptive = adaptive
         self._split_cache = split_cache
+        self._reserve_for_count = reserve_for_count
         self._workload_key = None
         self._profile = None
         self._profile_shape = None
@@ -263,7 +267,9 @@ class ParallelBatch:
         try:
             for model, device, count in zip((self.primary, self.secondary), self.devices, (split, x.shape[0] - split)):
                 shape = [count, *x.shape[1:]]
-                required = model.memory_required(shape) + memory_management.minimum_inference_memory()
+                required = (self._reserve_for_count(count, device == self.devices[0], x)
+                            if self._reserve_for_count is not None else
+                            model.memory_required(shape) + memory_management.minimum_inference_memory())
                 if memory_management.get_free_memory(device) < required:
                     return False
             return True

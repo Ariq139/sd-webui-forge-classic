@@ -154,6 +154,13 @@ def vae_residency_request(function):
     """One local timing session per outer VAE invocation, including tiles."""
     @wraps(function)
     def invoke(vae, *args, **kwargs):
+        from backend.performance.performance_profile import component_scope
+        if (type(vae).__module__, type(vae).__name__) != ("backend.patcher.vae", "VAE"):
+            return scoped(vae, *args, **kwargs)
+        with component_scope(vae.device, "vae"):
+            return scoped(vae, *args, **kwargs)
+
+    def scoped(vae, *args, **kwargs):
         from backend.single_gpu_fastpaths import single_gpu_flag
         if not single_gpu_flag("experimental_memory_optimizations") or _REQUEST.get() is not None:
             return function(vae, *args, **kwargs)

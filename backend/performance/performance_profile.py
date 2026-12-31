@@ -1,6 +1,7 @@
 """Hardware-adaptive performance policy; no CUDA imports at parse time."""
 from contextlib import contextmanager
 from contextvars import ContextVar
+from copy import copy
 
 _GIB = 1024 ** 3
 
@@ -102,6 +103,73 @@ def prefetch_budget_mib(vram_bytes):
 
 _DEVICE_LOCAL = frozenset(("native_krea_gqa", "native_lumina_gqa", "qwen_intermediate_only"))
 _SUPPRESSED = ContextVar("forge_suppressed_features", default=frozenset())
+_COMPONENT = ContextVar("forge_component_performance", default=None)
+# Host registration is a process-owned resource, not a device-local flag.
+_GLOBAL_FIELDS = frozenset(("pin_shared_memory", "pin_quantized_weights", "pin_memory_limit_bytes", "cuda_stream"))
+_PROFILE_FIELDS = frozenset((*_BOOLEAN_FIELDS, "invariant_cache_mib", "weight_prefetch_mib",
+                            "resident_denoiser_graph_mib", "pin_memory_limit_bytes", "cuda_stream"))
+
+
+def _device_key(device):
+    key = str(device)
+    if key in ("cuda", "xpu"):
+        try:
+            import torch
+            return f"{key}:{getattr(torch, key).current_device()}"
+        except (AttributeError, RuntimeError, AssertionError):
+            pass
+    return key
+
+
+@contextmanager
+def component_scope(device, component, mode="single"):
+    """Scope independent owners; never mutate process-wide CLI or device state."""
+    if component not in ("denoiser", "text", "vae", "unknown"):
+        raise ValueError("Unknown component performance scope")
+    if mode not in ("single", "replica", "sharded", "unknown"):
+        raise ValueError("Unknown execution mode")
+    token = _COMPONENT.set((_device_key(device), component, mode))
+    try:
+        yield
+    finally:
+        _COMPONENT.reset(token)
+
+
+def current_component():
+    return _COMPONENT.get()
+
+
+def denoiser_distribution_requested(args):
+    return any(getattr(args, key, None) is not None for key in
+               ("multi_gpu_devices", "parallel_cfg", "parallel_batch"))
+
+
+def single_component_execution(args):
+    scope = current_component()
+    return scope[2] == "single" if scope is not None else not distributed_execution(args)
+
+
+def component_profile(args, device, component):
+    policy = getattr(args, "performance_devices", {}).get(_device_key(device), {})
+    return policy.get("components", {}).get(component, {})
+
+
+def patcher_execution_mode(patcher, *, preparing=False):
+    root = getattr(patcher, "model", None)
+    diffusion = getattr(root, "diffusion_model", None)
+    if getattr(diffusion, "_multi_gpu_shard_devices", None) or getattr(root, "_multi_gpu_shard", None):
+        return "sharded"
+    if getattr(patcher, "_experimental_cfg_replica", None):
+        return "replica"
+    if hasattr(patcher, "shard_devices") and not getattr(root, "_forge_auto_single_fallback", None):
+        return "sharded"
+    if preparing:
+        from backend.args import args
+        if (denoiser_distribution_requested(args)
+                and getattr(diffusion, "_forge_auto_multi_gpu_mode", None) != "single"):
+            return "unknown"
+    return "single"
+
 
 
 @contextmanager
@@ -114,7 +182,20 @@ def suppress_features(names):
 
 
 def feature_value(args, name, default=False):
-    return default if name in _SUPPRESSED.get() else getattr(args, name, default)
+    if name in _SUPPRESSED.get():
+        return default
+    scope = current_component()
+    if scope is None or name not in _PROFILE_FIELDS or name in _GLOBAL_FIELDS:
+        return getattr(args, name, default)
+    device, component, mode = scope
+    if mode != "single":
+        return device_feature_enabled(args, name, device) if name in _DEVICE_LOCAL else default
+    policy = component_profile(args, device, component)
+    if not distributed_execution(args) and (component == "denoiser" or
+            (not policy and device != "cpu")):
+        # Preserve normal single-device callers that temporarily adjust flags.
+        return getattr(args, name, default)
+    return policy.get(name, default)
 
 
 def distributed_execution(args):
@@ -126,18 +207,29 @@ def device_feature_enabled(args, name, device):
     if name not in _DEVICE_LOCAL or name in _SUPPRESSED.get():
         return False
     policies = getattr(args, "performance_devices", {})
-    policy = policies.get(str(device))
+    key = _device_key(device)
+    policy = policies.get(key)
     if policy is not None:
+        scope = current_component()
+        if scope is not None:
+            return policy.get("components", {}).get(scope[1], {}).get(name, policy.get(name, False))
         return policy.get(name, False)
-    # Preserve CPU text-encoder shortcuts for an ordinary single-device job.
-    return not distributed_execution(args) and (not policies or name == "qwen_intermediate_only" and str(device) == "cpu") and feature_value(args, name)
+    # The CPU intermediate-layer shortcut owns no CUDA buffers.
+    scope = current_component()
+    if key == "cpu" and name == "qwen_intermediate_only" and scope is not None and scope[1:] == ("text", "single"):
+        return bool(getattr(args, name, False))
+    if scope is not None and scope[2] != "single":
+        return False
+    return (not distributed_execution(args)
+            and (not policies or name == "qwen_intermediate_only" and key == "cpu")
+            and bool(getattr(args, name, False)))
 
 
 def device_stream_count(args, device, default=0):
     if "cuda_stream" in _SUPPRESSED.get():
         return 0
     policies = getattr(args, "performance_devices", {})
-    return policies.get(str(device), {}).get("streams", 0) if policies else default
+    return policies.get(_device_key(device), {}).get("streams", 0) if policies else default
 
 
 def _local_policy(args, hw):
@@ -156,11 +248,10 @@ def _local_policy(args, hw):
             "qwen_intermediate_only": supported}
 
 
-def configure_performance(args, *, backend, capability, vram_bytes, ram_bytes, gpu_count,
-                          stream_supported = False, pin_supported=False, flash_supported=False,
-                          cuda_kernels = False, triton_supported=False, graph_supported=False,
-                          device_key = None, additional_devices=None):
-    """Select one automatic or experimental policy, with local device capabilities."""
+def _configure_device(args, *, backend, capability, vram_bytes, ram_bytes, gpu_count,
+                      stream_supported=False, pin_supported=False, flash_supported=False,
+                      cuda_kernels=False, triton_supported=False, graph_supported=False):
+    """Build a complete single-owner policy without publishing global state."""
     initialize_performance_fields(args)
     if (args.disable_auto_performance or backend not in ("cuda", "rocm", "xpu", "mps")
             or gpu_count < 1 or getattr(args, "cpu", False) or getattr(args, "deterministic", False)):
@@ -170,20 +261,11 @@ def configure_performance(args, *, backend, capability, vram_bytes, ram_bytes, g
     ampere_plus = backend == "cuda" and capability is not None and capability >= (8, 0)
     tensor_int8 = backend == "cuda" and capability is not None and capability >= (7, 5)
     hw = dict(backend=backend, capability=capability, vram_bytes=vram_bytes, ram_bytes=ram_bytes,
-              gpu_count = gpu_count, stream_supported=stream_supported, flash_supported=flash_supported)
+              gpu_count=gpu_count, stream_supported=stream_supported, flash_supported=flash_supported)
     local = _local_policy(args, hw)
-    if device_key is not None:
-        args.performance_devices[device_key] = local
-    for key, device_hw in (additional_devices or {}).items():
-        args.performance_devices[key] = _local_policy(args, device_hw)
-    # Keep a conservative maximum for existing scratch-buffer accounting.
-    args.cuda_stream = max([local["streams"], *(p["streams"] for p in args.performance_devices.values())]) or None
+    args.cuda_stream = local["streams"] or None
     for name in _DEVICE_LOCAL:
         setattr(args, name, local[name])
-    if distributed_execution(args):
-        # Model-wide caches, packing, prefetch and graph ownership are not yet
-        # validated across shards/replicas. Only device-local paths are admitted.
-        return "experimental-distributed" if experimental else "auto-distributed"
 
     # Memory safeguards are independent of speculative acceleration.
     args.memory_safeguards = backend == "cuda" and not fp32
@@ -248,6 +330,52 @@ def configure_performance(args, *, backend, capability, vram_bytes, ram_bytes, g
         # forward temporarily suppresses incompatible paths without mutating args.
         args.resident_denoiser_graph_mib = 512 if ampere_plus and graph_supported and not fp32 else 0
     return "experimental" if experimental else f"auto-{backend}"
+
+
+
+def configure_performance(args, *, backend, capability, vram_bytes, ram_bytes, gpu_count,
+                          stream_supported=False, pin_supported=False, flash_supported=False,
+                          cuda_kernels=False, triton_supported=False, graph_supported=False,
+                          device_key=None, additional_devices=None):
+    """Publish independent component/device profiles; keep legacy global flags safe."""
+    initialize_performance_fields(args)
+    primary_hw = dict(backend=backend, capability=capability, vram_bytes=vram_bytes,
+                      ram_bytes=ram_bytes, gpu_count=gpu_count, stream_supported=stream_supported,
+                      pin_supported=pin_supported, flash_supported=flash_supported,
+                      cuda_kernels=cuda_kernels, triton_supported=triton_supported,
+                      graph_supported=graph_supported)
+    primary = copy(args)
+    mode = _configure_device(primary, **primary_hw)
+    if mode is None:
+        return None
+
+    def policy(hw):
+        profiles = {}
+        for component, fp32_flag in (("denoiser", "fp32_unet"), ("text", "fp32_text_enc"), ("vae", "fp32_vae")):
+            candidate = copy(args)
+            candidate.fp32_unet = bool(getattr(args, fp32_flag, False))
+            _configure_device(candidate, **hw)
+            profiles[component] = {name: getattr(candidate, name, False) for name in _PROFILE_FIELDS}
+        local = _local_policy(args, hw)
+        return dict(local, components=profiles)
+
+    if device_key is not None:
+        args.performance_devices[device_key] = policy(primary_hw)
+    for key, device_hw in (additional_devices or {}).items():
+        args.performance_devices[key] = policy(device_hw)
+    args.cuda_stream = max([primary.cuda_stream or 0,
+                           *(p["streams"] for p in args.performance_devices.values())]) or None
+    for name in _DEVICE_LOCAL:
+        setattr(args, name, getattr(primary, name))
+    if distributed_execution(args):
+        # Legacy/unscoped paths and process-owned pins remain conservative.
+        # Audited independent calls consume their complete local profile.
+        if denoiser_distribution_requested(args):
+            return "experimental-distributed" if args.experimental_performance else "auto-distributed"
+        return "experimental-component" if args.experimental_performance else "auto-component"
+    for name in _PROFILE_FIELDS - {"cuda_stream"}:
+        setattr(args, name, getattr(primary, name))
+    return mode
 
 
 def should_stage_second(budget, charged, first_pending):

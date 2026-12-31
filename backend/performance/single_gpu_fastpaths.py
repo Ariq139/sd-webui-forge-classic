@@ -1,12 +1,12 @@
 """Guarded native sampling fast paths."""
 import torch
 
-from backend.performance.performance_profile import device_feature_enabled, distributed_execution, feature_value
+from backend.performance.performance_profile import device_feature_enabled, single_component_execution, feature_value
 
 
 def single_gpu_flag(name):
     from backend.args import args
-    return feature_value(args, name) and not distributed_execution(args)
+    return single_component_execution(args) and feature_value(args, name)
 
 
 def device_flag(name, device):

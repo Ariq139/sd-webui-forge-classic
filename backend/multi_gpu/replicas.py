@@ -9,6 +9,18 @@ class UnsupportedReplica(ValueError):
     """A model cannot safely be replicated by the experimental loader."""
 
 
+def replica_host_bytes(unet):
+    from backend import utils
+    from backend.patcher.base import OnlineLoRAPatch
+    if any(type(wrapper) is not OnlineLoRAPatch
+           for wrappers in unet.weight_wrapper_patches.values() for wrapper in wrappers):
+        raise UnsupportedReplica("Custom online weight wrappers are unsupported")
+    patch_bytes = utils.nested_compute_size(unet.patches, element_size=4)
+    patch_bytes += sum(utils.nested_compute_size(wrapper.patch, element_size=4)
+                       for wrappers in unet.weight_wrapper_patches.values() for wrapper in wrappers)
+    return unet.model_size() + patch_bytes
+
+
 def clone_unet_patcher(unet, secondary):
     """Create a CPU replica with independent patches and model state."""
     from backend.operations_gguf import ParameterGGUF
@@ -38,7 +50,7 @@ def clone_unet_patcher(unet, secondary):
     if any(isinstance(module, ForgeOperationsFP8.Linear) for module in unet.model.modules()) and not memory_management.supports_fp8_compute(secondary):
         raise UnsupportedReplica("The secondary device does not support the model's fast FP8 operations")
     uses_bf16 = unet.model.computation_dtype == torch.bfloat16 or any(
-        getattr(module, "factory_kwargs", {}).get("dtype") == torch.bfloat16
+        (getattr(module, "factory_kwargs", None) or {}).get("dtype") == torch.bfloat16
         for module in unet.model.modules()
     )
     if uses_bf16:
@@ -47,10 +59,7 @@ def clone_unet_patcher(unet, secondary):
                 raise UnsupportedReplica("The secondary device does not support BF16")
     # Replicas are first deep-copied on the host. A large GPU alone is not
     # sufficient if the system cannot safely hold another model in RAM.
-    patch_bytes = utils.nested_compute_size(unet.patches, element_size=4)
-    patch_bytes += sum(utils.nested_compute_size(wrapper.patch, element_size=4)
-                       for wrappers in unet.weight_wrapper_patches.values() for wrapper in wrappers)
-    host_required = unet.model_size() + patch_bytes + 512 * 1024 ** 2
+    host_required = replica_host_bytes(unet) + 512 * 1024 ** 2
     if memory_management.get_free_memory(torch.device("cpu")) < host_required:
         raise UnsupportedReplica("Not enough available system memory to copy the model and LoRA state")
     try:

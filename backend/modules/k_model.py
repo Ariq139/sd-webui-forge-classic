@@ -6,6 +6,7 @@ import torch
 from backend import args, attention, memory_management
 from backend.modules.k_prediction import k_prediction_from_diffusers_scheduler
 from backend.performance import register_profile_model
+from backend.performance.component_runtime import denoiser_forward_scope
 
 
 def _release_shards_after_oom(shard):
@@ -52,6 +53,7 @@ class KModel(torch.nn.Module):
         else:
             self.predictor = k_predictor
 
+    @denoiser_forward_scope
     def apply_model(self, x, t, c_concat=None, c_crossattn=None, control=None, transformer_options={}, **kwargs):
         register_profile_model(self.diffusion_model)
         shard = getattr(self.diffusion_model, "_multi_gpu_shard_devices", None)

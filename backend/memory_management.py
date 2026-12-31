@@ -597,6 +597,9 @@ def module_size(module: torch.nn.Module) -> int:
     return module_mem
 
 
+from backend.performance.component_runtime import placement_component_scope
+
+
 class LoadedModel:
     def __init__(self, model: "ModelPatcher"):
         self._set_model(model)
@@ -657,6 +660,7 @@ class LoadedModel:
             and model.model_options == {"transformer_options": {}}
         )
 
+    @placement_component_scope
     def model_load(self, lowvram_model_memory=0, force_patch_weights=False, force_full_load=False):
         model = self.model
         if not force_patch_weights and not force_full_load and lowvram_model_memory >= 0 and self.resident_unchanged():
@@ -888,19 +892,34 @@ def free_memory(memory_required: float, device: torch.device, keep_loaded: list[
 
 
 @timed("placement/models")
-def load_models_gpu(models: list["ModelPatcher"], memory_required: float = 0, force_patch_weights: bool = False, minimum_memory_required: float = None, force_full_load: bool = False, *, strict_minimum_memory=False):
+def load_models_gpu(models: list["ModelPatcher"], memory_required: float = 0, force_patch_weights: bool = False, minimum_memory_required: float = None, force_full_load: bool = False, *, strict_minimum_memory=False, memory_required_by_device=None):
     ensure_transfer_healthy()
     from backend.memory.recovery.cuda_oom_recovery import (conservative_kind, conservative_text_reserve, conservative_placement,
         placement_retry_eligible, reclaim_cuda, retry_once, text_encoder_owner)
     from backend.memory.recovery.adaptive_oom_budget import adaptive_reserve, failure_memory, record_text_request, record_text_load
 
     models = list(models)
+    if memory_required_by_device is not None:
+        from math import isfinite
+        # This contract is intentionally limited to independent full replicas.
+        # Ordinary component/shard placement retains its existing scalar API.
+        devices = [p.load_device for p in models]
+        if (not force_full_load or strict_minimum_memory or minimum_memory_required is not None
+                or len(set(devices)) != len(models)
+                or len({id(p.model) for p in models}) != len(models)
+                or any(d.type != "cuda" for d in devices)
+                or any(hasattr(p, "device_memory_requirements") or p.model_patches_models() for p in models)
+                or set(devices) != set(memory_required_by_device)
+                or any(not isfinite(v) or v < 0 for v in memory_required_by_device.values())):
+            raise ValueError("Per-device reserves require independent full CUDA replicas")
     for patcher in models:
         record_text_request(patcher, memory_required, minimum_memory_required)
 
     def load(memory, minimum, strict):
-        result = _load_models_gpu_once(models, memory, force_patch_weights, minimum, force_full_load,
-                                       strict_minimum_memory=strict)
+        options = {"strict_minimum_memory": strict}
+        if memory_required_by_device is not None:
+            options["memory_required_by_device"] = memory_required_by_device
+        result = _load_models_gpu_once(models, memory, force_patch_weights, minimum, force_full_load, **options)
         for patcher in models:
             record_text_load(patcher, memory_required, minimum_memory_required)
         return result
@@ -939,7 +958,7 @@ def load_models_gpu(models: list["ModelPatcher"], memory_required: float = 0, fo
 
 
 def _load_models_gpu_once(models, memory_required=0, force_patch_weights=False, minimum_memory_required=None,
-                          force_full_load=False, *, strict_minimum_memory=False):
+                          force_full_load=False, *, strict_minimum_memory=False, memory_required_by_device=None):
     execution_start_time = time.perf_counter()
     reclaim_host_pins()
     cleanup_models_gc(target=models)
@@ -1085,17 +1104,30 @@ def _load_models_gpu_once(models, memory_required=0, force_patch_weights=False, 
         for device, required in requirements.items():
             total_memory_required[device] = total_memory_required.get(device, 0) + required
 
-    for device in total_memory_required:
-        if device != torch.device("cpu"):
-            free_memory(total_memory_required[device] * 1.1 + extra_mem, device, keep_loaded=models_to_load)
+    def device_reserve(device):
+        if memory_required_by_device is None:
+            return extra_mem
+        return max(inference_memory, memory_required_by_device[device] + extra_reserved_memory())
 
     for device in total_memory_required:
         if device != torch.device("cpu"):
+            free_memory(total_memory_required[device] * 1.1 + device_reserve(device), device, keep_loaded=models_to_load)
+
+    for device in total_memory_required:
+        if device != torch.device("cpu"):
+            minimum = minimum_memory_required if memory_required_by_device is None else device_reserve(device)
             free_mem = get_free_memory(device)
-            if free_mem < minimum_memory_required:
-                protected = [loaded for loaded in models_to_load if hasattr(loaded.model, "resident_devices")]
-                models_l = free_memory(minimum_memory_required, device, keep_loaded=protected)
+            if free_mem < minimum:
+                protected = (models_to_load if memory_required_by_device is not None else
+                             [loaded for loaded in models_to_load if hasattr(loaded.model, "resident_devices")])
+                models_l = free_memory(minimum, device, keep_loaded=protected)
                 logger.debug("{} models unloaded.".format(len(models_l)))
+
+    if memory_required_by_device is not None:
+        for device, missing in total_memory_required.items():
+            required = missing + device_reserve(device)
+            if get_free_memory(device) < required:
+                raise torch.OutOfMemoryError(f"CUDA replica placement needs {required / 1024**2:.0f} MiB free on {device}")
 
     for device in sharded_devices:
         required = total_memory_required[device] + extra_mem

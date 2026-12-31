@@ -8,18 +8,7 @@ import torch
 from backend.multi_gpu.parallel import ParallelCFG, ParallelBatch, _run_prediction
 
 
-def balanced_counts(batch, devices):
-    if not 1 <= devices <= batch:
-        raise ValueError("Every worker needs at least one sample")
-    quotient, remainder = divmod(batch, devices)
-    return tuple(quotient + (i < remainder) for i in range(devices))
-
-
-def cfg_counts(batch, devices):
-    if not 2 <= devices <= 2 * batch:
-        raise ValueError("CFG needs at least two workers and one sample per worker")
-    conditional = (devices + 1) // 2
-    return balanced_counts(batch, conditional), balanced_counts(batch, devices - conditional)
+from backend.multi_gpu.selection import balanced_counts, cfg_counts
 
 
 class MultiBatchSplitProfile:
@@ -189,10 +178,11 @@ class MultiDeviceCFG(_ReplicaWorkers, ParallelCFG):
 class MultiDeviceBatch(_ReplicaWorkers, ParallelBatch):
     """CFG-1 image batches with N-device adaptive allocation."""
 
-    def __init__(self, models, devices, adaptive=False, split_cache=None):
+    def __init__(self, models, devices, adaptive=False, split_cache=None, reserve_for_count=None):
         super().__init__(models, devices)
         self._adaptive = adaptive
         self._split_cache = split_cache
+        self._reserve_for_count = reserve_for_count
         self._profile = None
         self._profile_shape = None
         self._workload_key = None
@@ -204,7 +194,9 @@ class MultiDeviceBatch(_ReplicaWorkers, ParallelBatch):
             return (len(split) == len(self.devices) and sum(split) == x.shape[0]
                     and min(split) > 0
                     and all(memory_management.get_free_memory(device) >=
-                            model.memory_required([count, *x.shape[1:]]) + memory_management.minimum_inference_memory()
+                            (self._reserve_for_count(count, device == self.devices[0], x)
+                             if self._reserve_for_count is not None else
+                             model.memory_required([count, *x.shape[1:]]) + memory_management.minimum_inference_memory())
                             for model, device, count in zip(self.models, self.devices, split)))
         except Exception:
             return False

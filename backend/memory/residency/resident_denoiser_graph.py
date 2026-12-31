@@ -255,7 +255,8 @@ class ReplaySlot:
 def sampling_graph_scope():
     from backend.args import args
     from backend.single_gpu_fastpaths import single_gpu_flag
-    budget = max(0, getattr(args, "resident_denoiser_graph_mib", 0)) * 1024**2
+    from backend.performance.performance_profile import feature_value
+    budget = max(0, feature_value(args, "resident_denoiser_graph_mib", 0)) * 1024**2
     from modules.generation.conditioning.lora_schedule import blocks_parallel
     slot = ReplaySlot(budget) if budget and single_gpu_flag("resident_denoiser_graph_mib") and not blocks_parallel() else None
     from modules.generation.batch.batch_resources import current_bulk, evict_bulk_graph
