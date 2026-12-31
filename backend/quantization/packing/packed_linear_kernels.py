@@ -1,7 +1,7 @@
-"""Experimental packed GEMMs for SM86/SM89; no dense weight or INT32 output."""
+"""Experimental CUDA packed GEMMs; compiler target and integer geometry gated."""
 import logging
 from collections import OrderedDict
-from functools import lru_cache
+from backend.kernels.device_capability import triton_cuda_supported, gemm_index_geometry
 
 import torch
 
@@ -27,14 +27,12 @@ def gguf_block_size(qtype):
 def packed_geometry(qtype, baked, n, k, packed_bytes):
     size = gguf_block_bytes(qtype, baked)
     block = gguf_block_size(qtype)
-    return (size is not None and n > 0 and n % 32 == 0 and 0 < k <= 65536
-            and k % max(block, 64) == 0 and n <= 262144 and packed_bytes == n * (k // block) * size)
+    return (size is not None and gemm_index_geometry(1, n, k)
+            and k % max(block, 64) == 0 and packed_bytes == n * (k // block) * size)
 
 
-@lru_cache(maxsize=16)
 def supported_device(device):
-    return (triton is not None and device.type == "cuda" and torch.version.cuda is not None
-            and not torch.version.hip and torch.cuda.get_device_capability(device) in ((8, 6), (8, 9)))
+    return triton is not None and triton_cuda_supported(device)
 
 
 def launch_allowed(x):
@@ -202,7 +200,7 @@ def try_gguf_gemm(x, raw, shape, qtype, baked, bias=None):
         return None
     n, k = shape
     m = x.numel() // k
-    if (not 0 < m <= 8192 or m * n >= 2**31 or bias is not None and
+    if (not gemm_index_geometry(m, n, k) or bias is not None and
             (type(bias) not in (torch.Tensor, torch.nn.Parameter) or bias.device != x.device
              or bias.dtype != x.dtype or tuple(bias.shape) != (n,) or not bias.is_contiguous())):
         return None
@@ -230,8 +228,7 @@ def try_int8_gemm(source, q, weight, row_scale, weight_scale, bias=None):
         return None
     m, k = q.shape
     n, wk = weight.shape
-    if (not 0 < m <= 8192 or not 0 < k <= 65536 or k % 64 or not 0 < n <= 262144 or n % 32
-            or m * n >= 2**31 or n * k >= 2**31
+    if (not gemm_index_geometry(m, n, k, int8=True) or k % 64
             or wk != k or source.shape[-1] != k or source.numel() != m * k
             or row_scale.numel() != m or weight_scale.numel() not in (1, n)
             or bias is not None and (type(bias) not in (torch.Tensor, torch.nn.Parameter)

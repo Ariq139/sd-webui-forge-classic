@@ -1,17 +1,20 @@
 """One bounded graph span, with no extra graph pools or weight relocation."""
 
 
-def choose_span(eligible, *, maximum=2, preserve_last=True):
-    """Longest contiguous native span; never consume the optimized final block."""
+def choose_span(eligible, *, maximum=None, preserve_last=True):
+    """Longest contiguous native span; preserve the optimized final block."""
     end = max(0, len(eligible) - int(preserve_last))
-    best = None
-    for start in range(end):
-        stop = start
-        while stop < min(end, start + maximum) and eligible[stop]:
-            stop += 1
-        if stop > start and (best is None or stop - start > best[1] - best[0]):
-            best = start, stop
-            if stop - start == maximum:
+    maximum = end if maximum is None else min(end, maximum)
+    if maximum <= 0:
+        return None
+    best, start = None, 0
+    for i in range(end):
+        if not eligible[i]:
+            start = i + 1
+            continue
+        if best is None or i + 1 - start > best[1] - best[0]:
+            best = start, i + 1
+            if i + 1 - start >= maximum:
                 break
     return best
 
@@ -24,9 +27,17 @@ def enough_graph_memory(free, graph_budget, activation_margin, transfer_budget, 
     return free >= activation_margin + (0 if captured else graph_budget + transfer_budget)
 
 
-def graph_span_limit(free, graph_budget, activation_margin, transfer_budget):
-    """A third block needs an extra pool-sized cushion, not a larger pool."""
-    return 3 if enough_graph_memory(free, 2 * graph_budget, activation_margin, transfer_budget) else 2
+def graph_span_limit(free, graph_budget, activation_margin, transfer_budget, *, maximum=None, baseline=2):
+    """One graph pool plus a pool-sized cushion per additional stage.
+
+    The existing single/two-block baselines are preserved. Warmup and
+    capture still independently verify the actual allocation ceiling.
+    """
+    if graph_budget <= 0 or not enough_graph_memory(free, graph_budget, activation_margin, transfer_budget):
+        return 0
+    spare = free - activation_margin - transfer_budget - graph_budget
+    count = baseline + spare // graph_budget
+    return int(count if maximum is None else min(count, max(0, maximum)))
 
 
 def span_replay_prefetch(span, captured):

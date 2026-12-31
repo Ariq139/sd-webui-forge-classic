@@ -48,7 +48,7 @@ def _weight_only(A, Q, S, B, Y, M, N: tl.constexpr, K: tl.constexpr,
 # just a GEMM shape. Store weak references so no model or GPU tensor is kept
 # alive across generations. Bounded metadata only; no extra weight copies.
 _VALIDATED = OrderedDict()
-_FAILED = set()
+_FAILED = OrderedDict()
 _MAX_VALIDATIONS = 64
 
 
@@ -78,41 +78,73 @@ def _validated_hit(stamp, tensors):
     return False
 
 
+def _remember_failure(key):
+    _FAILED[key] = None
+    _FAILED.move_to_end(key)
+    while len(_FAILED) > _MAX_VALIDATIONS:
+        _FAILED.popitem(last=False)
+
+
 def launch(x, qdata, scale, bias):
     if (type(x) is not torch.Tensor or not x.is_cuda or x.dtype != torch.float32
             or not x.is_contiguous() or x.requires_grad
             or torch.compiler.is_compiling() or torch.cuda.is_current_stream_capturing()):
         return None
-    n, k = qdata.shape
-    m = x.numel() // k
-    if not (0 < m <= 2048 and k % 32 == 0 and n >= 64):
+    from backend.kernels.device_capability import triton_cuda_supported, gemm_index_geometry
+    if (not triton_cuda_supported(x.device) or torch.is_grad_enabled()
+            or torch.is_autocast_enabled(x.device.type)
+            or type(qdata) is not torch.Tensor or qdata.ndim != 2
+            or qdata.dtype != torch.int8 or qdata.device != x.device or not qdata.is_contiguous()
+            or type(scale) is not torch.Tensor or scale.dtype != torch.float32
+            or scale.device != x.device or not scale.is_contiguous()):
         return None
+    n, k = qdata.shape
+    if k <= 0 or k % 32 or n < 64 or x.shape[-1] != k or scale.numel() not in (1, n):
+        return None
+    if bias is not None and (bias.shape != (n,) or bias.device != x.device
+                             or bias.dtype != x.dtype or not bias.is_contiguous()):
+        return None
+    m = x.numel() // k
     capability = torch.cuda.get_device_capability(x.device)
     tile = weight_only_tile(m, n, k, capability)
+    if not gemm_index_geometry(m, n, k, bm=tile[0], bn=tile[1], masked_n=True):
+        return None
+    from backend.memory.pressure.physical_vram import cuda_free_bytes
+    # Numerical validation reads two sampled output regions and all rows.
+    if cuda_free_bytes(x.device) < 256 * 1024**2 + 4 * (m*n + 128*m + 32*k):
+        return None
     key = (x.device, capability, m, n, k, scale.numel() == 1, bias is not None,
            torch.get_float32_matmul_precision(), bool(torch.backends.cuda.matmul.allow_tf32), tile)
     if key in _FAILED:
         return None
     stamp, tensors = _validated_key(key, qdata, scale, bias)
+    if stamp is not None and ("validation", stamp) in _FAILED:
+        return None
     try:
         out = x.new_empty((m, n))
         with phase("kernel/Krea weight-only dispatch"):
             bm, bn, bk = tile
-            _weight_only[(triton.cdiv(m, bm), triton.cdiv(n, bn))](
-                x, qdata, scale, bias if bias is not None else scale, out,
-                m, n, k, scale.numel() == 1, bias is not None,
-                bm, bn, bk, num_warps = 4, enable_fp_fusion=False)
-    except (CompilationError, OutOfResources, torch.cuda.OutOfMemoryError):
-        # Optional kernel must never turn its own allocation failure into a
-        # failed generation; the caller can run its ordinary native path.
-        _FAILED.add(key)
+            with torch.cuda.device(x.device):
+                _weight_only[(triton.cdiv(m, bm), triton.cdiv(n, bn))](
+                    x, qdata, scale, bias if bias is not None else scale, out,
+                    m, n, k, scale.numel() == 1, bias is not None,
+                    bm, bn, bk, num_warps = 4, enable_fp_fusion=False)
+    except (CompilationError, OutOfResources):
+        _remember_failure(key)
+        return None
+    except torch.cuda.OutOfMemoryError as error:
+        from backend.memory.recovery.memory_errors import is_device_allocation_oom
+        if not is_device_allocation_oom(error, x.device):
+            raise
+        # Allocation pressure is transient, not a permanent kernel failure.
         return None
     if not _validated_hit(stamp, tensors):
         # New weight owners/versions must requalify even with identical shape.
         with phase("kernel/Krea weight-only validation"):
             valid = sampled_weight_matches(out, x, qdata, scale, bias)
         if not valid:
-            _FAILED.add(key)
+            if stamp is not None:
+                _remember_failure(("validation", stamp))
             return None
         if stamp is not None:
             _VALIDATED[stamp] = tuple(ref(t) for t in tensors)

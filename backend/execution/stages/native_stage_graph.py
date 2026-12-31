@@ -76,28 +76,34 @@ def _copies_idle(device):
 
 
 def resident_span_count(model, blocks, index, x, *, block_type, native_forward):
-    """Choose at most two exact resident blocks, preserving the final stage."""
+    """Choose an exact resident span from live graph and stage headroom."""
     from backend.memory.residency.resident_denoiser_graph import _SLOT, _CANDIDATE, _HEADROOM
     from backend.single_gpu_fastpaths import single_gpu_flag
     slot = _SLOT.get()
     if (slot is None or slot.disabled or not _CANDIDATE.get() or not enabled()
-            or not single_gpu_flag("experimental_memory_optimizations") or index + 2 >= len(blocks)
+            or not single_gpu_flag("experimental_memory_optimizations") or not 0 <= index < len(blocks)
             or type(x) is not torch.Tensor or not x.is_cuda or x.ndim != 3
             or x.shape[0] != 1 or not x.is_contiguous()):
         return 1
     if slot.key is not None:
         return slot.native_stage_span_count if slot.partial_native_stage and slot.key[:2] == (id(model), index) else 1
-    if (id(model), index, 2) in slot.native_stage_declined:
-        return 1
     from backend.memory.pressure.physical_vram import cuda_free_bytes
     from backend.memory.transfer.prefetch_runtime import retained_transfer_bytes
-    if cuda_free_bytes(x.device) < 2 * slot.budget + _HEADROOM + retained_transfer_bytes():
+    from backend.execution.graphs.graph_span_policy import graph_span_limit
+    maximum = graph_span_limit(cuda_free_bytes(x.device), slot.budget, _HEADROOM,
+                               retained_transfer_bytes(), maximum=len(blocks)-index-1, baseline=1)
+    if maximum < 2:
         return 1
     from backend.execution.workspace.tokenwise_workspace import resident_plain
-    if all(type(b) is block_type and getattr(b.forward, "__func__", None) is native_forward
-           and resident_plain(b, x) for b in (blocks[index], blocks[index + 1])):
-        return 2
-    return 1
+    count = 0
+    for member in blocks[index:index + maximum]:
+        if (type(member) is not block_type or getattr(member.forward, "__func__", None) is not native_forward
+                or not resident_plain(member, x)):
+            break
+        count += 1
+    while count > 1 and (id(model), index, count) in slot.native_stage_declined:
+        count -= 1
+    return max(1, count)
 
 
 def _run(model, block, index, x, options, prepare, invoke, geometry, prefetch=None, *, blocks=None,
@@ -111,7 +117,7 @@ def _run(model, block, index, x, options, prepare, invoke, geometry, prefetch=No
         return None
     blocks = tuple(blocks) if blocks is not None else (block,)
     count = len(blocks)
-    if count not in (1, 2) or blocks[0] is not block:
+    if count < 1 or blocks[0] is not block:
         return None
     candidate = (id(model), index) if count == 1 else (id(model), index, count)
     if candidate in slot.native_stage_declined:
@@ -124,8 +130,7 @@ def _run(model, block, index, x, options, prepare, invoke, geometry, prefetch=No
             slot.disable()
         else:
             slot.native_stage_declined.add(candidate)
-            if len(slot.native_stage_declined) >= 8:
-                slot.disable()
+            # A rejection is scoped to this exact candidate, not unrelated stages.
         return None
 
     if slot.key is not None:
@@ -154,7 +159,7 @@ def _run(model, block, index, x, options, prepare, invoke, geometry, prefetch=No
             or type(options) is not dict or options.keys() - (_SAFE_OPTIONS | {"block_index", "block_type", "total_blocks"})):
         return decline()
     plan = None
-    if count == 2:
+    if count > 1:
         if not all(resident_plain(member, compute_like) for member in blocks):
             return decline()
     elif not resident_plain(block, compute_like):
@@ -231,7 +236,7 @@ def _run(model, block, index, x, options, prepare, invoke, geometry, prefetch=No
     slot.native_stage_span_count = count
 
     def call(*args, **kwargs):
-        if count == 2:
+        if count > 1:
             value, tail = args[0], args[1:]
             current_options = kwargs.get("transformer_options") if "transformer_options" in kwargs else tail[-1]
             for offset, member in enumerate(blocks):

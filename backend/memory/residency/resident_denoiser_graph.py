@@ -516,7 +516,8 @@ def krea_graph_plan(model, x, options):
     if coexist:
         eligible = [type(block) is SingleStreamBlock and model_stamp(block, x.device, krea=True) is not None
                     for block in model.blocks]
-        return choose_span(eligible, maximum=graph_span_limit(free, slot.budget, margin, budget))
+        return choose_span(eligible, maximum=graph_span_limit(free, slot.budget, margin, budget,
+                                                               maximum=len(eligible)-1))
     for index, block in enumerate(model.blocks):
         if type(block) is SingleStreamBlock and model_stamp(block, x.device, krea=True) is not None:
             return index, index + 1
