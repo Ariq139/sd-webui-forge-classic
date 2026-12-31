@@ -5,7 +5,7 @@ import gradio as gr
 
 from backend.args import dynamic_args
 from forge_prompt_randomizer import MAX_TEXT, BalancedSampler, Expander, ExpansionError, expand_affixes, has_template, parse_seed
-from wildcard_editor import build_wildcard_editor
+from forge_wildcard_editor import build_wildcard_editor
 from modules import infinite_generation, scripts, shared
 from modules.infotext_utils import PasteField
 from modules.paths_internal import data_path
