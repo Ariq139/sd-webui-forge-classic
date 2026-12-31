@@ -142,11 +142,18 @@ class _ReplicaWorkers:
                 futures.append(self._executor.submit(_run_prediction, self._run_shard, job))
             results = [future.result() for future in futures]
         except BaseException:
-            # Do not let placement cleanup race outstanding workers.
+            # Join Python workers and drain their asynchronous CUDA work
+            # before the caller releases replica weights or retries placement.
             for future in futures:
                 try:
                     future.result()
                 except BaseException:
+                    pass
+            for device in self.devices:
+                try:
+                    torch.cuda.synchronize(device)
+                except Exception:
+                    # Preserve the original exception; recovery handles it.
                     pass
             raise
         outputs, offset = [], 0

@@ -4,7 +4,7 @@ import argparse
 import enum
 import warnings
 
-from backend.multi_gpu.devices import parse_cuda_indices, valid_indices
+from backend.multi_gpu.devices import ALL_CUDA_DEVICES, parse_cuda_indices, resolve_cuda_selection, valid_indices
 
 parser = argparse.ArgumentParser(add_help=False)
 
@@ -25,12 +25,12 @@ parser.add_argument("--aimdo", action="store_true", help="Use optional comfy-aim
 
 parser.add_argument("--text-enc-device", type=str, default=None, metavar="DEVICE", help='Set the device to load text encoder (e.g. "cuda:1")')
 parser.add_argument("--vae-device", type=str, default=None, metavar="DEVICE", help='Set the device to load VAE (e.g. "cuda:1")')
-parser.add_argument("--multi-gpu", "--multi-gpu-anima", dest="multi_gpu_anima", type=parse_cuda_indices, nargs="?", const=1, default=None, metavar="CUDA_IDS", help="Use comma-separated additional CUDA devices (default: 1)")
+parser.add_argument("--multi-gpu", "--multi-gpu-anima", dest="multi_gpu_anima", type=parse_cuda_indices, nargs="?", const=ALL_CUDA_DEVICES, default=None, metavar="CUDA_IDS", help="Use all visible CUDA devices by default, or a comma-separated list of additional indexes")
 parser.add_argument("--multi-gpu-auto", action="store_true", help="Choose replicas or model sharding when the model loads")
 parser.add_argument("--multi-gpu-sharding", action="store_true", help="Use model sharding instead of automatic multi-GPU selection")
 parser.add_argument("--multi-gpu-split", choices=("balanced_memory", "prefer_primary"), default="balanced_memory", help="Choose a memory-balanced or primary-biased multi-GPU split")
-parser.add_argument("--parallel-cfg", type=parse_cuda_indices, default=None, metavar="CUDA_IDS", help="Experimentally evaluate CFG branches on independent GPU replicas")
-parser.add_argument("--parallel-batch", type=parse_cuda_indices, default=None, metavar="CUDA_IDS", help="Experimentally split eligible CFG 1 image batches across independent GPU replicas")
+parser.add_argument("--parallel-cfg", type=parse_cuda_indices, nargs="?", const=ALL_CUDA_DEVICES, default=None, metavar="CUDA_IDS", help="Evaluate CFG branches on independent GPU replicas (default: all visible CUDA devices)")
+parser.add_argument("--parallel-batch", type=parse_cuda_indices, nargs="?", const=ALL_CUDA_DEVICES, default=None, metavar="CUDA_IDS", help="Split eligible CFG 1 batches across independent GPU replicas (default: all visible CUDA devices)")
 parser.add_argument("--parallel-batch-adaptive", action="store_true", help="Experimentally measure and adjust the parallel batch split during sampling")
 parser.add_argument("--parallel-cfg-keep-resident", action="store_true", help="Keep an idle parallel CFG replica on its GPU when possible; it remains eligible for memory eviction")
 
@@ -203,6 +203,8 @@ sage.add_argument("--sage-function", type=SageAttentionFuncs, default=SageAttent
 
 def configure_multi_gpu(parsed):
     """Expand the automatic multi-GPU option into the existing execution flags."""
+    if parsed.multi_gpu_anima is None and (parsed.multi_gpu_auto or parsed.multi_gpu_sharding):
+        parsed.multi_gpu_anima = ALL_CUDA_DEVICES
     if parsed.multi_gpu_anima is not None and not parsed.multi_gpu_sharding:
         parsed.multi_gpu_auto = True
         if parsed.parallel_cfg is None:
@@ -214,6 +216,20 @@ def configure_multi_gpu(parsed):
     elif parsed.multi_gpu_sharding:
         parsed.multi_gpu_auto = False
     return parsed
+
+
+def resolve_all_cuda_devices(parsed, primary, device_count):
+    """Resolve all requested device sets without probing CUDA during parsing."""
+    requested_all = parsed.multi_gpu_anima == ALL_CUDA_DEVICES
+    for name in ("multi_gpu_anima", "parallel_cfg", "parallel_batch"):
+        setattr(parsed, name, resolve_cuda_selection(getattr(parsed, name), primary, device_count))
+    if requested_all and parsed.multi_gpu_anima is None:
+        parsed.multi_gpu_auto = False
+        if parsed.parallel_cfg is None and parsed.parallel_batch is None:
+            parsed.parallel_batch_adaptive = False
+            parsed.parallel_cfg_keep_resident = False
+        return True
+    return False
 
 
 def use_single_gpu_if_secondary_unavailable(parsed, primary, device_count):

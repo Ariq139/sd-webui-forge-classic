@@ -34,7 +34,7 @@ from typing import TYPE_CHECKING
 import psutil
 import torch
 
-from backend.args import args, use_single_gpu_if_secondary_unavailable
+from backend.args import args, resolve_all_cuda_devices, use_single_gpu_if_secondary_unavailable
 from backend.multi_gpu.devices import secondary_indices
 from backend.logging import setup_logger
 from backend.performance.preparation_timing import timed
@@ -256,11 +256,16 @@ def get_total_memory(dev: torch.device = None, torch_total_too: bool = False):
 
 
 _primary_device = get_torch_device()
-if args.multi_gpu_auto:
+if any(value is not None for value in (args.multi_gpu_anima, args.parallel_cfg, args.parallel_batch)):
     primary_index = _primary_device.index if _primary_device.type == "cuda" else None
     cuda_devices = torch.cuda.device_count() if primary_index is not None else 0
-    if use_single_gpu_if_secondary_unavailable(args, primary_index, cuda_devices):
+    if resolve_all_cuda_devices(args, primary_index, cuda_devices):
+        logger.info("Multi-GPU found no additional visible CUDA device. Using one device.")
+    elif args.multi_gpu_auto and use_single_gpu_if_secondary_unavailable(args, primary_index, cuda_devices):
         logger.info("Automatic multi-GPU found an unavailable or conflicting CUDA device. Using one device.")
+    if args.multi_gpu_anima is not None:
+        logger.info("Multi-GPU selected primary %s and additional CUDA indexes %s",
+                    _primary_device, secondary_indices(args.multi_gpu_anima))
 total_vram = get_total_memory(_primary_device) / (1024 * 1024)
 total_ram = psutil.virtual_memory().total / (1024 * 1024)
 logger.info("Total VRAM {:0.0f} MB, total RAM {:0.0f} MB".format(total_vram, total_ram))
@@ -274,7 +279,7 @@ hardware = detect_hardware(torch, ck, primary_device,
                            vram_bytes = int(total_vram * 1024**2), ram_bytes=int(total_ram * 1024**2))
 additional_devices = {}
 if not args.disable_auto_performance and not args.deterministic and primary_device.type in ("cuda", "xpu"):
-    # Probe only the devices selected for this job, never enlist an idle GPU.
+    # Probe the resolved selection; without multi-GPU options, unused GPUs stay idle.
     requested = [("cuda", index) for selection in (args.multi_gpu_anima, args.parallel_cfg, args.parallel_batch)
                  for index in secondary_indices(selection)]
     requested.extend(value for value in (args.text_enc_device, args.vae_device) if value is not None)

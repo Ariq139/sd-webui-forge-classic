@@ -1171,7 +1171,7 @@ def _load_parallel_cfg(unet, cond, uncond, model_options, x, batch_mode=False):
                 return None
         unet._experimental_cfg_loading = True
         memory_management.load_models_gpu([unet, *replicas], memory_required=inference, force_full_load=True)
-        if any(replica.model.model_lowvram or replica.loaded_size() < replica.model_size() for replica in replicas):
+        if any(owner.model.model_lowvram or owner.loaded_size() < owner.model_size() for owner in (unet, *replicas)):
             _fallback_after_replica_load_failure(unet, x)
             return None
         devices = (unet.load_device, *_replica_devices(value))

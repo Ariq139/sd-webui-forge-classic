@@ -230,7 +230,7 @@ class ShardedModelPatcher(UnetPatcher):
                 mm.logger.debug("Reusing sharded model with verified residency on %s", self.shard_devices)
         if isinstance(self.model.diffusion_model, SingleStreamDiT) and not self.model._anima_shard:
             # Krea's text encoder can otherwise occupy several GiB while the
-            # denoiser is resident. Release it before budgeting both cards.
+            # denoiser is resident. Release it before budgeting the selected devices.
             mm.free_memory(float("inf"), self.load_device, keep_loaded=keep_loaded)
 
     def device_memory_requirements(self, reserve, allow_offload=False):
@@ -400,7 +400,7 @@ class ShardedModelPatcher(UnetPatcher):
             try:
                 self.unpatch_model(self.offload_device)
             except Exception:
-                # Some tensors may still live on either device. Keep a
+                # Some tensors may still live on a participating device. Keep a
                 # conservative residency record so the manager can retry.
                 mm.logger.exception("Failed to roll back a partial multi-GPU load")
                 self.model._anima_shard = make_shard_layout(self.shard_devices, split)

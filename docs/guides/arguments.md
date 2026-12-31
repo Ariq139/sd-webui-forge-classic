@@ -36,14 +36,14 @@ The legacy `--cuda-malloc` and `--expandable-segments` flags are accepted as dep
 
 | Argument | Description |
 | --- | --- |
-| `--multi-gpu [CUDA_ID]`, `--multi-gpu-anima [CUDA_ID]` | Automatically use a second CUDA device (default `1`) for compatible models. Unless `--multi-gpu-sharding` is set, this enables automatic replica/sharding selection and the parallel CFG/batch flags for that device. |
-| `--multi-gpu-auto` | Choose replicas or model sharding when the model loads. |
-| `--multi-gpu-sharding` | Use model sharding instead of automatic replica selection. |
+| `--multi-gpu [CUDA_IDS]`, `--multi-gpu-anima [CUDA_IDS]` | Use all visible CUDA GPUs by default (`all`), or specify comma-separated additional indexes such as `1,2,3`. Enables automatic replica/sharding selection and parallel CFG/batch flags unless `--multi-gpu-sharding` is set. |
+| `--multi-gpu-auto` | Choose replicas or model sharding when the model loads; defaults to all visible CUDA GPUs. |
+| `--multi-gpu-sharding` | Use model sharding instead of automatic replica selection; defaults to all visible CUDA GPUs. |
 | `--multi-gpu-split {balanced_memory,prefer_primary}` | Select the memory-balanced or primary-biased split for sharded execution (default `balanced_memory`). |
-| `--parallel-cfg CUDA_ID` | Evaluate CFG branches on an independent GPU replica at the given CUDA device index. |
-| `--parallel-batch CUDA_ID` | Split eligible CFG-1 image batches across an independent GPU replica at the given CUDA device index. |
+| `--parallel-cfg [CUDA_IDS]` | Evaluate CFG branches and eligible batch slices on independent replicas; defaults to all visible CUDA GPUs. |
+| `--parallel-batch [CUDA_IDS]` | Split eligible CFG-1 image batches across independent replicas; defaults to all visible CUDA GPUs. |
 | `--parallel-batch-adaptive` | Measure and adjust parallel batch splitting during sampling. |
-| `--parallel-cfg-keep-resident` | Keep an idle parallel CFG replica resident when possible; it remains eligible for memory eviction. |
+| `--parallel-cfg-keep-resident` | Keep idle parallel replicas resident when possible; they remain eligible for memory eviction. |
 
 Selected text-encoder and VAE devices can still be set with the upstream `--text-enc-device DEVICE` and `--vae-device DEVICE` options.
 

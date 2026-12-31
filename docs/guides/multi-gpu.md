@@ -1,41 +1,30 @@
 # Multi-GPU guide
 
-Forge Neo supports explicit two-GPU execution for eligible CUDA setups. An idle GPU is never enlisted automatically; multi-GPU use requires at least one of the launch options below.
+Forge Neo supports multi-GPU execution across an arbitrary number of visible CUDA devices for eligible models. Multi-GPU is opt-in: launching with `--multi-gpu` selects **all visible CUDA GPUs** by default. Without a multi-GPU option, the denoiser uses the ordinary single-GPU path.
 
 Multi-GPU execution is separate from normal single-GPU behavior:
 
 - Single-device automatic optimizations remain selected independently per device.
-- Model-wide caches, pinned-weight registration, prefetch/recycling, packing and graph capture stay disabled for distributed or separate-device configurations; each participating device gets its own device-local performance profile.
-- `--text-enc-device` and `--vae-device` can place individual components on another device without enabling denoiser sharding or replication.
+- Model-wide caches, pinned-weight registration, prefetch/recycling, packing and graph capture stay disabled where incompatible with distributed or separate-device execution; participating devices receive device-local performance profiles.
+- `--text-enc-device` and `--vae-device` independently place components and do not enable denoiser sharding or replication.
 
 ## Modes at a glance
 
 | Mode | What it does | Best suited for |
 | --- | --- | --- |
-| **Sharding** | Splits the denoiser into contiguous stage groups across two CUDA devices. Sequential stages execute on the device that owns them; blocks that do not fit can be staged from CPU memory. | Large denoisers that do not fit as a complete copy on both GPUs. |
-| **Replicas** | Keeps two complete, independent copies of the denoiser, one per device. Work is parallelized with parallel CFG or parallel batch splitting. | Models that fit completely on both GPUs and support the replica path. |
-| **Component placement** | Keeps the denoiser on the primary device while assigning the text encoder and/or VAE to another device. | Separating encoder/VAE memory from the denoiser without splitting the model. |
-| **Single-device fallback** | Keeps the ordinary single-GPU path when a second device is unavailable, the model is unsupported, or memory checks decline multi-GPU. | Default safe behavior. |
-
-```text
---multi-gpu [CUDA_ID]  (unless --multi-gpu-sharding)
-        │
-        ▼
-   automatic choice
-        ├─ both GPUs fit a full replica and replicas are supported ──► replicas
-        │        ├─ CFG: parallel CFG
-        │        └─ CFG-1 batch: parallel batch (adaptive optional)
-        ├─ sharding is supported and feasible ───────────────────────► sharding
-        └─ otherwise ────────────────────────────────────────────────► single GPU
-```
+| **Sharding** | Places contiguous denoiser stage groups on multiple CUDA devices, optionally staging CPU-offloaded blocks. | Models too large to keep a complete copy on every selected GPU. |
+| **Replicas** | Keeps independent complete denoisers on participating GPUs; splits CFG branches and/or image batches. | Compatible models that fit as complete replicas, with independent work to distribute. |
+| **Component placement** | Keeps the denoiser on its primary device while assigning the text encoder and/or VAE separately. | Separating encoder/VAE memory from denoiser memory. |
+| **Single-device fallback** | Uses ordinary single-GPU execution when automatic multi-GPU is unavailable or unsupported. | Small workloads or configurations that cannot safely use distributed execution. |
 
 ## Devices and indexes
 
-- `CUDA_ID` values are CUDA device indexes after any `CUDA_VISIBLE_DEVICES` / `--gpu-device-id` visibility restriction, not physical PCI bus numbers.
-- Primary device is `cuda:0` by default (or the current visible CUDA device). Secondary devices must be distinct, indexed CUDA devices.
-- `--multi-gpu [CUDA_ID]` defaults to secondary device `1` when the index is omitted.
-- Automatic mode only probes devices explicitly selected by multi-GPU/component arguments. It does not probe or enlist unused GPUs.
-- If the requested secondary device is missing or equals the primary, automatic multi-GPU falls back to one device.
+- With `--multi-gpu` or `--multi-gpu all`, every visible CUDA device is selected. The current primary device is included automatically.
+- To restrict the group, pass additional CUDA indexes: `--multi-gpu 1,2,3` selects four devices if the primary is `cuda:0`. A single index such as `--multi-gpu 2` remains valid.
+- Indexes are logical CUDA indexes **after** visibility restrictions such as `CUDA_VISIBLE_DEVICES` or `--gpu-device-id`, not PCI bus numbers. The primary is normally `cuda:0` in the visible set.
+- Explicit indexes must be distinct, non-negative, available, and different from the primary. Their order determines the shard order and replica allocation order.
+- An all-device request with no additional visible CUDA device falls back to normal execution. An invalid explicit selection is declined in automatic mode.
+- Selection does not guarantee utilization of every GPU for every request. Replica execution allocates only as many GPUs as there are independent predictions; sharding requires at least one stage per participating GPU.
 
 ## Arguments
 
@@ -43,117 +32,187 @@ Multi-GPU execution is separate from normal single-GPU behavior:
 
 | Argument | Description |
 | --- | --- |
-| `--multi-gpu [CUDA_ID]`, `--multi-gpu-anima [CUDA_ID]` | Use a second CUDA device (default `1`). Unless `--multi-gpu-sharding` is set, this enables automatic mode and sets parallel CFG/batch options for that device, adaptive batch splitting and keep-resident behavior. |
-| `--multi-gpu-auto` | Ask the loader to choose replicas or sharding based on current memory and model support. Pair with a secondary device index (`--multi-gpu-anima ID` or `--multi-gpu ID`); it does nothing useful without a secondary index. |
-| `--multi-gpu-sharding` | Use model sharding instead of automatic replica selection. With a secondary index (`--multi-gpu ID` or `--multi-gpu-anima ID`), sharding is selected directly. |
-| `--multi-gpu-split {balanced_memory,prefer_primary}` | Sharding split policy. `balanced_memory` (default) minimizes peak device utilization; `prefer_primary` pushes more blocks toward the primary device when both fits are feasible. |
+| `--multi-gpu [CUDA_IDS]`, `--multi-gpu-anima [CUDA_IDS]` | Select all visible CUDA GPUs by default; optionally pass `all` or comma-separated additional indexes. Unless forced sharding is selected, enables automatic placement, parallel CFG/batch, adaptive batch splitting and keep-resident behavior. |
+| `--multi-gpu-auto` | Choose replicas or model sharding when the model loads; uses all visible CUDA GPUs if no selection is supplied. |
+| `--multi-gpu-sharding` | Force sharding instead of automatic replica selection; uses all visible CUDA GPUs if no selection is supplied. |
+| `--multi-gpu-split {balanced_memory,prefer_primary}` | Shard placement policy. `balanced_memory` (default) minimizes peak device memory utilization; `prefer_primary` biases the partition toward the primary GPU. |
 
 ### Replica execution
 
 | Argument | Description |
 | --- | --- |
-| `--parallel-cfg CUDA_ID` | Run CFG conditional and unconditional branches on independent complete model replicas at the secondary device index. |
-| `--parallel-batch CUDA_ID` | Split an eligible CFG-1 image batch across two independent complete replicas. |
-| `--parallel-batch-adaptive` | Measure a request and adjust the batch split between the balanced split and a neighboring split. |
-| `--parallel-cfg-keep-resident` | Keep an idle CFG replica on its GPU when possible; it remains eligible for ordinary memory eviction. |
+| `--parallel-cfg [CUDA_IDS]` | Parallelize conditional/unconditional predictions and eligible image slices on independent replicas. Defaults to all visible CUDA GPUs. |
+| `--parallel-batch [CUDA_IDS]` | Split eligible CFG-1 image batches across independent replicas. Defaults to all visible CUDA GPUs. |
+| `--parallel-batch-adaptive` | Measure the current request and test a neighboring batch allocation if memory permits. |
+| `--parallel-cfg-keep-resident` | Keep idle replicas resident when possible; they remain eligible for ordinary memory eviction. |
 
-`--parallel-cfg` and `--parallel-batch` can be used directly without the automatic multi-GPU option. When both are relevant, `--parallel-cfg` takes precedence for CFG execution and `--parallel-batch` applies to eligible CFG-1 batches.
+The replica options may be used directly without automatic multi-GPU. CFG execution uses `--parallel-cfg`; CFG-1 batch execution uses `--parallel-batch` when both selections are compatible. All selection arguments accept a single index, a comma-separated list, or `all`.
 
 ### Component placement
 
 | Argument | Description |
 | --- | --- |
 | `--text-enc-device DEVICE` | Load and execute the text encoder on the given device, for example `cuda:1`. |
-| `--vae-device DEVICE` | Load and execute the VAE on the given device, for example `cuda:1`. |
+| `--vae-device DEVICE` | Load and execute the VAE on the given device, for example `cuda:2`. |
 
-These are independent of denoiser sharding/replication. They are useful for component separation even with a single denoiser device. Normal CPU/offload and VRAM-mode rules still apply to the component placement.
+These are independent of denoiser sharding/replication. Normal CPU offload and VRAM-mode rules still apply.
 
-## How automatic selection works
+## How it works
 
-1. The loader checks that both requested CUDA devices are distinct and available and that the model class supports at least one multi-GPU path.
-2. It estimates the full model storage requirement and compares it with currently free memory on both GPUs, including the inference reserve. Automatic replica placement also requires enough available host memory to create an independent CPU copy plus a safety margin.
-3. If replica support is available and both GPUs can hold a complete copy, **replicas** are selected.
-4. Otherwise, if the model supports sharding, **sharding** is selected.
-5. If neither path is eligible or a memory check fails, it logs the reason and uses **single-device execution**.
-
-The decision is based on current free memory, host RAM and runtime/model support, not a fixed GPU capacity table. Automatic replica setup can still fall back to sharding when replica creation is declined at runtime.
-
-## Sharding
-
-Sharding splits the denoiser's ordered blocks at a contiguous boundary:
-
-- The primary device owns blocks before the split; the secondary owns blocks after it.
-- The planner accounts for fixed non-block weights, activation/workspace reserves and currently available memory on each device.
-- If a contiguous resident partition cannot fit, whole blocks can be offloaded to CPU and staged to the owning GPU as forward passes reach them, reserving staging room so one block can be held per device.
-- When the two GPUs are the same architecture and have different SM counts, a conservative compute-aware adjustment may move the split within feasible candidates only if it does not worsen memory utilization beyond a narrow allowance.
-- `--multi-gpu-split prefer_primary` biases placement to the primary device; `balanced_memory` favors the most balanced feasible split.
-- Stage staging/offload hooks are installed only for supported stage-wise model classes; unsupported architectures keep the single-device path.
-- Sharding requires CPU model offloading to remain available. It is not available for Nunchaku models.
-
-Sharding is sequential across the split boundary: activations cross between the devices at the boundary and blocks are not executed concurrently across both GPUs. A model that fits on one GPU is normally faster without sharding.
-
-## Replicas and parallel execution
-
-Replicas are two complete copies of the denoiser, one on each GPU:
-
-- Replica creation requires the source model to be on CPU, enough host memory for an independent copy plus patch state and a safety margin, and enough free memory on both GPUs.
-- The replica loader rejects unsafe or unsupported state instead of sharing mutable state: hooks, additional model patchers, ControlNet links, custom LoRA functions, custom online wrappers, unsupported patcher state, unsupported quantized/custom parameters and incompatible FP8/BF16 capabilities cause a decline or fallback.
-- Replica precision is chosen conservatively for both devices: explicit FP32 is preserved; BF16 is used only when both devices genuinely support it; otherwise a common supported dtype such as FP16 or FP32 is selected. The sharded path preserves FP32 and avoids FP16 when the model does not support it.
-- Quantized models can relax a per-device full-precision fallback only where the device combination supports the layout; existing user precision flags remain authoritative.
-
-`ParallelCFG` runs the two timestep predictions concurrently on the two independent replicas. `ParallelBatch` instead splits one CFG-1 batch across replicas and is only admitted for eligible condition shapes, batch size at least two and compatible model options; otherwise execution falls back to the ordinary path. Adaptive batch splitting profiles a balanced split and a neighboring split for the request shape and reuses the result for matching workloads.
-
-Nunchaku models are not supported by multi-GPU execution. Explicit BF16 UNet overrides also decline the automatic replica path.
-
-## Component placement
-
-Use `--text-enc-device` and `--vae-device` when the denoiser should stay single-device but the other components should live elsewhere:
+### Automatic selection
 
 ```text
---text-enc-device cuda:1 --vae-device cuda:1
+--multi-gpu [all | CUDA_IDS]
+           |
+           v
+Resolve visible CUDA devices and primary
+           |
+           v
+Check model compatibility, VRAM on each GPU, host RAM
+           |
+           +-- complete replicas feasible --> replica execution
+           |                                  |-- CFG > 1: cond/uncond work
+           |                                  `-- CFG = 1: image batch slices
+           |
+           +-- sharding supported ---------> contiguous stage placement
+           |                                  `-- CPU staging if needed
+           |
+           `-- neither path eligible ------> ordinary single GPU
 ```
 
-The selected devices are independently probed for capability and memory; they are not added to the performance profile of unused devices. If no explicit device is given, Neo follows its normal VRAM-mode, text-encoder and VAE placement defaults.
+At model load, automatic mode estimates the checkpoint storage size plus inference reserve on each selected GPU. Replica admission also checks host RAM for the additional model copies and a safety margin. At sampling time, the actual workload determines the number of replicas needed. The loader rechecks free VRAM, patch state, device capabilities and complete model residency before enabling concurrent work.
+
+If replica creation or placement is declined, automatic mode can try sharding. If automatic sharding cannot fit, ordinary single-device CPU offloading is the fallback. Forced sharding may report a placement failure instead of silently changing mode. Memory estimates are conservative, not a guarantee that a later generation will fit.
+
+### Replicas: parallel predictions
+
+Each active GPU owns a separate complete denoiser with independent model/LoRA state. The primary retains sampler ownership. Independent predictions run concurrently; outputs return to the primary in original image order before the sampler combines CFG predictions or advances the next step.
+
+For four selected GPUs and a CFG-1 batch of seven images:
+
+```text
+Primary / GPU 0    images 1-2  ----+
+GPU 1              images 3-4  ----+
+GPU 2              images 5-6  ----+--> gather 1-7 on primary --> next step
+GPU 3              image  7    ----+
+```
+
+For four GPUs, CFG > 1, batch size two:
+
+```text
+GPU 0   conditional image 1    ----+
+GPU 1   conditional image 2    ----+--> conditional predictions
+GPU 2   unconditional image 1  ----+
+GPU 3   unconditional image 2  ----+--> unconditional predictions
+                                        |
+                                        v
+                              CFG combine on primary
+```
+
+With batch size one there is only one CFG-1 prediction, or two independent CFG predictions. Replica mode therefore uses one or at most two GPUs for those workloads, regardless of the selected device count. Increasing the batch size creates more independent work, up to the available GPU count. This is not tensor-parallel acceleration of an individual prediction.
+
+Adaptive CFG-1 batch splitting begins with a near-even allocation. It measures branch timings and may transfer one image from a slower worker to a faster one if that neighboring allocation fits memory. It keeps the alternative only when measured step time improves sufficiently; an adaptive-trial OOM discards that decision and retries the balanced allocation. Cached decisions are scoped to workload shape, dtype, conditioning signature, ordered devices and model patch revision, with memory rechecks before reuse.
+
+### Sharding: distributed model capacity
+
+Instead of duplicating the model, sharding assigns each GPU a contiguous range of the denoiser's ordered stages. The primary owns fixed non-stage weights and final output processing. For example, one possible four-GPU partition is:
+
+```text
+Primary / GPU 0: input + stages 0..7
+                     |
+                     v
+GPU 1:                   stages 8..15
+                     |
+                     v
+GPU 2:                   stages 16..23
+                     |
+                     v
+GPU 3:                   stages 24..31
+                     |
+                     v
+Primary / GPU 0: output head + sampler
+```
+
+Actual stage counts and boundaries depend on the model, available VRAM, and reserve requirements. Shards execute **sequentially**; intermediate tensors move at each boundary. The planner:
+
+1. Budgets fixed weights, activation/workspace reserves and patch/casting scratch on each GPU.
+2. Finds feasible contiguous partitions with at least one stage per selected device, minimizing peak budget utilization or favoring the primary according to the chosen policy.
+3. If resident placement fails and CPU staging is supported, considers whole-block offloading while reserving staging capacity on the owning device. It prefers less offloaded weight data.
+4. On eligible experimental same-architecture configurations, may refine the partition using SM-count-based compute estimates within a small memory-utilization allowance.
+5. Validates parameter and buffer residency, installs supported staging hooks and tracks all participating devices for eviction and recovery.
+
+Sharding increases usable model capacity but is not simultaneous computation across all GPUs. Inter-device transfers, CPU staging and heterogeneous hardware may reduce throughput. A model fitting on one GPU can be faster there.
+
+## Compatibility and memory
+
+### Sharding
+
+- Supported stage-wise model families include eligible Anima, Krea, Flux/Flux2, Chroma, UNet, MOSS, Qwen Image/Qwen Image 2.1, Wan, Lumina/Z-Image and PiD implementations.
+- CPU offloading must remain available. Unsupported architectures, object patches or incompatible stage-offload callbacks can prevent sharded execution.
+- Nunchaku models are not supported by the multi-GPU denoiser path.
+- Fixed weights on the primary, per-GPU inference headroom and staging reservations reduce usable model capacity; summed VRAM is not a guaranteed usable budget.
+
+### Replicas
+
+- Independent CPU-first cloning requires enough host RAM for every additional active copy plus patch state and a safety margin.
+- The loader rejects unsupported patcher states, hooks, ControlNet links, additional model patchers, custom LoRA functions/wrappers, incompatible extensions and unsupported precision/quantization state rather than sharing mutable state.
+- CFG-1 batching and N-way CFG require eligible condition shapes and compatible model options. Complex conditioning uses the ordinary sampler.
+- Explicit FP32 is preserved. BF16 replica computation requires genuine support on every selected device; otherwise a common supported dtype is selected. Explicit BF16 UNet overrides decline automatic replica selection.
+- Warm replicas can be retained across matching requests and reused while their model/patch revision and selected device group match. They remain subject to normal eviction; a changed device count or patch revision can rebuild the group.
+- The automatic mode currently checks all selected GPUs when choosing a replica plan; it does not search every possible subset of GPUs for a faster or more memory-efficient plan. Restrict the explicit selection if one GPU limits the configuration.
 
 ## Example launch configurations
 
-Place arguments in the `COMMANDLINE_ARGS` variable of `webui-user.bat`, or pass them directly to `launch.py`.
+Place arguments in `COMMANDLINE_ARGS` in `webui-user.bat` or `webui-user.sh`, or pass them directly to `launch.py`.
 
 ```text
-# Automatic two-GPU mode using secondary device 1
+# Automatic mode: all visible CUDA GPUs
 --multi-gpu
 
-# Explicit secondary device index
+# Equivalent explicit spelling
+--multi-gpu all
+
+# Restrict the group to primary + GPU indexes 1, 2 and 3
+--multi-gpu 1,2,3
+
+# Backward-compatible explicit two-device selection
 --multi-gpu 2
 
-# Force sharding with a chosen split policy
---multi-gpu 1 --multi-gpu-sharding --multi-gpu-split balanced_memory
---multi-gpu 1 --multi-gpu-sharding --multi-gpu-split prefer_primary
+# Force sharding on all visible GPUs
+--multi-gpu-sharding
 
-# Automatic mode without the shorthand-side-effects
---multi-gpu-anima 1 --multi-gpu-auto
+# Force sharding on an explicit group
+--multi-gpu 1,2,3 --multi-gpu-sharding --multi-gpu-split balanced_memory
 
-# Parallel CFG replicas only
---parallel-cfg 1 --parallel-cfg-keep-resident
+# Prefer primary residency where feasible
+--multi-gpu-sharding --multi-gpu-split prefer_primary
 
-# Parallel batch splitting with adaptive split selection
---parallel-batch 1 --parallel-batch-adaptive --parallel-cfg-keep-resident
+# Parallel CFG only, all visible GPUs
+--parallel-cfg --parallel-cfg-keep-resident
 
-# Separate encoder/VAE placement
---text-enc-device cuda:1 --vae-device cuda:1
+# Parallel CFG-1 batches with adaptive allocation
+--parallel-batch --parallel-batch-adaptive --parallel-cfg-keep-resident
 
-# Experimental features combined with multi-GPU
---experimental --multi-gpu 1 --multi-gpu-sharding
+# Explicit replica selection
+--parallel-cfg 1,2,3 --parallel-batch 1,2,3
+
+# Independent encoder/VAE placement
+--text-enc-device cuda:1 --vae-device cuda:2
+
+# Experimental features combined with sharding
+--experimental --multi-gpu-sharding
 ```
 
 ## Selection and troubleshooting
 
-- **It stayed on the GPU:** check the startup log for `Automatic multi-GPU selected …` or `Using automatic model sharding after replica setup failed`. Unsupported classes, invalid/distinct-device indexes, CPU-only mode or failed memory checks keep the single-device path.
-- **Replicas were declined:** verify that the model family is supported by the replica path, the model is fully on CPU when cloned, both GPUs have enough free VRAM, host RAM has room for a second model copy, and hooks/ControlNet/extension patch state are not active.
-- **Sharding failed:** check that both GPUs are distinct CUDA devices, CPU offloading is available, and the model class supports stage-wise sharding. Use `--multi-gpu-split balanced_memory` if one device is much smaller.
-- **BF16 or quantization fell back:** one device may not support the model's storage/computation layout; Neo conservatively avoids incompatible compute paths. Explicit FP32 keeps the sharded path conservative.
-- **Only one device is visible:** verify `CUDA_VISIBLE_DEVICES`, `--gpu-device-id`, and that the secondary `CUDA_ID` exists after visibility filtering.
-- **Very high VRAM / GPU-only modes:** sharding requires CPU offload state; use ordinary single-GPU placement if the model is fully resident.
+- **Only one GPU was selected:** verify that CUDA exposes additional devices. `CUDA_VISIBLE_DEVICES` and `--gpu-device-id` can hide GPUs before selection.
+- **Some GPUs are idle:** check batch size and CFG mode. Replica workers need independent predictions; small workloads cannot fill an arbitrarily large group.
+- **Replicas were declined:** check supported model and conditioning, per-GPU free VRAM, aggregate host RAM for additional copies, and active extensions or patches. A smaller explicit device group may be appropriate.
+- **Sharding failed:** check CPU offloading, available memory on each device, stage count, supported architecture and split policy. Automatic mode can fall back to a single GPU; forced sharding can fail.
+- **Precision fell back:** one selected GPU may not support the model's precision or quantization layout.
+- **Performance is lower:** compare warm end-to-end runs at the same model, resolution, batch size, CFG and steps. More GPUs do not guarantee higher throughput.
+- **Very high VRAM/GPU-only modes:** sharding needs CPU offload state; use ordinary single-device execution if offloading is disabled.
+- **Logs:** look for `Multi-GPU selected primary`, `Automatic multi-GPU selected`, replica readiness, stage-to-device placement, peer access and fallback messages.
 
 ## Implementation map
 
@@ -161,14 +220,18 @@ The multi-GPU subsystem lives in `backend/multi_gpu/`:
 
 | Module | Responsibility |
 | --- | --- |
-| `planner.py` | Contiguous two-device split and optional whole-block CPU offload planning. |
-| `placement_policy.py` | Feasible-split utilization, conservative compute-aware refinement, peer capability reporting and staging-window sizing. |
-| `precision.py` | Conservative replica/shard compute dtype selection and automatic mode decision from live memory. |
-| `replicas.py` | Independent CPU-first replica cloning and paired replica ownership for compatible models. |
-| `parallel.py` | `ParallelPredictions`, `ParallelCFG`, `ParallelBatch` and adaptive batch-split profile support. |
-| `patcher.py` | `ShardedModelPatcher` stage placement, CPU staging hooks and shard lifecycle. |
-| `patches.py` / `residency.py` | Device-aware patch callbacks and logical parameter residency bookkeeping. |
-| `batch_split_cache.py` | Reuse of adaptive batch-split measurements keyed by workload. |
-| `krea_stage_pipeline.py` | Stage pipeline ownership for supported temporary/offloaded stage execution. |
+| `devices.py` | CUDA index parsing, all-visible-device resolution and selection validation. |
+| `planner.py` / `nd_planner.py` | Two-device and N-device contiguous placement and optional CPU-offload planning. |
+| `layout.py` | Stage ownership and activation transfer boundaries. |
+| `placement_policy.py` | Memory-feasible split ranking, conservative compute-aware refinement, peer capability and staging-window sizing. |
+| `precision.py` | Common compute dtype selection and automatic mode admission from live memory. |
+| `replicas.py` | Independent CPU-first replica cloning. |
+| `parallel.py` / `nd_parallel.py` | Two-device and N-device prediction scheduling, batching and adaptive split profiling. |
+| `batch_split_cache.py` | Reuse of validated adaptive allocation measurements. |
+| `patcher.py` | Stage placement, CPU staging, residency and shard lifecycle. |
+| `patches.py` / `residency.py` | Device-aware patch callbacks and parameter/buffer residency bookkeeping. |
+| `krea_stage_pipeline.py` | Ownership of supported temporary/offloaded stage execution. |
 
-Related integration points are `backend/args.py`, `backend/loader.py`, `backend/memory_management.py`, `backend/patcher/unet.py`, `backend/sampling/sampling_function.py`, and the CLI reference in [arguments.md](arguments.md).
+Integration points include `backend/args.py`, `backend/loader.py`, `backend/memory_management.py`, `backend/patcher/unet.py`, `backend/sampling/sampling_function.py`, and the supported denoisers in `backend/nn/`. See the [CLI argument reference](arguments.md).
+
+N-device execution must be validated on the target hardware; this guide describes the implemented scheduling and placement policies, not measured scaling guarantees.

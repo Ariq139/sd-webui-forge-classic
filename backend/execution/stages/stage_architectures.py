@@ -7,7 +7,7 @@ import sys
 
 
 # Each tuple is (native class, ordered stage containers). PiD's patch blocks
-# remain on the primary GPU in the existing two-device placement contract.
+# remain on the primary GPU in the sharded placement contract.
 _ARCHITECTURES = {
     ("backend.nn.krea", "SingleStreamDiT"): ("blocks",),
     ("backend.nn.flux", "IntegratedFluxTransformer2DModel"): ("double_blocks", "single_blocks"),

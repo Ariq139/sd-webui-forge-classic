@@ -533,10 +533,10 @@ The bundled Windows and Linux user launch scripts opt into the experimental memo
 
 The checked-in user launch scripts include `--experimental --aimdo --pynvml --cuda-allocator native` (plus `--uv` on Linux). Remove the two experimental opt-ins to use the established automatic profile without AIMDO. The optional package is not required for ordinary execution.
 
-- `--multi-gpu [CUDA_ID]`: Request a second GPU; automatically choose a compatible execution plan
+- `--multi-gpu [CUDA_IDS]`: Use all visible CUDA GPUs by default, or specify additional indexes (e.g. `1,2,3`); automatically choose replicas or model sharding
 - `--multi-gpu-auto` / `--multi-gpu-sharding`: Select automatic planning or explicit model sharding
 - `--multi-gpu-split balanced_memory|prefer_primary`: Choose a split policy
-- `--parallel-cfg CUDA_ID` / `--parallel-batch CUDA_ID`: Experimental independent replica execution
+- `--parallel-cfg [CUDA_IDS]` / `--parallel-batch [CUDA_IDS]`: Independent replica execution across all visible or explicitly selected GPUs
 - `--parallel-batch-adaptive` / `--parallel-cfg-keep-resident`: Adaptive split and optional replica retention
 - `--text-enc-device DEVICE` / `--vae-device DEVICE`: Explicit component placement
 - See the [Multi-GPU guide](docs/guides/multi-gpu.md) and [Neo CLI arguments guide](docs/guides/arguments.md) for the full fork-specific argument reference.
