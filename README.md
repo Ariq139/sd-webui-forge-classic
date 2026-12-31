@@ -327,9 +327,15 @@ The name "Forge" is inspired by "Minecraft Forge". This project aims to become t
 
 - Automatic optimizations are selected independently by backend, compute capability, runtime facilities, VRAM and RAM (including older CUDA GPUs). Multiple visible GPUs do not disable single-device optimizations; selected multi-GPU jobs use device-local policies and existing placement planning.
 - `--disable-auto-performance`: Disable the automatic profile if it causes memory pressure, compatibility issues or slower generation.
-- `--experimental-performance`: Enable compatible experimental optimizations; hardware and workload resolve competing implementations.
+- `--experimental`: Enable newer experimental optimizations; hardware and workload resolve competing implementations. Compatibility aliases: `--experimental-performance`, `--experimental-comfy-memory`.
 - `--cuda-allocator {native,async,expandable}`: Choose one allocator override; default leaves PyTorch's allocator unchanged.
 - `--residency-plan PATH`: Optional checkpoint-specific GPU-trace residency plan. See [Single-GPU performance](docs/performance/single-gpu-performance.md).
+- `--aimdo`: Optional AIMDO VBAR weight residency for CPU-offloaded native weights on a supported single CUDA device.
+- Multi-GPU and parallel options: `--multi-gpu [CUDA_ID]` / `--multi-gpu-anima`, `--multi-gpu-auto`, `--multi-gpu-sharding`, `--multi-gpu-split`, `--parallel-cfg`, `--parallel-batch`, `--parallel-batch-adaptive` and `--parallel-cfg-keep-resident`.
+- Experimental feature flags: `--experimental-resident-stage-graphs`, `--experimental-staged-weight-graphs`, `--experimental-gds-checkpoint` and `--experimental-complex-adapter-bypass`.
+- VAE FP8 storage options: `--fp8_e4m3fn-vae` and `--fp8_e5m2-vae`.
+
+See the [Neo CLI arguments guide](docs/guides/arguments.md) for the full fork-specific argument reference.
 
 <br>
 
