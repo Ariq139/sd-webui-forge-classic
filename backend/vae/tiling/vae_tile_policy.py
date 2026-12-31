@@ -137,11 +137,13 @@ def tile_group_capacity(free, per_tile, *, margin, host_free=None, host_per_tile
         return 1
     count = max(1, int(max(0, free - margin) // per_tile))
     if host_free is not None and host_per_tile > 0:
+        if not isfinite(host_free) or not isfinite(host_per_tile):
+            return 1
         count = min(count, max(1, int(host_free // host_per_tile)))
     return count
 
 
-def decode_group_outputs(group, function, output_device, device, cleanup):
+def decode_group_outputs(group, function, output_device, device, cleanup, on_reduce=None):
     """Reduce a failed native tile batch before stitching any of its rows."""
     import torch
     from backend.memory.recovery.memory_errors import is_device_allocation_oom, is_cpu_cache_allocation_failure
@@ -151,7 +153,11 @@ def decode_group_outputs(group, function, output_device, device, cleanup):
     while index < len(group):
         count = min(limit, len(group) - index)
         if count == 1:
-            yield function(group[index][0]).to(output_device)
+            row = function(group[index][0]).to(output_device)
+            if row.shape[0] != 1:
+                raise RuntimeError("Native tiled VAE decode changed batch size")
+            yield row
+            del row
             index += 1
             continue
         parts = [item[0] for item in group[index:index + count]]
@@ -178,6 +184,8 @@ def decode_group_outputs(group, function, output_device, device, cleanup):
         if failed:
             cleanup()
             limit = max(1, count // 2)
+            if on_reduce is not None:
+                on_reduce(limit)
             continue
         if decoded.shape[0] != count:
             raise RuntimeError("Native tiled VAE decode changed batch size")

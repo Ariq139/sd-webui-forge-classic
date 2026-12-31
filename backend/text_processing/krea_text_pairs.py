@@ -18,30 +18,35 @@ def _tokens(chunks):
     return row
 
 
-def _row_invariant(model, rows):
+def _row_limit(model):
     from backend.quant_ops import QuantizedTensor
     from backend.operations_mixed_precision import is_native_mixed_linear
+    limit = float("inf")
     for name, layer in model.named_modules():
         if (name == "norm" or name.startswith("norm.") or name == "layers.35"
                 or name.startswith("layers.35.")):
             continue
         if (getattr(layer, "weight_function", None) or getattr(layer, "bias_function", None)
                 or getattr(layer, "forge_force_cast_weights", False)):
-            return False
+            return 0
         for p in layer.parameters(recurse=False):
             if isinstance(p, QuantizedTensor):
                 if (p._layout_cls != "TensorWiseINT8Layout"
                         or getattr(p._params, "transposed", False)):
-                    return False
+                    return 0
                 if name == "embed_tokens":
                     continue
-                if (not is_native_mixed_linear(layer) or not layer._full_precision_mm
-                        or rows >= layer.out_features):
-                    return False
+                if not is_native_mixed_linear(layer) or not layer._full_precision_mm:
+                    return 0
+                limit = min(limit, layer.out_features - 1)
             elif type(p) is not torch.nn.Parameter or p.dtype not in (torch.float16, torch.bfloat16, torch.float32):
-                return False
-    return True
+                return 0
+    return limit
 
+
+
+def _row_invariant(model, rows):
+    return 0 < rows <= _row_limit(model)
 
 def _required(cfg, length, pair_count=2):
     # FP32 snapshots, Q/K/V, dense fallback GEMM scratch and unfused mask.
@@ -88,9 +93,13 @@ def try_krea_pairs(encoder, chunks):
         return {}
     output = {}
 
-    def fits(length, count=2):
-        return (cuda_free_bytes(device) >= _required(cfg, length, count)
-                and _row_invariant(model, count * length))
+    row_limit = _row_limit(model)
+    if row_limit <= 0:
+        return {}
+
+    def fits(length, count=2, available=None):
+        free = cuda_free_bytes(device) if available is None else available
+        return count * length <= row_limit and free >= _required(cfg, length, count)
 
     def store(names, values):
         for name, value in zip(names, values):
@@ -154,6 +163,7 @@ def try_krea_pairs(encoder, chunks):
         def commit(group, values):
             store(group, (values[i:i + 1] for i in range(len(group))))
 
-        encode_equal_length(names, fits=lambda count: fits(length, count), run=run, commit=commit,
-                            device=device, cleanup=lambda: memory_management.soft_empty_cache(force=True))
+        encode_equal_length(names, fits=lambda count, free: fits(length, count, free), run=run, commit=commit,
+                            device=device, cleanup=lambda: memory_management.soft_empty_cache(force=True),
+                            snapshot=lambda: cuda_free_bytes(device))
     return output

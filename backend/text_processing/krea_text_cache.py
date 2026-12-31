@@ -145,7 +145,7 @@ def text_placement(engine, patcher, *, prompts=None, conservative=False):
             and patcher.loaded_size() >= patcher.model_size() and mm.host_pressure_level() == 0):
         from backend.model_specific.krea.krea_batch_policy import conditioning_reserve
         reserve = None if conservative else conditioning_reserve(
-            prompts, max(0, mm.minimum_inference_memory() - mm.extra_reserved_memory()))
+            prompts, max(0, mm.minimum_inference_memory(patcher.load_device) - mm.extra_reserved_memory()))
         from backend.memory.recovery.adaptive_oom_budget import text_workspace
         required = text_workspace(patcher, prompts, memory=reserve or 0)
         if torch.cuda.mem_get_info(patcher.load_device)[0] >= required:
@@ -168,7 +168,7 @@ def cache_signature(engine, patcher, *, image_conditioning=False, conservative=F
     from modules.generation.conditioning.lora_schedule import blocks_parallel
     if (blocks_parallel() or not opts.persistent_cond_cache or image_conditioning or conservative or patcher.load_device.type != "cuda"
             or getattr(args, "deterministic", False)
-            or getattr(args, "krea_text_int8_activations", False)
+            or single_gpu_flag("krea_text_int8_activations")
             or mm.host_pressure_level() != 0 or not native_text_path(engine, patcher)
             or mm.intermediate_device().type != "cpu"):
         return None
@@ -182,8 +182,8 @@ def cache_signature(engine, patcher, *, image_conditioning=False, conservative=F
             mm.nvfp4_embedding_rowwise_enabled(), mm.w4a8_embedding_rowwise_enabled(), mm.w4a16_embedding_rowwise_enabled(),
             bool(torch.backends.cuda.matmul.allow_tf32),
             bool(getattr(args, "experimental_performance", False)),
-            bool(getattr(args, "krea_text_weight_only_triton", False)),
-            bool(getattr(args, "krea_text_pairs", False)))
+            bool(single_gpu_flag("krea_text_weight_only_triton")),
+            bool(single_gpu_flag("krea_text_pairs")))
     if scope is None:
         return signature
     # Distinguish the experimental table/vision/ordinary placement paths

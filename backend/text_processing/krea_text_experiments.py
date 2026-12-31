@@ -19,9 +19,9 @@ def text_experiments(engine, *, enabled, experiments=True):
         # for the separately opted-in, precision-changing activation path.
         late = frozenset(id(layer.mlp.down_proj) for layer in language.layers[27:35])
         state = (frozenset(id(m) for m in language.modules()), late,
-                 bool(native and getattr(args, "krea_text_weight_only_triton", False)),
-                 bool(native and getattr(args, "krea_text_int8_activations", False)),
-                 bool(native and getattr(args, "krea_text_pairs", False)))
+                 bool(native and single_gpu_flag("krea_text_weight_only_triton")),
+                 bool(native and single_gpu_flag("krea_text_int8_activations")),
+                 bool(native and single_gpu_flag("krea_text_pairs")))
     token = _ACTIVE.set(state)
     try:
         yield
@@ -69,7 +69,10 @@ def try_fused_convrot(module, x, qdata, scale, bias):
         return None
     try:
         return launch(x, qdata, scale, bias)
-    except torch.OutOfMemoryError:
+    except torch.OutOfMemoryError as error:
+        from backend.memory.recovery.memory_errors import is_device_allocation_oom
+        if not is_device_allocation_oom(error, x.device):
+            raise
         pass
     memory_management.soft_empty_cache(force=True)
     return None
@@ -127,7 +130,10 @@ def try_int8_activations(module, x):
 
     try:
         return run()
-    except torch.OutOfMemoryError:
+    except torch.OutOfMemoryError as error:
+        from backend.memory.recovery.memory_errors import is_device_allocation_oom
+        if not is_device_allocation_oom(error, x.device):
+            raise
         pass
     memory_management.soft_empty_cache(force=True)
     return None

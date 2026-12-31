@@ -59,6 +59,15 @@ def tiled_scale_multidim(samples, function, tile=(64, 64), overlap=8, upscale_am
     reuse_masks = dims == 2 and (compact_blending or single_gpu_flag("remaining_experiments"))
     masks = {}
     mask_bytes = 0
+    retry_group_limit = None
+
+    def limit_for(tile_tensor):
+        limit = group_limit(tile_tensor)
+        return limit if retry_group_limit is None else min(limit, retry_group_limit)
+
+    def reduce_group(limit):
+        nonlocal retry_group_limit
+        retry_group_limit = limit if retry_group_limit is None else min(limit, retry_group_limit)
 
     if not (isinstance(upscale_amount, (tuple, list))):
         upscale_amount = [upscale_amount] * dims
@@ -154,13 +163,13 @@ def tiled_scale_multidim(samples, function, tile=(64, 64), overlap=8, upscale_am
                     upscaled.append(round(get_pos(d, pos)))
                 yield s_in, upscaled
 
-        groups = consecutive_tile_groups(tiles(), allow_pair, max_group=group_limit) if (
+        groups = consecutive_tile_groups(tiles(), allow_pair, max_group=limit_for if group_limit is not None else None) if (
             allow_pair is not None or group_limit is not None) else ((item,) for item in tiles())
         for group in groups:
             decoded = None
             if group_limit is not None:
                 outputs = decode_group_outputs(group, function, output_device, execution_device,
-                                               lambda: release_retry_memory(execution_device))
+                                               lambda: release_retry_memory(execution_device), on_reduce=reduce_group)
             elif len(group) == 2:
                 try:
                     decoded = function(torch.cat([item[0] for item in group], dim=0)).to(output_device)
@@ -200,6 +209,7 @@ def tiled_scale_multidim(samples, function, tile=(64, 64), overlap=8, upscale_am
                 if stripe is not None:
                     stripe.blend(ps, mask, upscaled[0], upscaled[1],
                                  fused = single_gpu_flag("remaining_experiments"))
+                    del ps
                     continue
                 o = out
                 o_d = out_div
@@ -209,7 +219,8 @@ def tiled_scale_multidim(samples, function, tile=(64, 64), overlap=8, upscale_am
 
                 o.add_(ps * mask)
                 o_d.add_(mask)
-            del ps, outputs, decoded
+                del ps
+            del outputs, decoded
 
         if stripe is not None:
             stripe.finish()
@@ -415,13 +426,17 @@ class VAE:
                             for name, p in model.named_parameters())
                     and not any(getattr(m, "weight_scale", None) is not None for m in model.modules())):
                 def group_limit(tile):
-                    if memory_management.host_pressure_level():
+                    from backend.vae.transfer.vae_stripes import same_output_device
+                    target = torch.device(output_device)
+                    if (memory_management.host_pressure_level()
+                            or type(self.upscale_ratio) not in (int, float) or self.upscale_ratio <= 0
+                            or target.type != "cpu" and not same_output_device(self.device, target)):
                         return 1
                     input_bytes = tile.numel() * max(tile.element_size(), memory_management.dtype_size(self.vae_dtype))
                     output_bytes = math.prod(round(v * self.upscale_ratio) for v in tile.shape[-2:]) * self.output_channels * 4
                     per_tile = self.memory_used_decode(tile.shape, self.vae_dtype) + 2 * input_bytes + 2 * output_bytes
                     cpu_output = torch.device(output_device).type == "cpu"
-                    host_cost = (input_bytes if tile.device.type == "cpu" else 0) + (output_bytes if cpu_output else 0)
+                    host_cost = 2 * ((input_bytes if tile.device.type == "cpu" else 0) + (output_bytes if cpu_output else 0))
                     host_free = memory_management.get_free_memory(torch.device("cpu")) // 4 if host_cost else None
                     return tile_group_capacity(cuda_free_bytes(self.device), per_tile,
                                                margin=512 * 1024**2,

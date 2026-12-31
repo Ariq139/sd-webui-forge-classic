@@ -25,7 +25,10 @@ def _resident_encoder(encoder):
 def _offloaded_pair_device(encoder, count):
     # Equal-length batching amortizes ordinary per-layer transfers. Do not
     # run divergent-prefix replay across offloaded blocks (extra transfers).
-    if count < 2 or not single_gpu_flag("experimental_memory_optimizations"):
+    from backend.nn.llm.llama import Qwen3_06B, Qwen3_4B, Qwen3_8B, Llama2_
+    if (count < 2 or not single_gpu_flag("experimental_memory_optimizations")
+            or type(encoder.transformer) not in (Qwen3_06B, Qwen3_4B, Qwen3_8B)
+            or type(encoder.transformer.model) is not Llama2_):
         return None
     from backend.text_processing.embedding_residency import active_binding, patcher_safe, clean_encoder
     from backend.text_processing.prefix_reuse import prefix_arithmetic_safe
@@ -101,14 +104,16 @@ def encode_prompt_pairs(encoder, tokenizer, formatted_lines, format_condition, *
             prefix_sources = complete_prefix_sources(tokens, special_tokens=tuple(
                 value for key, value in encoder.special_tokens.items() if key in ("pad", "end")))
     if prefix_sources:
-        for source in dict.fromkeys(prefix_sources.values()):
+        by_source = {}
+        for line, source in prefix_sources.items():
+            by_source.setdefault(source, []).append(line)
+        for source, lines in by_source.items():
             result = encoder.encode_token_weights(chunks[source])[0]
             if result.shape[-2] != len(tokens[source]):
                 continue
             # Format slices first: format_condition may be a view or rearrangement.
-            for line, owner in prefix_sources.items():
-                if owner == source:
-                    cache[line] = format_condition(result[..., :len(tokens[line]), :].clone())
+            for line in lines:
+                cache[line] = format_condition(result[..., :len(tokens[line]), :].clone())
             cache[source] = format_condition(result)
     if not offloaded and single_gpu_flag("remaining_experiments"):
         from backend.text_processing.prefix_reuse import common_prefix_pairs, try_shared_prefix_pair, clip_wrapper_safe
@@ -136,9 +141,8 @@ def encode_prompt_pairs(encoder, tokenizer, formatted_lines, format_condition, *
             if not context_length_ok(cfg, length):
                 continue
             group = [line for line in group if line not in cache]
-            available = cuda_free_bytes(device)
-            def fits(count):
-                return qwen_workspace(cfg, length, count, outputs) <= min(available, cuda_free_bytes(device))
+            def fits(count, available):
+                return qwen_workspace(cfg, length, count, outputs) <= available
 
             def run(names):
                 return encoder([tokens[name] for name in names])[0]
@@ -150,7 +154,8 @@ def encode_prompt_pairs(encoder, tokenizer, formatted_lines, format_condition, *
                         device=memory_management.intermediate_device(), copy=True))
 
             encode_equal_length(group, fits=fits, run=run, commit=commit, device=device,
-                                cleanup=lambda: memory_management.soft_empty_cache(force=True))
+                                cleanup=lambda: memory_management.soft_empty_cache(force=True),
+                                snapshot=lambda: cuda_free_bytes(device))
     for line in unique:
         if line not in cache and line not in aliases:
             cache[line] = format_condition(encoder.encode_token_weights(chunks[line])[0])

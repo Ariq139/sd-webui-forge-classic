@@ -10,7 +10,7 @@ def cache_capacity(total, available, commit=None):
     if not all(isfinite(n) and n > 0 for n in (total, available)):
         return 0
     headroom = min(available, commit) if commit is not None else available
-    if pressure_level(total, available, commit) != 0:
+    if not isfinite(headroom) or headroom <= 0 or pressure_level(total, available, commit) != 0:
         return 0
     # At 16 GiB physical RAM, the former 64 MiB cap remains the ceiling.
     # Large hosts can retain more; available/commit headroom may only tighten it.

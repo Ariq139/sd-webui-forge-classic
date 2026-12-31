@@ -26,7 +26,7 @@ def qwen_workspace(cfg, length, count, outputs):
              + cfg.num_attention_heads * length * length))
 
 
-def encode_equal_length(names, *, fits, run, commit, device, cleanup):
+def encode_equal_length(names, *, fits, run, commit, device, cleanup, snapshot=None):
     """Try the largest admitted group; shrink on a CUDA allocation failure.
 
     A single row remains the ordinary caller's responsibility. Neither
@@ -35,7 +35,9 @@ def encode_equal_length(names, *, fits, run, commit, device, cleanup):
     from backend.memory.recovery.memory_errors import is_device_allocation_oom
     index, limit = 0, len(names)
     while len(names) - index >= 2 and limit >= 2:
-        count = largest_group(min(limit, len(names) - index), fits)
+        available = snapshot() if snapshot is not None else None
+        predicate = fits if snapshot is None else lambda count: fits(count, available)
+        count = largest_group(min(limit, len(names) - index), predicate)
         if count < 2:
             break
         group = names[index:index + count]
