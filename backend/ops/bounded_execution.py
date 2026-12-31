@@ -81,8 +81,7 @@ def try_resident_mlp(module, x):
                       is not ForgeOperations.Linear._forge_native_forward for layer in layers)):
         return None
     count = x.numel() // x.shape[-1]
-    rows = max(1, 16 * 1024**2 // max(1, layers[0].out_features * x.element_size() * 3))
-    if count <= rows or count < 64:
+    if count < 64:
         return None
     weights = tuple(layer.weight for layer in layers)
     # Tiling is a memory fallback, not a replacement for an admitted
@@ -93,17 +92,25 @@ def try_resident_mlp(module, x):
     result_bytes = count * layers[-1].out_features * x.element_size()
     transfer_bytes = max(w.numel() * w.element_size() if w.device != x.device else 0 for w in weights)
     resident = all(w.device == x.device for w in weights)
-    tile = 3 * rows * layers[0].out_features * x.element_size()
     native = transfer_bytes + 3 * intermediate_bytes + result_bytes
-    bounded = transfer_bytes + result_bytes + tile + (0 if resident else intermediate_bytes)
-    if not use_bounded_workspace(x.device, native, bounded, 384 * 1024**2):
+    fixed = transfer_bytes + result_bytes + (0 if resident else intermediate_bytes)
+    from backend.execution.workspace.compute_capacity import pressure_rows
+    from backend.memory.pressure.physical_vram import cuda_free_bytes
+    margin = 384 * 1024**2
+    if cuda_free_bytes(x.device) >= native + margin:
+        return None
+    rows = pressure_rows(count, native, fixed, 3 * layers[0].out_features * x.element_size(),
+                         memory_management.get_free_memory(x.device), margin)
+    if not rows:
         return None
     try:
         if resident:
             return resident_mlp(x, *weights, module.activation, rows)
         return stationary_offloaded_mlp(x, *weights, module.activation, rows)
-    except torch.OutOfMemoryError:
-        pass
+    except torch.OutOfMemoryError as error:
+        from backend.memory.recovery.memory_errors import is_device_allocation_oom
+        if not is_device_allocation_oom(error, x.device):
+            raise
     memory_management.soft_empty_cache(force=True)
     return None
 
@@ -162,13 +169,17 @@ def try_owned_intermediate_norm(value, norm):
             or (type(norm) is ForgeOperations.RMSNorm
                 and getattr(norm.forward, "__func__", None) is not ForgeOperations.RMSNorm._forge_native_forward)):
         return None
-    rows = max(1, 8 * 1024**2 // max(1, value.shape[-1] * value.element_size()))
-    if value.numel() // value.shape[-1] <= rows:
-        return None
-    from backend.memory.pressure.optional_memory_policy import use_bounded_workspace
+    from backend import memory_management as mm
+    from backend.execution.workspace.compute_capacity import pressure_rows
+    from backend.memory.pressure.physical_vram import cuda_free_bytes
     native = value.numel() * value.element_size()
-    bounded = rows * value.shape[-1] * value.element_size()
-    if not use_bounded_workspace(value.device, native, bounded, 384 * 1024**2):
+    margin = 384 * 1024**2
+    if cuda_free_bytes(value.device) >= native + margin:
+        return None
+    rows = pressure_rows(value.numel() // value.shape[-1], native, 0,
+                         value.shape[-1] * value.element_size(), mm.get_free_memory(value.device),
+                         margin, min_savings=0)
+    if not rows:
         return None
     return normalize_owned_tiles(value, norm, rows)
 
@@ -202,20 +213,22 @@ def try_bounded_lora(output, hidden, up, scale, *, owned_output=False):
         return None
     count = output.numel() // output.shape[-1]
     row_bytes = max(1, output.shape[-1] * output.element_size() * 2)
-    rows = max(1, 16 * 1024**2 // row_bytes)
-    if count <= rows:
+    from backend.execution.workspace.compute_capacity import device_compute_capacity, affordable_rows
+    from backend.memory.pressure.physical_vram import cuda_free_bytes
+    capacity = device_compute_capacity(output.device, (64 if owned_output else 16) * 1024**2)
+    if batch_guard_active():
+        from backend.execution.workspace.batch_runtime import batch_optional_allowance
+        budget = batch_optional_allowance(output.device, capacity)
+    else:
+        budget = max(0, min(capacity, cuda_free_bytes(output.device) - 512 * 1024**2))
+    if not owned_output:
+        budget -= output.numel() * output.element_size()
+    if count * row_bytes <= budget:
         return None
-    # Tile size depends on actual activation geometry and live headroom;
-    # the owned path does not need a full output clone. Preserve the
-    # conservative tile when constrained or low on memory.
-    if owned_output:
-        if batch_guard_active():
-            from backend.execution.workspace.batch_runtime import batch_optional_allowance
-            budget = batch_optional_allowance(output.device, 64 * 1024**2)
-        else:
-            budget = max(0, min(64 * 1024**2, torch.cuda.mem_get_info(output.device)[0] - 512 * 1024**2))
-        rows = max(rows, budget // row_bytes)
-    return lora_residual_tiles(output, hidden, up, scale, min(count, rows), owned_output=owned_output)
+    rows = affordable_rows(count, row_bytes, budget)
+    if not rows:
+        return None
+    return lora_residual_tiles(output, hidden, up, scale, rows, owned_output=owned_output)
 
 
 def torch_chunk_gated_delta_rule(query, key, value, g, beta, chunk_size=64, initial_state=None, output_final_state=False, *, triangular=False):

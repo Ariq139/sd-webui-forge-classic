@@ -11,7 +11,7 @@ def chunk_rows(batch, tokens, width, element, *, limit=16 * MIB):
         return 0
     rows = min(tokens, limit // (batch * width * element))
     # Too many tiny GEMMs are not a useful memory optimization.
-    if rows < 32 or rows >= tokens or (tokens + rows - 1) // rows > 16:
+    if rows < 32 or rows >= tokens:
         return 0
     return rows
 

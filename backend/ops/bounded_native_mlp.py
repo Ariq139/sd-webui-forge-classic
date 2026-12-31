@@ -14,17 +14,15 @@ _FEATURE = "bounded_native_mlp"
 
 
 def tile_plan(tokens, result_width, temporary_width, element, offload, native_transfer, free, margin=512 * MIB):
-    if min(tokens, result_width, temporary_width, element) <= 0:
+    if min(tokens, result_width, temporary_width, element) <= 0 or min(offload, native_transfer) < 0:
         return 0
+    from backend.execution.workspace.compute_capacity import pressure_rows
     result = tokens * result_width * element
     native = result + tokens * temporary_width * element + native_transfer
-    available = free - margin - result - offload
+    fixed = result + offload
     per_row = (temporary_width + result_width) * element
-    rows = min(tokens - 1, min(32 * MIB, available) // per_row) // 128 * 128
-    if rows < 128 or (tokens + rows - 1) // rows > 16 or tokens % rows and tokens % rows < 128:
-        return 0
-    bounded = result + offload + rows * per_row
-    return rows if bounded + margin <= free < native + margin and native - bounded >= 16 * MIB else 0
+    return pressure_rows(tokens, native, fixed, per_row, free, margin,
+                         alignment=128, minimum=128, minimum_tail=128)
 
 
 def safe_input(x):

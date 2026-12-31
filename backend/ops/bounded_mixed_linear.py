@@ -106,7 +106,7 @@ def try_bounded_mixed_linear(layer, x, *, allow_lora=False):
     if plan is not None and not optional_failed("packed_dense_row_tiles"):
         rows, minimum = plan
         result = try_readonly_optional(
-            lambda: retry_row_tiles(run, rows, cleanup, minimum=minimum, max_attempts=3),
+            lambda: retry_row_tiles(run, rows, cleanup, minimum=minimum, device=x.device),
             feature="packed_dense_row_tiles")
         if result is not None:
             return result
@@ -122,15 +122,15 @@ def try_bounded_mixed_linear(layer, x, *, allow_lora=False):
     available = memory_management.get_free_memory(x.device) - output_bytes - 128 * 1024**2
     if available < per_row:
         return None
-    rows = min(n, max(1, min(16 * 1024**2, int(available)) // per_row))
+    rows = min(n - 1, int(available) // per_row)
     if rows >= 128:
         rows -= rows % 128
-    if rows >= n:
+    if not 0 < rows < n:
         return None
-    return retry_row_tiles(run, rows, cleanup)
+    return retry_row_tiles(run, rows, cleanup, device=x.device)
 
 
-def retry_row_tiles(run, rows, cleanup, *, minimum=1, max_attempts=None):
+def retry_row_tiles(run, rows, cleanup, *, minimum=1, max_attempts=None, device=None):
     """Retry typed allocation failures with strictly smaller positive tiles."""
     if rows < minimum or minimum < 1 or max_attempts is not None and max_attempts < 1:
         raise ValueError("Invalid tile bounds")
@@ -139,8 +139,11 @@ def retry_row_tiles(run, rows, cleanup, *, minimum=1, max_attempts=None):
         attempts += 1
         try:
             return run(rows)
-        except torch.OutOfMemoryError:
-            if rows <= minimum or max_attempts is not None and attempts >= max_attempts:
+        except torch.OutOfMemoryError as error:
+            from backend.memory.recovery.memory_errors import memory_error_kind, is_device_allocation_oom
+            if ((device is not None and not is_device_allocation_oom(error, device))
+                    or (device is None and memory_error_kind(error) not in ("cuda", "unknown"))
+                    or rows <= minimum or max_attempts is not None and attempts >= max_attempts):
                 raise
         # Unwind the failed allocation scope before clearing caches.
         cleanup()
@@ -191,10 +194,8 @@ def try_convrot_row_tiles(x, qdata, scale, bias, *, allow_safe=False, force=Fals
     per_row = max(1, 2 * k * x.element_size() + out // n)
     if available < per_row:
         return None
-    rows = min(n, max(1, min(16 * 1024**2, int(available)) // per_row))
-    if force and rows == n and n > 1:
-        rows = max(1, n // 2)
-    if rows == n:
+    rows = min(n - 1, int(available) // per_row)
+    if rows <= 0:
         return None
     return retry_row_tiles(lambda count: convrot_row_tiles(x, qdata, scale, bias, count), rows,
-                           lambda: memory_management.soft_empty_cache(force=True))
+                           lambda: memory_management.soft_empty_cache(force=True), device=x.device)
