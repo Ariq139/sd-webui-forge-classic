@@ -12,8 +12,9 @@ from weakref import ref
 
 import torch
 
-_ACTIVE = ContextVar("forge_raw_token_cache", default=None)
 from backend.text_processing.cache_budget import live_cache_capacity, key_fits, key_bytes
+
+_ACTIVE = ContextVar("forge_raw_token_cache", default=None)
 
 # Compatibility constant only; admission is byte-budgeted.
 MAX_TOKENS = 4096
@@ -21,6 +22,13 @@ MAX_TOKENS = 4096
 
 def token_key(chunks, *, max_bytes=None):
     """Use exact effective IDs and finite weights within a host key budget."""
+    try:
+        return _token_key(chunks, max_bytes=max_bytes)
+    except MemoryError:
+        return None
+
+
+def _token_key(chunks, *, max_bytes=None):
     budget = live_cache_capacity() // 16 if max_bytes is None else max_bytes
     if not key_fits(chunks, budget):
         return None
