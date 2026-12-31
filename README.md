@@ -24,8 +24,8 @@ The name "Forge" is inspired by "Minecraft Forge". This project aims to become t
 > - **Gradio UI migration:** Migrated to Gradio 5.29, while keeping the UI's functionality and behaviour.
 
 > - **Settings navigation:** searchable and clickable settings panels, collapsible category groups, open/close-all controls, restored option descriptions, and safer handling of inactive controls.
-> - **LTX-2.3 Video:** `ltx2` UI preset integration for text-to-video and image-to-video generation, optional audio, CPU offload, VAE tiling, and PrunaVAED decoder support. See the [LTX Video guide](docs/LTX_VIDEO.md).
-> - **Ideogram 4:** native Diffusers text-to-image page and `ideogram` UI preset with flow scheduling, prompt upsampling, offload, and VAE tiling. See the [Ideogram 4 guide](docs/IDEOGRAM4.md).
+> - **LTX-2.3 Video:** `ltx2` UI preset integration for text-to-video and image-to-video generation, optional audio, CPU offload, VAE tiling, and PrunaVAED decoder support. See the [LTX Video guide](docs/guides/ltx-video.md).
+> - **Ideogram 4:** native Diffusers text-to-image page and `ideogram` UI preset with flow scheduling, prompt upsampling, offload, and VAE tiling. See the [Ideogram 4 guide](docs/guides/ideogram4.md).
 > - **Extra Networks:** simple-list mode, optional cards and grouping, preset-aware group priority/open state, automatic search, improved LoRA metadata/category detection, metadata view/edit handling, and safer default LoRA insertion weights.
 > - **Backend improvements:** additional GGUF dequantization coverage and Comfy-inspired VAE/offload handling.
 >
@@ -329,7 +329,7 @@ The name "Forge" is inspired by "Minecraft Forge". This project aims to become t
 - `--disable-auto-performance`: Disable the automatic profile if it causes memory pressure, compatibility issues or slower generation.
 - `--experimental-performance`: Enable compatible experimental optimizations; hardware and workload resolve competing implementations.
 - `--cuda-allocator {native,async,expandable}`: Choose one allocator override; default leaves PyTorch's allocator unchanged.
-- `--residency-plan PATH`: Optional checkpoint-specific GPU-trace residency plan. See [Single-GPU performance](docs/single_gpu_performance.md).
+- `--residency-plan PATH`: Optional checkpoint-specific GPU-trace residency plan. See [Single-GPU performance](docs/performance/single-gpu-performance.md).
 
 <br>
 

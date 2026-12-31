@@ -7,7 +7,7 @@ import gradio as gr
 from modules.paths_internal import script_path
 
 
-GUIDE_PATH = Path(script_path) / "docs" / "INSTRUCTIONS.md"
+GUIDE_PATH = Path(script_path) / "docs" / "guides" / "instructions.md"
 
 
 def _read_guide() -> str:
@@ -17,7 +17,7 @@ def _read_guide() -> str:
         return (
             "# Instructions\n\n"
             "The Neo instructions could not be loaded. "
-            "See the repository `docs/INSTRUCTIONS.md` file."
+            "See the repository `docs/guides/instructions.md` file."
         )
 
 
