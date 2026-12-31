@@ -81,10 +81,19 @@ def recall_condition(key):
     bulk = current_bulk()
     if bulk is None or key is None:
         return None
+    from backend.text_processing.cache_budget import live_cache_capacity
+    from backend.memory.recovery.memory_errors import is_cpu_cache_allocation_failure
+    bulk.conditions.trim(live_cache_capacity())
     entry = bulk.conditions.get(key)
     if entry is None:
         return None
-    snapshot = snapshot_condition(entry[0])
+    try:
+        snapshot = snapshot_condition(entry[0], max_bytes=bulk.conditions.budget)
+    except (MemoryError, RuntimeError) as error:
+        if not is_cpu_cache_allocation_failure(error):
+            raise
+        bulk.conditions.clear()
+        return None
     return None if snapshot is None else (snapshot[0], dict(entry[1]))
 
 
@@ -100,7 +109,19 @@ def remember_condition(key, condition, metadata):
     metadata_size = sum(len(k.encode("utf-8")) + len(str(v).encode("utf-8")) for k, v in metadata.items())
     if metadata_size > 256 * 1024:
         return
-    snapshot = snapshot_condition(condition)
+    from backend.text_processing.cache_budget import live_cache_capacity, key_bytes
+    from backend.memory.recovery.memory_errors import is_cpu_cache_allocation_failure
+    bulk.conditions.trim(live_cache_capacity())
+    overhead = metadata_size + key_bytes(key)
+    if overhead >= bulk.conditions.budget:
+        return
+    try:
+        snapshot = snapshot_condition(condition, max_bytes=bulk.conditions.budget - overhead)
+    except (MemoryError, RuntimeError) as error:
+        if not is_cpu_cache_allocation_failure(error):
+            raise
+        bulk.conditions.clear()
+        return
     if snapshot is not None:
         value, size = snapshot
-        bulk.conditions.put(key, (value, dict(metadata)), size + metadata_size)
+        bulk.conditions.put(key, (value, dict(metadata)), size + overhead)

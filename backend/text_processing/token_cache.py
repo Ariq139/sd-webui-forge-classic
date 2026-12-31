@@ -13,12 +13,16 @@ from weakref import ref
 import torch
 
 _ACTIVE = ContextVar("forge_raw_token_cache", default=None)
+from backend.text_processing.cache_budget import live_cache_capacity, key_fits, key_bytes
+
+# Compatibility constant only; admission is byte-budgeted.
 MAX_TOKENS = 4096
 
 
-def token_key(chunks):
-    """Use effective integer IDs and finite weights, not prompt text alone."""
-    if len(chunks) > 32 or sum(map(len, chunks)) > MAX_TOKENS:
+def token_key(chunks, *, max_bytes=None):
+    """Use exact effective IDs and finite weights within a host key budget."""
+    budget = live_cache_capacity() // 16 if max_bytes is None else max_bytes
+    if not key_fits(chunks, budget):
         return None
     out = []
     for row in chunks:
@@ -37,7 +41,8 @@ def token_key(chunks):
                 return None
             entries.append((int(token), struct.pack(">d", weight64)))
         out.append(tuple(entries))
-    return tuple(out)
+    key = tuple(out)
+    return key if key_bytes(key) <= budget else None
 
 
 def copy_result(value, *, clone=True):
@@ -61,9 +66,17 @@ def copy_result(value, *, clone=True):
 
 
 class RawTokenCache:
-    def __init__(self, max_bytes=64 * 1024**2, max_entries=16):
+    def __init__(self, max_bytes=None, max_entries=None):
         self.max_bytes, self.max_entries = max_bytes, max_entries
         self.clear()
+
+    def capacity(self):
+        return live_cache_capacity() if self.max_bytes is None else max(0, self.max_bytes)
+
+    def trim(self, capacity):
+        while self.entries and (self.used > capacity or
+                self.max_entries is not None and len(self.entries) > self.max_entries):
+            self.used -= self.entries.popitem(last=False)[1][1]
 
     def clear(self):
         self.signature, self.entries, self.used = None, OrderedDict(), 0
@@ -74,6 +87,7 @@ class RawTokenCache:
             self.signature = signature
 
     def get(self, key):
+        self.trim(self.capacity())
         entry = self.entries.get(key)
         if entry is None:
             return None
@@ -88,12 +102,16 @@ class RawTokenCache:
             return None
 
     def put(self, key, value):
-        _, size = copy_result(value, clone=False)
-        if not 0 < size <= self.max_bytes or self.max_entries < 1:
+        capacity = self.capacity()
+        self.trim(capacity)
+        _, payload = copy_result(value, clone=False)
+        size = payload + key_bytes(key)
+        if payload <= 0 or size > capacity or (self.max_entries is not None and self.max_entries < 1):
             return
         if key in self.entries:
             self.used -= self.entries.pop(key)[1]
-        while self.entries and (len(self.entries) >= self.max_entries or self.used + size > self.max_bytes):
+        while self.entries and (self.used + size > capacity or
+                self.max_entries is not None and len(self.entries) >= self.max_entries):
             self.used -= self.entries.popitem(last=False)[1][1]
         from backend.memory.recovery.memory_errors import is_cpu_cache_allocation_failure
         try:
@@ -200,9 +218,13 @@ def lookup(encoder, chunks):
     state = _ACTIVE.get()
     if state is None or state[1] is not encoder:
         return None, None
+    capacity = _CACHE.capacity()
+    _CACHE.trim(capacity)
+    if capacity <= 0:
+        return None, None
     stamp = signature(*state)
     _CACHE.select(stamp)
-    key = token_key(chunks) if stamp is not None else None
+    key = token_key(chunks, max_bytes=capacity // 16) if stamp is not None else None
     if key is None:
         return None, None
     value = _CACHE.get(key)

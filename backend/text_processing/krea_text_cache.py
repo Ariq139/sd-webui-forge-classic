@@ -5,6 +5,7 @@ from weakref import WeakSet
 import torch
 
 from backend.memory.recovery.memory_errors import is_cpu_cache_allocation_failure
+from backend.text_processing.cache_budget import live_cache_capacity, key_bytes
 
 # Preserve the historical helper import without duplicating classification.
 _cache_allocation_failure = is_cpu_cache_allocation_failure
@@ -21,7 +22,7 @@ def reclaim_prompt_caches():
 
 
 class KreaPromptCache:
-    def __init__(self, max_bytes=64 * 1024**2, max_entries=16):
+    def __init__(self, max_bytes=None, max_entries=None):
         self.max_bytes = max_bytes
         self.max_entries = max_entries
         self.entries = OrderedDict()
@@ -34,7 +35,21 @@ class KreaPromptCache:
         self.used = 0
         self.signature = None
 
+    def capacity(self):
+        return live_cache_capacity() if self.max_bytes is None else max(0, self.max_bytes)
+
+    @staticmethod
+    def cost(key, value):
+        return value.numel() * value.element_size() + key_bytes(key)
+
+    def trim(self, capacity):
+        while self.entries and (self.used > capacity or
+                self.max_entries is not None and len(self.entries) > self.max_entries):
+            key, old = self.entries.popitem(last=False)
+            self.used -= self.cost(key, old)
+
     def prepare(self, signature, prompts, *, keys=None):
+        self.trim(self.capacity())
         if signature is None or signature != self.signature:
             self.clear()
             self.signature = signature
@@ -63,15 +78,18 @@ class KreaPromptCache:
                 or value.ndim != 3 or tuple(value.shape[1:]) != (12, 2560)
                 or not value.is_floating_point()):
             return
-        size = value.numel() * value.element_size()
-        if size <= 0 or size > self.max_bytes or self.max_entries < 1:
+        capacity = self.capacity()
+        self.trim(capacity)
+        size = self.cost(line, value)
+        if not value.numel() or size > capacity or (self.max_entries is not None and self.max_entries < 1):
             return
         old = self.entries.pop(line, None)
         if old is not None:
-            self.used -= old.numel() * old.element_size()
-        while self.entries and (self.used + size > self.max_bytes or len(self.entries) >= self.max_entries):
-            _, old = self.entries.popitem(last=False)
-            self.used -= old.numel() * old.element_size()
+            self.used -= self.cost(line, old)
+        while self.entries and (self.used + size > capacity or
+                self.max_entries is not None and len(self.entries) >= self.max_entries):
+            key, old = self.entries.popitem(last=False)
+            self.used -= self.cost(key, old)
         # Independent storage; downstream prompt assembly may mutate outputs.
         try:
             copy = value.detach().clone(memory_format=torch.contiguous_format)

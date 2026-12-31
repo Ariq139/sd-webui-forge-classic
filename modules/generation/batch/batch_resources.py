@@ -79,13 +79,20 @@ class ByteLRU:
         self.entries[key] = entry
         return entry[1]
 
+    def trim(self, budget):
+        self.budget = max(0, budget)
+        while self.entries and self.used > self.budget:
+            _, (cost, _) = self.entries.popitem(last=False)
+            self.used -= cost
+
     def put(self, key, value, size):
-        if size <= 0 or size > self.budget:
+        if size <= 0 or size > self.budget or self.limit is not None and self.limit < 1:
             return False
         old = self.entries.pop(key, None)
         if old is not None:
             self.used -= old[0]
-        while self.entries and (len(self.entries) >= self.limit or self.used + size > self.budget):
+        while self.entries and (self.used + size > self.budget or
+                self.limit is not None and len(self.entries) >= self.limit):
             _, (cost, _) = self.entries.popitem(last=False)
             self.used -= cost
         self.entries[key] = size, value
@@ -107,7 +114,8 @@ class BulkState:
         from modules.generation.outputs.bulk_saving import BulkSaver
         self.saver = BulkSaver()
         self.timing = OrderedDict()
-        self.conditions = ByteLRU(64 * 1024**2, 8)
+        from backend.text_processing.cache_budget import live_cache_capacity
+        self.conditions = ByteLRU(live_cache_capacity(), None)
         self.modulations = ByteLRU(32 * 1024**2, 128)
         self.graph = None
 
