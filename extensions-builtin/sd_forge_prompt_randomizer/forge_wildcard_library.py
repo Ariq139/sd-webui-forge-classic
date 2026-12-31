@@ -17,13 +17,17 @@ class ExpansionError(ValueError):
     pass
 
 
-def resolve_wildcard_path(root, name):
+def _relative_name(name):
     if (not isinstance(name, str) or not 1 <= len(name) <= 200
             or not re.fullmatch(r"[\w./\\: -]+", name)
             or "\\" in name or ":" in name
             or any(part in ("", ".", "..") for part in name.split("/"))):
         raise ExpansionError("Invalid wildcard name")
-    relative = name if name.lower().endswith(".txt") else name + ".txt"
+    return name if name.lower().endswith(".txt") else name + ".txt"
+
+
+def resolve_wildcard_path(root, name):
+    relative = _relative_name(name)
     root = Path(root).resolve()
     try:
         path = (root / relative).resolve(strict=True)
@@ -52,8 +56,42 @@ def _read(path):
     return raw, raw.decode("utf-8-sig")
 
 
+def _validated_text(text):
+    if not isinstance(text, str) or len(text) > MAX_FILE_BYTES or "\x00" in text:
+        raise ExpansionError("Invalid wildcard text or file size exceeded")
+    text = _normalize(text)
+    entries = sum(bool(line.strip()) and not line.lstrip().startswith("#")
+                  for line in text.splitlines())
+    if not 1 <= entries <= MAX_LINES:
+        raise ExpansionError(f"A wildcard must contain 1 to {MAX_LINES} non-comment entries")
+    try:
+        encoded = text.encode("utf-8")
+    except UnicodeError as exc:
+        raise ExpansionError("Invalid UTF-8 wildcard text") from exc
+    if len(encoded) > MAX_FILE_BYTES:
+        raise ExpansionError("Wildcard exceeds the file size limit")
+    return text, encoded
+
+
+def _new_name(name):
+    if not isinstance(name, str):
+        raise ExpansionError("Enter a wildcard name")
+    name = _relative_name(name.strip())
+    # A copied reference must be representable by the wildcard parser.
+    if len(name) > 200 or "__" in name or name.split("/")[-1].lower() == ".txt":
+        raise ExpansionError("Invalid wildcard name")
+    # Reject ambiguous or reserved Windows filenames on every platform.
+    for part in name.split("/"):
+        stem = part.split(".", 1)[0].rstrip().upper()
+        if (part != part.strip() or part.endswith(".")
+                or stem in ("CON", "PRN", "AUX", "NUL")
+                or re.fullmatch(r"(?:COM|LPT)[1-9¹²³]", stem)):
+            raise ExpansionError("Invalid wildcard file or folder name")
+    return name
+
+
 class WildcardLibrary:
-    """Edit existing regular text files only; never accept an arbitrary path."""
+    """Manage regular text files inside the configured wildcard directory."""
 
     def __init__(self, root):
         self.root = Path(root).resolve()
@@ -91,15 +129,9 @@ class WildcardLibrary:
                 raise ExpansionError("Cannot read wildcard as UTF-8 text") from exc
 
     def save(self, name, text, revision):
-        if not isinstance(text, str) or len(text) > MAX_FILE_BYTES or "\x00" in text:
-            raise ExpansionError("Invalid wildcard text or file size exceeded")
         if not isinstance(revision, str) or not revision:
             raise ExpansionError("Load the wildcard before saving")
-        text = _normalize(text)
-        entries = sum(bool(line.strip()) and not line.lstrip().startswith("#")
-                      for line in text.splitlines())
-        if not 1 <= entries <= MAX_LINES:
-            raise ExpansionError(f"A wildcard must contain 1 to {MAX_LINES} non-comment entries")
+        text, _ = _validated_text(text)
         with _LOCK:
             try:
                 path = self._path(name)
@@ -135,3 +167,65 @@ class WildcardLibrary:
                 return _revision(encoded), True
             except (OSError, UnicodeError) as exc:
                 raise ExpansionError("Cannot save wildcard as UTF-8 text") from exc
+
+
+    def create(self, name, text):
+        """Publish a new file atomically without replacing an existing name."""
+        name = _new_name(name)
+        text, encoded = _validated_text(text)
+        with _LOCK:
+            try:
+                self.root.mkdir(parents=True, exist_ok=True)
+                if self.root.resolve(strict=True) != self.root:
+                    raise ExpansionError("Wildcard directory changed")
+                parent = self.root
+                for part in name.split("/")[:-1]:
+                    parent = parent / part
+                    # Check both before and after mkdir, including junctions
+                    # whose resolved path differs from the lexical path.
+                    if parent.is_symlink() or parent.resolve() != parent:
+                        raise ExpansionError("The editor does not modify symbolic links")
+                    parent.mkdir(exist_ok=True)
+                    if parent.is_symlink() or parent.resolve(strict=True) != parent:
+                        raise ExpansionError("The editor does not modify symbolic links")
+                path = parent / name.split("/")[-1]
+                if path.exists() or path.is_symlink():
+                    raise ExpansionError("Wildcard already exists. Load it to edit.")
+                fd, temporary = tempfile.mkstemp(prefix=".forge-wildcard-", suffix=".tmp", dir=parent)
+                try:
+                    with os.fdopen(fd, "wb") as stream:
+                        stream.write(encoded)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    if parent.resolve(strict=True) != parent:
+                        raise ExpansionError("Wildcard directory changed")
+                    # Windows rename refuses an existing destination. POSIX
+                    # rename replaces it, so use a no-replace hard link there.
+                    if os.name == "nt":
+                        os.rename(temporary, path)
+                    else:
+                        os.link(temporary, path)
+                finally:
+                    try:
+                        os.unlink(temporary)
+                    except FileNotFoundError:
+                        pass
+                return name, text, _revision(encoded)
+            except FileExistsError as exc:
+                raise ExpansionError("Wildcard or folder already exists. Load an existing file to edit.") from exc
+            except (OSError, RuntimeError) as exc:
+                raise ExpansionError("Cannot create wildcard in the selected directory") from exc
+
+    def remove(self, name, revision):
+        """Remove only the loaded file revision; never delete directories."""
+        if not isinstance(revision, str) or not revision:
+            raise ExpansionError("Load the wildcard before removing it")
+        with _LOCK:
+            try:
+                path = self._path(name)
+                raw, _ = _read(path)
+                if _revision(raw) != revision:
+                    raise ExpansionError("Wildcard changed on disk. Reload it before removing.")
+                path.unlink()
+            except (OSError, UnicodeError) as exc:
+                raise ExpansionError("Cannot remove wildcard") from exc

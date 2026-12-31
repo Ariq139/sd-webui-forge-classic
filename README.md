@@ -296,7 +296,7 @@ The bundled Windows and Linux user launch scripts opt into the experimental memo
 
 - [X] Implement **[Prompt Randomizer Integrated](extensions-builtin/sd_forge_prompt_randomizer/README.md)**
     - nested/weighted/numbered choices, local wildcards, dynamic wildcard paths and balanced, seeded or true-random distributions
-    - configurable positive/negative prompt prefixes and suffixes, plus an in-UI wildcard browser, copier and editor
+    - configurable positive/negative prompt prefixes and suffixes, plus an in-UI wildcard browser and full file management (view, copy, create, edit, remove)
     - support per-image prompt variations, style insertion with `{preset}`, and independent positive/negative/Hires prompts
     - preserve resolved prompts and randomizer metadata for PNG Info and selected-image Hires/upscale reuse
 - [X] Implement **Generate forever**
