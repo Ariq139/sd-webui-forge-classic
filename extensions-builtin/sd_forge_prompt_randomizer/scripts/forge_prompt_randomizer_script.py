@@ -4,7 +4,8 @@ from pathlib import Path
 import gradio as gr
 
 from backend.args import dynamic_args
-from forge_prompt_randomizer import MAX_TEXT, BalancedSampler, Expander, ExpansionError, has_template, parse_seed
+from forge_prompt_randomizer import MAX_TEXT, BalancedSampler, Expander, ExpansionError, expand_affixes, has_template, parse_seed
+from wildcard_editor import build_wildcard_editor
 from modules import infinite_generation, scripts, shared
 from modules.infotext_utils import PasteField
 from modules.paths_internal import data_path
@@ -27,7 +28,7 @@ def _style_sources(p, count, fields):
     return sources, styles
 
 
-def _expand_styled_wildcard(expander, raw, merged, styles, seed, channel, balanced):
+def _expand_styled_wildcard(expander, raw, merged, styles, seed, channel, balanced, *, true_random=False):
     from modules.styles import apply_styles_to_prompt, compose_style_preset
 
     if "__" not in raw or not styles or apply_styles_to_prompt(raw, styles) != merged:
@@ -40,7 +41,7 @@ def _expand_styled_wildcard(expander, raw, merged, styles, seed, channel, balanc
     def resolved_styles():
         nonlocal resolved
         if resolved is None:
-            resolved = [expander.expand(style, seed, f"{channel}:style:{i}", balanced=balanced)
+            resolved = [expander.expand(style, seed, f"{channel}:style:{i}", balanced=balanced, true_random=true_random)
                         if has_template(style) else style for i, style in enumerate(styles)]
         return resolved
 
@@ -49,7 +50,7 @@ def _expand_styled_wildcard(expander, raw, merged, styles, seed, channel, balanc
         used = True
         return compose_style_preset(resolved_styles())
 
-    value = expander.expand(raw, seed, channel, balanced=balanced, preset=place)
+    value = expander.expand(raw, seed, channel, balanced=balanced, preset=place, true_random=true_random)
     return value if used else apply_styles_to_prompt(value, resolved_styles(), placement=False)
 
 
@@ -63,39 +64,57 @@ class ForgePromptRandomizer(scripts.Script):
     def ui(self, is_img2img):
         with InputAccordion(False, label=self.title(), elem_id=self.elem_id("enabled")) as self.enabled:
             self.prompt_seed = gr.Textbox(label="Prompt seed", value="-1", elem_id=self.elem_id("seed"),
-                                          info="-1 uses image seeds; a fixed integer uses a separate prompt sequence.")
-            distribution = gr.Radio(label="Distribution", choices=("Balanced", "Random"), value="Balanced",
+                                          info="-1 uses image seeds; a fixed integer uses a separate prompt sequence. Ignored in True random.")
+            distribution = gr.Radio(label="Distribution", choices=("Balanced", "Random", "True random"), value="Balanced",
                                     elem_id=self.elem_id("distribution"),
-                                    info="Balanced spreads choices across the request, including repeated image seeds. Random preserves per-image seeded choices.")
+                                    info="Balanced spreads choices across the request. Random uses seeded choices. True random draws fresh OS entropy, independently of image and prompt seeds.")
+            with gr.Accordion("Prompt prefix / suffix", open=False):
+                gr.Markdown("Optional independent templates added around the styled prompt. Also apply to explicit Hires.fix prompts; inherited prompts reuse the first-pass result.")
+                with gr.Row():
+                    positive_prefix = gr.Textbox(label="Positive prefix", lines=2, value="", elem_id=self.elem_id("positive_prefix"))
+                    positive_suffix = gr.Textbox(label="Positive suffix", lines=2, value="", elem_id=self.elem_id("positive_suffix"))
+                with gr.Row():
+                    negative_prefix = gr.Textbox(label="Negative prefix", lines=2, value="", elem_id=self.elem_id("negative_prefix"))
+                    negative_suffix = gr.Textbox(label="Negative suffix", lines=2, value="", elem_id=self.elem_id("negative_suffix"))
+            build_wildcard_editor(Path(data_path) / "wildcards", self.elem_id)
             gr.Markdown("Choices: `{red|blue}`, weighted: `{3::red|blue}`, multi-select: `{2$$hat|scarf|coat}`, "
                         "ranges: `{1-3$$hat|scarf|coat}`, nested wildcard paths `__folder/{a|b}__`, and `{2$$__colors__}`. "
                         "Files go in the data directory's `wildcards/` folder. For still images; do not enable another prompt randomizer at the same time.")
         # Infotext contains resolved prompts, not executable templates. Do
         # not leave the randomizer armed when restoring a saved image.
         self.infotext_fields = [PasteField(self.enabled, lambda _: False)]
-        return [self.enabled, self.prompt_seed, distribution]
+        return [self.enabled, self.prompt_seed, distribution, positive_prefix, positive_suffix, negative_prefix, negative_suffix]
 
-    def before_process(self, p, enabled=False, prompt_seed="-1", distribution="Random"):
+    def before_process(self, p, enabled=False, prompt_seed="-1", distribution="Random",
+                       positive_prefix="", positive_suffix="", negative_prefix="", negative_suffix=""):
         if hasattr(p, "_forge_prompt_randomizer_group_loras"):
             p._forge_prompt_randomizer_group_loras = False
         if enabled:
             p._forge_prompt_randomizer_offset = 0
             p._forge_prompt_randomizer_balanced = None
 
-    def process(self, p, enabled=False, prompt_seed="-1", distribution="Random"):
+    def process(self, p, enabled=False, prompt_seed="-1", distribution="Random",
+                positive_prefix="", positive_suffix="", negative_prefix="", negative_suffix=""):
         if not enabled:
             return
         try:
-            if distribution not in ("Balanced", "Random"):
+            if distribution not in ("Balanced", "Random", "True random"):
                 raise ExpansionError("Unknown prompt distribution")
-            self._expand(p, parse_seed(prompt_seed), distribution)
+            seed = 0 if distribution == "True random" else parse_seed(prompt_seed)
+            self._expand(p, seed, distribution, positive_prefix, positive_suffix, negative_prefix, negative_suffix)
         except ExpansionError as exc:
             raise scripts.ScriptInputError(f"Prompt Randomizer: {exc}") from exc
         except Exception as exc:
             raise scripts.ScriptInputError("Prompt Randomizer: unable to expand request; check the server log") from exc
 
     @staticmethod
-    def _expand(p, seed, distribution="Random"):
+    def _expand(p, seed, distribution="Random", positive_prefix="", positive_suffix="",
+                negative_prefix="", negative_suffix=""):
+        true_random = distribution == "True random"
+        affixes = ((positive_prefix, positive_suffix), (negative_prefix, negative_suffix))
+        if any(not isinstance(fragment, str) or len(fragment) > MAX_TEXT
+               for pair in affixes for fragment in pair):
+            raise ExpansionError("Prompt affix size limit exceeded")
         # WAN's video batch size represents frames, not independent images.
         if shared.sd_model.is_wan and dynamic_args.wan and p.batch_size > 1:
             raise ExpansionError("Video frame batches are not supported")
@@ -109,7 +128,8 @@ class ForgePromptRandomizer(scripts.Script):
         if any(len(values) > count for values in raw):
             raise ExpansionError("Prompt arrays disagree on image count")
         offset = getattr(p, "_forge_prompt_randomizer_offset", 0)
-        if not any(has_template(text) for values in raw for text in values):
+        if not (any(has_template(text) for values in raw for text in values)
+                or any(fragment.strip(" ,\t\r\n") for pair in affixes for fragment in pair)):
             p._forge_prompt_randomizer_offset = offset + count
             if getattr(p, "_forge_prompt_randomizer_group_loras", False):
                 p._forge_prompt_randomizer_group_loras = False
@@ -133,7 +153,7 @@ class ForgePromptRandomizer(scripts.Script):
         total = 0
         channels = ("positive", "negative", "hires-positive", "hires-negative")
         for index in range(count):
-            actual_seed = int(image_seeds[index]) if seed == -1 else seed + offset + index
+            actual_seed = 0 if true_random else int(image_seeds[index]) if seed == -1 else seed + offset + index
             for channel, values in enumerate(templates):
                 text = values[index]
                 if resolved_base and channel < 2:
@@ -141,16 +161,21 @@ class ForgePromptRandomizer(scripts.Script):
                 elif channel >= 2 and text == templates[channel - 2][index]:
                     # Inherited HR prompts must use the exact first-pass choice.
                     value = expanded[channel - 2][index]
-                elif has_template(text):
-                    value = None
-                    if style_sources is not None:
-                        sources, styles = style_sources
-                        value = _expand_styled_wildcard(expander, sources[channel][index], text, styles[channel % 2],
-                                                       actual_seed, channels[channel], balanced)
-                    if value is None:
-                        value = expander.expand(text, actual_seed, channels[channel], balanced=balanced)
                 else:
-                    value = text
+                    if has_template(text):
+                        value = None
+                        if style_sources is not None:
+                            sources, styles = style_sources
+                            value = _expand_styled_wildcard(expander, sources[channel][index], text, styles[channel % 2],
+                                                           actual_seed, channels[channel], balanced, true_random=true_random)
+                        if value is None:
+                            value = expander.expand(text, actual_seed, channels[channel],
+                                                    balanced=balanced, true_random=true_random)
+                    else:
+                        value = text
+                    prefix, suffix = affixes[channel % 2]
+                    value = expand_affixes(expander, value, prefix, suffix, actual_seed, channels[channel],
+                                           balanced=balanced, true_random=true_random)
                 if len(value) > MAX_TEXT:
                     raise ExpansionError("Expanded prompt size limit exceeded")
                 total += len(value)
@@ -186,7 +211,13 @@ class ForgePromptRandomizer(scripts.Script):
         p.main_prompt, p.main_negative_prompt = expanded[0][0], expanded[1][0]
         p._forge_prompt_randomizer_offset = offset + count
         p._forge_prompt_randomizer_group_loras = group_loras
-        p.extra_generation_params["Prompt randomizer"] = "Image seed" if seed == -1 else f"Fixed seed {seed}"
+        p.extra_generation_params.pop("Prompt distribution", None)
+        p.extra_generation_params.pop("Prompt distribution seed", None)
+        p.extra_generation_params["Prompt randomizer"] = (
+            "True random (OS entropy)" if true_random else "Image seed" if seed == -1 else f"Fixed seed {seed}"
+        )
+        if true_random:
+            p.extra_generation_params["Prompt distribution"] = "True random"
         if balanced is not None:
             p._forge_prompt_randomizer_balanced = balanced
             p.extra_generation_params["Prompt distribution"] = "Balanced"

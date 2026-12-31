@@ -40,7 +40,8 @@ def select_fields(tab, inputs):
     allowed = {f"{tab}_{key}" for key in _COMMON}
     allowed |= _TXT if tab == "txt2img" else _IMG
     allowed |= {f"script_{tab}_prompt_randomizer_integrated_{key}" for key in
-                ("enabled-checkbox", "seed", "distribution")}
+                ("enabled-checkbox", "seed", "distribution", "positive_prefix", "positive_suffix",
+                 "negative_prefix", "negative_suffix")}
     fields = {}
     positions = []
     for index, component in enumerate(inputs):

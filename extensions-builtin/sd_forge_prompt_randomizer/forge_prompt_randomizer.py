@@ -3,21 +3,20 @@ import hashlib
 import math
 import random
 import re
-import stat
 from bisect import bisect_right
 from collections import OrderedDict
 from dataclasses import dataclass
 from itertools import accumulate
 from pathlib import Path
 
+from forge_wildcard_library import ExpansionError, MAX_FILE_BYTES, MAX_LINES, resolve_wildcard_path
+
 
 MAX_TEXT = 65536
 MAX_DEPTH = 16
 MAX_OPERATIONS = 8192
-MAX_FILE_BYTES = 256 * 1024
 MAX_LIBRARY_BYTES = 4 * 1024**2
 MAX_FILES = 128
-MAX_LINES = 8192
 MAX_CHOICES = 256
 MAX_BALANCED_SITES = 2048
 MAX_BALANCED_SLOTS = 65536
@@ -25,10 +24,6 @@ _SELECTION = re.compile(r"\s*(\d+(?:-\d*)?|-\d+)\$\$")
 _SEPARATOR = re.compile(r"([^${}]{1,128})\$\$")
 _WILDCARD = re.compile(r"__([\w./\\: -]{1,200}?)__")
 _WEIGHT = re.compile(r"^\s*([^\s:|{}]+)::")
-
-
-class ExpansionError(ValueError):
-    pass
 
 
 @dataclass(frozen=True)
@@ -296,23 +291,13 @@ class Expander:
             return path, self.files[path]
         if len(self.names) >= MAX_FILES:
             raise ExpansionError("Wildcard name count limit exceeded")
-        parts = name.split("/")
-        if (not 1 <= len(name) <= 200 or re.fullmatch(r"[\w./\\: -]+", name) is None
-                or any(part in ("", ".", "..") for part in parts)
-                or "\\" in name or ":" in name):
-            raise ExpansionError("Wildcard names must stay inside the wildcard directory")
-        relative = name if name.lower().endswith(".txt") else name + ".txt"
         try:
-            path = (self.root / relative).resolve(strict=True)
-            if not path.is_relative_to(self.root):
-                raise ExpansionError("Wildcard path escapes the wildcard directory")
+            path = resolve_wildcard_path(self.root, name)
             if path in self.files:
                 self.names[name] = path
                 return path, self.files[path]
             if len(self.files) >= MAX_FILES:
                 raise ExpansionError("Wildcard file count limit exceeded")
-            if not stat.S_ISREG(path.stat().st_mode):
-                raise ExpansionError("Wildcard must be a regular text file")
             with path.open("rb") as file:
                 raw = file.read(MAX_FILE_BYTES + 1)
             if len(raw) > MAX_FILE_BYTES or self.file_bytes + len(raw) > MAX_LIBRARY_BYTES:
@@ -329,9 +314,13 @@ class Expander:
         self.file_bytes += len(raw)
         return path, lines
 
-    def expand(self, text, seed, channel="positive", *, balanced=None, preset=None):
-        # Preserve the original independent per-image stream in Random mode.
-        rng = random.Random(f"forge-prompt-v1:{seed}:{channel}") if balanced is None else None
+    def expand(self, text, seed, channel="positive", *, balanced=None, preset=None, true_random=False):
+        # Keep seeded modes unchanged. SystemRandom draws from OS entropy,
+        # without advancing the image seed or any global RNG.
+        if true_random and balanced is not None:
+            raise ExpansionError("True random cannot use balanced decks")
+        rng = (random.SystemRandom() if true_random else
+               random.Random(f"forge-prompt-v1:{seed}:{channel}") if balanced is None else None)
         root = (channel, hashlib.blake2b(text.encode("utf-8", errors="surrogatepass"), digest_size=16).digest())
         out, active = [], set()
         operations = length = 0
@@ -441,3 +430,21 @@ def parse_seed(value):
     if not -1 <= seed < 2**63:
         raise ExpansionError("Prompt seed must be -1 or 0 to 2^63-1")
     return seed
+
+
+def expand_affixes(expander, body, prefix, suffix, seed, channel, *, balanced=None, true_random=False):
+    """Expand independent affix streams without changing the base prompt draw."""
+    parts = []
+    for fragment, position in ((prefix, "prefix"), (suffix, "suffix")):
+        if not isinstance(fragment, str) or len(fragment) > MAX_TEXT:
+            raise ExpansionError("Prompt affix size limit exceeded")
+        value = (expander.expand(fragment, seed, f"{channel}:{position}",
+                                 balanced=balanced, true_random=true_random)
+                 if has_template(fragment) else fragment)
+        parts.append(value.strip(" ,\t\r\n"))
+    if not any(parts):
+        return body
+    value = ", ".join(part for part in (parts[0], body.strip(" ,\t\r\n"), parts[1]) if part)
+    if len(value) > MAX_TEXT:
+        raise ExpansionError("Expanded prompt size limit exceeded")
+    return value
