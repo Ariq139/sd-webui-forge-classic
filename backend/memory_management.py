@@ -787,8 +787,18 @@ def extra_reserved_memory() -> float:
     return max(SETTING_RESERVED_VRAM, EXTRA_RESERVED_VRAM)
 
 
-def minimum_inference_memory() -> float:
-    return (1024 * 1024 * 1024) * 0.8 + extra_reserved_memory()
+def minimum_inference_memory(device=None) -> float:
+    from backend.memory.pressure.adaptive_policy import inference_floor
+    device = get_torch_device() if device is None else torch.device(device)
+    total = 0
+    if device.type == "cuda":
+        try:
+            total = torch.cuda.get_device_properties(device).total_memory
+        except (RuntimeError, AttributeError, AssertionError, ValueError) as error:
+            from backend.memory.recovery.memory_errors import fatal_cuda_error
+            if fatal_cuda_error(error):
+                raise
+    return inference_floor(total) + extra_reserved_memory()
 
 
 def reconcile_placement_scope(patcher, *, force_full_load=False):
@@ -966,7 +976,9 @@ def _load_models_gpu_once(models, memory_required=0, force_patch_weights=False, 
     reclaim_host_pins()
     cleanup_models_gc(target=models)
 
-    inference_memory = minimum_inference_memory()
+    inference_memory = max((minimum_inference_memory(d) for model in models
+                            for d in getattr(model, "shard_devices", (model.load_device,))),
+                           default=minimum_inference_memory())
     extra_mem = max(inference_memory, memory_required + extra_reserved_memory())
     if minimum_memory_required is None:
         minimum_memory_required = extra_mem
@@ -1110,7 +1122,7 @@ def _load_models_gpu_once(models, memory_required=0, force_patch_weights=False, 
     def device_reserve(device):
         if memory_required_by_device is None:
             return extra_mem
-        return max(inference_memory, memory_required_by_device[device] + extra_reserved_memory())
+        return max(minimum_inference_memory(device), memory_required_by_device[device] + extra_reserved_memory())
 
     for device in total_memory_required:
         if device != torch.device("cpu"):
@@ -1157,10 +1169,10 @@ def _load_models_gpu_once(models, memory_required=0, force_patch_weights=False, 
                                                             max(extra_mem, minimum_memory_required)) + loaded_memory
             elif batch_guard_active():
                 # The legacy minimum resident-weight ratio must not consume
-                # the incremental activation headroom reserved for Krea.
+                # the incremental activation headroom reserved for this native batch.
                 lowvram_model_memory = max(0, current_free_mem - minimum_memory_required)
             else:
-                lowvram_model_memory = max(0, (current_free_mem - minimum_memory_required), min(current_free_mem * MIN_WEIGHT_MEMORY_RATIO, current_free_mem - minimum_inference_memory()))
+                lowvram_model_memory = max(0, (current_free_mem - minimum_memory_required), min(current_free_mem * MIN_WEIGHT_MEMORY_RATIO, current_free_mem - minimum_inference_memory(torch_dev)))
             lowvram_model_memory = lowvram_model_memory - loaded_memory
 
             if lowvram_model_memory == 0:

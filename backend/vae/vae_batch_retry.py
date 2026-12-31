@@ -15,7 +15,6 @@ def retry_native_batches(output, completed, source, failed_batch, run, cleanup):
     if completed == 0:
         output = None
     batch = max(1, failed_batch // 2)
-    reductions = 1
     while completed < total:
         stop = min(completed + batch, total)
         failed = False
@@ -29,10 +28,9 @@ def retry_native_batches(output, completed, source, failed_batch, run, cleanup):
         if failed:
             # Leave the failed frame before retiring optional GPU owners.
             cleanup()
-            if reductions >= 2 or batch == 1:
+            if batch == 1:
                 break
             batch = max(1, batch // 2)
-            reductions += 1
             continue
         if (type(part) is not torch.Tensor or part.device.type != "cpu"
                 or part.ndim == 0 or part.shape[0] != stop - completed):

@@ -1340,7 +1340,7 @@ def _restore_replica_fallback(unet, x, *, try_sharding=False, cond=None, uncond=
     if getattr(unet, "_experimental_cfg_replica", None) is not None:
         raise RuntimeError("Cannot resume ordinary sampling while replica cleanup is incomplete")
     from backend.multi_gpu.workload import condition_token_bound, inference_workspace
-    from backend.model_specific.krea.krea_batch_policy import batch_guard
+    from backend.execution.workspace.batch_admission import request_batch_guard
     shape = list(x.shape)
     if shared.batch_cond_uncond and (uncond is not None or cfg_scale is None
                                      or not math.isclose(cfg_scale, 1.0)):
@@ -1368,7 +1368,7 @@ def _restore_replica_fallback(unet, x, *, try_sharding=False, cond=None, uncond=
     if getattr(unet.model, "_forge_auto_sharded_fallback", None) is not None:
         _retire_automatic_shard(unet)
     if not getattr(unet.model, "_multi_gpu_shard", None):
-        with component_scope(unet.load_device, "denoiser"), batch_guard(guarded, mode="strict"):
+        with component_scope(unet.load_device, "denoiser"), request_batch_guard(unet.model.diffusion_model, guarded):
             memory_management.load_models_gpu([unet, *models], memory_required=full[0],
                                               minimum_memory_required=full[1], strict_minimum_memory=True)
     unet._forge_replica_full_reserve = None
@@ -1567,40 +1567,19 @@ def sampling_prepare(unet: "UnetPatcher", x: torch.Tensor, cfg_scale=None, cfg1_
             single_condition = cfg1_single_condition and cfg_scale == 1.0
             mem_shape = [(2 if shared.batch_cond_uncond and not single_condition else 1) * shape[0]] + shape[1:]
 
-            unet_inference_memory = unet.memory_required(mem_shape)
-            from backend.model_specific.krea.krea_batch_policy import limited_krea_batch, estimate_extra, activation_reserve, batch_guard
-            if unet._forge_replica_counts or fallback is not None:
-                # Keep the full single-owner activation floor available for
-                # any fallback from replica or automatic sharded placement.
-                with component_scope(unet.load_device, "denoiser"):
-                    krea_guarded = limited_krea_batch(getattr(unet.model, "diffusion_model", None), mem_shape, unet.load_device)
-            else:
-                krea_guarded = limited_krea_batch(getattr(unet.model, "diffusion_model", None), mem_shape, unet.load_device)
-            from backend.model_specific.krea.krea_txt2img import current_text_sampling, live_reserve
-            text_state = current_text_sampling()
-            text_tokens = text_state.tokens if text_state is not None and text_state.patcher is unet else None
-            live = 0
-            if text_tokens is not None:
-                dit = unet.model.diffusion_model
-                live = live_reserve(mem_shape, dit.patch, dit.first.out_features,
-                                    dit.blocks[0].mlp.gate.out_features,
-                                    memory_management.dtype_size(unet.model.computation_dtype), text_tokens)
-                # Never cut the ordinary native reservation on an unmeasured GPU.
-                unet_inference_memory = max(unet_inference_memory, live)
-                memory_management.logger.debug("Krea txt2img reserve: %d text tokens, %.0f MiB working-set estimate",
-                                               text_tokens, live / 1024**2)
-            if krea_guarded:
-                extra = estimate_extra(unet.model.diffusion_model, mem_shape,
-                                       memory_management.dtype_size(unet.model.computation_dtype),
-                                       text_tokens = text_tokens if text_tokens is not None else 1024)
-                base_reserve = max(0, memory_management.minimum_inference_memory() - memory_management.extra_reserved_memory())
-                unet_inference_memory = activation_reserve(unet_inference_memory, base_reserve, extra)
-                memory_management.logger.info("Krea batched native plan: batch %d, activation reserve %.0f MiB (incremental %.0f MiB); speculative staging subject to live workspace limits",
-                                              mem_shape[0], unet_inference_memory / 1024**2, extra / 1024**2)
+            from backend.multi_gpu.workload import inference_workspace
+            from backend.execution.workspace.batch_admission import request_batch_guard, is_krea
+            with component_scope(unet.load_device, "denoiser"):
+                unet_inference_memory, batch_guarded, live = inference_workspace(
+                    unet, mem_shape, unet.load_device, text_tokens)
+            krea_guarded = batch_guarded and is_krea(unet.model.diffusion_model)
+            if batch_guarded:
+                memory_management.logger.info("Native batch memory plan: batch %d, inference reserve %.0f MiB",
+                                              mem_shape[0], unet_inference_memory / 1024**2)
             # Use the exact admitted token bound for the guarded incremental
             # reserve, but retain the measured-geometry live floor. Do not trade
             # an unverified placement gain for a new long-prompt OOM.
-            placement_minimum = unet_inference_memory if krea_guarded else max(live, unet_inference_memory // 2)
+            placement_minimum = unet_inference_memory if batch_guarded else max(live, unet_inference_memory // 2)
             memory_management.logger.debug("Sampling memory plan: CFG=%s, latent batch=%s, estimated batch=%s, inference bytes=%s", cfg_scale, shape[0], mem_shape[0], unet_inference_memory)
             if single_condition and shared.batch_cond_uncond:
                 memory_management.logger.info("CFG 1 memory plan uses batch %s (single conditioning branch)", shape[0])
@@ -1608,7 +1587,7 @@ def sampling_prepare(unet: "UnetPatcher", x: torch.Tensor, cfg_scale=None, cfg1_
             additional_model_patchers = list(unet.extra_model_patchers_during_sampling)
 
             unet._forge_lora_residency_revision = None
-            if (not scheduled and single_gpu_flag("adaptive_weight_residency") and not krea_guarded
+            if (not scheduled and single_gpu_flag("adaptive_weight_residency") and not batch_guarded
                     and fallback is None and single_fallback is None and not unet._forge_replica_counts
                     and unet.controlnet_linked_list is None and not additional_model_patchers
                     and not dynamic_args.ref_latents and dynamic_args.context_handler is None
@@ -1663,7 +1642,7 @@ def sampling_prepare(unet: "UnetPatcher", x: torch.Tensor, cfg_scale=None, cfg1_
                     placement_pack = (krea_guarded and single_fallback is None and not additional_model_patchers
                                       and not dynamic_args.ref_latents and dynamic_args.context_handler is None
                                       and not unet.object_patches and not unet.weight_wrapper_patches)
-                    with batch_guard(krea_guarded, mode="placement" if placement_pack else "strict"):
+                    with request_batch_guard(unet.model.diffusion_model, batch_guarded, placement=placement_pack):
                         memory_management.load_models_gpu(models=[single_fallback or unet] + additional_model_patchers, memory_required=unet_inference_memory + additional_inference_memory, minimum_memory_required=placement_minimum + additional_inference_memory)
                 except Exception as error:
                     if single_fallback is not None or not memory_management.is_oom(error):

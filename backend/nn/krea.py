@@ -520,7 +520,9 @@ class SingleStreamDiT(nn.Module):
         from backend.model_specific.krea.krea_batch_policy import batch_guard, limited_krea_batch
         guarded = (not torch.is_grad_enabled() and not self.training
                    and not torch.compiler.is_compiling() and not torch.cuda.is_current_stream_capturing()
-                   and limited_krea_batch(self, x.shape, x.device)) if x.is_cuda else False
+                   and limited_krea_batch(self, x.shape, x.device, element_size=x.element_size(),
+                                          text_tokens=context.shape[1] if type(context) is torch.Tensor
+                                          and context.ndim == 4 else 1024)) if x.is_cuda else False
         from backend.args import args
         from backend.performance.performance_profile import feature_value
         bounded = (guarded and x.dtype in (torch.float16, torch.bfloat16)

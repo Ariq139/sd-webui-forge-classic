@@ -305,7 +305,7 @@ def adaptive_reserve(patcher, memory=0, minimum=None, *, text, failure=None, pro
     before = state.before if state is not None else None
     signal = failure
     overhead = mm.extra_reserved_memory()
-    reserve = plan_reserve(memory, minimum, overhead, mm.minimum_inference_memory(),
+    reserve = plan_reserve(memory, minimum, overhead, mm.minimum_inference_memory(patcher.load_device),
                            available=sample.capacity if retry and sample is not None else None,
                            total=sample.total if sample is not None else None,
                            workspace=geometry, observed=learned, failure=signal,

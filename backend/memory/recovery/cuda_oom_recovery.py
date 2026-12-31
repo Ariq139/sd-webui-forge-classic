@@ -96,14 +96,16 @@ def cleanup_environment(device):
     import torch
     from backend import memory_management as mm
     from backend.args import args, dynamic_args
-    from backend.performance.performance_profile import distributed_execution
+    from backend.performance.performance_profile import denoiser_distribution_requested
     from backend.memory.transfer.weight_prefetch import prefetch_active
     from backend.memory.transfer.prefetch_runtime import current_prefetch_session
     from modules.generation.conditioning.lora_schedule import blocks_parallel
 
     from backend.memory.transfer.transfer_ownership import ensure_transfer_healthy
     ensure_transfer_healthy()
-    if (device.type != "cuda" or distributed_execution(args)
+    # Separately placed native text/VAE components still have independent,
+    # device-local ownership. Actual denoiser distribution retains its guard.
+    if (device.type != "cuda" or denoiser_distribution_requested(args)
             or mm.vram_state not in (mm.VRAMState.NORMAL_VRAM, mm.VRAMState.LOW_VRAM, mm.VRAMState.NO_VRAM)
             or getattr(args, "gpu_only", False) or dynamic_args.loading_refiner
             or blocks_parallel() or prefetch_active() or torch.compiler.is_compiling()):
@@ -114,8 +116,10 @@ def cleanup_environment(device):
     try:
         with torch.cuda.device(device):
             return not torch.cuda.is_current_stream_capturing()
-    except RuntimeError:
-        # A lost device/context is not safe to recover automatically.
+    except RuntimeError as error:
+        from backend.memory.recovery.memory_errors import fatal_cuda_error
+        if fatal_cuda_error(error):
+            raise
         return False
 
 

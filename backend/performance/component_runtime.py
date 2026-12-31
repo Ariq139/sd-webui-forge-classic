@@ -11,7 +11,9 @@ def denoiser_forward_scope(function):
         mode = ("sharded" if getattr(self.diffusion_model, "_multi_gpu_shard_devices", None) else
                 "replica" if outer is not None and outer[2] == "replica" else "single")
         with execution_component_scope(x.device, "denoiser", mode):
-            return function(self, x, *args, **kwargs)
+            from backend.execution.workspace.batch_admission import native_forward_batch_guard
+            with native_forward_batch_guard(self, x, mode=mode):
+                return function(self, x, *args, **kwargs)
     return run
 
 

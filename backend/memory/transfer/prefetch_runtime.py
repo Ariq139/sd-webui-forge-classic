@@ -110,6 +110,8 @@ class PrefetchSession:
         self.demand_pin_attempts = set()
         self.native_pressure_observation = None
         self.native_pressure_attempts = 0
+        self.native_pressure_failures = {}
+        self.native_pressure_evicted = set()
 
     def close_ordinary(self):
         ordinary = self.ordinary

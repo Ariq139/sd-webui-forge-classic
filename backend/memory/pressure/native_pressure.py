@@ -101,22 +101,28 @@ def relieve(device, required, *, margin=256 * MIB):
         _BUSY.reset(token)
 
 
-# Strictly bounded per-sampler relocation. Names refer to the patcher's
-# canonical module tree; only existing, versioned CPU originals are eligible.
+# Relocation is bounded by the observed deficit and existing CPU originals,
+# not a fixed number of retries or bytes. Keep a noise floor and remember
+# failed observations so identical pressure cannot cause eviction churn.
 MIN_EVICTION = 64 * MIB
-MAX_EVICTION = 256 * MIB
-MAX_ATTEMPTS = 2
+
+
+def pressure_retryable(failed, target, amount):
+    return failed is None or target > failed[0] or amount >= failed[1] + MIN_EVICTION
 
 
 def observe_pressure(session, revision, device, free, required, margin):
     amount = deficit(free, required, margin)
-    if revision is None or amount < MIN_EVICTION or session.native_pressure_attempts >= MAX_ATTEMPTS:
+    if revision is None or amount < MIN_EVICTION:
         return
     target = max(0, int(required) + int(margin))
+    failed = session.native_pressure_failures.get((revision, device))
+    if not pressure_retryable(failed, target, amount):
+        return
     previous = session.native_pressure_observation
     if (previous is None or previous[:2] != (revision, device)
             or target > previous[3] or target == previous[3] and amount > previous[2]):
-        session.native_pressure_observation = (revision, device, min(amount, MAX_EVICTION), target)
+        session.native_pressure_observation = (revision, device, amount, target)
 
 
 def outstanding_pressure(observed, free):
@@ -124,16 +130,24 @@ def outstanding_pressure(observed, free):
     return min(observed[2], deficit(free, observed[3], 0))
 
 
-def select_shadows(candidates, needed, limit=MAX_EVICTION):
-    """Prefer measured low exposed transfer cost per released byte."""
-    target = min(max(0, int(needed)), limit)
+def select_shadows(candidates, needed, limit=None):
+    """Release at most the deficit plus one indivisible, eligible weight.
+
+    An explicit caller limit remains supported. Prefer measured low exposed
+    transfer cost; unknown/unmeasured candidates are never moved.
+    """
+    if not isfinite(needed) or needed <= 0:
+        return frozenset()
+    target = int(needed)
+    if limit is not None:
+        target = min(target, max(0, int(limit)))
     selected, size = [], 0
     eligible = (row for row in candidates if row[1] > 0 and type(row[2]) in (int, float)
                 and isfinite(row[2]) and row[2] > 0)
     for name, bytes_, cost in sorted(eligible, key=lambda row: (row[2] / row[1], row[2], row[0])):
         if size >= target:
             break
-        if 0 < bytes_ <= limit - size:
+        if limit is None or bytes_ <= limit - size:
             selected.append(name)
             size += bytes_
     return frozenset(selected)
@@ -156,7 +170,7 @@ def evict_at_boundary(patcher, device, revision):
     from backend.execution.stages.stage_architectures import residency_prefixes
     from backend.memory.residency.runtime_residency import runtime_evidence, placement_evidence
     observed, session.native_pressure_observation = session.native_pressure_observation, None
-    if (observed[:2] != (revision, device) or session.native_pressure_attempts >= MAX_ATTEMPTS
+    if (observed[:2] != (revision, device)
             or not single_gpu_flag("experimental_memory_optimizations") or device.type != "cuda"
             or type(patcher) not in (ModelPatcher, UnetPatcher)
             or patcher.load_device != device or patcher.offload_device.type != "cpu"
@@ -171,7 +185,9 @@ def evict_at_boundary(patcher, device, revision):
     needed = outstanding_pressure(observed, mm.get_free_memory(device))
     if needed < MIN_EVICTION:
         return 0
-    session.native_pressure_attempts += 1
+    key = (revision, device)
+    if not pressure_retryable(session.native_pressure_failures.get(key), observed[3], needed):
+        return 0
     from modules.generation.conditioning.lora_schedule import blocks_parallel
     if blocks_parallel() or mm.host_pressure_level() or not _contract(patcher):
         return 0
@@ -187,7 +203,7 @@ def evict_at_boundary(patcher, device, revision):
     placement = placement_evidence(root.diffusion_model, device, patcher.patches_uuid)
     candidates = []
     for name, entry in pool.entries.items():
-        if not name.startswith("diffusion_model."):
+        if not name.startswith("diffusion_model.") or (*key, name) in session.native_pressure_evicted:
             continue
         relative = name[len("diffusion_model."):]
         if not relative.startswith(prefixes):
@@ -203,6 +219,7 @@ def evict_at_boundary(patcher, device, revision):
         candidates.append((name, size, evidence.get(relative, placement.get(relative))))
     names = select_shadows(candidates, needed)
     if not names:
+        session.native_pressure_failures[key] = (observed[3], needed)
         return 0
     # No consumer or asynchronous staging may survive a canonical rebind.
     torch.cuda.synchronize(device)
@@ -218,8 +235,19 @@ def evict_at_boundary(patcher, device, revision):
     names = select_shadows(candidates, needed)
     if not names:
         return 0
+    session.native_pressure_attempts += 1
     freed = patcher.partially_unload(patcher.offload_device, needed, shadow_names=names)
+    after = mm.get_free_memory(device)
+    for name in names:
+        if root.get_submodule(name).weight.device != device:
+            session.native_pressure_evicted.add((*key, name))
+    if freed and after > before:
+        session.native_pressure_failures.pop(key, None)
+    else:
+        # A failed or ineffective eviction may be reconsidered only when
+        # the observed workload requirement materially increases.
+        session.native_pressure_failures[key] = (observed[3], needed)
     if freed:
         mm.logger.info("Deferred allocation-pressure eviction: %.0f MiB weights, %.0f MiB free-memory change",
-                       freed / MIB, (mm.get_free_memory(device) - before) / MIB)
+                       freed / MIB, (after - before) / MIB)
     return freed

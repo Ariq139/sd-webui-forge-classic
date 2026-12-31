@@ -29,7 +29,7 @@ _BATCH_FEATURES = ("remaining_experiments", "shared_activation_quantization",
                    "reuse_prefetch_buffers", "krea_reference_cache",
                    "resident_denoiser_graph_mib", "adaptive_weight_residency",
                    "cuda_stream", "shared_qkv_output", "experimental_memory_optimizations",
-                   "resident_weight_transfers", "krea_fit_packing", "krea_fit_text_fusion",
+                   "resident_weight_transfers", "krea_fit_packing", "stage_fit_packing", "krea_fit_text_fusion",
                    "krea_txt2img_bounded_swiglu", "krea_txt2img_modulation_cache", "krea_streamed_int8")
 # CPU coalescing changes no GPU placement budget. Runtime admission is
 # separate and still requires a live workspace and native INT8 operands.
@@ -37,8 +37,17 @@ _PLACEMENT_FEATURES = frozenset(("pack_int8_gate_up", "pack_int8_qkv"))
 _BOUNDED_FEATURES = _PLACEMENT_FEATURES | frozenset(("shared_activation_quantization", "weight_prefetch_mib"))
 
 
-def constrained_batch(batch, vram_bytes, *, enabled, explicit_mode=False):
-    return enabled and not explicit_mode and batch > 1 and 0 < vram_bytes <= LIMITED_VRAM
+def constrained_batch(batch, vram_bytes, *, enabled, explicit_mode=False,
+                      available=None, workspace=None, reserve=0):
+    if not enabled or explicit_mode or batch <= 1 or vram_bytes <= 0:
+        return False
+    # Preserve proven small-device protection, not an upper admission limit.
+    if vram_bytes <= LIMITED_VRAM:
+        return True
+    if available is None or workspace is None:
+        return False
+    from backend.memory.pressure.adaptive_policy import batch_pressure
+    return batch_pressure(batch, available, workspace, reserve=reserve)
 
 
 def extra_activation_bytes(shape, patch, width, mlp_width, element_size, *, text_tokens=1024):
@@ -58,7 +67,7 @@ def activation_reserve(base_estimate, minimum, extra):
     return max(base_estimate, minimum + extra) if extra > 0 else base_estimate
 
 
-def limited_krea_batch(model, shape, device):
+def limited_krea_batch(model, shape, device, *, text_tokens=1024, element_size=None, available=None):
     from backend.args import args
     from backend.single_gpu_fastpaths import single_gpu_flag
     from backend.nn.krea import SingleStreamDiT
@@ -67,11 +76,20 @@ def limited_krea_batch(model, shape, device):
             or len(shape) == 5 and shape[2] != 1 or shape[0] <= 1
             or not single_gpu_flag("memory_safeguards")):
         return False
-    # Avoid allocator statistics / driver free-memory queries on every
-    # denoiser forward. Device properties are fixed for this process.
-    return constrained_batch(shape[0], torch.cuda.get_device_properties(device).total_memory,
-                             enabled = True, explicit_mode=any(getattr(args, name, False)
-                             for name in ("gpu_only", "highvram", "novram")))
+    explicit = any(getattr(args, name, False) for name in ("gpu_only", "highvram", "novram"))
+    total = torch.cuda.get_device_properties(device).total_memory
+    if explicit or total <= LIMITED_VRAM:
+        return constrained_batch(shape[0], total, enabled=True, explicit_mode=explicit)
+    from backend import memory_management as mm
+    from backend.model_specific.krea.krea_txt2img import live_reserve
+    element = element_size or mm.dtype_size(getattr(model, "computation_dtype", torch.float32))
+    extra = estimate_extra(model, shape, element, text_tokens=text_tokens)
+    working = live_reserve(shape, model.patch, model.first.out_features,
+                           model.blocks[0].mlp.gate.out_features, element, text_tokens)
+    floor = mm.minimum_inference_memory(device)
+    available = mm.get_free_memory(device) if available is None else max(0, available)
+    return constrained_batch(shape[0], total, enabled=True, available=available,
+                             workspace=max(floor + extra, working + mm.extra_reserved_memory()), reserve=floor)
 
 
 def estimate_extra(model, shape, element_size, *, text_tokens=1024):

@@ -30,9 +30,16 @@ def inference_workspace(unet, shape, device, text_tokens=None, *, replica=False)
     base = unet.memory_required(list(shape))
     dit = unet.model.diffusion_model
     if type(dit) is not SingleStreamDiT:
-        return base, False, 0
+        from backend.execution.workspace.batch_admission import native_batch_guarded
+        from backend.memory.pressure.adaptive_policy import incremental_batch_reserve
+        guarded = (not replica and native_batch_guarded(dit, shape, device, base,
+                                                         missing_weights=missing_weights(unet)))
+        if guarded:
+            base = incremental_batch_reserve(base, unet.memory_required([1, *shape[1:]]),
+                                             max(0, mm.minimum_inference_memory(device) - mm.extra_reserved_memory()))
+        return base, guarded, 0
     from backend.model_specific.krea.krea_batch_policy import (
-        activation_reserve, constrained_batch, estimate_extra, limited_krea_batch,
+        activation_reserve, estimate_extra, limited_krea_batch,
     )
     from backend.model_specific.krea.krea_txt2img import live_reserve
     element = mm.dtype_size(unet.model.computation_dtype)
@@ -49,16 +56,16 @@ def inference_workspace(unet, shape, device, text_tokens=None, *, replica=False)
         # Allocation safety must not disappear when replica execution
         # suppresses speculative single-owner optimizations.
         from backend.args import args
-        guarded = (device.type == "cuda" and constrained_batch(
-            shape[0], torch.cuda.get_device_properties(device).total_memory,
-            enabled=True, explicit_mode=any(getattr(args, key, False)
-                                            for key in ("gpu_only", "highvram", "novram"))))
+        guarded = (device.type == "cuda" and shape[0] > 1
+                   and not any(getattr(args, key, False) for key in ("gpu_only", "highvram", "novram")))
     else:
-        guarded = limited_krea_batch(dit, shape, device)
+        available = max(0, mm.get_free_memory(device) - missing_weights(unet)) if device.type == "cuda" and shape[0] > 1 else None
+        guarded = limited_krea_batch(dit, shape, device, text_tokens=text_tokens or 1024,
+                                     element_size=element, available=available)
     if guarded:
         extra = estimate_extra(dit, shape, element,
                                text_tokens=text_tokens if text_tokens is not None else 1024)
-        base = activation_reserve(base, max(0, mm.minimum_inference_memory() - mm.extra_reserved_memory()), extra)
+        base = activation_reserve(base, max(0, mm.minimum_inference_memory(device) - mm.extra_reserved_memory()), extra)
     return base, guarded, live
 
 
@@ -79,7 +86,8 @@ def worker_workspace(unet, x, count, primary, batch_mode, device=None, text_toke
 
 def worker_reserve(unet, x, count, primary, batch_mode, device=None, text_tokens=None):
     from backend import memory_management as mm
-    return max(mm.minimum_inference_memory(),
+    device = unet.load_device if device is None else device
+    return max(mm.minimum_inference_memory(device),
                worker_workspace(unet, x, count, primary, batch_mode, device, text_tokens)
                + mm.extra_reserved_memory())
 
