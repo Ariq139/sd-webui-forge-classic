@@ -198,7 +198,7 @@ class IntegratedChromaTransformer2DModel(nn.Module):
         blocks_replace = patches_replace.get("dit", {})
         transformer_options["total_blocks"] = len(self.double_blocks)
         transformer_options["block_type"] = "double"
-        shard = getattr(self, "_anima_shard_devices", None)
+        shard = getattr(self, "_multi_gpu_shard_devices", None)
         for i, block in enumerate(self.double_blocks):
             if shard and (shard_target := shard_boundary_device(shard, i)) is not None:
                 img, txt, mod_vectors, pe, attn_mask = (_shard_to(value, shard_target) for value in (img, txt, mod_vectors, pe, attn_mask))

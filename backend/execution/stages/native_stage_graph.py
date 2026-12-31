@@ -39,7 +39,7 @@ def native_stage_graph_inputs(model, x, options, extra):
               or _lumina_partial_candidate(model, x)))
               or extended_candidate(model, x, extra))
     return (native and x.is_cuda and x.shape[0] == 1
-            and not getattr(model, "_anima_shard_devices", None)
+            and not getattr(model, "_multi_gpu_shard_devices", None)
             and not dynamic_args.ref_latents and not dynamic_args.image_slots
             and dynamic_args.context_handler is None
             and type(options) is dict and options.keys() <= _SAFE_OPTIONS)

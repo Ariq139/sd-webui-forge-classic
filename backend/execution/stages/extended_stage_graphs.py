@@ -61,7 +61,7 @@ def requested(model, options, safe):
     slot = _SLOT.get()
     return (safe and slot is not None and not slot.disabled and _CANDIDATE.get()
             and enabled() and not model.training and not torch.is_grad_enabled()
-            and not getattr(model, "_anima_shard_devices", None)
+            and not getattr(model, "_multi_gpu_shard_devices", None)
             and not dynamic_args.ref_latents and not dynamic_args.image_slots
             and dynamic_args.context_handler is None
             and type(options) is dict and options.keys() <= _SAFE_OPTIONS)

@@ -663,10 +663,10 @@ def load_huggingface_component(guess, component_name, lib_name, cls_name, repo_p
             unet_config = guess.unet_config.copy()
             state_dict_parameters = utils.calculate_parameters(state_dict)
             quant_config = "nunchaku" if guess.nunchaku else detect_quantization(state_dict, is_unet=True)
-            auto_multi_gpu = backend.args.args.multi_gpu_auto and backend.args.args.multi_gpu_anima is not None
-            if guess.nunchaku and backend.args.args.multi_gpu_anima is not None and not auto_multi_gpu:
+            auto_multi_gpu = backend.args.args.multi_gpu_auto and backend.args.args.multi_gpu_devices is not None
+            if guess.nunchaku and backend.args.args.multi_gpu_devices is not None and not auto_multi_gpu:
                 raise ValueError("Multi-GPU does not support Nunchaku models")
-            sharded_model = cls_name in ("CosmosTransformer3DModel", "Krea2Transformer2DModel", "FluxTransformer2DModel", "Flux2Transformer2DModel", "UNet2DConditionModel", "MOSSImageTransformer", "QwenImageTransformer2DModel", "QwenImage21Transformer2DModel", "WanTransformer3DModel", "Lumina2Transformer2DModel", "ZImageTransformer2DModel", "ErnieImageTransformer2DModel", "ChromaTransformer2DModel", "PiDTransformer2DModel") and backend.args.args.multi_gpu_anima is not None
+            sharded_model = cls_name in ("CosmosTransformer3DModel", "Krea2Transformer2DModel", "FluxTransformer2DModel", "Flux2Transformer2DModel", "UNet2DConditionModel", "MOSSImageTransformer", "QwenImageTransformer2DModel", "QwenImage21Transformer2DModel", "WanTransformer3DModel", "Lumina2Transformer2DModel", "ZImageTransformer2DModel", "ErnieImageTransformer2DModel", "ChromaTransformer2DModel", "PiDTransformer2DModel") and backend.args.args.multi_gpu_devices is not None
             override_dtype = backend.args.dynamic_args.forge_unet_storage_dtype
             batch_classes = ("CosmosTransformer3DModel", "Krea2Transformer2DModel", "FluxTransformer2DModel",
                              "Flux2Transformer2DModel", "ChromaTransformer2DModel", "UNet2DConditionModel",
@@ -674,7 +674,7 @@ def load_huggingface_component(guess, component_name, lib_name, cls_name, repo_p
             batch_device = backend.args.args.parallel_batch if cls_name in batch_classes else None
             cfg_device = backend.args.args.parallel_cfg if backend.args.args.parallel_cfg is not None else batch_device
             from backend.multi_gpu.devices import selected_cuda_devices
-            shard_devices = selected_cuda_devices(load_device, backend.args.args.multi_gpu_anima)
+            shard_devices = selected_cuda_devices(load_device, backend.args.args.multi_gpu_devices)
             replica_devices = selected_cuda_devices(load_device, cfg_device)
             parallel_model = (not guess.nunchaku and bool(replica_devices)
                               and not backend.args.args.bf16_unet and override_dtype != torch.bfloat16)

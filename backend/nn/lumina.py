@@ -547,7 +547,7 @@ class NextDiT(nn.Module):
         del cap_feats
         freqs_cis = freqs_cis.to(x.device)
 
-        shard = getattr(self, "_anima_shard_devices", None)
+        shard = getattr(self, "_multi_gpu_shard_devices", None)
         with weight_prefetch_scope(x.device, transformer_options, enabled=type(self) is NextDiT and not shard and not self.training,
                                    owner = self, signature=(tuple(x.shape), x.dtype)) as prefetch:
             if prefetch is not None and prefetch.keep_native_contents and len(self.layers):

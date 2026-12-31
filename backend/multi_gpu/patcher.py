@@ -22,7 +22,7 @@ class ShardedModelPatcher(UnetPatcher):
 
     def __init__(self, *args_, **kwargs):
         super().__init__(*args_, **kwargs)
-        self.shard_devices = selected_cuda_devices(self.load_device, args.multi_gpu_anima)
+        self.shard_devices = selected_cuda_devices(self.load_device, args.multi_gpu_devices)
         if not self.shard_devices:
             raise ValueError("Select distinct, available CUDA devices")
         self.secondary_device = self.shard_devices[1]  # compatibility
@@ -33,10 +33,10 @@ class ShardedModelPatcher(UnetPatcher):
                 with torch.cuda.device(device):
                     if not torch.cuda.is_bf16_supported(including_emulation=False):
                         raise ValueError(f"{device} does not support BF16; select FP16 computation")
-        if not hasattr(self.model, "_anima_shard"):
+        if not hasattr(self.model, "_multi_gpu_shard"):
             self.model.to(self.offload_device)
             self.current_device = self.offload_device
-            self.model._anima_shard = None
+            self.model._multi_gpu_shard = None
         self._planned_split = None
         self._planned_offloaded = frozenset()
         self._planned_staging = (0,) * len(self.shard_devices)
@@ -44,7 +44,7 @@ class ShardedModelPatcher(UnetPatcher):
 
     def enable_cpu_offload_retry(self):
         """Replan a failed placement with extra GPU headroom."""
-        if not self._supports_cpu_offload() or self.model._anima_shard:
+        if not self._supports_cpu_offload() or self.model._multi_gpu_shard:
             return False
         self._planned_split = None
         self._planned_offloaded = frozenset()
@@ -174,7 +174,7 @@ class ShardedModelPatcher(UnetPatcher):
         return self.load_device
 
     def resident_devices(self):
-        return set(self.shard_devices) if self.model._anima_shard else {self.load_device}
+        return set(self.shard_devices) if self.model._multi_gpu_shard else {self.load_device}
 
     def _runtime_scratch(self):
         wrapper_reserve = max((low_vram_patch_estimate_vram(self.model, key) for key in self.weight_wrapper_patches), default=0)
@@ -191,7 +191,7 @@ class ShardedModelPatcher(UnetPatcher):
         from backend.nn.krea import SingleStreamDiT
         if self.object_patches:
             raise RuntimeError("Multi-GPU does not support object patches")
-        if self.model._anima_shard:
+        if self.model._multi_gpu_shard:
             reason = None
             if force_patch_weights:
                 reason = "forced weight patching"
@@ -201,7 +201,7 @@ class ShardedModelPatcher(UnetPatcher):
                 reason = "weight casting changed"
             elif getattr(self.model, "_multi_gpu_offload_hooks", ()) and not self._supports_cpu_offload():
                 reason = "CPU offloading is incompatible with the current transformer patches"
-            residency = getattr(self.model, "_anima_residency", None)
+            residency = getattr(self.model, "_multi_gpu_residency", None)
             if reason is None:
                 try:
                     if residency is None:
@@ -228,14 +228,14 @@ class ShardedModelPatcher(UnetPatcher):
                 self.detach()
             else:
                 mm.logger.debug("Reusing sharded model with verified residency on %s", self.shard_devices)
-        if isinstance(self.model.diffusion_model, SingleStreamDiT) and not self.model._anima_shard:
+        if isinstance(self.model.diffusion_model, SingleStreamDiT) and not self.model._multi_gpu_shard:
             # Krea's text encoder can otherwise occupy several GiB while the
             # denoiser is resident. Release it before budgeting the selected devices.
             mm.free_memory(float("inf"), self.load_device, keep_loaded=keep_loaded)
 
     def device_memory_requirements(self, reserve, allow_offload=False):
         runtime_reserve = self._runtime_scratch()
-        if self.model._anima_shard:
+        if self.model._multi_gpu_shard:
             staging = getattr(self.model, "_multi_gpu_offload_staging", (0,) * len(self.shard_devices))
             return {device: runtime_reserve + staged + self._offload_retry_margin
                     for device, staged in zip(self.shard_devices, staging)}
@@ -298,7 +298,7 @@ class ShardedModelPatcher(UnetPatcher):
                 for gpu, device in enumerate(self.shard_devices)}
 
     def partially_load(self, device_to, extra_memory=0, force_patch_weights=False):
-        active = self.model._anima_shard
+        active = self.model._multi_gpu_shard
         if self.object_patches:
             raise RuntimeError("Multi-GPU does not support object patches")
         if active and self.model.current_weight_patches_uuid == self.patches_uuid and getattr(self.model, "_multi_gpu_force_cast_weights", None) == self.force_cast_weights and not force_patch_weights:
@@ -380,9 +380,9 @@ class ShardedModelPatcher(UnetPatcher):
             residency = Residency(expected)
             residency.validate(self.model)
             self._install_offload_hooks(stages, split, offloaded)
-            dit._anima_shard_devices = make_shard_layout(self.shard_devices, split)
-            self.model._anima_shard = make_shard_layout(self.shard_devices, split)
-            self.model._anima_residency = residency
+            dit._multi_gpu_shard_devices = make_shard_layout(self.shard_devices, split)
+            self.model._multi_gpu_shard = make_shard_layout(self.shard_devices, split)
+            self.model._multi_gpu_residency = residency
             self.model._multi_gpu_offload_staging = self._planned_staging
             self.model._multi_gpu_force_cast_weights = self.force_cast_weights
             offload_size = sum(mm.module_size(stages[index][1]) for index in offloaded)
@@ -403,12 +403,12 @@ class ShardedModelPatcher(UnetPatcher):
                 # Some tensors may still live on a participating device. Keep a
                 # conservative residency record so the manager can retry.
                 mm.logger.exception("Failed to roll back a partial multi-GPU load")
-                self.model._anima_shard = make_shard_layout(self.shard_devices, split)
+                self.model._multi_gpu_shard = make_shard_layout(self.shard_devices, split)
                 self.model.model_loaded_weight_memory = self.model_size()
-            self.model._anima_residency = None
+            self.model._multi_gpu_residency = None
             self.model._multi_gpu_force_cast_weights = None
-            if hasattr(dit, "_anima_shard_devices"):
-                del dit._anima_shard_devices
+            if hasattr(dit, "_multi_gpu_shard_devices"):
+                del dit._multi_gpu_shard_devices
             raise
 
     def partially_unload(self, device_to, memory_to_free=0, force_patch_weights=False):
@@ -421,10 +421,10 @@ class ShardedModelPatcher(UnetPatcher):
             self._remove_offload_hooks()
             for module in self.model.modules():
                 wipe_lowvram_weight(module)
-            if hasattr(self.model.diffusion_model, "_anima_shard_devices"):
-                del self.model.diffusion_model._anima_shard_devices
-            self.model._anima_shard = None
-            self.model._anima_residency = None
+            if hasattr(self.model.diffusion_model, "_multi_gpu_shard_devices"):
+                del self.model.diffusion_model._multi_gpu_shard_devices
+            self.model._multi_gpu_shard = None
+            self.model._multi_gpu_residency = None
             self.model._multi_gpu_force_cast_weights = None
             self.model._multi_gpu_offload_staging = (0,) * len(self.shard_devices)
         return super().unpatch_model(device_to, unpatch_weights)
@@ -432,11 +432,11 @@ class ShardedModelPatcher(UnetPatcher):
     def detach(self, unpatch_all=True):
         if not unpatch_all:
             return super().detach(unpatch_all=False)
-        previous_shard = self.model._anima_shard
+        previous_shard = self.model._multi_gpu_shard
         dit = self.model.diffusion_model
-        if hasattr(dit, "_anima_shard_devices"):
-            del dit._anima_shard_devices
-        self.model._anima_shard = None
+        if hasattr(dit, "_multi_gpu_shard_devices"):
+            del dit._multi_gpu_shard_devices
+        self.model._multi_gpu_shard = None
         self._planned_split = None
         self._planned_offloaded = frozenset()
         self._planned_staging = (0,) * len(self.shard_devices)
@@ -451,17 +451,14 @@ class ShardedModelPatcher(UnetPatcher):
             except Exception:
                 mm.logger.exception("Failed to unload multi-GPU weights after callback cleanup failed")
             if previous_shard:
-                self.model._anima_shard = previous_shard
-                self.model._anima_residency = None
+                self.model._multi_gpu_shard = previous_shard
+                self.model._multi_gpu_residency = None
             raise
         try:
             self.unpatch_model(self.offload_device)
             return self.model
         except BaseException:
             if previous_shard:
-                self.model._anima_shard = previous_shard
-                self.model._anima_residency = None
+                self.model._multi_gpu_shard = previous_shard
+                self.model._multi_gpu_residency = None
             raise
-
-
-ShardedAnimaPatcher = ShardedModelPatcher

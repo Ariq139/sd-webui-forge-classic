@@ -54,7 +54,7 @@ class KModel(torch.nn.Module):
 
     def apply_model(self, x, t, c_concat=None, c_crossattn=None, control=None, transformer_options={}, **kwargs):
         register_profile_model(self.diffusion_model)
-        shard = getattr(self.diffusion_model, "_anima_shard_devices", None)
+        shard = getattr(self.diffusion_model, "_multi_gpu_shard_devices", None)
         if shard:
             from backend.multi_gpu.patches import device_aware_options, restore_patch_devices
             sources = transformer_options.get("_multi_gpu_patch_sources", ())

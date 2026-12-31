@@ -119,7 +119,7 @@ def feature_value(args, name, default=False):
 
 def distributed_execution(args):
     return any(getattr(args, key, None) is not None for key in
-               ("multi_gpu_anima", "parallel_cfg", "parallel_batch", "text_enc_device", "vae_device"))
+               ("multi_gpu_devices", "parallel_cfg", "parallel_batch", "text_enc_device", "vae_device"))
 
 
 def device_feature_enabled(args, name, device):

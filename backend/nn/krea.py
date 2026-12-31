@@ -526,7 +526,7 @@ class SingleStreamDiT(nn.Module):
                    and any(feature_value(args, name) for name in ("weight_prefetch_mib", "shared_activation_quantization",
                                                                     "pack_int8_qkv", "pack_int8_gate_up"))
                    and not dynamic_args.ref_latents and dynamic_args.context_handler is None
-                   and not getattr(self, "_anima_shard_devices", None)
+                   and not getattr(self, "_multi_gpu_shard_devices", None)
                    and kwargs.get("control") is None and kwargs.keys() <= {"control", "y", "guidance"}
                    and not torch.is_autocast_enabled(x.device.type)
                    and type(transformer_options) is dict
@@ -643,7 +643,7 @@ class SingleStreamDiT(nn.Module):
         device = combined.device
         freqs = krea_position_frequencies(self.pe_embedder, txtlen, h_, w_, ref_grids if _edit else (), device)
 
-        shard = getattr(self, "_anima_shard_devices", None)
+        shard = getattr(self, "_multi_gpu_shard_devices", None)
         # Reference edits are admitted only on the audited immutable native path.
         edit_prefetch = (_edit and ref_key is not None and type(self) is SingleStreamDiT
                          and single_gpu_flag("krea_edit_prefetch") and cache_dependencies_safe(self))

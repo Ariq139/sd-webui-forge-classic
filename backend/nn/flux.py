@@ -761,7 +761,7 @@ class IntegratedFluxTransformer2DModel(nn.Module):
 
         patches = transformer_options.get("patches", {})
         patches_replace = transformer_options.get("patches_replace", {})
-        shard = getattr(self, "_anima_shard_devices", None)
+        shard = getattr(self, "_multi_gpu_shard_devices", None)
         from backend.execution.stages.extended_stage_graphs import requested, try_flux_single_graph, run_legacy_graph
         stage_graph = requested(self, transformer_options, not patches and not patches_replace
                                 and control is None and attn_mask is None and not shard)

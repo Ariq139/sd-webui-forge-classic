@@ -503,7 +503,7 @@ class QwenImageTransformer2DModel(nn.Module):
         patches = transformer_options.get("patches", {})
         blocks_replace = patches_replace.get("dit", {})
 
-        shard = getattr(self, "_anima_shard_devices", None)
+        shard = getattr(self, "_multi_gpu_shard_devices", None)
         for i, block in enumerate(self.transformer_blocks):
             if stage_graph:
                 graphed = try_stage_graph(block, hidden_states, lambda prefetch:

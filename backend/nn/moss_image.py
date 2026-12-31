@@ -184,7 +184,7 @@ class MOSSImage(nn.Module):
         if kv is None:
             kv = x.new_empty((x.shape[0], len(self.layers), 2) + x.shape[1:])
         host = kv.device.type == "cpu" and x.is_cuda
-        shard = getattr(self, "_anima_shard_devices", None)
+        shard = getattr(self, "_multi_gpu_shard_devices", None)
         page = None
         if host and not shard and attention is _NATIVE_MOSS_ATTENTION:
             from backend.model_specific.moss.moss_reference_tier import allocate_reference_page
@@ -277,7 +277,7 @@ class MOSSImage(nn.Module):
         blocks_replace = transformer_options.get("patches_replace", {}).get("dit", {})
         transformer_options["total_blocks"] = len(self.layers)
         transformer_options["block_type"] = "single"
-        shard = getattr(self, "_anima_shard_devices", None)
+        shard = getattr(self, "_multi_gpu_shard_devices", None)
         page = None
         if host_ref and not shard and not blocks_replace and attention is _NATIVE_MOSS_ATTENTION:
             from backend.model_specific.moss.moss_reference_tier import allocate_reference_page

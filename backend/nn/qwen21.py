@@ -303,7 +303,7 @@ class QwenImage21Transformer2DModel(nn.Module):
         transformer_options["total_blocks"] = len(self.transformer_blocks)
         transformer_options["block_type"] = "single"
 
-        shard = getattr(self, "_anima_shard_devices", None)
+        shard = getattr(self, "_multi_gpu_shard_devices", None)
         stage_graph_enabled = False
         if cache_options is not None:
             from backend.execution.stages.native_stage_graph import enabled as stage_graphs_enabled
@@ -393,7 +393,7 @@ def _native_owned_residuals(model, hidden, refs, slots, options, kwargs):
             or type(hidden) is not torch.Tensor or not hidden.is_cuda
             or hidden.dtype is not torch.float16 or not hidden.is_contiguous()
             or hidden.requires_grad or model.training or torch.is_grad_enabled()
-            or refs or slots or getattr(model, "_anima_shard_devices", None)
+            or refs or slots or getattr(model, "_multi_gpu_shard_devices", None)
             or dynamic_args.context_handler is not None or kwargs.get("control") is not None
             or type(options) is not dict or options.keys() - _NATIVE_RESIDUAL_OPTIONS
             or torch.version.hip or torch.compiler.is_compiling()

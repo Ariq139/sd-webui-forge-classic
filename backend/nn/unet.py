@@ -728,7 +728,7 @@ class IntegratedUNet2DConditionModel(nn.Module):
                 and self.num_classes == "sequential" and type(y) is torch.Tensor
                 and y.is_cuda and y.ndim == 2 and y.shape[0] == x.shape[0]
                 and y.device == x.device and y.dtype == x.dtype and control is None and not kwargs
-                and not getattr(self, "_anima_shard_devices", None)):
+                and not getattr(self, "_multi_gpu_shard_devices", None)):
             from backend.sampling.invariant_cache import invariants_enabled, cache_dependencies_safe
             label_cache = (invariants_enabled(self, y, transformer_options)
                            and cache_dependencies_safe(self.label_emb)
@@ -739,7 +739,7 @@ class IntegratedUNet2DConditionModel(nn.Module):
         transformer_options["transformer_index"] = 0
         transformer_patches = transformer_options.get("patches", {})
         block_modifiers = transformer_options.get("block_modifiers", [])
-        shard = getattr(self, "_anima_shard_devices", None)
+        shard = getattr(self, "_multi_gpu_shard_devices", None)
         assert (y is not None) == (self.num_classes is not None)
         hs = []
         t_emb = timestep_embedding(timesteps, self.model_channels, repeat_only=False).to(x.dtype)

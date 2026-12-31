@@ -32,7 +32,7 @@ Multi-GPU execution is separate from normal single-GPU behavior:
 
 | Argument | Description |
 | --- | --- |
-| `--multi-gpu [CUDA_IDS]`, `--multi-gpu-anima [CUDA_IDS]` | Select all visible CUDA GPUs by default; optionally pass `all` or comma-separated additional indexes. Unless forced sharding is selected, enables automatic placement, parallel CFG/batch, adaptive batch splitting and keep-resident behavior. |
+| `--multi-gpu [CUDA_IDS]` | Select all visible CUDA GPUs by default; optionally pass `all` or comma-separated additional indexes. Unless forced sharding is selected, enables automatic placement, parallel CFG/batch, adaptive batch splitting and keep-resident behavior. |
 | `--multi-gpu-auto` | Choose replicas or model sharding when the model loads; uses all visible CUDA GPUs if no selection is supplied. |
 | `--multi-gpu-sharding` | Force sharding instead of automatic replica selection; uses all visible CUDA GPUs if no selection is supplied. |
 | `--multi-gpu-split {balanced_memory,prefer_primary}` | Shard placement policy. `balanced_memory` (default) minimizes peak device memory utilization; `prefer_primary` biases the partition toward the primary GPU. |

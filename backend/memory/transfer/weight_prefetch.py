@@ -643,7 +643,7 @@ def weight_prefetch_scope(device, options, enabled=True, *, owner=None, signatur
                and not torch.nn.modules.module._global_forward_pre_hooks
                and isinstance(options, dict) and options.keys() <= _SAFE_OPTIONS
                and not any(getattr(args, key, None) is not None
-                           for key in ("multi_gpu_anima", "parallel_cfg", "parallel_batch")))
+                           for key in ("multi_gpu_devices", "parallel_cfg", "parallel_batch")))
     if enabled:
         from backend.execution.stages.stage_architectures import speculative_prefetch_safe
         enabled = speculative_prefetch_safe(owner, device)

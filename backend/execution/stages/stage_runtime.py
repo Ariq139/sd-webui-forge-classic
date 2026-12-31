@@ -113,7 +113,7 @@ def native_stage_scope(model, x, options, *, enabled):
             and not dynamic_args.ref_latents and inactive_native_context(model, x)
             and type(options) is dict and options.keys() <= _SAFE_OPTIONS):
         from backend.multi_gpu.krea_stage_pipeline import StagePipeline, model_hooks_safe
-        shard = getattr(model, "_anima_shard_devices", None)
+        shard = getattr(model, "_multi_gpu_shard_devices", None)
         stages = ordered_stages(model, include_fixed=not shard)
         blocks = tuple(block for _, block in stages)
         if stages:

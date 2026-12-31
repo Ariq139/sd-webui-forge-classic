@@ -25,7 +25,7 @@ parser.add_argument("--aimdo", action="store_true", help="Use optional comfy-aim
 
 parser.add_argument("--text-enc-device", type=str, default=None, metavar="DEVICE", help='Set the device to load text encoder (e.g. "cuda:1")')
 parser.add_argument("--vae-device", type=str, default=None, metavar="DEVICE", help='Set the device to load VAE (e.g. "cuda:1")')
-parser.add_argument("--multi-gpu", "--multi-gpu-anima", dest="multi_gpu_anima", type=parse_cuda_indices, nargs="?", const=ALL_CUDA_DEVICES, default=None, metavar="CUDA_IDS", help="Use all visible CUDA devices by default, or a comma-separated list of additional indexes")
+parser.add_argument("--multi-gpu", dest="multi_gpu_devices", type=parse_cuda_indices, nargs="?", const=ALL_CUDA_DEVICES, default=None, metavar="CUDA_IDS", help="Use all visible CUDA devices by default, or a comma-separated list of additional indexes")
 parser.add_argument("--multi-gpu-auto", action="store_true", help="Choose replicas or model sharding when the model loads")
 parser.add_argument("--multi-gpu-sharding", action="store_true", help="Use model sharding instead of automatic multi-GPU selection")
 parser.add_argument("--multi-gpu-split", choices=("balanced_memory", "prefer_primary"), default="balanced_memory", help="Choose a memory-balanced or primary-biased multi-GPU split")
@@ -203,14 +203,14 @@ sage.add_argument("--sage-function", type=SageAttentionFuncs, default=SageAttent
 
 def configure_multi_gpu(parsed):
     """Expand the automatic multi-GPU option into the existing execution flags."""
-    if parsed.multi_gpu_anima is None and (parsed.multi_gpu_auto or parsed.multi_gpu_sharding):
-        parsed.multi_gpu_anima = ALL_CUDA_DEVICES
-    if parsed.multi_gpu_anima is not None and not parsed.multi_gpu_sharding:
+    if parsed.multi_gpu_devices is None and (parsed.multi_gpu_auto or parsed.multi_gpu_sharding):
+        parsed.multi_gpu_devices = ALL_CUDA_DEVICES
+    if parsed.multi_gpu_devices is not None and not parsed.multi_gpu_sharding:
         parsed.multi_gpu_auto = True
         if parsed.parallel_cfg is None:
-            parsed.parallel_cfg = parsed.multi_gpu_anima
+            parsed.parallel_cfg = parsed.multi_gpu_devices
         if parsed.parallel_batch is None:
-            parsed.parallel_batch = parsed.multi_gpu_anima
+            parsed.parallel_batch = parsed.multi_gpu_devices
         parsed.parallel_batch_adaptive = True
         parsed.parallel_cfg_keep_resident = True
     elif parsed.multi_gpu_sharding:
@@ -220,10 +220,10 @@ def configure_multi_gpu(parsed):
 
 def resolve_all_cuda_devices(parsed, primary, device_count):
     """Resolve all requested device sets without probing CUDA during parsing."""
-    requested_all = parsed.multi_gpu_anima == ALL_CUDA_DEVICES
-    for name in ("multi_gpu_anima", "parallel_cfg", "parallel_batch"):
+    requested_all = parsed.multi_gpu_devices == ALL_CUDA_DEVICES
+    for name in ("multi_gpu_devices", "parallel_cfg", "parallel_batch"):
         setattr(parsed, name, resolve_cuda_selection(getattr(parsed, name), primary, device_count))
-    if requested_all and parsed.multi_gpu_anima is None:
+    if requested_all and parsed.multi_gpu_devices is None:
         parsed.multi_gpu_auto = False
         if parsed.parallel_cfg is None and parsed.parallel_batch is None:
             parsed.parallel_batch_adaptive = False
@@ -234,13 +234,13 @@ def resolve_all_cuda_devices(parsed, primary, device_count):
 
 def use_single_gpu_if_secondary_unavailable(parsed, primary, device_count):
     """Drop automatic multi-GPU when a requested device cannot be used."""
-    secondary = parsed.multi_gpu_anima
+    secondary = parsed.multi_gpu_devices
     if not parsed.multi_gpu_auto or secondary is None:
         return False
     if valid_indices(secondary, primary, device_count):
         return False
     parsed.multi_gpu_auto = False
-    parsed.multi_gpu_anima = None
+    parsed.multi_gpu_devices = None
     for name in ("parallel_cfg", "parallel_batch"):
         if getattr(parsed, name) == secondary:
             setattr(parsed, name, None)

@@ -36,7 +36,7 @@ The legacy `--cuda-malloc` and `--expandable-segments` flags are accepted as dep
 
 | Argument | Description |
 | --- | --- |
-| `--multi-gpu [CUDA_IDS]`, `--multi-gpu-anima [CUDA_IDS]` | Use all visible CUDA GPUs by default (`all`), or specify comma-separated additional indexes such as `1,2,3`. Enables automatic replica/sharding selection and parallel CFG/batch flags unless `--multi-gpu-sharding` is set. |
+| `--multi-gpu [CUDA_IDS]` | Use all visible CUDA GPUs by default (`all`), or specify comma-separated additional indexes such as `1,2,3`. Enables automatic replica/sharding selection and parallel CFG/batch flags unless `--multi-gpu-sharding` is set. |
 | `--multi-gpu-auto` | Choose replicas or model sharding when the model loads; defaults to all visible CUDA GPUs. |
 | `--multi-gpu-sharding` | Use model sharding instead of automatic replica selection; defaults to all visible CUDA GPUs. |
 | `--multi-gpu-split {balanced_memory,prefer_primary}` | Select the memory-balanced or primary-biased split for sharded execution (default `balanced_memory`). |

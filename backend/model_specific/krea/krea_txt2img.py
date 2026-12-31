@@ -89,7 +89,7 @@ def _admit(sampler, p, x, conditioning, uncond):
             or getattr(args, "deterministic", False)
             or any(getattr(args, name, False) for name in ("gpu_only", "highvram", "novram"))
             or dynamic_args.ref_latents or dynamic_args.is_referencing or dynamic_args.context_handler is not None
-            or getattr(patcher.model.diffusion_model, "_anima_shard_devices", None)
+            or getattr(patcher.model.diffusion_model, "_multi_gpu_shard_devices", None)
             or patcher.controlnet_linked_list is not None or patcher.extra_concat_condition is not None
             or patcher.object_patches or patcher.extra_model_patchers_during_sampling
             or set(patcher.model_options) - {"transformer_options"}

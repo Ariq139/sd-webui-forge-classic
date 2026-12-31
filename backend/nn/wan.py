@@ -435,7 +435,7 @@ class WanModel(nn.Module):
         blocks_replace = patches_replace.get("dit", {})
         transformer_options["total_blocks"] = len(self.blocks)
         transformer_options["block_type"] = "double"
-        shard = getattr(self, "_anima_shard_devices", None)
+        shard = getattr(self, "_multi_gpu_shard_devices", None)
         from backend.execution.stages.cross_model_invariants import wan_context_scope
         from backend.memory.transfer.weight_prefetch import cached_module_filter_scope
         cache_scope = filter_scope = nullcontext()

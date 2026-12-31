@@ -256,16 +256,16 @@ def get_total_memory(dev: torch.device = None, torch_total_too: bool = False):
 
 
 _primary_device = get_torch_device()
-if any(value is not None for value in (args.multi_gpu_anima, args.parallel_cfg, args.parallel_batch)):
+if any(value is not None for value in (args.multi_gpu_devices, args.parallel_cfg, args.parallel_batch)):
     primary_index = _primary_device.index if _primary_device.type == "cuda" else None
     cuda_devices = torch.cuda.device_count() if primary_index is not None else 0
     if resolve_all_cuda_devices(args, primary_index, cuda_devices):
         logger.info("Multi-GPU found no additional visible CUDA device. Using one device.")
     elif args.multi_gpu_auto and use_single_gpu_if_secondary_unavailable(args, primary_index, cuda_devices):
         logger.info("Automatic multi-GPU found an unavailable or conflicting CUDA device. Using one device.")
-    if args.multi_gpu_anima is not None:
+    if args.multi_gpu_devices is not None:
         logger.info("Multi-GPU selected primary %s and additional CUDA indexes %s",
-                    _primary_device, secondary_indices(args.multi_gpu_anima))
+                    _primary_device, secondary_indices(args.multi_gpu_devices))
 total_vram = get_total_memory(_primary_device) / (1024 * 1024)
 total_ram = psutil.virtual_memory().total / (1024 * 1024)
 logger.info("Total VRAM {:0.0f} MB, total RAM {:0.0f} MB".format(total_vram, total_ram))
@@ -280,7 +280,7 @@ hardware = detect_hardware(torch, ck, primary_device,
 additional_devices = {}
 if not args.disable_auto_performance and not args.deterministic and primary_device.type in ("cuda", "xpu"):
     # Probe the resolved selection; without multi-GPU options, unused GPUs stay idle.
-    requested = [("cuda", index) for selection in (args.multi_gpu_anima, args.parallel_cfg, args.parallel_batch)
+    requested = [("cuda", index) for selection in (args.multi_gpu_devices, args.parallel_cfg, args.parallel_batch)
                  for index in secondary_indices(selection)]
     requested.extend(value for value in (args.text_enc_device, args.vae_device) if value is not None)
     for value in requested:
@@ -1177,7 +1177,7 @@ def _load_models_gpu_once(models, memory_required=0, force_patch_weights=False, 
                 raise
             if fatal_cuda_error(error):
                 raise
-            if hasattr(model, "resident_devices") and isinstance(error, Exception) and is_oom(error) and getattr(model.model, "_anima_shard", None):
+            if hasattr(model, "resident_devices") and isinstance(error, Exception) and is_oom(error) and getattr(model.model, "_multi_gpu_shard", None):
                 try:
                     model.detach()
                 except Exception:
@@ -1188,14 +1188,14 @@ def _load_models_gpu_once(models, memory_required=0, force_patch_weights=False, 
                     if loaded_model.model_finalizer is not None:
                         loaded_model.model_finalizer.detach()
                         loaded_model.model_finalizer = None
-            if hasattr(model, "resident_devices") and not getattr(model.model, "_anima_shard", None):
+            if hasattr(model, "resident_devices") and not getattr(model.model, "_multi_gpu_shard", None):
                 try:
                     # Extension callbacks may have moved before loading
                     # failed, even when no model weights were placed yet.
                     model.model_patches_to(model.offload_device)
                 except Exception:
                     logger.exception("Failed to release multi-GPU extension callbacks after loading error")
-            if hasattr(model, "resident_devices") and getattr(model.model, "_anima_shard", None) and loaded_model not in current_loaded_models:
+            if hasattr(model, "resident_devices") and getattr(model.model, "_multi_gpu_shard", None) and loaded_model not in current_loaded_models:
                 # A failed rollback may have left weights on either device.
                 # Retain the record so later memory reclamation can retry.
                 loaded_model.real_model = weakref.ref(model.model)
@@ -2061,7 +2061,7 @@ def idle_denoiser_spill_eligible(patcher):
             or getattr(patcher, "extra_model_patchers_during_sampling", None)
             or getattr(patcher, "controlnet_linked_list", None)
             or getattr(patcher, "extra_concat_condition", None) is not None
-            or getattr(patcher.model.diffusion_model, "_anima_shard_devices", None)
+            or getattr(patcher.model.diffusion_model, "_multi_gpu_shard_devices", None)
             or dynamic_args.ref_latents or dynamic_args.is_referencing or dynamic_args.context_handler is not None
             or any(getattr(torch.nn.modules.module, name, {}) for name in
                    ("_global_parameter_registration_hooks", "_global_module_registration_hooks",
@@ -2423,7 +2423,7 @@ def packed_gguf_pin_storage(tensor):
     if (not getattr(args, "pin_quantized_weights", False)
             or type(tensor).__name__ != "ParameterGGUF"
             or any(getattr(args, key, None) is not None
-                   for key in ("multi_gpu_anima", "parallel_cfg", "parallel_batch"))):
+                   for key in ("multi_gpu_devices", "parallel_cfg", "parallel_batch"))):
         return None
     from backend.operations_gguf import ParameterGGUF
     if (type(tensor) is not ParameterGGUF or tensor.device.type != "cpu"

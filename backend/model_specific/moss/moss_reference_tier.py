@@ -23,7 +23,7 @@ def reference_stamp(model, x, refs, method, options, extra):
             or not native_bound_method(model.preprocess_refs, _NATIVE_MOSS_PREPROCESS)
             or not all(type(b) is Block and native_bound_method(b.forward, _NATIVE_MOSS_BLOCK)
                        for b in model.layers)
-            or getattr(model, "_anima_shard_devices", None) or torch.is_grad_enabled()
+            or getattr(model, "_multi_gpu_shard_devices", None) or torch.is_grad_enabled()
             or torch.compiler.is_compiling() or torch.cuda.is_current_stream_capturing()
             or torch.is_autocast_enabled(x.device.type)
             or type(options) is not dict or options.keys() - {"cond_or_uncond", "sigmas", "cond_mark",

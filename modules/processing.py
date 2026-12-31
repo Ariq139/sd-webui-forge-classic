@@ -1606,7 +1606,7 @@ def _process_images_inner(p: StableDiffusionProcessing, conditioning_group: Opti
                 )
                 position_embedder = getattr(getattr(model, "diffusion_model", None), "pe_embedder", None)
                 invariant_mib = getattr(backend_args, "invariant_cache_mib", 0)
-                if any(getattr(backend_args, key, None) is not None for key in ("multi_gpu_anima", "parallel_cfg", "parallel_batch")):
+                if any(getattr(backend_args, key, None) is not None for key in ("multi_gpu_devices", "parallel_cfg", "parallel_batch")):
                     invariant_mib = 0
                 invariant_bytes = invariant_mib * 1024 * 1024
                 adaptive_adapters = bool(invariant_bytes and getattr(backend_args, "activation_space_lora", False)
@@ -1641,7 +1641,7 @@ def _process_images_inner(p: StableDiffusionProcessing, conditioning_group: Opti
                         and opts.sd_vae_decode_method == "Full"
                         and not (state.interrupted or state.skipped or state.stopping_generation)
                         and not any(getattr(backend_args, key, None) is not None for key in
-                                    ("multi_gpu_anima", "parallel_cfg", "parallel_batch"))):
+                                    ("multi_gpu_devices", "parallel_cfg", "parallel_batch"))):
                     from backend.diffusion_engine.base import ForgeDiffusionEngine
                     from backend.patcher.vae import VAE
                     direct_pixels = can_decode_direct_pixels(p.sd_model, samples_ddim, ForgeDiffusionEngine, VAE)

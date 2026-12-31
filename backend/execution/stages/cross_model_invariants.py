@@ -22,7 +22,7 @@ def native_text_cache(model, latent, context, options, extra):
             or latent.dtype not in (torch.float16, torch.bfloat16, torch.float32)
             or context.dtype != latent.dtype
             or torch.compiler.is_compiling() or torch.cuda.is_current_stream_capturing()
-            or getattr(model, "_anima_shard_devices", None)
+            or getattr(model, "_multi_gpu_shard_devices", None)
             or set(extra) - {"control"} or extra.get("control") is not None
             or not invariants_enabled(model, context, options)):
         return False

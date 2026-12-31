@@ -243,7 +243,7 @@ class PixDiT_T2I(nn.Module):
         s = self._pre_pixel_blocks(s, **kwargs)
         s_cond = s.view(B * L, self.hidden_size)
         x_pixels = self.pixel_embedder(x, patch_size=self.patch_size)
-        shard = getattr(self, "_anima_shard_devices", None)
+        shard = getattr(self, "_multi_gpu_shard_devices", None)
         for i, blk in enumerate(self.pixel_blocks):
             if shard and (shard_target := shard_boundary_device(shard, i)) is not None:
                 x_pixels, s_cond = x_pixels.to(shard_target), s_cond.to(shard_target)

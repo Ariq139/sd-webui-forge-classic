@@ -669,7 +669,7 @@ class ModelPatcher:
             from backend.memory.residency.residency_policy import load_plan, fresh_load_order, hot_krea_load_order
             from backend.sampling.invariant_cache import cache_dependencies_safe
             if (type(self.model) is KModel
-                    and not getattr(self.model.diffusion_model, "_anima_shard_devices", None)
+                    and not getattr(self.model.diffusion_model, "_multi_gpu_shard_devices", None)
                     and cache_dependencies_safe(self.model.diffusion_model)):
                 evidence = (load_plan(args.residency_plan, self.model.diffusion_model)
                             if args.residency_plan and not self.patches and not self.weight_wrapper_patches else None)

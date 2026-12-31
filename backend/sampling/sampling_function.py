@@ -360,7 +360,7 @@ def _native_full_area_cfg(model, x, model_options, condition_cache):
             or not schedule_options_safe(model_options.get("transformer_options", {}))
             or dynamic_args.ref_latents or dynamic_args.context_handler is not None
             or any(getattr(args, key, None) is not None for key in
-                   ("multi_gpu_anima", "parallel_cfg", "parallel_batch"))):
+                   ("multi_gpu_devices", "parallel_cfg", "parallel_batch"))):
         return False
     from backend.modules.k_model import KModel
     from backend.nn.anima import Anima
@@ -373,7 +373,7 @@ def _native_full_area_cfg(model, x, model_options, condition_cache):
     native_shape = (x.ndim == 4 and type(diffusion) in (Anima, IntegratedFluxTransformer2DModel, NextDiT)
                     or x.ndim == 5 and x.shape[2] == 1 and type(diffusion) in (Anima, SingleStreamDiT))
     return (type(model) is KModel and native_shape
-            and not getattr(diffusion, "_anima_shard_devices", None)
+            and not getattr(diffusion, "_multi_gpu_shard_devices", None)
             and not any(script_callbacks.callback_map.get(key) for key in
                         ("callbacks_cfg_denoiser", "callbacks_cfg_denoised", "callbacks_cfg_after_cfg")))
 
@@ -571,7 +571,7 @@ def calc_cond_uncond_batch(model, cond, uncond, x_in, timestep, model_options, c
                 c["control"] = control.get_control(input_x, timestep_, control_cond, len(cond_or_uncond))
                 c["control_model"] = control
 
-            if getattr(getattr(model, "diffusion_model", None), "_anima_shard_devices", None):
+            if getattr(getattr(model, "diffusion_model", None), "_multi_gpu_shard_devices", None):
                 sources = [model_options.get("transformer_options", {})]
                 if patches is not None:
                     sources.append({"patches": patches})
@@ -636,7 +636,7 @@ def single_condition_fast_path_eligible(model, cond, x, model_options, condition
         return _native_full_area_cfg(model, x, model_options, condition_cache) and _unit_full_area(cond[0], x)
     if model_options.get("model_function_wrapper"):
         return False
-    if getattr(getattr(model, "diffusion_model", None), "_anima_shard_devices", None):
+    if getattr(getattr(model, "diffusion_model", None), "_multi_gpu_shard_devices", None):
         return False
 
     item = cond[0]
@@ -894,7 +894,7 @@ def sampling_function(self, denoiser_params, cond_scale, cond_composition, extra
                 and not unet_patcher.object_patches and not unet_patcher.extra_model_patchers_during_sampling
                 and not getattr(unet_patcher, "weight_wrapper_patches", None)
                 and set(model_options) <= {"transformer_options"}
-                and not getattr(getattr(model, "diffusion_model", None), "_anima_shard_devices", None)
+                and not getattr(getattr(model, "diffusion_model", None), "_multi_gpu_shard_devices", None)
                 and (not dynamic_args.ref_latents or ref_signature is not None) and context_inactive):
             from modules import script_callbacks
             from backend.nn.anima import Anima
@@ -952,7 +952,7 @@ def sampling_function(self, denoiser_params, cond_scale, cond_composition, extra
             from modules import script_callbacks
             from modules.runtime.memory.memory_admission import sampling_callbacks_safe
             from modules.paths_internal import extensions_builtin_dir
-            if (type(model) is KModel and not getattr(model.diffusion_model, "_anima_shard_devices", None)
+            if (type(model) is KModel and not getattr(model.diffusion_model, "_multi_gpu_shard_devices", None)
                     and not profiler_enabled() and not torch.cuda.is_current_stream_capturing()
                     and sampling_callbacks_safe(script_callbacks.callback_map,
                                 ("callbacks_cfg_denoiser", "callbacks_cfg_denoised", "callbacks_cfg_after_cfg"),
@@ -1011,7 +1011,7 @@ def _auto_sharded_fallback(unet):
     model = getattr(unet, "model", None)
     diffusion = getattr(model, "diffusion_model", None)
     if (type(unet) is not UnetPatcher or getattr(diffusion, "_forge_auto_multi_gpu_mode", None) != "replicas"
-            or args.multi_gpu_anima is None or not _parallel_cfg_patcher_eligible(unet)
+            or args.multi_gpu_devices is None or not _parallel_cfg_patcher_eligible(unet)
             or getattr(unet, "_experimental_cfg_needs_rollback", False)):
         return None
     previous = getattr(model, "_forge_auto_sharded_fallback", None)
@@ -1057,7 +1057,7 @@ def _load_auto_sharded_fallback(unet, fallback, memory_required, minimum_memory_
     try:
         memory_management.load_models_gpu([fallback], memory_required=memory_required,
                                           minimum_memory_required = minimum_memory_required)
-        if not getattr(unet.model, "_anima_shard", None):
+        if not getattr(unet.model, "_multi_gpu_shard", None):
             raise RuntimeError("The sharded model was not loaded")
         return True
     except Exception:
@@ -1107,7 +1107,7 @@ def _auto_single_device_fallback(unet):
             if not loaded.model_unload():
                 raise RuntimeError("Could not unload the model before single-device fallback")
             memory_management.current_loaded_models.remove(loaded)
-    if not tracked and (getattr(model, "_anima_shard", None) or unet.loaded_size()):
+    if not tracked and (getattr(model, "_multi_gpu_shard", None) or unet.loaded_size()):
         unet.detach()
 
     fallback = UnetPatcher(model, unet.load_device, unet.offload_device, unet.model_size(),

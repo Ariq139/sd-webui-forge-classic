@@ -46,7 +46,7 @@ def _contract(patcher):
             and not patcher.object_patches and not patcher.object_patches_backup
             and not patcher.force_cast_weights and not patcher.weight_inplace_update
             and not getattr(patcher, "extra_model_patchers_during_sampling", None)
-            and not getattr(patcher.model.diffusion_model, "_anima_shard_devices", None)
+            and not getattr(patcher.model.diffusion_model, "_multi_gpu_shard_devices", None)
             and set(patcher.model_options) <= {"transformer_options"}
             and set(patcher.model_options.get("transformer_options", {})) <= {"sampling_sigmas"}
             and not patcher.model._forward_hooks and not patcher.model._forward_pre_hooks

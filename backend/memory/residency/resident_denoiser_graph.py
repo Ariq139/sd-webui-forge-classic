@@ -421,7 +421,7 @@ def try_resident_graph(model, x, t, context, options, extra):
             or torch.is_autocast_enabled(x.device.type) or torch.compiler.is_compiling()
             or torch.cuda.is_current_stream_capturing() or torch.cuda.get_device_capability(x.device) < (8, 0)
             or profiler_enabled() or dynamic_args.ref_latents or dynamic_args.context_handler is not None
-            or getattr(model, "_anima_shard_devices", None) or attention.attention_function is not attention.attention_pytorch
+            or getattr(model, "_multi_gpu_shard_devices", None) or attention.attention_function is not attention.attention_pytorch
             or type(options) is not dict or options.keys() - _SAFE_OPTIONS or extra.keys() - {"y", "guidance"}):
         return decline()
     values = dict(x=x, t=t, context=context, **extra)
