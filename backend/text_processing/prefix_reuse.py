@@ -4,19 +4,21 @@ import torch
 
 def common_prefix_pairs(rows, *, forbidden=(), minimum=64):
     """Greedy disjoint pairs, longest useful divergent prefix first."""
-    valid = [(name, row) for name, row in rows.items()
-             if row and not any(token in forbidden for token in row)]
+    # Lexicographic neighbors provide a bounded set of longest-prefix
+    # candidates, rather than comparing every possible prompt pair. A missed
+    # match is only a lost optimization; ordinary encoding remains available.
+    valid = sorted(((name, tuple(row)) for name, row in rows.items()
+                    if row and not any(token in forbidden for token in row)),
+                   key=lambda item: item[1])
     candidates = []
-    for i, (a, left) in enumerate(valid):
-        for b, right in valid[i + 1:]:
-            size = 0
-            for l, r in zip(left, right):
-                if l != r:
-                    break
-                size += 1
-            # Complete prefixes have their own cheaper output-slicing path.
-            if minimum <= size < min(len(left), len(right)) and size * 2 >= min(len(left), len(right)):
-                candidates.append((a, b, size))
+    for (a, left), (b, right) in zip(valid, valid[1:]):
+        size = 0
+        for l, r in zip(left, right):
+            if l != r:
+                break
+            size += 1
+        if minimum <= size < min(len(left), len(right)) and size * 2 >= min(len(left), len(right)):
+            candidates.append((a, b, size))
     candidates.sort(key=lambda item: -item[2])
     used = set()
     for a, b, size in candidates:
@@ -159,8 +161,9 @@ def try_shared_prefix_pair(encoder, left, right, prefix_length, device):
             or not prefix_arithmetic_safe(wrapper)):
         return None
     forbidden = tuple(v for k, v in encoder.special_tokens.items() if k in ("pad", "end"))
+    from backend.text_processing.native_prompt_batch import context_length_ok
     if (not 64 <= prefix_length < min(len(left), len(right))
-            or max(len(left), len(right)) > 2048
+            or not context_length_ok(cfg, max(len(left), len(right)))
             or left[:prefix_length] != right[:prefix_length]
             or any(token in forbidden or not 0 <= token < cfg.vocab_size for row in (left, right) for token in row)):
         return None
@@ -185,7 +188,8 @@ def try_shared_prefix_pair(encoder, left, right, prefix_length, device):
     required = (512 * 1024**2 + 4 * (length * (cfg.hidden_size * (16 + 4 * outputs)
                 + cfg.intermediate_size * 8 + cfg.num_attention_heads * cfg.head_dim * 8)
                 + 2 * cfg.num_attention_heads * length * length))
-    if torch.cuda.mem_get_info(device)[0] < required:
+    from backend.memory.pressure.physical_vram import cuda_free_bytes
+    if cuda_free_bytes(device) < required:
         return None
 
     def embed(row):
@@ -208,7 +212,10 @@ def try_shared_prefix_pair(encoder, left, right, prefix_length, device):
 
     try:
         results = run()
-    except torch.OutOfMemoryError:
+    except torch.OutOfMemoryError as error:
+        from backend.memory.recovery.memory_errors import is_device_allocation_oom
+        if not is_device_allocation_oom(error, device):
+            raise
         # The failed run owns all partial tensors; unwind it before fallback.
         results = None
     if results is None:
@@ -257,12 +264,28 @@ def complete_prefix_sources(rows, *, special_tokens=()):
 
     This intentionally does not infer shared KV state for divergent suffixes.
     """
-    valid = {name: row for name, row in rows.items()
-             if row and not any(token in special_tokens for token in row)}
-    sources = {}
-    for name, row in valid.items():
-        longer = [other for other, candidate in valid.items()
-                  if len(candidate) > len(row) and candidate[:len(row)] == row]
-        if longer:
-            sources[name] = max(longer, key=lambda key: len(valid[key]))
+    # Sorted distinct rows form a prefix forest. Finalize each subtree
+    # once and propagate its longest descendant; ties keep input order.
+    groups = {}
+    for ordinal, (name, row) in enumerate(rows.items()):
+        if row and not any(token in special_tokens for token in row):
+            groups.setdefault(tuple(row), []).append((ordinal, name))
+    sources, stack = {}, []
+
+    def finish():
+        row, names, best_child = stack.pop()
+        own = (len(row), -names[0][0], names[0][1])
+        if best_child is not None:
+            for _, name in names:
+                sources[name] = best_child[2]
+        best = best_child if best_child is not None else own
+        if stack and (stack[-1][2] is None or best[:2] > stack[-1][2][:2]):
+            stack[-1][2] = best
+
+    for row in sorted(groups):
+        while stack and row[:len(stack[-1][0])] != stack[-1][0]:
+            finish()
+        stack.append([row, groups[row], None])
+    while stack:
+        finish()
     return sources

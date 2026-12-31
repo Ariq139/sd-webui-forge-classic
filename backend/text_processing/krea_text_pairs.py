@@ -1,4 +1,4 @@
-"""Opt-in two-prompt Krea encoding with text-only, bounded admission."""
+"""Opt-in native text-only Krea grouping, with bounded workspace admission."""
 import numbers
 
 import torch
@@ -13,7 +13,7 @@ def _tokens(chunks):
         return None
     row = [int(t) for t, _ in chunks[0]]
     # No padding, visual tokens, or external embeddings on this path.
-    if len(row) > 512 or any(t in (151643, 151652, 151653, 151655, 151656) for t in row):
+    if any(t in (151643, 151652, 151653, 151655, 151656) for t in row):
         return None
     return row
 
@@ -58,7 +58,7 @@ def try_krea_pairs(encoder, chunks):
                                       Attention, MLP, precompute_freqs_cis, attention_function)
     from backend.attention import attention_pytorch
     from backend.performance import record_region
-    if not pairs_enabled() or not 2 <= len(chunks) <= 8 or not clip_wrapper_safe(encoder):
+    if not pairs_enabled() or len(chunks) < 2 or not clip_wrapper_safe(encoder):
         return {}
     wrapper = encoder.transformer
     if type(wrapper) is not Qwen3VL or type(wrapper.model) is not Llama2_:
@@ -78,19 +78,25 @@ def try_krea_pairs(encoder, chunks):
             or not all(type(l) is TransformerBlock and type(l.self_attn) is Attention and type(l.mlp) is MLP
                        for l in model.layers[:35])):
         return {}
-    tokens = {name: row for name, value in chunks.items() if (row := _tokens(value)) is not None}
-    if len(tokens) < 2 or not _row_invariant(model, 2 * max(map(len, tokens.values()))):
+    from backend.text_processing.native_prompt_batch import encode_equal_length, context_length_ok
+    from backend.memory.pressure.physical_vram import cuda_free_bytes
+    from backend.memory.recovery.memory_errors import is_device_allocation_oom
+    tokens = {name: row for name, value in chunks.items()
+              if (row := _tokens(value)) is not None and context_length_ok(cfg, len(row))
+              and all(0 <= token < cfg.vocab_size for token in row)}
+    if len(tokens) < 2:
         return {}
     output = {}
 
-    def fits(length):
-        return torch.cuda.mem_get_info(device)[0] >= _required(cfg, length)
+    def fits(length, count=2):
+        return (cuda_free_bytes(device) >= _required(cfg, length, count)
+                and _row_invariant(model, count * length))
 
     def store(names, values):
         for name, value in zip(names, values):
             if tuple(value.shape) != (1, 12, len(tokens[name]), 2560):
                 raise RuntimeError("Unexpected Krea prompt-pair conditioning shape")
-            output[name] = value.float().to(device=memory_management.intermediate_device())
+            output[name] = value.float().to(device=memory_management.intermediate_device(), copy=True)
 
     def prefix_run(a, b, count):
         def embed(row):
@@ -124,7 +130,9 @@ def try_krea_pairs(encoder, chunks):
                 continue
             try:
                 values = prefix_run(a, b, count)
-            except torch.OutOfMemoryError:
+            except torch.OutOfMemoryError as error:
+                if not is_device_allocation_oom(error, device):
+                    raise
                 values = None
             if values is None:
                 memory_management.soft_empty_cache(force=True)
@@ -139,20 +147,13 @@ def try_krea_pairs(encoder, chunks):
         if name not in output:
             groups.setdefault(len(row), []).append(name)
     for length, names in groups.items():
-        for i in range(0, len(names) - 1, 2):
-            a, b = names[i:i + 2]
-            if not fits(length):
-                continue
-            try:
-                with record_region("forge::krea_text_prompt_pair"):
-                    values = encoder.forward([tokens[a], tokens[b]])[0]
-            except torch.OutOfMemoryError:
-                values = None
-            if values is None:
-                memory_management.soft_empty_cache(force=True)
-                continue
-            if values.shape[0] != 2:
-                raise RuntimeError("Unexpected Krea prompt batch dimension")
-            store((a, b), (values[0:1], values[1:2]))
-            del values
+        def run(group):
+            with record_region("forge::krea_text_prompt_batch"):
+                return encoder.forward([tokens[name] for name in group])[0]
+
+        def commit(group, values):
+            store(group, (values[i:i + 1] for i in range(len(group))))
+
+        encode_equal_length(names, fits=lambda count: fits(length, count), run=run, commit=commit,
+                            device=device, cleanup=lambda: memory_management.soft_empty_cache(force=True))
     return output
