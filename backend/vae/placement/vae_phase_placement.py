@@ -218,7 +218,10 @@ def vae_stage_capture(vae, samples, *, encode):
     from backend.memory.placement.placement_scope import applied_scope
     request = _REQUEST.get()
     plan = request.plan if request is not None and request.vae is vae else None
-    if (plan is None or request.captures >= 4 or plan[0] is not vae.patcher
+    # The event owner bounds pending timing and saturates each module's
+    # evidence independently. Do not stop safe stage prefetch after four
+    # images/tiles merely because early chunks have completed.
+    if (plan is None or plan[0] is not vae.patcher
             or plan[3] != vae.patcher.patches_uuid or plan[4] != applied_scope(vae.first_stage_model)
             or encode != plan[5] or not getattr(vae.first_stage_model, "model_lowvram", False)):
         yield

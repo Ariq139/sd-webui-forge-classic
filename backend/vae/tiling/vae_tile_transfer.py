@@ -36,7 +36,7 @@ def tile_decode_reserve(shape, tiles, estimate, dtype):
 
 
 def stage_decode_tiles(samples, device, dtype, tiles, estimate, output_device, *, enabled):
-    """Stage at most one small immutable latent batch, only for repeated tiles."""
+    """Stage one immutable latent batch when live workspace can support it."""
     if (not enabled or device.type != "cuda" or torch.device(output_device).type != "cpu"
             or type(samples) is not torch.Tensor or samples.device.type != "cpu"
             or samples.layout != torch.strided or not samples.is_contiguous()
@@ -47,16 +47,32 @@ def stage_decode_tiles(samples, device, dtype, tiles, estimate, output_device, *
             or not tile_reuses_input(samples.shape, tiles)):
         return samples
     size = samples.numel() * 2
-    if not 0 < size <= MAX_LATENT_BYTES:
+    if size <= 0:
         return samples
     required = tile_decode_reserve(samples.shape, tiles, estimate, dtype)
+    from backend.memory.pressure.physical_vram import cuda_free_bytes
+    from backend.memory.recovery.memory_errors import is_cpu_cache_allocation_failure, is_device_allocation_oom
+    from backend import memory_management as mm
     with torch.cuda.device(device):
         if (torch.cuda.is_current_stream_capturing() or torch.is_autocast_enabled("cuda")
-                or torch.cuda.mem_get_info(device)[0] < required + 512 * MIB + size):
+                or mm.host_pressure_level()):
+            return samples
+        free = cuda_free_bytes(device)
+        # Preserve the complete tile workspace and reserve space for the
+        # independently owned per-tile copy. Charge no speculative cache
+        # when physical headroom or host conversion storage is constrained.
+        spare = max(0, free - required - 512 * MIB)
+        if size > spare // 4 or size > mm.get_free_memory(torch.device("cpu")) // 16:
             return samples
         try:
-            # Match the original host conversion before H2D. The staged
-            # owner lives only through this tiled invocation, not retries.
-            return samples.to(dtype=dtype).to(device=device)
-        except (torch.OutOfMemoryError, MemoryError):
+            host = samples.to(dtype=dtype)
+        except (MemoryError, RuntimeError) as error:
+            if not is_cpu_cache_allocation_failure(error):
+                raise
+            return samples
+        try:
+            return host.to(device=device)
+        except torch.OutOfMemoryError as error:
+            if not is_device_allocation_oom(error, device):
+                raise
             return samples

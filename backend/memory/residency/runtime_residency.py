@@ -52,8 +52,8 @@ class Capture:
             self.pending.clear()
             self.owner, self.key = ref(model), key
             self.names = {id(module): name for name, module in model.named_modules() if name.startswith(prefixes) and getattr(module, "weight", None) is not None}
-            if len(self.names) > _MAX_MODULES:
-                self.names.clear()
+            # The exact owner tree bounds names and each module has a
+            # bounded history. Keep the pending-event cap independent.
             with _LOCK:
                 entry = _STORE.get(model)
                 if entry is None or entry[0] != key:
@@ -203,9 +203,12 @@ def record_placement_samples(model, device, revision, samples):
         if entry is None or entry[0] != key:
             entry = (key, {})
             _PLACEMENT_STORE[model] = entry
+        names = dict(model.named_modules())
         for name, start, end in samples:
+            if name not in names:
+                continue
             elapsed = start.elapsed_time(end)
-            if isfinite(elapsed) and elapsed > 0 and (name in entry[1] or len(entry[1]) < _MAX_MODULES):
+            if isfinite(elapsed) and elapsed > 0:
                 entry[1].setdefault(name, deque(maxlen=_SAMPLES)).append(elapsed)
 
 

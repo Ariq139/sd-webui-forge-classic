@@ -93,17 +93,96 @@ def feather_mask(shape, feathers, *, dtype, device):
     return mask
 
 
-def consecutive_tile_groups(tiles, allow_pair):
-    """Yield pairs only for adjacent, equal-shaped tiles, preserving stitch order."""
-    pending = None
-    for tile in tiles:
-        if pending is None:
-            pending = tile
-        elif pending[0].shape == tile[0].shape and allow_pair(pending[0]):
-            yield (pending, tile)
-            pending = None
-        else:
+def consecutive_tile_groups(tiles, allow_pair=None, *, max_group=None):
+    """Group adjacent equal shapes without changing raster accumulation order.
+
+    The old callback still admits at most two tiles. The new callback is
+    evaluated once for each prospective native group from live headroom.
+    """
+    if max_group is None:
+        pending = None
+        for tile in tiles:
+            if pending is None:
+                pending = tile
+            elif pending[0].shape == tile[0].shape and allow_pair is not None and allow_pair(pending[0]):
+                yield (pending, tile)
+                pending = None
+            else:
+                yield (pending,)
+                pending = tile
+        if pending is not None:
             yield (pending,)
-            pending = tile
-    if pending is not None:
-        yield (pending,)
+        return
+
+    pending = []
+    limit = 1
+    for tile in tiles:
+        if pending and tile[0].shape != pending[0][0].shape:
+            yield tuple(pending)
+            pending = []
+        if not pending:
+            limit = max(1, int(max_group(tile[0])))
+        pending.append(tile)
+        if len(pending) >= limit:
+            yield tuple(pending)
+            pending = []
+    if pending:
+        yield tuple(pending)
+
+
+def tile_group_capacity(free, per_tile, *, margin, host_free=None, host_per_tile=0):
+    """Account for the native workspace, concatenated input and returned tiles."""
+    from math import isfinite
+    if not all(isfinite(n) for n in (free, per_tile, margin)) or per_tile <= 0 or margin < 0:
+        return 1
+    count = max(1, int(max(0, free - margin) // per_tile))
+    if host_free is not None and host_per_tile > 0:
+        count = min(count, max(1, int(host_free // host_per_tile)))
+    return count
+
+
+def decode_group_outputs(group, function, output_device, device, cleanup):
+    """Reduce a failed native tile batch before stitching any of its rows."""
+    import torch
+    from backend.memory.recovery.memory_errors import is_device_allocation_oom, is_cpu_cache_allocation_failure
+    from traceback import clear_frames
+
+    index, limit = 0, len(group)
+    while index < len(group):
+        count = min(limit, len(group) - index)
+        if count == 1:
+            yield function(group[index][0]).to(output_device)
+            index += 1
+            continue
+        parts = [item[0] for item in group[index:index + count]]
+        packed = decoded = None
+        failed = False
+        try:
+            packed = torch.cat(parts, dim=0)
+        except Exception as error:
+            recoverable = (is_cpu_cache_allocation_failure(error) if parts[0].device.type == "cpu"
+                           else is_device_allocation_oom(error, parts[0].device))
+            if not recoverable:
+                raise
+            clear_frames(error.__traceback__)
+            failed = True
+        if not failed:
+            try:
+                decoded = function(packed)
+            except Exception as error:
+                if not is_device_allocation_oom(error, device):
+                    raise
+                clear_frames(error.__traceback__)
+                failed = True
+        del packed
+        if failed:
+            cleanup()
+            limit = max(1, count // 2)
+            continue
+        if decoded.shape[0] != count:
+            raise RuntimeError("Native tiled VAE decode changed batch size")
+        decoded = decoded.to(output_device)
+        for row in decoded.split(1):
+            yield row
+        del decoded, row
+        index += count

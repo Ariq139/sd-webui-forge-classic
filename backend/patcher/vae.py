@@ -48,11 +48,13 @@ def _quantize_fp8_vae_weights(model: torch.nn.Module, storage_dtype: torch.dtype
 
 
 @torch.inference_mode()
-def tiled_scale_multidim(samples, function, tile=(64, 64), overlap=8, upscale_amount=4, out_channels=3, output_device="cpu", downscale=False, index_formulas=None, *, allow_pair=None, accumulate_into=None):
+def tiled_scale_multidim(samples, function, tile=(64, 64), overlap=8, upscale_amount=4, out_channels=3, output_device="cpu", downscale=False, index_formulas=None, *, allow_pair=None, accumulate_into=None, group_limit=None, execution_device=None):
     """https://github.com/comfyanonymous/ComfyUI/blob/v0.3.64/comfy/utils.py#L901"""
     dims = len(tile)
     from backend.single_gpu_fastpaths import single_gpu_flag
-    from backend.performance.remaining_performance import consecutive_tile_groups, feather_mask
+    from backend.vae.tiling.vae_tile_policy import consecutive_tile_groups, feather_mask, decode_group_outputs
+    if group_limit is not None and execution_device is None:
+        raise ValueError("Native tile batching requires an execution device")
     compact_blending = dims == 2 and single_gpu_flag("memory_safeguards")
     reuse_masks = dims == 2 and (compact_blending or single_gpu_flag("remaining_experiments"))
     masks = {}
@@ -152,11 +154,14 @@ def tiled_scale_multidim(samples, function, tile=(64, 64), overlap=8, upscale_am
                     upscaled.append(round(get_pos(d, pos)))
                 yield s_in, upscaled
 
-        groups = consecutive_tile_groups(tiles(), allow_pair) if allow_pair is not None else (
-            (item,) for item in tiles())
+        groups = consecutive_tile_groups(tiles(), allow_pair, max_group=group_limit) if (
+            allow_pair is not None or group_limit is not None) else ((item,) for item in tiles())
         for group in groups:
             decoded = None
-            if len(group) == 2:
+            if group_limit is not None:
+                outputs = decode_group_outputs(group, function, output_device, execution_device,
+                                               lambda: release_retry_memory(execution_device))
+            elif len(group) == 2:
                 try:
                     decoded = function(torch.cat([item[0] for item in group], dim=0)).to(output_device)
                 except Exception as error:
@@ -167,8 +172,9 @@ def tiled_scale_multidim(samples, function, tile=(64, 64), overlap=8, upscale_am
                     memory_management.soft_empty_cache(force=True)
                 elif decoded.shape[0] != 2:
                     raise RuntimeError("Native tiled VAE decode changed batch size")
-            outputs = decoded.split(1) if decoded is not None else (
-                function(item[0]).to(output_device) for item in group)
+            if group_limit is None:
+                outputs = decoded.split(1) if decoded is not None else (
+                    function(item[0]).to(output_device) for item in group)
             for (_, upscaled), ps in zip(group, outputs):
                 feathers = tuple(round(get_scale(d, overlap[d])) for d in range(dims))
                 if reuse_masks and type(ps) is torch.Tensor:
@@ -214,8 +220,8 @@ def tiled_scale_multidim(samples, function, tile=(64, 64), overlap=8, upscale_am
     return output
 
 
-def tiled_scale(samples, function, tile_x=64, tile_y=64, overlap=8, upscale_amount=4, out_channels=3, output_device="cpu", *, allow_pair=None, accumulate_into=None):
-    return tiled_scale_multidim(samples, function, (tile_y, tile_x), overlap=overlap, upscale_amount=upscale_amount, out_channels=out_channels, output_device=output_device, allow_pair=allow_pair, accumulate_into=accumulate_into)
+def tiled_scale(samples, function, tile_x=64, tile_y=64, overlap=8, upscale_amount=4, out_channels=3, output_device="cpu", *, allow_pair=None, accumulate_into=None, group_limit=None, execution_device=None):
+    return tiled_scale_multidim(samples, function, (tile_y, tile_x), overlap=overlap, upscale_amount=upscale_amount, out_channels=out_channels, output_device=output_device, allow_pair=allow_pair, accumulate_into=accumulate_into, group_limit=group_limit, execution_device=execution_device)
 
 
 class VAE:
@@ -393,22 +399,35 @@ class VAE:
             with vae_stage_capture(self, value, encode=False):
                 return float_tile(self.first_stage_model.decode(value), output_device, enabled=transfer_enabled)
 
-        allow_pair = None
+        group_limit = None
         if single_gpu_flag("remaining_experiments") and samples.ndim == 4 and self.device.type == "cuda":
-            from backend.nn.vae import IntegratedAutoencoderKL, AutoencoderKLFlux2
-            from backend.sampling.invariant_cache import cache_dependencies_safe
+            from backend.vae.placement.vae_phase_placement import native_vae_kind
+            from backend.memory.placement.placement_scope import applied_scope, excluded
+            from backend.memory.pressure.physical_vram import cuda_free_bytes
+            from backend.vae.tiling.vae_tile_policy import tile_group_capacity
             model = self.first_stage_model
-            if (type(model) in (IntegratedAutoencoderKL, AutoencoderKLFlux2)
-                    and not torch.cuda.is_current_stream_capturing()
-                    and cache_dependencies_safe(model)
-                    and all(p.device == self.device for p in model.parameters())
-                    and not any(getattr(m, "weight_function", None) or getattr(m, "bias_function", None)
-                                for m in model.modules())):
-                def allow_pair(tile):
-                    estimated = 2 * self.memory_used_decode(tile.shape, self.vae_dtype)
-                    return torch.cuda.mem_get_info(self.device)[0] >= 512 * 1024**2 + estimated
+            scope = applied_scope(model)
+            # A proved inactive encoder can remain on the CPU. Every active
+            # decode parameter must be resident, including Flux2 preprocessing.
+            if (native_vae_kind(self, samples, "remaining_experiments") in ("image", "qwen2d")
+                    and all(name.split(".")[0] in ("encoder", "quant_conv") for name, _ in scope)
+                    and all(p.device == self.device or excluded(scope, name)
+                            for name, p in model.named_parameters())
+                    and not any(getattr(m, "weight_scale", None) is not None for m in model.modules())):
+                def group_limit(tile):
+                    if memory_management.host_pressure_level():
+                        return 1
+                    input_bytes = tile.numel() * max(tile.element_size(), memory_management.dtype_size(self.vae_dtype))
+                    output_bytes = math.prod(round(v * self.upscale_ratio) for v in tile.shape[-2:]) * self.output_channels * 4
+                    per_tile = self.memory_used_decode(tile.shape, self.vae_dtype) + 2 * input_bytes + 2 * output_bytes
+                    cpu_output = torch.device(output_device).type == "cpu"
+                    host_cost = (input_bytes if tile.device.type == "cpu" else 0) + (output_bytes if cpu_output else 0)
+                    host_free = memory_management.get_free_memory(torch.device("cpu")) // 4 if host_cost else None
+                    return tile_group_capacity(cuda_free_bytes(self.device), per_tile,
+                                               margin=512 * 1024**2,
+                                               host_free=host_free, host_per_tile=host_cost)
         common = dict(upscale_amount=self.upscale_ratio, out_channels=self.output_channels,
-                      output_device = output_device, allow_pair=allow_pair)
+                      output_device=output_device, group_limit=group_limit, execution_device=self.device)
         first = tiled_scale(samples, decode_fn, tile_x // 2, tile_y * 2, overlap, **common)
         if single_gpu_flag("memory_safeguards"):
             from backend.vae.transfer.vae_stripes import stripe_execution_supported, same_output_device
@@ -424,12 +443,14 @@ class VAE:
                                     + tiled_scale(samples, decode_fn, tile_x * 2, tile_y // 2, overlap, **common)
                                     + tiled_scale(samples, decode_fn, tile_x, tile_y, overlap, **common)) / 3.0)
 
-    def decode_tiled_3d(self, samples, tile_t=999, tile_x=32, tile_y=32, overlap=(1, 8, 8), output_device=None):
+    def decode_tiled_3d(self, samples, tile_t=None, tile_x=32, tile_y=32, overlap=(1, 8, 8), output_device=None):
         output_device = self.output_device if output_device is None else output_device
+        # No implicit temporal subdivision of a causal sequence.
+        tile_t = max(2, samples.shape[2]) if tile_t is None else tile_t
         from backend.single_gpu_fastpaths import single_gpu_flag
         from backend.vae.tiling.vae_tile_transfer import float_tile, own_staged_tile, stage_decode_tiles
         transfer_enabled = single_gpu_flag("vae_host_tile_transfer")
-        staged = stage_decode_tiles(samples, self.device, self.vae_dtype, ((tile_t, tile_y, tile_x),),
+        staged = stage_decode_tiles(samples, self.device, self.vae_dtype, ((tile_t, tile_x, tile_y),),
                                     self.memory_used_decode, output_device, enabled = transfer_enabled)
         reused = staged is not samples
         samples = staged
@@ -464,8 +485,9 @@ class VAE:
             samples += tiled_scale(pixel_samples, encode_fn, tile_x // 2, tile_y * 2, overlap, **common)
         return samples.div_(3.0)
 
-    def encode_tiled_3d(self, samples, tile_t=9999, tile_x=512, tile_y=512, overlap=(1, 64, 64), output_device=None):
+    def encode_tiled_3d(self, samples, tile_t=None, tile_x=512, tile_y=512, overlap=(1, 64, 64), output_device=None):
         output_device = self.output_device if output_device is None else output_device
+        tile_t = max(2, samples.shape[2]) if tile_t is None else tile_t
         from backend.single_gpu_fastpaths import single_gpu_flag
         from backend.vae.tiling.vae_tile_transfer import float_tile
         transfer_enabled = single_gpu_flag("vae_host_tile_transfer")
@@ -642,7 +664,8 @@ class VAE:
     @vae_residency_request
     def decode_tiled(self, samples: torch.Tensor, tile_x: int = 64, tile_y: int = 64, overlap: int = 16, output_device=None, *, _adaptive=False):
         output_device = self.output_device if output_device is None else output_device
-        estimate = self._tile_estimate(samples, output_device, encode=False, tile_t=999 if self.is_wan else None)
+        estimate = self._tile_estimate(samples, output_device, encode=False,
+                                       tile_t=max(2, samples.shape[2]) if self.is_wan and samples.ndim == 5 else None)
         available = lambda: int(memory_management.get_free_memory(self.device) * 0.85)
         def prepare(x, y, o):
             memory_used = estimate(x, y) if estimate is not None else self.memory_used_decode(samples.shape, self.vae_dtype)
@@ -752,9 +775,9 @@ class VAE:
         if self.is_wan:
             if pixel_samples.ndim < 5:
                 pixel_samples = pixel_samples.movedim(1, 0).unsqueeze(0)
-            tile_t = self.upscale_ratio[0](9999)
             maximum = self.upscale_ratio[0](self.downscale_ratio[0](pixel_samples.shape[2]))
             pixel_samples = pixel_samples[:, :, :maximum]
+            tile_t = max(2, pixel_samples.shape[2])
 
         estimate = self._tile_estimate(pixel_samples, output_device, encode=True, tile_t=tile_t)
         available = lambda: int(memory_management.get_free_memory(self.device) * 0.85)

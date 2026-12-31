@@ -79,6 +79,8 @@ def is_device_allocation_oom(error, device):
 def is_cpu_cache_allocation_failure(error):
     """Recognize failure at an optional, known CPU-cache allocation site."""
     import torch
+    if fatal_cuda_error(error) or memory_error_kind(error) in ("cuda", "accelerator"):
+        return False
     # CPU torch.empty/clone may report a narrowly identified allocator error
     # as RuntimeError rather than torch.OutOfMemoryError.
     return (isinstance(error, (MemoryError, torch.OutOfMemoryError))
