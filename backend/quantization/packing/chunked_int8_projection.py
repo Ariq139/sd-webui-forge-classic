@@ -79,8 +79,9 @@ def try_chunked_int8(layer, x, weight, bias, *, input_act=None):
     margin = 512 * MIB
     if cuda_free_bytes(x.device) >= native_bytes + margin:
         return None
-    rows = projection_tile_rows(1, m, n, temporary_width, elem, mm.get_free_memory(x.device), margin)
-    if not rows or (m % rows and m % rows < 128):
+    rows = projection_tile_rows(1, m, n, temporary_width, elem, mm.get_free_memory(x.device),
+                                margin, minimum_tail=128)
+    if not rows:
         return None
     from comfy_kitchen import registry
     from comfy_kitchen.exceptions import NoCapableBackendError

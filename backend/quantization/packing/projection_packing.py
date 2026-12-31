@@ -23,20 +23,28 @@ def joined_rows_many(*parts):
     return first.as_strided((sum(t.shape[0] for t in parts), first.shape[1]), (first.shape[1], 1), 0)
 
 
-def coalesce_rows_many(*parts):
+def coalesce_rows_many(*parts, max_bytes=None):
     if joined_rows_many(*parts) is not None:
         return parts
     if len(parts) < 2 or any(type(t) is not torch.Tensor or t.ndim != 2 for t in parts):
         return None
     first = parts[0]
+    from backend.execution.workspace.compute_capacity import host_compute_capacity
+    budget = host_compute_capacity(MAX_PACK_BYTES) if max_bytes is None else max_bytes
     if (first.device.type != "cpu" or first.dtype != torch.int8
             or any(t.device != first.device or t.dtype != first.dtype or t.shape[1] != first.shape[1]
                    or not t.is_contiguous() or t.storage_offset() != 0 or not t.numel() or t.is_pinned()
                    or t.untyped_storage().nbytes() != t.numel() * t.element_size() for t in parts)
             or len({t.untyped_storage().data_ptr() for t in parts}) != len(parts)
-            or sum(t.numel() for t in parts) > MAX_PACK_BYTES):
+            or sum(t.numel() for t in parts) > budget):
         return None
-    return torch.cat(parts, dim=0).split([t.shape[0] for t in parts], dim=0)
+    try:
+        return torch.cat(parts, dim=0).split([t.shape[0] for t in parts], dim=0)
+    except (MemoryError, RuntimeError) as error:
+        from backend.memory.recovery.memory_errors import is_cpu_cache_allocation_failure
+        if not is_cpu_cache_allocation_failure(error):
+            raise
+        return None
 
 
 def joined_rows(a, b):
@@ -74,7 +82,10 @@ class ProjectionDestinations:
                 return None
             try:
                 self.buffer = self.source.new_empty(self.total)
-            except torch.cuda.OutOfMemoryError:
+            except torch.cuda.OutOfMemoryError as error:
+                from backend.memory.recovery.memory_errors import is_device_allocation_oom
+                if not is_device_allocation_oom(error, self.source.device):
+                    raise
                 self.enabled = False
                 return None
         self.used.add(module)

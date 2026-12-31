@@ -296,9 +296,18 @@ def _eager_linear_from_shared_rows(source, weight, weight_scale, bias, cache, qu
         if fused is not None:
             return fused
         m, n = q.shape[0], weight.shape[0]
-        chunks = bounded_int8_row_chunks(m, n)
-        if chunks is not None and torch.cuda.mem_get_info(source.device)[0] > 512 * 1024**2 + m * n * 4:
-            chunks = None
+        from backend.execution.workspace.compute_capacity import device_compute_capacity
+        from backend.memory.pressure.physical_vram import cuda_free_bytes
+        baseline = device_compute_capacity(source.device, 32 * 1024**2)
+        free = cuda_free_bytes(source.device)
+        # Charge the transpose and full FP output before choosing accumulator
+        # tiles. Keep the original full GEMM when its workspace fits.
+        spare = max(0, free - 512 * 1024**2 - weight.numel()*weight.element_size()
+                    - m*n*source.element_size())
+        chunk_budget = min(baseline, spare // 3)
+        chunks = (bounded_int8_row_chunks(m, n, max_bytes=chunk_budget)
+                  if free < 512 * 1024**2 + weight.numel()*weight.element_size()
+                     + m*n*(8+source.element_size()) else None)
         transposed = weight.T.contiguous()
         scales = weight_scale.to(device=source.device, dtype=torch.float32).reshape(1, -1)
         if chunks is not None:
@@ -311,9 +320,11 @@ def _eager_linear_from_shared_rows(source, weight, weight_scale, bias, cache, qu
             acc = matmul(q, transposed)
             # Keep the baseline's bounded conversion for a shape whose GEMM
             # cannot be partitioned with the required row alignment.
-            if m * n * 4 > 32 * 1024**2:
+            conversion_budget = min(baseline, max(0, cuda_free_bytes(source.device)
+                                    - 384 * 1024**2 - m*n*source.element_size()) // 3)
+            if m * n * 4 > max(n*4, conversion_budget):
                 output = torch.empty((m, n), device=source.device, dtype=source.dtype)
-                conversion_rows = max(1, 32 * 1024**2 // (n * 4))
+                conversion_rows = max(1, conversion_budget // (n * 4))
                 for start in range(0, m, conversion_rows):
                     end = min(m, start + conversion_rows)
                     output[start:end].copy_(_run(eager_int8_epilogue, acc[start:end], row_scale[start:end], scales, bias, source.dtype))

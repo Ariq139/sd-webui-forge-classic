@@ -325,7 +325,7 @@ def _try_packed(source, layers, flag, *, equal_width=False, contiguous_outputs=F
             return None
     reuse = cached = None
     if (not guarded and loras is None and rms_norm is None
-            and single_gpu_flag("experimental_memory_optimizations") and n * k <= 32 * 1024**2
+            and single_gpu_flag("experimental_memory_optimizations")
             and (raw is not None or direct)):
         from backend.quantization.packing.packed_projection_reuse import reuse_context
         reuse = reuse_context(source, layers, group)
@@ -334,7 +334,9 @@ def _try_packed(source, layers, flag, *, equal_width=False, contiguous_outputs=F
             cached = cache.get(key, stamp)
     if cached is not None:
         required -= n * k + n * 4 + (n * source.element_size() if first[3] is not None else 0)
-    if ((raw is None and not direct) or n * k > MAX_PACK_BYTES or source.shape[-1] != k or m <= 2
+    from backend.execution.workspace.compute_capacity import device_compute_capacity
+    if ((raw is None and not direct) or n * k > device_compute_capacity(source.device, MAX_PACK_BYTES)
+            or source.shape[-1] != k or m <= 2
             or source.dtype != first[0]._params.orig_dtype
             or torch.cuda.mem_get_info(source.device)[0] < 512 * 1024**2 + required):
         return None
@@ -367,7 +369,10 @@ def _try_packed(source, layers, flag, *, equal_width=False, contiguous_outputs=F
             weight = torch.empty((n, k), dtype=torch.int8, device=source.device)
             scale = torch.empty((n,), dtype=torch.float32, device=source.device)
             bias = None if first[3] is None else torch.empty((n,), dtype=source.dtype, device=source.device)
-        except torch.cuda.OutOfMemoryError:
+        except torch.cuda.OutOfMemoryError as error:
+            from backend.memory.recovery.memory_errors import is_device_allocation_oom
+            if not is_device_allocation_oom(error, source.device):
+                raise
             return None
         offset = 0
         try:

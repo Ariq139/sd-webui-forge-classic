@@ -87,7 +87,6 @@ def try_resident_mlp(module, x):
     # Tiling is a memory fallback, not a replacement for an admitted
     # full-size GEMM. This also avoids repeated small dispatches in batches.
     from backend import memory_management
-    from backend.memory.pressure.optional_memory_policy import use_bounded_workspace
     intermediate_bytes = count * layers[0].out_features * x.element_size()
     result_bytes = count * layers[-1].out_features * x.element_size()
     transfer_bytes = max(w.numel() * w.element_size() if w.device != x.device else 0 for w in weights)
@@ -100,7 +99,7 @@ def try_resident_mlp(module, x):
     if cuda_free_bytes(x.device) >= native + margin:
         return None
     rows = pressure_rows(count, native, fixed, 3 * layers[0].out_features * x.element_size(),
-                         memory_management.get_free_memory(x.device), margin)
+                         memory_management.get_free_memory(x.device), margin, min_savings=0)
     if not rows:
         return None
     try:
@@ -216,13 +215,13 @@ def try_bounded_lora(output, hidden, up, scale, *, owned_output=False):
     from backend.execution.workspace.compute_capacity import device_compute_capacity, affordable_rows
     from backend.memory.pressure.physical_vram import cuda_free_bytes
     capacity = device_compute_capacity(output.device, (64 if owned_output else 16) * 1024**2)
+    clone = 0 if owned_output else output.numel() * output.element_size()
     if batch_guard_active():
         from backend.execution.workspace.batch_runtime import batch_optional_allowance
-        budget = batch_optional_allowance(output.device, capacity)
+        available = batch_optional_allowance(output.device, capacity + clone) - clone
     else:
-        budget = max(0, min(capacity, cuda_free_bytes(output.device) - 512 * 1024**2))
-    if not owned_output:
-        budget -= output.numel() * output.element_size()
+        available = cuda_free_bytes(output.device) - 512 * 1024**2 - clone
+    budget = min(capacity, max(0, available))
     if count * row_bytes <= budget:
         return None
     rows = affordable_rows(count, row_bytes, budget)

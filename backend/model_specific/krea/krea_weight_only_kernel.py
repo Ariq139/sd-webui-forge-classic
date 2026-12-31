@@ -87,7 +87,7 @@ def _remember_failure(key):
 
 def launch(x, qdata, scale, bias):
     if (type(x) is not torch.Tensor or not x.is_cuda or x.dtype != torch.float32
-            or not x.is_contiguous() or x.requires_grad
+            or x.ndim < 2 or not x.is_contiguous() or x.requires_grad
             or torch.compiler.is_compiling() or torch.cuda.is_current_stream_capturing()):
         return None
     from backend.kernels.device_capability import triton_cuda_supported, gemm_index_geometry

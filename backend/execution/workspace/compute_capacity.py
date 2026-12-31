@@ -49,3 +49,17 @@ def pressure_rows(total, native, fixed, per_row, free, margin, *, alignment=1,
     available = min(free - margin - fixed, native - fixed - min_savings)
     return affordable_rows(total, per_row, available, alignment=alignment,
                            minimum=minimum, minimum_tail=minimum_tail)
+
+
+def host_compute_capacity(baseline):
+    """Retain an OS-visible host reserve when preparing optional CPU weights."""
+    try:
+        import psutil
+        from backend.memory.pressure.memory_pressure import windows_commit_headroom
+        memory = psutil.virtual_memory()
+        commit = windows_commit_headroom()
+        headroom = min(memory.available, commit) if commit is not None else memory.available
+        return min(scaled_compute_capacity(memory.total, baseline),
+                   max(0, int(headroom) - GIB))
+    except (ImportError, AttributeError, OSError, RuntimeError, ValueError):
+        return 0

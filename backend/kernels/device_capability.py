@@ -46,6 +46,6 @@ def gemm_index_geometry(m, n, k, *, bm=32, bn=32, int8=False, masked_n=False):
         return False
     padded_m, padded_n = grid_m * bm, grid_n * bn
     if (grid_m > INT32_MAX or grid_n > CUDA_GRID_Y_MAX
-            or max(padded_m*k, padded_n*k, padded_m*n) > INT32_MAX):
+            or max(padded_m*k, padded_n*k, padded_m*n + padded_n-n) > INT32_MAX):
         return False
     return not int8 or k <= INT32_MAX // (128 * 128)

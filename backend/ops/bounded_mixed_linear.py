@@ -194,8 +194,10 @@ def try_convrot_row_tiles(x, qdata, scale, bias, *, allow_safe=False, force=Fals
     per_row = max(1, 2 * k * x.element_size() + out // n)
     if available < per_row:
         return None
-    rows = min(n - 1, int(available) // per_row)
-    if rows <= 0:
+    rows = min(n, int(available) // per_row)
+    if rows == n and force:
+        rows = n // 2
+    if not 0 < rows < n:
         return None
     return retry_row_tiles(lambda count: convrot_row_tiles(x, qdata, scale, bias, count), rows,
                            lambda: memory_management.soft_empty_cache(force=True), device=x.device)

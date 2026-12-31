@@ -120,6 +120,7 @@ class ReplaySlot:
             self.key = key
             self.owner_refs = owners
         from backend.memory.pressure.physical_vram import cuda_free_bytes
+        from backend.memory.recovery.memory_errors import is_device_allocation_oom
         bound_warmup = self.partial_native_stage or self.conservative_warmup
         static_plan = None
         if self.graph is None:
@@ -158,7 +159,9 @@ class ReplaySlot:
                         if type(value) is torch.Tensor:
                             value.record_stream(self.stream)
                     result = invoke(values)
-            except torch.cuda.OutOfMemoryError:
+            except torch.cuda.OutOfMemoryError as error:
+                if not is_device_allocation_oom(error, device):
+                    raise
                 # No capture has started. The audited warmup owns its
                 # residuals; after draining, the ordinary call may retry.
                 pass
@@ -207,7 +210,9 @@ class ReplaySlot:
                         self.disable()
                         return None
                     self.graph = torch.cuda.CUDAGraph()
-                except torch.cuda.OutOfMemoryError:
+                except torch.cuda.OutOfMemoryError as error:
+                    if not is_device_allocation_oom(error, device):
+                        raise
                     # Static copies can fail before graph capture begins.
                     self.disable()
                     torch.cuda.empty_cache()
@@ -221,8 +226,8 @@ class ReplaySlot:
                 with torch.cuda.graph(self.graph, stream=self.stream):
                     try:
                         self.output = invoke(self.inputs)
-                    except torch.cuda.OutOfMemoryError:
-                        if not self.partial_native_stage:
+                    except torch.cuda.OutOfMemoryError as error:
+                        if not self.partial_native_stage or not is_device_allocation_oom(error, device):
                             raise
                         capture_oom = True
                 if capture_oom:
@@ -238,7 +243,9 @@ class ReplaySlot:
                 over_budget = False
             try:
                 result = clone_graph_output(self.output)
-            except torch.cuda.OutOfMemoryError:
+            except torch.cuda.OutOfMemoryError as error:
+                if not is_device_allocation_oom(error, device):
+                    raise
                 # Replay has already completed its logical work. Transfer
                 # ownership of the static result and retire the graph, rather
                 # than retrying the model or reusing an aliased output.
