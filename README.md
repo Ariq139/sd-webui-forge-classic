@@ -15,6 +15,8 @@ The name "Forge" is inspired by "Minecraft Forge". This project aims to become t
 
 "**Neo**" mainly serves as a continuation for the "`latest`" version of Forge, which was built on [Gradio](https://github.com/gradio-app/gradio) `4.40.0` before lllyasviel became too busy... Additionally, this fork is focused on optimization and usability, with the main goal of being able to run the latest popular models via an easy-to-use GUI.
 
+This repository extends [Haoming02's Forge Neo](https://github.com/Haoming02/sd-webui-forge-classic) with additional models, memory and inference improvements, and generation workflow features while retaining the upstream foundation.
+
 [Installation](#installation) · [Features](#features) · [Optimizations](#optimizations) · [Commandline](#commandline) · [Attention functions](#attention-functions) · [Removed features](#removed-features) · [Issues & requests](#issues--requests)
 
 ## Installation
@@ -22,7 +24,7 @@ The name "Forge" is inspired by "Minecraft Forge". This project aims to become t
 0. Install **[git](https://git-scm.com/downloads)**
 1. Clone the Repo
     ```bash
-    git clone https://github.com/Haoming02/sd-webui-forge-classic sd-webui-forge-neo --branch neo
+    git clone https://github.com/Ariq139/sd-webui-forge-classic sd-webui-forge-neo --branch neo
     ```
 
 2. Setup Python
@@ -52,6 +54,8 @@ The name "Forge" is inspired by "Minecraft Forge". This project aims to become t
 4. Launch the WebUI via `webui-user.bat`
 5. During the first launch, it will automatically install all the requirements
 6. Once the installation is finished, the WebUI will start in a browser automatically
+
+The bundled Windows and Linux user launch scripts opt into the experimental memory profile and optional AIMDO support. See [Commandline](#commandline) for how to change these settings or use the automatic profile instead.
 
 > [!Tip]
 > - For **AMD**, refer to <a href="https://github.com/CS1o/Stable-Diffusion-Info/wiki/Webui-Installation-Guides#amd-forge-neo-with-rocm"><ins>CS1o</ins> 's Guide</a>
@@ -136,6 +140,20 @@ The name "Forge" is inspired by "Minecraft Forge". This project aims to become t
 
 - [X] Support [Flux.2-Small-Decoder](https://huggingface.co/black-forest-labs/FLUX.2-small-decoder/blob/main/full_encoder_small_decoder.safetensors) & [Qwen2D VAE](https://huggingface.co/Anzhc/Qwen2D-VAE/blob/main/Qwen2D_VAE.safetensors)
 
+- [X] Support **Ideogram 4** through its native Diffusers pipeline
+    - text-to-image, prompt upsampling, sampler recipes and custom guidance schedules
+    - shared UI preset, dedicated page and [model instructions](docs/guides/IDEOGRAM4.md)
+- [X] Support **LTX-2.3** through its native Diffusers pipeline
+    - text-to-video, image-to-video, audio generation and optional PrunaVAED decoder
+    - full and distilled sampling, with optional two-stage latent upscaling/refinement using compatible local components
+    - shared UI preset, dedicated page and [video instructions](docs/guides/LTX_VIDEO.md)
+- [X] Extend supported quantized model loading
+    - native `awq_w4a16` layouts, additional packed INT8 execution and GGUF paths
+    - support compatible prequantized native Diffusers checkpoints and optional experimental NF4 quantization for the Ideogram/LTX pipelines
+
+> [!Note]
+> Ideogram and LTX use complete Diffusers model directories and their own pipeline options. Standard Forge checkpoint, sampler, module and extension controls do not all apply. Experimental on-load NF4 requires additional packages and compatible CUDA/offload settings.
+
 > [!Tip]
 > Check out [Download Models](https://github.com/Haoming02/sd-webui-forge-classic/wiki/Download-Models) for where to get each model and the accompanying modules
 
@@ -150,6 +168,10 @@ The name "Forge" is inspired by "Minecraft Forge". This project aims to become t
 - [X] Enforce Reference Resize
     - **Edit** models resize image inputs to 1 megapixel by default
     - adjust in **Settings/Stable Diffusion**
+
+- [X] Improve reference/edit workflows and model-aware controls
+    - selectable reference behavior, reference resize options and architecture-aware model detection
+    - include an in-app guide and [combined reference and video instructions](docs/guides/INSTRUCTIONS.md)
 
 ### Presets and interface
 
@@ -170,6 +192,26 @@ The name "Forge" is inspired by "Minecraft Forge". This project aims to become t
 - [X] Support video previews for ExtraNetworks
 - [X] Checkpoint cards now also apply preferred Text Encoder & VAE
 - [X] Automatically determine the optimal row count for `X/Y/Z Plot`
+
+- [X] Add a **VRAM Mode** selector in the main model controls
+    - Automatic / High VRAM / Normal VRAM / Low VRAM / No VRAM
+    - explicit launch overrides remain authoritative
+- [X] Improve model and preset management
+    - model-aware control visibility and synchronized native-pipeline settings
+    - remember checkpoint, external modules, weight-storage dtype and generation parameters
+- [X] Revamp Extra Networks
+    - compact list or thumbnail-card views, model-family categories and preset-aware ordering
+    - configurable Tree/Dirs browser, related-category auto-opening and filtering
+- [X] Improve Settings navigation and prompt-style editing
+    - searchable, collapsible settings pages and revised style dialogs
+- [X] Implement **workspace and generation result recovery**
+    - optional per-browser prompt, control and view persistence
+    - task-specific recovery after refresh or reconnect without automatically submitting a new job
+    - configurable result lifetime; recovery data remains bounded and server restart clears it
+- [X] Implement improved live results and mobile galleries
+    - selectable Haoming-style or Forge-style live results, with a separate completed-images gallery
+    - browse, inspect, save or send completed images; paginated result recovery for large galleries
+    - overall/current-batch progress, mobile-friendly controls and video playback
 
 ### Runtime and performance
 
@@ -195,6 +237,27 @@ The name "Forge" is inspired by "Minecraft Forge". This project aims to become t
     - reduce memory usage; reduce speed
     - see [Commandline](#by-neo)
 
+- [X] Implement **automatic performance profiles**
+    - select eligible optimizations according to device, model format, VRAM, host RAM and runtime capabilities
+    - optional experimental profile and automatic-performance opt-out; see [performance settings](docs/performance/single_gpu_performance.md)
+- [X] Implement unified adaptive CUDA OOM recovery
+    - shared checkpoint, placement and conditioning recovery with request-aware workspace budgeting
+    - bounded retries, VAE recovery and failed-job cleanup; no universal fixed reserve or silent precision reduction
+- [X] Support **AIMDO / Dynamic VRAM** (Experimental)
+    - native VBAR mapping for eligible CPU-offloaded weights, shared workspace admission and pressure-based reclamation
+    - optional package with real device feasibility checks and ordinary backend fallback when unsupported
+    - see [AIMDO documentation](docs/architecture/BATCH_E_AIMDO.md)
+- [X] Support optional multi-GPU execution
+    - separate text encoder and VAE devices, memory-aware replicas or model sharding
+    - experimental parallel CFG, adaptive parallel batch splitting and configurable placement
+- [X] Support FP8 VAE weight storage
+    - configurable E4M3FN or E5M2 storage while retaining the selected compute dtype
+- [X] Add native Diffusers pipeline memory and compute options
+    - model/group/sequential CPU offload, automatic VAE tiling, prompt embedding cache, selectable attention and optional denoiser compilation
+
+> [!Note]
+> These optimizations are individually guarded. Some are experimental, single-device only or limited to specific layouts and execution modes. Unsupported paths retain their existing fallbacks. Full hardware, numerical parity and performance validation is still in progress.
+
 ### Generation and image processing
 
 - [X] Implement RescaleCFG
@@ -217,6 +280,23 @@ The name "Forge" is inspired by "Minecraft Forge". This project aims to become t
 - [X] Support (short) videos in **Extras** tab
 - [X] Add support for `.avif`, `.heif`, and `.jxl` image formats
 
+- [X] Implement **[Prompt Randomizer Integrated](extensions-builtin/sd_forge_prompt_randomizer/README.md)**
+    - nested/weighted/numbered choices, local wildcards, dynamic wildcard paths and balanced or random seeded distributions
+    - support per-image prompt variations, style insertion with `{preset}`, and independent positive/negative/Hires prompts
+    - preserve resolved prompts and randomizer metadata for PNG Info and selected-image Hires/upscale reuse
+- [X] Implement **Generate forever**
+    - set Batch Count to `0` or use the Generate context menu
+    - stop after the current batch, keep bounded results and display generation progress
+- [X] Improve large-batch generation and output management
+    - memory-aware microbatching for eligible native workloads, compatible adapter grouping and aligned image/seed/source ordering
+    - configurable grid skipping, bounded/paginated grids and completed-image retention
+    - retain ordinary batch and callback behavior for unsupported scripts
+- [X] Extend native pipeline API support
+    - dedicated Ideogram and LTX generation, task interruption and native video result endpoints
+    - generation metadata, saved image/video outputs and preset integration
+- [X] Improve video export
+    - stream frames through FFmpeg instead of accumulating a second full frame buffer; support native video/audio workflows
+
 ### ControlNet and LoRA
 
 - [X] Update **LLLite** Controlnet
@@ -231,6 +311,14 @@ The name "Forge" is inspired by "Minecraft Forge". This project aims to become t
     - require **on-the-fly** LoRA
     - require syntax `<lora:name:[w1@t1, w2@t2, ...]>`
     - see [comment](https://github.com/Haoming02/sd-webui-forge-classic/issues/1439#issuecomment-5539099537) for example
+
+- [X] Extend LoRA Control and prompt-randomizer integration
+    - randomized adapter names, strengths and complete schedules from choices or wildcards
+    - split incompatible per-image adapter configurations into compatible batches
+    - restore scheduled strengths between passes, model changes, interruption and request exit
+- [X] Improve adapter compatibility and metadata
+    - model-aware key mapping, LoRA category detection and revision-aware activation reuse
+    - bounded native LoRA merging and optional additive LoHa/LoKr bypass for supported layouts
 
 ## Optimizations
 
@@ -249,6 +337,44 @@ The name "Forge" is inspired by "Minecraft Forge". This project aims to become t
 - [X] Update the implementation of LoRAs
 - [X] Improve inference speed
 - [X] Improve non-Nvidia support
+
+- [X] Improve automatic hardware and memory admission
+    - per-device capability checks, physical VRAM/host RAM and Windows commit accounting, adaptive transfer limits and optional allocator selection
+    - bounded host pinning, idle resource reclamation and memory-pressure-aware CPU/file-backed weight retention
+- [X] Reduce checkpoint loading memory and preparation overhead
+    - metadata-first safetensors planning, deferred/consuming component loading, read-once detection, ordered and bounded parallel reads
+    - preserve eligible packed GGUF storage, tile conversion/remapping and optionally read supported Linux checkpoints directly into GPU storage
+    - cache model-fit plans, file identities, hashes and LoRA key maps
+- [X] Improve model residency and transfer execution
+    - measured placement priorities, trace-guided plans, adaptive prefetch/lookahead, deferred demand pinning, reusable staging arenas and transfer-buffer pools
+    - retain audited CPU originals, reuse compatible packed projections and release cold weights/caches under pressure
+    - share transfer ownership, backing-storage alias checks and safe retirement across ordinary transfers and AIMDO
+- [X] Optimize text encoder memory and conditioning
+    - gather only requested dense and supported quantized/GGUF embedding rows, preserve storage/output dtype and skip unused encoder tails where eligible
+    - reuse tokenization, prompt prefixes, hidden states, conditioning and compatible projected features
+    - improve warm encoder placement, text batching and model-revision invalidation
+- [X] Optimize denoiser memory and inference
+    - share immutable conditioning, modulation, RoPE and eligible text/reference KV across denoising steps; use bounded host tiers where appropriate
+    - adaptive stage residency, bounded token/activation workspaces and earlier release of intermediate tensors
+    - optional native resident-block and fixed-address staged-weight CUDA graphs
+- [X] Improve attention and native compute
+    - native grouped-query attention, implicit causal masks, mixed-dtype alignment option and shape/device-aware attention selection
+    - packed QKV/MLP projections, shared activation quantization, native INT8 and GGUF kernels, bounded dequantization and tiled GEMM fallback
+    - optional fused normalization, rotary, pointwise and projection paths; preserve ordinary paths for unsupported layouts
+- [X] Improve native VAE memory and execution
+    - phase-selective encoder/decoder residency, guarded stage prefetch and temporal feature-cache lifetimes
+    - adaptive chunk/tile recovery, bounded overlap-stripe blending, asynchronous output transfer and direct CPU pixel conversion
+- [X] Improve adapter memory and execution
+    - tile dense/packed merge workspaces, reuse eligible merged weights, and evaluate compatible additive adapters in activation space
+    - keep scheduled/online adapter lifetimes and cache invalidation consistent
+- [X] Improve model and pipeline transitions
+    - coordinated cache cleanup and offload, strong ownership during retirement, safe incomplete-placement rollback and conservative CPU-initial checkpoint retry
+    - shared adaptive workspace accounting and allocation-error classification; distinguish host exhaustion and fatal device/context failures
+- [X] Improve native Ideogram/LTX execution
+    - bounded prompt caching, low-host-memory offload paths, model lifecycle cleanup and refinement workspace management
+
+> [!Tip]
+> For implementation details and validation boundaries, see the [automatic memory safeguards](docs/performance/automatic_memory_safeguards.md), [memory roadmap](docs/development/unified_memory_roadmap_progress.md) and [first-generation preparation diagnostics](docs/performance/preparation-performance.md). Performance depends on the workload and hardware; no universal speedup or OOM-free guarantee is claimed.
 
 ### Image processing and generation
 
@@ -270,6 +396,12 @@ The name "Forge" is inspired by "Minecraft Forge". This project aims to become t
 - [X] Update the implementation for `Soft Inpainting`
 - [X] Update the implementation for `MultiDiffusion`
 - [X] Update the implementation for `uni_pc` and `LCM` samplers
+
+- [X] Reduce large-batch host memory usage
+    - bounded latent/pixel retention, saved-image references instead of retaining decoded copies, and optional native denoiser/VAE co-residency when both fit
+    - bounded asynchronous PNG saving for eligible jobs and atomic file publication
+- [X] Reduce image and video output overhead
+    - reuse output buffers, stream video frames, cache bounded thumbnails and avoid redundant image copies
 
 ### Interface and workflow
 
@@ -309,6 +441,14 @@ The name "Forge" is inspired by "Minecraft Forge". This project aims to become t
     - improve tooltips
     - implement `Refiner CFG Scale`
 
+- [X] Optimize UI responsiveness and result delivery
+    - binary private previews, adaptive/background polling, optional CPU RGB preview decoding and bounded thumbnail caches
+    - avoid redundant DOM work, metadata parsing, token-counter requests and preview encoding
+    - shared Extra Networks indexes, cached file metadata and optional lazy loading of built-in pages
+- [X] Improve application scheduling and configuration
+    - fairer queue handoff, event-driven worker wakeup and fewer redundant allocator trims
+    - reduce repeated preset updates and identical configuration writes while preserving extension callbacks
+
 ### Installation and maintenance
 
 - [X] No longer `git` `clone` any repository on fresh install
@@ -338,6 +478,12 @@ The name "Forge" is inspired by "Minecraft Forge". This project aims to become t
 - [X] Update recommended Python to `3.13.15`
 - [X] many more... :tm:
 
+- [X] Update native pipeline dependencies and UI components
+    - Gradio 5.29, Diffusers 0.39, Transformers 5.14 and compatible supporting packages
+- [X] Restructure fork-specific implementations into subsystem packages
+    - preserve Haoming's original file locations and legacy imports for future upstream synchronization
+    - keep [architecture and module map](docs/architecture/module_map.md), guides and benchmark/diagnostic tools organized
+
 ## Commandline
 
 > These flags can be added after the `set COMMANDLINE_ARGS=` line in the `webui-user.bat` *(in the same line ; separate each flag with space)*
@@ -358,10 +504,28 @@ The name "Forge" is inspired by "Minecraft Forge". This project aims to become t
 
 #### Memory and allocation
 
-- `--cuda-malloc`: Improve memory allocation
-- `--cuda-stream`: Enable async weight offloading
-- `--pin-shared-memory`: Improve RAM utilization
-- `--expandable-segments`: Enable experimental PyTorch allocator *(may prevent `OutOfMemory` errors on certain platforms)*
+- `--experimental`: Enable additional guarded memory, transfer, graph and compute experiments
+    - `--experimental-performance` and `--experimental-comfy-memory` are compatibility aliases
+- `--disable-auto-performance`: Disable automatic performance admission for troubleshooting; remove `--experimental` when using this flag
+- `--cuda-allocator native|async|expandable`: Select an explicit CUDA allocator override
+- `--residency-plan PATH`: Use an optional trace-guided placement plan for the matching checkpoint
+- `--aimdo`: Enable optional AIMDO/VBAR weight residency
+    - requires an audited `comfy-aimdo` 0.6.x version (documented: 0.6.2), PyTorch 2.8+, CUDA 12.8+ and compatible single-device execution
+    - install the optional package in the Forge Python environment, for example `venv\Scripts\python.exe -m pip install comfy-aimdo==0.6.2` on Windows
+- `--cuda-malloc` and `--expandable-segments`: Legacy aliases for the async and expandable allocator choices
+- `--cuda-stream` and `--pin-shared-memory`: Legacy compatibility flags; automatic performance policy now manages streams and pinning
+
+The checked-in user launch scripts include `--experimental --aimdo --pynvml --cuda-allocator native` (plus `--uv` on Linux). Remove the two experimental opt-ins to use the established automatic profile without AIMDO. The optional package is not required for ordinary execution.
+
+- `--multi-gpu [CUDA_ID]`: Request a second GPU; automatically choose a compatible execution plan
+- `--multi-gpu-auto` / `--multi-gpu-sharding`: Select automatic planning or explicit model sharding
+- `--multi-gpu-split balanced_memory|prefer_primary`: Choose a split policy
+- `--parallel-cfg CUDA_ID` / `--parallel-batch CUDA_ID`: Experimental independent replica execution
+- `--parallel-batch-adaptive` / `--parallel-cfg-keep-resident`: Adaptive split and optional replica retention
+- `--text-enc-device DEVICE` / `--vae-device DEVICE`: Explicit component placement
+
+> [!Note]
+> Distributed execution is optional. Not every native optimization, quantization layout or model is compatible with multiple devices.
 
 #### Package installation
 
@@ -412,6 +576,12 @@ The name "Forge" is inspired by "Minecraft Forge". This project aims to become t
 - `--force-w4a8`: Always load `convrot_w4a4` models in `w4a8` format instead
     - improve quality
 
+- `--fp8_e4m3fn-vae` / `--fp8_e5m2-vae`: Select FP8 VAE weight storage without forcing FP8 compute
+- `--experimental-resident-stage-graphs`: Opt into additional resident-block CUDA graphs with `--experimental`
+- `--experimental-staged-weight-graphs`: Opt into bounded staged-weight graphs; requires both experimental and resident-stage-graph flags
+- `--experimental-complex-adapter-bypass`: Test factorized additive LoHa/LoKr execution with `--experimental`
+- `--experimental-gds-checkpoint`: Test optional direct Linux CUDA checkpoint reads with `--experimental` and compatible KvikIO/cuFile support
+
 #### Presets
 
 - `--disable-preset`: Remove the specified Preset(s) from the dropdown and editor
@@ -425,6 +595,8 @@ The name "Forge" is inspired by "Minecraft Forge". This project aims to become t
     - *might* speed up inference
 - `--pynvml`: Use the NVIDIA Management Library to determine the actual amount of free VRAM
     - prevent system freeze when running other programs
+
+- `--use-pytorch-cross-attention`: Explicitly prefer PyTorch attention instead of the optional attention packages
 
 ## Attention Functions
 
@@ -442,6 +614,8 @@ The name "Forge" is inspired by "Minecraft Forge". This project aims to become t
 3. `xformers`
 4. `PyTorch`
 5. `Basic`
+
+Explicit attention selections and compatible hardware/model-specific paths can override this order. Ideogram and LTX expose their own native attention selector.
 
 > [!Tip]
 > To skip a specific attention, add the respective disable arg such as `--disable-sage`
@@ -462,7 +636,8 @@ The name "Forge" is inspired by "Minecraft Forge". This project aims to become t
 - [X] Stealth Infotext
 - [X] `spandrel-extra-arches` Support
     - manually install the package to use `CodeFormer`
-- [X] `bitsandbytes` Support
+- [X] General Forge `bitsandbytes` Support
+    - optional NF4 support is limited to the separate native Diffusers pipelines
 - [X] `DirectML` Support
 - [ ] `Nunchaku` Support
 
