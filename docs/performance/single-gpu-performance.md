@@ -56,6 +56,14 @@ The common batch guard and activation-workspace state live in `backend/execution
 
 The stage-fitting planner accepts explicit eligible stage prefixes. With the experimental profile, fresh placement may improve packing for exact native models in the stage architecture registry, including non-Krea architectures. This requires immutable, unpatched native storage, no competing measured plan, and the existing callback/reference guards. Krea-specific phase feedback is retained. Cached geometry replays the same budget, scratch and candidate checks; unsupported models and existing measured plans keep their ordinary path.
 
+### Adaptive compute and hardware admission
+
+Projection, MLP, normalization and packed dense row tiling use estimated live workspace, output storage and activation reserves instead of fixed tile-byte or tile-count limits. Full native execution remains preferred when it fits. Alignment, legal final tiles and minimum workspace savings remain authoritative; retryable allocation failures reduce tiles without swallowing unrelated device failures. Invariant, shared INT8 and packed projection budgets retain their small-device baselines and can scale above 16 GiB of VRAM, subject to live headroom and competing transfer ownership. Optional CPU packing also respects available host memory and Windows commit headroom.
+
+Experimental packed Triton kernels check the executing device and matching CUDA compiler target rather than an SM86/SM89 allowlist. Signed index ranges, grid geometry, accumulator range, supported formats, alignment and kernel resource requirements still apply. Existing tuned tiles remain available for their measured device class; additional devices use the generic tile and existing compilation or numerical admission where applicable.
+
+Experimental resident stage graphs and staged-weight mirrors are enabled through component-local hardware policy, not retired switches. Contiguous native spans may grow with available graph and activation headroom rather than a two/three-stage ceiling. Only one graph pool is owned at a time, with existing source-identity, warmup, capture, replay and final-stage restrictions; staged mirrors additionally require transfer mode. The default profile does not enable these experimental graphs. New GPU architectures and workloads still require CUDA runtime, numerical and performance validation.
+
 ### Adaptive memory safeguards
 
 The minimum inference reserve keeps the established 0.8 GiB baseline and scales with device capacity above that baseline (1/64 of VRAM), in addition to configured reserved memory. Placement and replica admission also preserve the workload's actual workspace estimate; independent replicas use their own device's reserve.

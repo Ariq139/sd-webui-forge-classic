@@ -19,7 +19,7 @@ class ComponentPerformanceTests(unittest.TestCase):
             fp32_text_enc=True, fp32_vae=False)
         hw = dict(backend="cuda", capability=(8, 6), vram_bytes=8*1024**3,
                   ram_bytes=32*1024**3, gpu_count=2, stream_supported=True,
-                  flash_supported=True, pin_supported=True, cuda_kernels=True)
+                  flash_supported=True, pin_supported=True, cuda_kernels=True, graph_supported=True)
         configure_performance(args, **hw, device_key="cuda:0",
                               additional_devices={"cuda:1": hw})
         return args
@@ -35,6 +35,22 @@ class ComponentPerformanceTests(unittest.TestCase):
                 self.assertFalse(feature_value(args, "shared_activation_quantization"))
             self.assertTrue(feature_value(args, "shared_activation_quantization"))
         self.assertFalse(feature_value(args, "shared_activation_quantization"))
+
+    def test_experimental_graph_gates_follow_component(self):
+        args = self.make_args()
+        with component_scope("cuda:0", "denoiser"):
+            self.assertTrue(feature_value(args, "experimental_resident_stage_graphs"))
+            self.assertTrue(feature_value(args, "experimental_staged_weight_graphs"))
+        with component_scope("cuda:1", "text"):
+            self.assertFalse(feature_value(args, "experimental_resident_stage_graphs"))
+        with component_scope("cuda:0", "denoiser", "replica"):
+            self.assertFalse(feature_value(args, "experimental_resident_stage_graphs"))
+        args.experimental_performance = False
+        configure_performance(args, backend="cuda", capability=(8, 6), vram_bytes=8*1024**3,
+                              ram_bytes=32*1024**3, gpu_count=1, graph_supported=True, device_key="cuda:0")
+        with component_scope("cuda:0", "denoiser"):
+            self.assertFalse(feature_value(args, "experimental_resident_stage_graphs"))
+            self.assertFalse(feature_value(args, "experimental_staged_weight_graphs"))
 
     def test_execution_device_context_unwinds_with_profile(self):
         import torch

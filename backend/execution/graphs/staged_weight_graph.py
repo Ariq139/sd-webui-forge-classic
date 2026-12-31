@@ -10,9 +10,9 @@ MIB = 1024**2
 
 
 def enabled():
-    from backend.args import args
+    from backend.single_gpu_fastpaths import single_gpu_flag
     from backend.execution.stages.native_stage_graph import enabled as graph_enabled
-    return bool(getattr(args, "experimental_staged_weight_graphs", False) and graph_enabled())
+    return bool(single_gpu_flag("experimental_staged_weight_graphs") and graph_enabled())
 
 
 def stage_plan(block, x, budget):

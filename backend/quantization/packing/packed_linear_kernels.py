@@ -36,10 +36,10 @@ def supported_device(device):
 
 
 def launch_allowed(x):
-    return (type(x) is torch.Tensor and x.is_cuda and supported_device(x.device)
+    return (type(x) is torch.Tensor and x.is_cuda
             and x.is_contiguous() and not x.requires_grad and not torch.is_grad_enabled()
             and not torch.is_autocast_enabled(x.device.type) and not torch.compiler.is_compiling()
-            and not torch.cuda.is_current_stream_capturing())
+            and not torch.cuda.is_current_stream_capturing() and supported_device(x.device))
 
 
 def _launch(route, fn):

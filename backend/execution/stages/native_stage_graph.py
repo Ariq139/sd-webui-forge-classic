@@ -11,9 +11,8 @@ import torch
 
 
 def enabled():
-    from backend.args import args
     from backend.single_gpu_fastpaths import single_gpu_flag
-    return (getattr(args, "experimental_resident_stage_graphs", False)
+    return (single_gpu_flag("experimental_resident_stage_graphs")
             and single_gpu_flag("remaining_experiments"))
 
 

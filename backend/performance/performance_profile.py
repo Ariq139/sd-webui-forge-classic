@@ -23,6 +23,7 @@ _BOOLEAN_FIELDS = (
     "wan_decoder_residency", "wan_single_frame_conv2d", "vae_host_tile_transfer",
     "krea_norm_weight_cache", "krea_fit_packing", "stage_fit_packing", "krea_fit_text_fusion", "vae_phase_residency",
     "resident_weight_transfers", "experimental_memory_optimizations", "anima_shared_modulation",
+    "experimental_resident_stage_graphs", "experimental_staged_weight_graphs",
 )
 # Established non-JIT shortcuts. Promote on the NVIDIA Ampere+ class
 # used for the Krea/Anima stability report; retain native workload guards.
@@ -326,6 +327,8 @@ def _configure_device(args, *, backend, capability, vram_bytes, ram_bytes, gpu_c
         args.krea_text_weight_only_triton = bool(ampere_plus and triton_supported and not fp32)
         args.krea_txt2img_bounded_swiglu = bool(ampere_plus and cuda_kernels and not fp32)
         args.krea_txt2img_partial_graph = bool(ampere_plus and graph_supported and not fp32)
+        args.experimental_resident_stage_graphs = args.krea_txt2img_partial_graph
+        args.experimental_staged_weight_graphs = bool(args.experimental_resident_stage_graphs and transfer_mode)
         args.krea_reference_preparation = bool(ampere_plus and transfer_mode and not fp32)
         args.krea_streamed_int8 = bool(ampere_plus and cuda_kernels and transfer_mode and not fp32)
         args.krea_final_image_queries = bool(ampere_plus and not fp32)
