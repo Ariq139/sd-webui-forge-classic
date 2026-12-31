@@ -21,6 +21,16 @@ Use the model-specific download table before combining components. A filename
 match does not guarantee compatibility; a wrong VAE or text encoder can cause a
 state-dict/tensor mismatch or incorrect output.
 
+## Mobile tab navigation
+
+Under **Settings → UI Alternatives → Mobile tab navigation**, select
+**Overflow button** (default) or **Scroll**, then Apply settings. Overflow
+uses the native menu for tabs that do not fit; Scroll allows horizontal
+swipes across the tab strip. The preference applies to all native tab
+bars on narrow or touch-first devices, including nested img2img modes,
+resize and batch tabs, Extra Networks, and extension tabs. Desktop
+scrolling and the Settings category sidebar are unchanged.
+
 ## Straightforward img2img and inpainting
 
 1. Select a compatible image model and open **img2img**. Add a source image by

@@ -874,6 +874,25 @@ table.popup-table .link {
    visible tab. Unhide the original menu without clipping its popup. */
 .tab-wrapper.forge-scroll-tabs:not(.forge-scroll-tabs-ready) { overflow: visible; }
 .tab-wrapper.forge-scroll-tabs-ready > .overflow-menu { display: none !important; }
+/* Overflow mode uses Gradio's original measuring row, trigger, menu and
+   selected-tab behavior. Never clip the dropdown inside a scrolling wrapper. */
+.tab-wrapper.forge-overflow-tabs {
+    width: 100%; max-width: 100%; min-width: 0; overflow: visible !important;
+}
+.tab-wrapper.forge-overflow-tabs > .tab-container[role="tablist"] { min-width: 0; }
+.tab-wrapper > .overflow-menu > .overflow-dropdown > button.forge-hidden-overflow-tab {
+    display: none !important;
+}
+@media (max-width: 700px), (pointer: coarse) {
+    .tab-wrapper.forge-overflow-tabs > .overflow-menu > button { min-height: 40px; min-width: 40px; }
+    .tab-wrapper.forge-overflow-tabs > .overflow-menu > .overflow-dropdown {
+        max-width: min(90vw, 24rem); max-height: 65dvh; overflow-y: auto;
+        overscroll-behavior: contain;
+    }
+    .tab-wrapper.forge-overflow-tabs > .overflow-menu > .overflow-dropdown > button {
+        min-height: 40px; white-space: normal; overflow-wrap: anywhere;
+    }
+}
 @media (max-width: 700px) {
     .tab-wrapper.forge-scroll-tabs > .tab-container[role="tablist"] { overflow: visible !important; }
 }

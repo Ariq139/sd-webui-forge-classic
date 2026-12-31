@@ -92,9 +92,13 @@ function forgeClickTabButton(containerId, tabId, fallbackLabel) {
         `:scope > .tab-wrapper > .tab-container[role='tablist'] > button[data-tab-id="${tabId}"]`);
     const overflow = Array.from(tabs.querySelectorAll(
         ":scope > .tab-wrapper > .overflow-menu > .overflow-dropdown > button")).find(button =>
+        button.getAttribute("data-tab-id") === tabId ||
         button.textContent?.trim().toLowerCase() === fallbackLabel?.toLowerCase());
-    const button = native || overflow;
-    if (!button || button.disabled) return false;
+    const allowed = button => button && !button.disabled && !button.hidden &&
+        button.getAttribute("aria-disabled") !== "true" &&
+        !button.classList.contains("forge-hidden-overflow-tab") && button.style.display !== "none";
+    const button = allowed(native) ? native : allowed(overflow) ? overflow : null;
+    if (!button) return false;
     button.click();
     return true;
 }
@@ -147,7 +151,13 @@ function switch_to_extras() {
 }
 
 function get_tab_index(tabId) {
-    const buttons = gradioApp().getElementById(tabId).querySelectorAll(".tab-wrapper > .tab-container[role='tablist'] > button[role='tab']");
+    const known = {mode_img2img: forgeImg2imgModes, img2img_tabs_resize: ["to", "by"],
+                   img2img_batch_source: ["batch_upload", "batch_from_dir"]};
+    if (known[tabId]) {
+        const index = known[tabId].indexOf(forgeSelectedTabId(tabId));
+        if (index >= 0) return index;
+    }
+    const buttons = gradioApp().getElementById(tabId)?.querySelectorAll(":scope > .tab-wrapper > .tab-container[role='tablist'] > button[role='tab']") || [];
     for (let i = 0; i < buttons.length; i++) {
         if (buttons[i].classList.contains("selected")) {
             return i;
@@ -160,12 +170,14 @@ function get_tab_index(tabId) {
 // select-event outputs may still be waiting in its event queue.
 function forgeSelectedTabId(containerId) {
     const tabs = gradioApp().getElementById(containerId);
-    const selected = tabs?.querySelector(":scope > .tab-wrapper > .tab-container[role='tablist'] > button[aria-selected='true']");
+    const selected = tabs?.querySelector(":scope > .tab-wrapper > .tab-container[role='tablist'] > button[aria-selected='true'], :scope > .tab-wrapper > .tab-container[role='tablist'] > button.selected");
     const id = selected?.getAttribute("data-tab-id");
     if (id) return id;
     // Gradio's overflow entries do not expose data-tab-id. The selected
     // native panel still has its explicit elem_id even in that fallback.
-    const panel = tabs?.querySelector(":scope > .tabitem:not([style*='display: none'])");
+    const panels = tabs?.querySelectorAll(":scope > .tabitem, :scope > .tab-wrapper > .tabitem") || [];
+    const panel = Array.from(panels).find(item => !item.hidden &&
+        getComputedStyle(item).display !== "none" && item.getClientRects().length);
     const ids = {
         img2img_img2img_tab:"img2img_image", img2img_img2img_sketch_tab:"img2img_sketch",
         img2img_inpaint_tab:"inpaint", img2img_inpaint_sketch_tab:"inpaint_sketch",
@@ -882,111 +894,6 @@ window.addEventListener("pagehide", () => {
     for (const gallery of Object.values(completedGalleries)) gallery.pause();
 });
 
-const forgeTabWidths = new WeakMap();
-const forgeTabSelections = new WeakMap();
-const forgeTabObservers = new WeakMap();
-
-function forgeObserveScrollableTab(wrapper, measure, nav) {
-    const previous = forgeTabObservers.get(wrapper);
-    if (previous?.measure === measure && previous.nav === nav) return;
-    previous?.selection.disconnect();
-    previous?.size?.disconnect();
-    // Svelte can update the selected tab using attributes only. Legacy
-    // onUiUpdate observes childList, so a programmatic selection otherwise
-    // remains offscreen until the next click or resize.
-    const selection = new MutationObserver(forgeScheduleScrollableTabs);
-    selection.observe(nav, {subtree:true, attributes:true, attributeFilter:["aria-selected"]});
-    const size = typeof ResizeObserver === "function" ? new ResizeObserver(forgeScheduleScrollableTabs) : null;
-    size?.observe(wrapper);
-    size?.observe(measure);
-    forgeTabObservers.set(wrapper, {measure, nav, selection, size});
-}
-let forgeTabScrollScheduled = false;
-let forgeTabResizeScheduled = false;
-function forgeRequestTabRemeasure() {
-    if (forgeTabResizeScheduled) return;
-    forgeTabResizeScheduled = true;
-    requestAnimationFrame(() => {
-        forgeTabResizeScheduled = false;
-        window.dispatchEvent(new Event("resize"));
-    });
-}
-
-function forgeSyncScrollableTabs() {
-    const root = gradioApp();
-    // Every native Gradio tab bar, including nested generation/Extra
-    // Networks tabs. Only the Settings page's custom sidebar is exempt.
-    for (const wrapper of root.querySelectorAll(".tab-wrapper")) {
-        if (wrapper.parentElement?.id === "settings") continue;
-        const measure = wrapper.querySelector(":scope > .tab-container.visually-hidden");
-        const nav = wrapper.querySelector(":scope > .tab-container[role='tablist']");
-        if (!measure || !nav || !wrapper.getClientRects().length) continue;
-        wrapper.classList.add("forge-scroll-tabs");
-        forgeObserveScrollableTab(wrapper, measure, nav);
-        const buttons = Array.from(measure.children).filter(button =>
-            button.matches("button") && button.getClientRects().length);
-        // Make the real row wide enough for Gradio's own overflow
-        // calculation (it uses a strict less-than boundary). All real
-        // buttons retain native click handlers, IDs, disabled states and ARIA.
-        const measured = Math.ceil(measure.getBoundingClientRect().width) + 4;
-        if (measured > 4 && forgeTabWidths.get(wrapper) !== measured) {
-            forgeTabWidths.set(wrapper, measured);
-            wrapper.style.setProperty("--forge-tab-content-width", measured + "px");
-            forgeRequestTabRemeasure();
-        }
-        const actual = Array.from(nav.querySelectorAll(":scope > button[role='tab']"))
-            .filter(button => button.getClientRects().length);
-        const ready = buttons.length > 0 && actual.length >= buttons.length;
-        wrapper.classList.toggle("forge-scroll-tabs-ready", ready);
-        if (!ready) {
-            // Preserve preset visibility in Gradio's fallback menu.
-            if (wrapper.parentElement.id === "tabs") {
-                const preset = root.querySelector("#forge_preset_architecture [data-forge-architecture]")?.dataset.forgeArchitecture;
-                const presets = {"LTX Video":"ltx2", "Ideogram 4":"ideogram"};
-                for (const button of wrapper.querySelectorAll(":scope > .overflow-menu > .overflow-dropdown > button")) {
-                    const required = presets[button.textContent.trim()];
-                    if (required && preset) {
-                        const display = required === preset ? "" : "none";
-                        if (button.style.display !== display) button.style.display = display;
-                    }
-                }
-            }
-            continue;
-        }
-        const selected = nav.querySelector(":scope > button[aria-selected='true']");
-        const previous = forgeTabSelections.get(wrapper);
-        if (selected && (previous?.selected !== selected || previous?.width !== wrapper.clientWidth)) {
-            forgeTabSelections.set(wrapper, {selected, width:wrapper.clientWidth});
-            const bounds = wrapper.getBoundingClientRect(), rect = selected.getBoundingClientRect();
-            if (rect.left < bounds.left) wrapper.scrollLeft -= bounds.left-rect.left;
-            else if (rect.right > bounds.right) wrapper.scrollLeft += rect.right-bounds.right;
-        }
-    }
-}
-
-function forgeScheduleScrollableTabs() {
-    if (forgeTabScrollScheduled) return;
-    forgeTabScrollScheduled = true;
-    requestAnimationFrame(() => {
-        forgeTabScrollScheduled = false;
-        forgeSyncScrollableTabs();
-    });
-}
-
-window.addEventListener("resize", forgeScheduleScrollableTabs);
-window.addEventListener("forge-scripts-ready", forgeScheduleScrollableTabs);
-if (typeof onUiUpdate === "function") onUiUpdate(records => {
-    if (forgeUiMutationTouches(records, ".tab-wrapper, #forge_preset_architecture")) forgeScheduleScrollableTabs();
-});
-if (typeof onUiLoaded === "function") onUiLoaded(forgeScheduleScrollableTabs);
-if (typeof onUiTabChange === "function") onUiTabChange(forgeScheduleScrollableTabs);
-document.addEventListener("click", event => {
-    if (event.target?.closest?.(".tab-wrapper button")) forgeScheduleScrollableTabs();
-}, true);
-document.addEventListener("change", event => {
-    if (event.target?.closest?.("#forge_ui_preset")) forgeScheduleScrollableTabs();
-}, true);
-document.fonts?.ready.then(forgeScheduleScrollableTabs);
 
 /**
  * Configure the width and height elements on `tabname` to accept
