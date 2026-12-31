@@ -52,7 +52,8 @@ LTX2_MODEL_DEFAULT = "diffusers/LTX-2.3-Diffusers"
 IDEOGRAM_MODEL_DEFAULT = "ideogram-ai/ideogram-v4"
 NATIVE_PIPELINE_PRESETS = {PresetArch.ltx2.name, PresetArch.ideogram.name}
 NATIVE_TAB_PRESETS = {"ltx_video": PresetArch.ltx2.name, "ideogram": PresetArch.ideogram.name}
-PRESET_TAB_IDS = {*NATIVE_TAB_PRESETS, "txt2img", "img2img", "img2img_batch"}
+MASK_TABS = {"img2img_inpaint", "img2img_inpaint_sketch", "img2img_inpaint_upload"}
+PRESET_TAB_IDS = {*NATIVE_TAB_PRESETS, *MASK_TABS, "txt2img", "img2img", "img2img_batch"}
 
 
 def register_native_tab(tab_id: str, tab: gr.TabItem):
@@ -66,6 +67,8 @@ def preset_tab_visible(tab_id: str, preset: str) -> bool:
         return get_capabilities(preset)["img2img"]
     if tab_id == "img2img_batch":
         return get_capabilities(preset)["img2img_batch_tab"]
+    if tab_id in MASK_TABS:
+        return preset != PresetArch.ltx2.name and get_capabilities(preset)["img2img"]
     expected_preset = NATIVE_TAB_PRESETS.get(tab_id)
     return expected_preset is None or expected_preset == preset
 
@@ -639,6 +642,7 @@ def forge_main_entry():
         "height": get_a1111_ui_component("txt2img", "hr_resize_y"),
     }
     preset_arch_marker = gr.HTML("", elem_id="forge_preset_architecture", elem_classes=["forge-workspace-hidden"])
+    from modules.interface import ui_generation_workflow
     output_targets = [
         ui_checkpoint,
         ui_vae,
@@ -672,6 +676,7 @@ def forge_main_entry():
         ui_txt2img_batch_count,
         ui_img2img_batch_count,
         *[component for component in hires_preset_fields.values() if component is not None],
+        *ui_generation_workflow.preset_components(),
         preset_arch_marker,
     ]
 
@@ -684,6 +689,10 @@ def forge_main_entry():
             if component is not None:
                 value = getattr(hires, field)
                 updates.append(gr.update(value=value) if checkpoint is None and value else gr.skip())
+        defaults = _presets[selected_preset_name()]
+        cadence = defaults.fps or _default_presets[preset].fps or 0
+        selected = checkpoint or getattr(shared.opts, f"forge_checkpoint_{preset}", "")
+        updates.extend(ui_generation_workflow.preset_updates(preset, cadence, get_capabilities(preset, selected)))
         updates.append(f'<span data-forge-architecture="{html.escape(preset, quote=True)}"></span>')
         return updates
 
@@ -827,12 +836,12 @@ def on_preset_change(preset: str, checkpoint_override: str | None = None, *, app
     }
     cfg2 = "dcfg" if is_flux else "shift"
 
-    if (fps := defaults.fps or _default_presets[preset].fps) > 1:
-        max_frames = fps * (30 if preset == PresetArch.ltx2.name else 15) + 1
-        min_frames = 9 if preset == PresetArch.ltx2.name else 1
-        batch_args_t2i = {"minimum": min_frames, "maximum": max_frames, "step": 8 if preset == PresetArch.ltx2.name else fps, "label": "Frames", "value": defaults.t2i.batch_size}
+    from modules.generation.video_workflow import frame_range
+    if geometry := frame_range(preset, defaults.fps or _default_presets[preset].fps or 0):
+        minimum, maximum, step = geometry
+        batch_args_t2i = {"minimum": minimum, "maximum": maximum, "step": step, "label": "Frames", "info": "Frame count, including the first frame. Use clip-length shortcuts below.", "value": defaults.t2i.batch_size}
     else:
-        batch_args_t2i = {"minimum": 1, "maximum": 8, "step": 1, "label": "Batch Size", "value": defaults.t2i.batch_size}
+        batch_args_t2i = {"minimum": 1, "maximum": 8, "step": 1, "label": "Batch Size", "info": None, "value": defaults.t2i.batch_size}
 
     batch_args_i2i = batch_args_t2i.copy()
     batch_args_i2i["value"] = defaults.i2i.batch_size

@@ -734,7 +734,7 @@ def create_ui():
         model_path = gr.Textbox(value=_model_path(), visible=False)
         prunavaed_path = gr.Textbox(value=_prunavaed_value() or "", visible=False)
 
-        with gr.Row():
+        with gr.Accordion("Performance and memory", open=False), gr.Row():
             offload = gr.Radio(OFFLOAD_CHOICES, value=_option("ltx2_offload", "model"), label="CPU offload")
             attention_backend = gr.Dropdown(ATTENTION_BACKEND_CHOICES, value=_option("ltx2_attention_backend", "automatic"), label="Attention backend")
             precision = gr.Radio(["automatic", "bfloat16", "float16"], value=_option("ltx2_precision", "automatic"), label="Precision")
@@ -745,9 +745,10 @@ def create_ui():
 
         with gr.Row():
             with gr.Column(scale=3):
-                prompt = gr.Textbox(label="Prompt", lines=5)
+                gr.Markdown("**1. Describe the clip** · Include movement and camera direction. **2. Add a starting image for image-to-video**, or leave it empty for text-to-video.")
+                prompt = gr.Textbox(label="Prompt", lines=5, placeholder="Describe the subject, action, scene and camera motion.")
                 negative_prompt = gr.Textbox(label="Negative prompt", lines=3)
-                image = gr.Image(label="Image condition (optional)", type="pil")
+                image = gr.Image(label="Starting image (optional)", type="pil")
             with gr.Column(scale=1, min_width=180):
                 generate_button = gr.Button("Generate", variant="primary")
                 with gr.Row():
@@ -762,6 +763,9 @@ def create_ui():
                     height = gr.Number(value=_option("ltx2_t2i_height", 512), minimum=64, maximum=2048, step=32, label="Height")
                     frames = gr.Number(value=_option("ltx2_t2i_batch_size", 121), minimum=9, maximum=241, step=8, label="Frames")
                     fps = gr.Number(value=_option("ltx2_fps", 24), minimum=1, maximum=60, step=1, label="FPS")
+                from modules.interface.ui_generation_workflow import build_direct_video
+                build_direct_video(frames, fps, save_frames=lambda value: _save_option("ltx2_t2i_batch_size", value))
+                gr.Markdown("**3. Generate** · Set the length, resolution and sampling settings, then use Generate. Advanced LTX workflows remain below.")
                 with gr.Row():
                     steps = gr.Number(value=_option("ltx2_t2i_step", 30), minimum=1, maximum=100, step=1, label="Sampling steps")
                     guidance = gr.Number(value=_option("ltx2_t2i_cfg", 3.0), minimum=0, maximum=20, step=0.1, label="CFG scale")
