@@ -246,7 +246,7 @@ def quantize_shared_activation(source, reshaped, layout, scale, quantize):
 @lru_cache(maxsize=1)
 def _eager_int8_backend():
     # Audited: int8_linear, quantize_int8_rowwise, _int8_matmul_accumulate
-    # and _int8_mm_n_alignment have identical bodies in .40, .43 and .44.
+    # and _int8_mm_n_alignment retain the audited bodies in .40, .43-.45.
     # Native shared rows also pass through this discovery gate.
     from backend.quantization.layouts.kitchen_compat import native_abi_enabled
     if not native_abi_enabled():

@@ -24,7 +24,7 @@ from modules import (
     ui_common,
 )
 from modules_forge.presets import Preset, PresetArch, get_capabilities, load_presets, reset_registration
-from modules.generation.video_workflow import frame_range, video_geometry, legacy_video_controls
+from modules.generation.video_workflow import frame_range, video_geometry, legacy_video_controls, batch_slider_args
 from modules_forge.native.native_models import compatible_model_directories, is_compatible_model, select_model_path
 
 logger = logging.getLogger("ui_models")
@@ -850,14 +850,8 @@ def on_preset_change(preset: str, checkpoint_override: str | None = None, *, app
     legacy_video = legacy_video_controls(preset, shared.opts)
     dedicated_video = video_geometry(preset) is not None and not legacy_video
     geometry = frame_range(preset, defaults.fps or _default_presets[preset].fps or 0) if legacy_video else None
-    if geometry:
-        minimum, maximum, step = geometry
-        batch_args_t2i = {"minimum": minimum, "maximum": maximum, "step": step, "label": "Frames", "info": "Frame count, including the first frame. Use the duration field below or the dedicated Video tab.", "value": defaults.t2i.batch_size}
-    else:
-        batch_args_t2i = {"minimum": 1, "maximum": 8, "step": 1, "label": "Batch Size", "info": None, "value": defaults.t2i.batch_size}
-
-    batch_args_i2i = batch_args_t2i.copy()
-    batch_args_i2i["value"] = defaults.i2i.batch_size
+    batch_args_t2i = batch_slider_args(geometry, defaults.t2i.batch_size)
+    batch_args_i2i = batch_slider_args(geometry, defaults.i2i.batch_size)
     if dedicated_video:
         for frame_args in (batch_args_t2i, batch_args_i2i):
             frame_args["value"] = 1

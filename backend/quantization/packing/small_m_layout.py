@@ -75,8 +75,8 @@ def try_small_m_linear(layer, x):
             or torch.nn.functional.linear is not _NATIVE_TORCH_LINEAR
             or weights_manual_cast is not _NATIVE_WEIGHTS_MANUAL_CAST):
         return None
-    from backend.quantization.layouts.kitchen_compat import installed_release, native_abi_enabled
-    if installed_release() not in ("0.2.43", "0.2.44") or not native_abi_enabled():
+    from backend.quantization.layouts.kitchen_compat import resident_abi_enabled
+    if not resident_abi_enabled():
         return None
     from comfy_kitchen import registry
     if (not registry.is_available("cuda")

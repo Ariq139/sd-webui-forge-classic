@@ -35,6 +35,12 @@ def main():
 
         exit(0)
 
+    # Select the allocator before environment preparation or dependency
+    # imports can load PyTorch's native CUDA allocator.
+    from backend.args import args as backend_args
+    from modules_forge.cuda_malloc import configure_cuda_allocator
+
+    configure_cuda_allocator(backend_args)
     launch_utils.verify_version()
 
     launch_utils.startup_timer.record("initial startup")

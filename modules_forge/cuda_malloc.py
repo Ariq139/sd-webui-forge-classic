@@ -3,6 +3,9 @@
 import importlib.util
 import os.path
 import subprocess
+import warnings
+
+from modules_forge.allocator_config import apply_allocator_environment
 
 
 def get_gpu_names() -> set[str]:
@@ -29,43 +32,43 @@ def cuda_malloc_supported() -> bool:
     return True
 
 
-try:
-    torch_spec = importlib.util.find_spec("torch")
-    for folder in torch_spec.submodule_search_locations:
-        ver_file = os.path.join(folder, "version.py")
-        if os.path.isfile(ver_file):
-            spec = importlib.util.spec_from_file_location("torch_version_import", ver_file)
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
-            version = module.__version__
-except Exception:
-    version = ""
+def get_torch_version() -> str:
+    # Read version metadata lazily: the launcher may still need to install
+    # torch. Do not import the package or load its CUDA libraries here.
+    try:
+        torch_spec = importlib.util.find_spec("torch")
+        for folder in torch_spec.submodule_search_locations:
+            ver_file = os.path.join(folder, "version.py")
+            if os.path.isfile(ver_file):
+                spec = importlib.util.spec_from_file_location("torch_version_import", ver_file)
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                return str(module.__version__)
+    except Exception:
+        pass
+    return ""
+
+
+def configure_cuda_allocator(args):
+    if getattr(args, "cpu", False):
+        return
+    mode = args.cuda_allocator
+    # The default is no override; an explicit native selection is different.
+    if mode == "native" and not getattr(args, "_explicit_cuda_allocator", False):
+        return
+    if mode == "async" and not cuda_malloc_supported():
+        warnings.warn("CUDA async allocator is unsupported on this GPU; using native.", RuntimeWarning)
+        mode = "native"
+    apply_allocator_environment(mode)
+    args.cuda_allocator = mode
+    args.cuda_malloc = mode == "async"
+    args.expandable_segments = mode == "expandable"
 
 
 def try_cuda_malloc():
-    if not cuda_malloc_supported():
-        return
-
-    env_var = os.environ.get("PYTORCH_CUDA_ALLOC_CONF", None)
-
-    if env_var is None:
-        env_var = "backend:cudaMallocAsync"
-    else:
-        env_var += ",backend:cudaMallocAsync"
-
-    os.environ["PYTORCH_CUDA_ALLOC_CONF"] = env_var
+    if cuda_malloc_supported():
+        apply_allocator_environment("async")
 
 
 def try_expandable_segments():
-    env_var = os.environ.get("PYTORCH_ALLOC_CONF", None)
-
-    if env_var is None:
-        env_var = "expandable_segments:True"
-    else:
-        env_var += ",expandable_segments:True"
-
-    os.environ["PYTORCH_ALLOC_CONF"] = env_var
-
-
-def get_torch_version() -> str:
-    return str(version)
+    apply_allocator_environment("expandable")

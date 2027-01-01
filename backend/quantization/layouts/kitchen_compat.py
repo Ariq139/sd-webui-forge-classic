@@ -1,13 +1,15 @@
 """Audited Comfy-Kitchen contracts, not an unrestricted minimum version.
 
-0.2.43 and 0.2.44 have the same native row producer and CUTLASS call
+0.2.43 through 0.2.45 retain the native row producer and CUTLASS call
 signatures used here as 0.2.40, but introduce resident-only metadata.
-Newly re-enabled fast paths stay experimental until device validation.
+0.2.45 retains the .44 packed-layout and small-M interfaces. Newly
+re-enabled fast paths stay experimental until device validation.
 """
 from functools import lru_cache
 from importlib.metadata import PackageNotFoundError, version
 
-AUDITED_RELEASES = frozenset(("0.2.40", "0.2.43", "0.2.44"))
+AUDITED_RELEASES = frozenset(("0.2.40", "0.2.43", "0.2.44", "0.2.45"))
+AUDITED_RESIDENT_RELEASES = AUDITED_RELEASES - {"0.2.40"}
 
 
 @lru_cache(maxsize=1)
@@ -28,6 +30,10 @@ def native_abi_enabled():
         getattr(args, "experimental_performance", False)
         and not getattr(args, "disable_auto_performance", False)
         and not getattr(args, "deterministic", False)))
+
+
+def resident_abi_enabled():
+    return native_abi_enabled() and installed_release() in AUDITED_RESIDENT_RELEASES
 
 
 def canonical_int8_params(params):

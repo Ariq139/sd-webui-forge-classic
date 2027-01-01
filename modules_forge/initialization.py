@@ -32,24 +32,16 @@ def initialize_forge():
         os.environ["CUDA_VISIBLE_DEVICES"] = str(args.gpu_device_id)
         print("Set device to:", args.gpu_device_id)
 
-    from modules_forge.cuda_malloc import (
-        get_torch_version,
-        try_cuda_malloc,
-        try_expandable_segments,
-    )
+    from modules_forge.cuda_malloc import configure_cuda_allocator, get_torch_version
+
+    # Idempotent for launch.py; also covers direct initialization callers.
+    configure_cuda_allocator(args)
+    startup_timer.record("cuda allocator configuration")
 
     if "rocm" in get_torch_version():
         # https://github.com/Comfy-Org/ComfyUI/blob/v0.10.0/main.py
         os.environ["TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL"] = "1"
         os.environ["OCL_SET_SVM_SIZE"] = "262144"
-
-    if args.cuda_malloc:
-        try_cuda_malloc()
-        startup_timer.record("cuda_malloc")
-
-    if args.expandable_segments:
-        try_expandable_segments()
-        startup_timer.record("expandable_segments")
 
     from backend import aimdo_runtime
 

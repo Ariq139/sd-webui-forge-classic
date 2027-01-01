@@ -140,3 +140,14 @@ def select_video_inputs(architecture, mode, first, last):
     if first is None and last is None:
         raise ValueError("Add at least one frame for Image to video.")
     return first, last
+
+
+def batch_slider_args(geometry, value):
+    """Full slider schema for each preset transition, including cleared help."""
+    if geometry is not None:
+        minimum, maximum, step = geometry
+        return dict(minimum=minimum, maximum=maximum, step=step, label="Frames",
+                    info="Frame count, including the first frame. Use the duration field below or the dedicated Video tab.", value=value)
+    # Gradio strips None-valued properties from gr.update, which would retain
+    # the old frame-count help even when the label changes to Batch Size.
+    return dict(minimum=1, maximum=8, step=1, label="Batch Size", info="", value=value)

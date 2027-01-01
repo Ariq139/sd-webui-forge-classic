@@ -48,6 +48,21 @@ An explicit `--cuda-allocator` takes precedence regardless of argument order.
 If both legacy allocator flags are present, async takes precedence; remove both
 and select one explicit allocator. Unknown flags still fail strict parsing.
 
+Explicit allocator selection is applied before PyTorch imports. Both PyTorch
+allocator environment aliases receive the same effective configuration;
+duplicate backend and expandable-segment entries are replaced, while other
+effective settings are preserved. With no override, inherited settings are
+left alone. A caller that has already imported PyTorch must not change the
+allocator backend in the same process. AIMDO retains its separate early
+initialization and runtime feasibility checks.
+
+The pinned Comfy-Kitchen 0.2.45 release retains the 0.2.44 native INT8 row,
+CUTLASS, canonical packed-weight and W4A8/W6A8 projection contracts. Those
+source-audited paths are again eligible under `--experimental`, including
+grouped projection and small-M reuse. All device, workspace, ownership,
+layout and callback guards remain. This restores admission, not a measured
+GPU speedup. Unsupported newer versions still decline these paths.
+
 ## Shared memory and execution internals
 
 Shared runtime controls use architecture-independent internal names: `adaptive_weight_residency`, `resident_weight_transfers`, and `experimental_memory_optimizations`. These are internal profile fields, not additional launch switches. The existing automatic and experimental admission rules are unchanged.
