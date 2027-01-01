@@ -1,10 +1,9 @@
 """Live LTX policy, separate from Forge ModelPatcher ownership."""
 import json
-import os
 from pathlib import Path
 
 from backend.memory.pressure.video_budget import (
-    GIB, latent_extent, offload_plan, pixel_bytes, video_retry,
+    latent_extent, offload_plan, pixel_bytes, video_retry,
 )
 
 

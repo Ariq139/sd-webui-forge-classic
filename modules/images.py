@@ -1009,7 +1009,7 @@ def fix_png_transparency(image: Image.Image):
     return image
 
 
-def save_video(p, frames, fps=16, *, basename: str = "", info: str = None, audio_copy: os.PathLike = None) -> str:
+def save_video(p, frames, fps=16, *, basename: str = "", info: str = None, audio_copy: os.PathLike = None, before_publish=None) -> str:
     shape, frames = video_stream.first_frame(frames)
     height, width, _ = shape
 
@@ -1094,7 +1094,7 @@ def save_video(p, frames, fps=16, *, basename: str = "", info: str = None, audio
         f"description={str(info)}",
     ]
 
-    video_stream.encode_frames(cmd, fullfn, shape, frames)
+    video_stream.encode_frames(cmd, fullfn, shape, frames, before_publish=before_publish)
 
     if opts.save_txt and info is not None:
         txt_fullfn = os.path.splitext(fullfn)[0] + ".txt"

@@ -18,7 +18,7 @@ def first_frame(frames):
     return frame.shape, chain((frame,), iterator)
 
 
-def encode_frames(command, output_path, shape, frames):
+def encode_frames(command, output_path, shape, frames, *, before_publish=None):
     """Only publish the output after successful frame iteration and encoding."""
     directory = os.path.dirname(os.path.abspath(output_path))
     suffix = os.path.splitext(output_path)[1]
@@ -37,6 +37,8 @@ def encode_frames(command, output_path, shape, frames):
         code = process.wait()
         if code:
             raise subprocess.CalledProcessError(code, command)
+        if before_publish is not None:
+            before_publish()
         os.replace(temporary, output_path)
     finally:
         if process is not None:

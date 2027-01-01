@@ -197,7 +197,22 @@ def configure_offload(pipe, device: torch.device, offload: str, logger: logging.
     raise ValueError(f"Unsupported native offload mode: {offload}")
 
 
-def compile_denoisers(pipe, enabled: bool, device: torch.device, offload: str, logger: logging.Logger) -> bool:
+def _static_graph_eligible(module, device):
+    # Inductor, not Forge's ModelPatcher graph owner, captures this native
+    # resident module. Never capture Accelerate hooks or quantized wrappers.
+    if (not type(module).__module__.startswith("diffusers.models.transformers.")
+            or module.training or getattr(module, "is_quantized", False)
+            or getattr(module, "hf_quantizer", None) is not None
+            or torch.version.hip is not None
+            or torch.cuda.get_device_capability(device) < (7, 0)):
+        return False
+    return (all(type(p) is torch.nn.Parameter and p.device == device and p.is_floating_point()
+                for p in module.parameters())
+            and all(not getattr(m, "_hf_hook", None) and not m._forward_hooks
+                    and not m._forward_pre_hooks for m in module.modules()))
+
+
+def compile_denoisers(pipe, enabled: bool, device: torch.device, offload: str, logger: logging.Logger, *, graph_geometry=None) -> bool:
     if not enabled:
         return False
     if device.type != "cuda" or offload != "none" or not hasattr(torch, "compile"):
@@ -208,14 +223,19 @@ def compile_denoisers(pipe, enabled: bool, device: torch.device, offload: str, l
         module = getattr(pipe, name, None)
         if module is None or getattr(module, "_forge_native_compiled", False):
             continue
-        compiled = torch.compile(module, mode="max-autotune", dynamic=True)
+        static = graph_geometry is not None and _static_graph_eligible(module, device)
+        mode = "reduce-overhead" if static else "max-autotune"
+        # This opt-in path allows Inductor to decline unsupported CUDA graphs;
+        # it does not replace or bypass the existing eager/offload owner.
+        compiled = torch.compile(module, mode=mode, dynamic=not static)
+        pipe._forge_compile_mode = mode
         compiled._forge_native_compiled = True
         setattr(pipe, name, compiled)
     logger.info("Native pipeline denoiser compilation enabled; the first generation will compile the graph")
     return True
 
 
-def configure_pipeline(pipe, device: torch.device, offload: str, attention: str, compile_enabled: bool, logger: logging.Logger):
+def configure_pipeline(pipe, device: torch.device, offload: str, attention: str, compile_enabled: bool, logger: logging.Logger, *, graph_geometry=None):
     backend = configure_attention(pipe, attention, device, logger)
     actual_offload = configure_offload(pipe, device, offload, logger)
     if getattr(pipe, "unconditional_transformer", None) is not None:
@@ -229,8 +249,10 @@ def configure_pipeline(pipe, device: torch.device, offload: str, attention: str,
         elif actual_offload == "sequential":
             from accelerate.hooks import remove_hook_from_module
             native_runtime.keep_sequential_prompt_on_cpu(pipe, remove_hook_from_module, device)
-    compiled = compile_denoisers(pipe, compile_enabled, device, actual_offload, logger)
-    pipe._forge_runtime = dict(attention_backend=backend, offload=actual_offload, compiled=compiled)
+    compiled = compile_denoisers(pipe, compile_enabled, device, actual_offload, logger,
+                                 graph_geometry=graph_geometry if backend == "native" else None)
+    pipe._forge_runtime = dict(attention_backend=backend, offload=actual_offload, compiled=compiled,
+                               compile_mode=getattr(pipe, "_forge_compile_mode", None))
     return backend, actual_offload, compiled
 
 
@@ -294,8 +316,8 @@ def _tensor_bytes(value):
 
 class PromptEmbeddingCache:
     def __init__(self, max_entries: int = 4, max_bytes: int = 128 * 1024**2):
-        self.max_entries = max(1, int(max_entries))
-        self.max_bytes = max(0, int(max_bytes))
+        self.max_entries = None if max_entries is None else max(1, int(max_entries))
+        self.max_bytes = None if max_bytes is None else max(0, int(max_bytes))
         self.bytes_used = 0
         self._values = OrderedDict()
         self._lock = threading.RLock()
@@ -305,6 +327,23 @@ class PromptEmbeddingCache:
             self._values.clear()
             self.bytes_used = 0
 
+    def _capacity(self):
+        if self.max_bytes is not None:
+            return self.max_bytes
+        from backend.text_processing.cache_budget import live_cache_capacity
+        return live_cache_capacity()
+
+    def _cost(self, key, value):
+        if self.max_bytes is None:
+            from backend.text_processing.cache_budget import key_bytes
+            return _tensor_bytes(value) + key_bytes(key)
+        return _tensor_bytes(value)
+
+    def _trim(self, capacity):
+        while self._values and self.bytes_used > capacity:
+            key, value = self._values.popitem(last=False)
+            self.bytes_used -= self._cost(key, value)
+
     def get_or_compute(self, key, device, factory):
         from modules_forge.native.native_host_memory import host_cache_room
         if not host_cache_room(0):
@@ -312,6 +351,7 @@ class PromptEmbeddingCache:
             with torch.no_grad():
                 return factory()
         with self._lock:
+            self._trim(self._capacity())
             if key in self._values:
                 value = self._values.pop(key)
                 self._values[key] = value
@@ -325,8 +365,8 @@ class PromptEmbeddingCache:
 
         with torch.no_grad():
             computed = factory()
-        size = _tensor_bytes(computed)
-        if size > self.max_bytes or not size or not host_cache_room(size):
+        size = self._cost(key, computed)
+        if size > self._capacity() or not _tensor_bytes(computed) or not host_cache_room(size):
             return computed
         try:
             value = _to_cpu(computed)
@@ -338,18 +378,23 @@ class PromptEmbeddingCache:
             return computed
 
         with self._lock:
+            capacity = self._capacity()
+            self._trim(capacity)
+            if size > capacity:
+                return computed
             previous = self._values.pop(key, None)
             if previous is not None:
-                self.bytes_used -= _tensor_bytes(previous)
-            while self._values and (len(self._values) >= self.max_entries or self.bytes_used + size > self.max_bytes):
-                _, evicted = self._values.popitem(last=False)
-                self.bytes_used -= _tensor_bytes(evicted)
+                self.bytes_used -= self._cost(key, previous)
+            while self._values and ((self.max_entries is not None and len(self._values) >= self.max_entries)
+                                    or self.bytes_used + size > capacity):
+                evicted_key, evicted = self._values.popitem(last=False)
+                self.bytes_used -= self._cost(evicted_key, evicted)
             self._values[key] = value
             self.bytes_used += size
         return computed
 
 
-def configure_prompt_cache(pipe, enabled: bool, logger: logging.Logger) -> bool:
+def configure_prompt_cache(pipe, enabled: bool, logger: logging.Logger, *, adaptive=False) -> bool:
     current = getattr(pipe, "_forge_prompt_cache_state", None)
     if not enabled:
         if current is not None:
@@ -360,7 +405,7 @@ def configure_prompt_cache(pipe, enabled: bool, logger: logging.Logger) -> bool:
         return True
 
     original = pipe.encode_prompt
-    cache = PromptEmbeddingCache()
+    cache = PromptEmbeddingCache(max_entries=None, max_bytes=None) if adaptive else PromptEmbeddingCache()
 
     @wraps(original)
     def cached_encode_prompt(*args, **kwargs):
@@ -377,5 +422,6 @@ def configure_prompt_cache(pipe, enabled: bool, logger: logging.Logger) -> bool:
 
     pipe.encode_prompt = cached_encode_prompt
     pipe._forge_prompt_cache_state = {"original": original, "cache": cache}
-    logger.info("Native pipeline prompt embedding cache enabled (maximum 4 entries / 128 MiB of tensor payload)")
+    logger.info("Native pipeline prompt embedding cache enabled (%s)",
+                "live host/commit budget" if adaptive else "maximum 4 entries / 128 MiB of tensor payload")
     return True

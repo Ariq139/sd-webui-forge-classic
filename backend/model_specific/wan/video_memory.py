@@ -5,7 +5,10 @@ They never split independent temporal tiles, discard feature history, or
 approximate the encoded neutral frames.
 """
 from contextlib import closing
+from itertools import chain
 import torch
+
+from backend.vae.placement.vae_phase_placement import vae_residency_request
 
 
 class EndpointClip:
@@ -57,6 +60,7 @@ def native_video_vae(vae, geometry):
                 and native_bound_method(vae.first_stage_model.decode, _NATIVE_WAN_DECODE))
 
 
+@vae_residency_request
 def encode_endpoint_clip(vae, clip):
     """Return None when the exact streaming contract is unavailable.
 
@@ -72,7 +76,7 @@ def encode_endpoint_clip(vae, clip):
     from backend.memory.pressure.video_budget import latent_extent, require_host_room
 
     # A zero-stride geometry descriptor is sufficient for placement/guards.
-    geometry = torch.empty((1,), dtype=torch.float32).expand(1, 3, clip.length, clip.height, clip.width)
+    geometry = torch.empty((1,), dtype=torch.float32, device="cpu").expand(1, 3, clip.length, clip.height, clip.width)
     if not native_video_vae(vae, geometry):
         return None
     if clip.length < 5 or (clip.length - 1) % 4:
@@ -87,7 +91,7 @@ def encode_endpoint_clip(vae, clip):
             history = [None] * count_cache_layers(model.encoder)
             parts = []
             with vae_stage_capture(vae, geometry, encode=True):
-                for start in (0, *range(1, clip.length, 2)):
+                for start in chain((0,), range(1, clip.length, 2)):
                     end = min(clip.length, start + (1 if start == 0 else 2))
                     raw = clip.read(start, end).movedim(-1, 0).unsqueeze(0)
                     value = vae.process_input(raw).to(dtype=vae.vae_dtype, device=vae.device)
@@ -138,6 +142,7 @@ def decoded_chunks(model, z):
             del chunk
 
 
+@vae_residency_request
 def consume_decoded_video(vae, samples, consume):
     """Run a synchronous consumer inside the ordinary VAE placement scope.
 

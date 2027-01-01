@@ -72,7 +72,7 @@ def encode_ltx_video(video, fps, audio, rate, output, check_active):
                         "-i", audio_path, "-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac"]
         command += ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18", "-movflags", "+faststart"]
         with closing(rgb_frames(video, check_active)) as frames:
-            encode_frames(command, output, shape, frames)
+            encode_frames(command, output, shape, frames, before_publish=check_active)
         check_active()
     finally:
         if audio_path is not None:

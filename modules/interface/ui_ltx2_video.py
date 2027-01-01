@@ -302,7 +302,7 @@ def _get_upsampler(path: str, dtype: torch.dtype):
     return upsampler, False
 
 
-def _get_pipeline(model_path: str, prunavaed_path: str, precision: str, offload: str, attention_backend: str, compile_enabled: bool, prompt_cache: bool, image_mode: bool, quantization: str = "Checkpoint", host_pressure: int = 0):
+def _get_pipeline(model_path: str, prunavaed_path: str, precision: str, offload: str, attention_backend: str, compile_enabled: bool, prompt_cache: bool, image_mode: bool, quantization: str = "Checkpoint", host_pressure: int = 0, graph_geometry=None):
     global _pipeline, _pipeline_key
 
     from diffusers import LTX2ImageToVideoPipeline, LTX2Pipeline
@@ -311,7 +311,7 @@ def _get_pipeline(model_path: str, prunavaed_path: str, precision: str, offload:
     prunavaed_path = _resolve_prunavaed_path(prunavaed_path)
     device = _device()
     dtype = _default_dtype(precision)
-    key = (model_path, prunavaed_path, str(dtype), str(device), offload, attention_backend, bool(compile_enabled), bool(prompt_cache), bool(image_mode), quantization, host_pressure if offload == "group" else 0)
+    key = (model_path, prunavaed_path, str(dtype), str(device), offload, attention_backend, bool(compile_enabled), bool(prompt_cache), bool(image_mode), quantization, host_pressure if offload == "group" else 0, graph_geometry)
 
     with _pipeline_lock:
         if _upsampler is not None and memory_management.host_pressure_level():
@@ -339,8 +339,9 @@ def _get_pipeline(model_path: str, prunavaed_path: str, precision: str, offload:
 
         pipeline_class = LTX2ImageToVideoPipeline if image_mode else LTX2Pipeline
         _pipeline = load_native_pipeline(pipeline_class, model_path, pipeline_kwargs, dtype, logger, "LTX-2")
-        configure_pipeline(_pipeline, device, offload, attention_backend, compile_enabled, logger)
-        configure_prompt_cache(_pipeline, prompt_cache, logger)
+        configure_pipeline(_pipeline, device, offload, attention_backend, compile_enabled, logger,
+                           graph_geometry=graph_geometry)
+        configure_prompt_cache(_pipeline, prompt_cache, logger, adaptive=True)
         _pipeline_key = key
         return _pipeline
 
@@ -492,7 +493,11 @@ def generate(
         logger.info("LTX memory policy: %s -> %s (host pressure %s, retry=%s)",
                     requested_offload, offload, host_pressure, video_retry.get())
         pipeline_attempted = True
-        pipe = _get_pipeline(model_path, prunavaed_path, precision, offload, attention_backend, compile_enabled, prompt_cache, image is not None, quantization, host_pressure)
+        graph_geometry = ((width, height, frames, image is not None, guidance, stg,
+                           audio_guidance, audio_stg, modality, audio_modality, tuple(blocks or ()), workflow)
+                          if compile_enabled and offload == "none" and not two_stage else None)
+        pipe = _get_pipeline(model_path, prunavaed_path, precision, offload, attention_backend, compile_enabled,
+                             prompt_cache, image is not None, quantization, host_pressure, graph_geometry)
         pipe._forge_runtime.update(requested_offload=requested_offload, host_pressure=host_pressure,
                                    memory_retry=video_retry.get())
         temporal_ratio = getattr(pipe, "vae_temporal_compression_ratio", 8)

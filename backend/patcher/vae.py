@@ -526,6 +526,7 @@ class VAE:
 
         if self.is_wan and samples_in.ndim == 5 and samples_in.shape[2] > 1 and torch.device(output_device).type == "cpu":
             from backend.model_specific.wan.video_memory import decode_to_host
+            retry_stream = False
             try:
                 streamed = decode_to_host(self, samples_in)
             except Exception as error:
@@ -534,7 +535,9 @@ class VAE:
                 from traceback import clear_frames
                 clear_frames(error.__traceback__)
                 streamed = None
-                # Retire the failed causal history before the existing tile retry.
+                retry_stream = True
+            if retry_stream:
+                # The failed causal history and exception frame have unwound.
                 release_retry_memory(self.device)
                 return finish(self.decode_tiled(samples_in, output_device=output_device, _adaptive=self._adaptive_tile_retry()))
             if streamed is not None:

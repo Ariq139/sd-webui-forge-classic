@@ -49,7 +49,8 @@ def rgb_frames(values, expected):
 def save_normalized(p, values, info):
     from modules import images
     with closing(rgb_frames(values, p.batch_size)) as frames:
-        return images.save_video(p, frames, fps=p._forge_video_request.fps, info=info)
+        return images.save_video(p, frames, fps=p._forge_video_request.fps, info=info,
+                                 before_publish=check_active)
 
 
 def try_causal_output(p, samples, info):
@@ -61,7 +62,7 @@ def try_causal_output(p, samples, info):
     from modules import shared
     from backend.diffusion_engine.base import ForgeDiffusionEngine
     from backend.diffusion_engine.wan import Wan
-    from backend.model_specific.wan.video_memory import consume_decoded_video
+    from backend.model_specific.wan.video_memory import consume_decoded_video, native_video_vae
     from backend.memory.recovery.memory_errors import is_device_allocation_oom
     from backend.memory.recovery.cuda_oom_recovery import release_retry_memory
     from backend.sampling.invariant_cache import native_bound_method
@@ -75,10 +76,12 @@ def try_causal_output(p, samples, info):
             or not native_bound_method(p.sd_model.decode_first_stage_pixels, ForgeDiffusionEngine.decode_first_stage_pixels)):
         return None
     vae = p.sd_model.forge_objects.vae
-    if vae.output_channels != 3:
+    if vae.output_channels != 3 or not native_video_vae(vae, samples):
         return None
     with component_scope(vae.device, "vae"):
-        direct = bool(feature_value(args, "vae_direct_pixels"))
+        direct = bool(feature_value(args, "vae_direct_pixels")) and not any(
+            getattr(args, key, None) is not None
+            for key in ("multi_gpu_devices", "parallel_cfg", "parallel_batch"))
 
     def consume(chunks):
         def values():
