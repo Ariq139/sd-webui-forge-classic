@@ -391,6 +391,13 @@ def apply_token_merging(sd_model, token_merging_ratio):
 @torch.inference_mode()
 @timed("request/model reload")
 def forge_model_reload():
+    from modules_forge.native.native_runtime import unload_native_pipelines
+
+    # Native Diffusers pipelines have their own residency manager. A normal
+    # Forge load must release them too, not just the legacy model registry.
+    failures = unload_native_pipelines(sys.modules)
+    if failures:
+        raise RuntimeError("Native pipeline cleanup failed: " + "; ".join(failures))
     current_hash = str(model_data.forge_loading_parameters)
     _moss_vision: bool = opts.moss_do_reference != "Disable"
 

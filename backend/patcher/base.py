@@ -1194,6 +1194,11 @@ class ModelPatcher:
 
     def __del__(self):
         from backend import aimdo_runtime
+        from backend.memory.placement.loaded_owner import shares_parent_pins
         aimdo_runtime.close_patcher(self)
-        self.unpin_all_weights()
+        # Clones share the exact registration sets with their live parent.
+        # Explicit placement/unload still drains and releases them; merely
+        # destroying an obsolete clone must not unregister the family's pins.
+        if not shares_parent_pins(self):
+            self.unpin_all_weights()
         self.detach(unpatch_all=False)

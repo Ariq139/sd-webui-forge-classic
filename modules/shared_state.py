@@ -163,6 +163,8 @@ class State:
 
     def end(self):
         self._discard_async_preview()
+        # A completed job's latent is not a reusable model/cache owner.
+        self.current_latent = None
         self.sampling_active = False
         duration = time.time() - self.time_start
         log.info("Ending job %s (%.2f seconds)", self.job, duration)

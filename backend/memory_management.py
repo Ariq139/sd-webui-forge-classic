@@ -601,29 +601,21 @@ def module_size(module: torch.nn.Module) -> int:
 
 
 from backend.performance.component_runtime import placement_component_scope
+from backend.memory.placement.loaded_owner import bind_patcher, find_loaded_record
 
 
 class LoadedModel:
     def __init__(self, model: "ModelPatcher"):
-        self._set_model(model)
         self.device = model.load_device
         self.real_model = None
         self.currently_used = True
         self.model_finalizer = None
         self._patcher_finalizer = None
         self._resident_state = None
+        self._set_model(model)
 
     def _set_model(self, model):
-        self._model = weakref.ref(model)
-        if model.parent is not None:
-            self._parent_model = weakref.ref(model.parent)
-            self._patcher_finalizer = weakref.finalize(model, self._switch_parent)
-            self._patcher_finalizer.atexit = False
-
-    def _switch_parent(self):
-        model = self._parent_model()
-        if model is not None:
-            self._set_model(model)
+        bind_patcher(self, model)
 
     @property
     def model(self) -> "ModelPatcher":
@@ -1015,20 +1007,14 @@ def _load_models_gpu_once(models, memory_required=0, force_patch_weights=False, 
     models_to_load: list["LoadedModel"] = []
 
     for x in models:
-        loaded_model = LoadedModel(x)
-        try:
-            loaded_model_index = current_loaded_models.index(loaded_model)
-        except Exception:
-            loaded_model_index = None
-
-        if loaded_model_index is not None:
-            loaded = current_loaded_models[loaded_model_index]
+        loaded = find_loaded_record(current_loaded_models, x)
+        if loaded is not None:
             loaded.currently_used = True
             models_to_load.append(loaded)
         else:
             if hasattr(x, "model"):
                 logger.info(f"Requested to load {x.model.__class__.__name__}")
-            models_to_load.append(loaded_model)
+            models_to_load.append(LoadedModel(x))
 
     from backend.memory.placement.placement_recovery import remove_record
     for loaded_model in models_to_load:

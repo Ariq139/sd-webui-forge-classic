@@ -147,6 +147,9 @@ def loop():
         with condition:
             finished_tasks[task.task_id] = task
             condition.notify_all()
+        # The worker otherwise retains the last request and its result
+        # while idle, even after the waiting caller has consumed it.
+        del task
 
 
 def async_run(func, *args, **kwargs):

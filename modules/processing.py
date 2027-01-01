@@ -830,7 +830,14 @@ def manage_model_and_prompt_cache(p: StableDiffusionProcessing):
     p.sd_model, just_reloaded = forge_model_reload()
 
     if need_global_unload and not just_reloaded:
+        from backend.memory.placement.pipeline_transition import clear_model_transition
+        # Cache retirement can drop a clone's last strong reference. Keep
+        # the tracked owners alive until their actual placement is retired.
+        owners = [owner for record in memory_management.current_loaded_models
+                  if (owner := record.model) is not None]
+        clear_model_transition(p.sd_model)
         memory_management.unload_all_models()
+        owners.clear()
         p.clear_prompt_cache()
 
     need_global_unload = False
