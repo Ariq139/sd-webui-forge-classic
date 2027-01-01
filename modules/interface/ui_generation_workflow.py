@@ -108,7 +108,7 @@ def build_shared_video(tab, frames):
     _panels.append((tab, (group, config, guide)))
     navigate.click(fn=None, js="() => { switch_main_tab('video'); return []; }",
                    inputs=[], outputs=[], queue=False, show_progress="hidden", api_name=False)
-    for trigger in (duration.blur, duration.submit):
+    for trigger in (duration.input, duration.submit):
         trigger(_shared_apply, inputs=[config, duration], outputs=[frames, duration, summary],
                 queue=False, show_progress="hidden", api_name=False)
     def sync(raw, value):
@@ -182,10 +182,10 @@ def build_direct_video(frames, fps, *, save_frames):
         except ValueError as error:
             return gr.skip(), gr.skip(), str(error)
 
-    for trigger in (duration.blur, duration.submit):
+    for trigger in (duration.input, duration.submit):
         trigger(apply, inputs=[duration, fps], outputs=[frames, duration, summary],
                 queue=False, show_progress="hidden", api_name=False)
-    for trigger in (frames.blur, frames.submit):
+    for trigger in (frames.input, frames.submit):
         trigger(align, inputs=[frames, fps], outputs=[frames, duration, summary],
                 queue=False, show_progress="hidden", api_name=False)
     for control in (frames, fps):

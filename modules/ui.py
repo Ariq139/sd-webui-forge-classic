@@ -602,7 +602,7 @@ def create_ui():
                                 inputs = [elem.background, elem.foreground],
                                 outputs = [copy_image_destinations[name].background, copy_image_destinations[name].foreground],
                                 show_progress = "hidden",
-                            ).success(fn=None, _js=f"switch_to_{name.replace(' ', '_')}", queue=False)
+                            ).success(fn=None, js=f"switch_to_{name.replace(' ', '_')}", queue=False)
 
                         with FormRow():
                             resize_mode = gr.Radio(label="Resize Mode", elem_id="resize_mode", choices=["Just Resize", "Crop and Resize", "Resize and Fill", "Latent Upscale", "Preserve Aspect Ratio"], type="index", value="Crop and Resize")

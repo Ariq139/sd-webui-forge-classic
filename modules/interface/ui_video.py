@@ -257,9 +257,8 @@ def create_ui():
         for control, authority in ((duration, "duration"), (frames, "frames"), (fps, "frames")):
             control.input(fn=None, js=f"(raw, f, d, fps) => forgeVideoLengthInput(raw, f, d, fps, {json.dumps(authority)})",
                           inputs=length_inputs, outputs=[frames if authority == "duration" else duration, summary], **events)
-            for trigger in (control.blur, control.submit):
-                trigger(fn=None, js=f"(raw, f, d, fps) => forgeVideoLengthCommit(raw, f, d, fps, {json.dumps(authority)})",
-                        inputs=length_inputs, outputs=[frames, duration, summary], **events)
+            control.submit(fn=None, js=f"(raw, f, d, fps) => forgeVideoLengthCommit(raw, f, d, fps, {json.dumps(authority)})",
+                    inputs=length_inputs, outputs=[frames, duration, summary], **events)
 
         def play_completed(path, paths):
             return path if path in (paths or []) else gr.skip()
