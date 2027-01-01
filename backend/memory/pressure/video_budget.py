@@ -49,7 +49,7 @@ def host_room(required, *, optional=False):
     # Do not turn the optional cache reserve into a hard requirement for
     # mandatory frame buffers. Preserve a small OS margin for those.
     margin = max(3*GIB, total // 5) if optional else min(GIB, max(64*MIB, total // 32))
-    return required <= max(0, free - margin)
+    return 0 <= required <= free - margin
 
 
 def require_host_room(required, label):
