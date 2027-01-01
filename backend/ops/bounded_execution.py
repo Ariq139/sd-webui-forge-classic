@@ -2,6 +2,8 @@
 import torch
 import torch.nn.functional as F
 
+from backend.kernels.device_capability import cuda_inference_context
+
 
 def delta_triangular_inverse(strict_lower):
     """I + A + A^2 + ... for a strictly lower triangular A."""
@@ -39,9 +41,7 @@ def delta_admitted(module, query):
     return (single_gpu_flag("remaining_experiments") and type(query) is torch.Tensor
             and query.is_cuda and query.shape[1] > 128
             and query.dtype in (torch.float16, torch.bfloat16, torch.float32)
-            and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
-            and not torch.cuda.is_current_stream_capturing()
-            and not torch.is_autocast_enabled(query.device.type) and cache_dependencies_safe(module))
+            and cuda_inference_context(query.device) and cache_dependencies_safe(module))
 
 
 def resident_mlp(x, gate, up, down, activation, rows):
@@ -64,8 +64,7 @@ def try_resident_mlp(module, x):
     layers = (module.gate_proj, module.up_proj, module.down_proj)
     if (type(x) is not torch.Tensor or not x.is_cuda or x.ndim < 2 or not x.is_contiguous()
             or x.dtype not in (torch.float16, torch.bfloat16, torch.float32)
-            or torch.is_grad_enabled() or torch.compiler.is_compiling()
-            or torch.cuda.is_current_stream_capturing() or torch.is_autocast_enabled(x.device.type)
+            or not cuda_inference_context(x.device)
             or not cache_dependencies_safe(module) or prefetch_active()
             or F.linear is not _NATIVE_TORCH_LINEAR or weights_manual_cast is not _NATIVE_WEIGHTS_MANUAL_CAST
             or any(type(layer) not in (ForgeOperations.Linear, torch.nn.Linear)
@@ -154,8 +153,7 @@ def try_owned_intermediate_norm(value, norm):
     from backend.sampling.invariant_cache import cache_dependencies_safe
     if (not single_gpu_flag("remaining_experiments")
             or type(value) is not torch.Tensor or not value.is_cuda or not value.is_contiguous()
-            or torch.is_grad_enabled() or torch.compiler.is_compiling()
-            or torch.cuda.is_current_stream_capturing() or torch.is_autocast_enabled(value.device.type)
+            or not cuda_inference_context(value.device)
             or type(norm) not in (ForgeOperations.RMSNorm, torch.nn.RMSNorm)
             or norm.weight is None or type(norm.weight) is not torch.nn.Parameter
             or tuple(norm.normalized_shape) != (value.shape[-1],)
@@ -207,8 +205,7 @@ def try_bounded_lora(output, hidden, up, scale, *, owned_output=False):
                        and t.device == output.device and t.dtype == output.dtype for t in (output, hidden, up))
             or output.ndim < 2 or hidden.shape[:-1] != output.shape[:-1] or up.ndim != 2
             or tuple(up.shape) != (output.shape[-1], hidden.shape[-1])
-            or torch.is_grad_enabled() or torch.compiler.is_compiling()
-            or torch.cuda.is_current_stream_capturing() or torch.is_autocast_enabled(output.device.type)):
+            or not cuda_inference_context(output.device)):
         return None
     count = output.numel() // output.shape[-1]
     row_bytes = max(1, output.shape[-1] * output.element_size() * 2)

@@ -33,6 +33,30 @@ def triton_cuda_supported(device):
         return False
 
 
+def cuda_capture_active(device):
+    """Check the stream belonging to the actual consumer, not the primary GPU."""
+    import torch
+    if device.type != "cuda":
+        return False
+    if device.index is None or device.index == torch.cuda.current_device():
+        return torch.cuda.is_current_stream_capturing()
+    with torch.cuda.device(device):
+        return torch.cuda.is_current_stream_capturing()
+
+
+def cuda_inference_context(device):
+    """Common admission for optional eager CUDA inference kernels.
+
+    Shape, dtype, numerical, ABI, hook and live-memory contracts remain with
+    the caller. Do not use this to gate graph-compatible ordinary operators.
+    """
+    import torch
+    return (device.type == "cuda" and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and not torch.is_autocast_enabled(device.type)
+            and not cuda_capture_active(device))
+
+
 def gemm_index_geometry(m, n, k, *, bm=32, bn=32, int8=False, masked_n=False):
     """Bound the actual signed INT32 address arithmetic and CUDA grid.
 

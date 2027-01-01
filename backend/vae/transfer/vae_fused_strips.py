@@ -37,11 +37,11 @@ def native_norm_conv(x, norm, conv, rows, ck):
 
 def try_fused_norm_conv(x, norm, conv, activation, owner):
     from backend.single_gpu_fastpaths import single_gpu_flag
+    from backend.kernels.device_capability import cuda_inference_context
     if (not single_gpu_flag("remaining_experiments") or type(x) is not torch.Tensor
             or not x.is_cuda or x.ndim != 4 or x.dtype not in (torch.float16, torch.bfloat16)
             or not x.is_contiguous(memory_format=torch.channels_last) or x.data_ptr() % 16
-            or torch.is_grad_enabled() or torch.compiler.is_compiling()
-            or torch.cuda.is_current_stream_capturing() or torch.is_autocast_enabled(x.device.type)
+            or not cuda_inference_context(x.device)
             or torch.version.hip is not None or type(activation) is not torch.nn.SiLU):
         return None
     from backend.operations import ForgeOperations

@@ -1,8 +1,47 @@
 """Compact GQA only when native Flash SDPA is explicitly eligible."""
 import torch
 
-_SAFE_OPTIONS = frozenset({"cond_or_uncond", "sigmas", "cond_mark", "cond_indices", "uncond_indices",
-                           "sampling_sigmas", "total_blocks", "block_type", "block_index"})
+from backend.execution.stages.stage_architectures import STAGE_SAFE_OPTIONS as _SAFE_OPTIONS
+from backend.kernels.device_capability import cuda_inference_context
+
+
+def native_gqa_backend(q, k, v, mask, *, dropout_p=0.0, is_causal=False,
+                       flash=True, cudnn=True, efficient=True):
+    """Select only a kernel that admits the actual compact Q/K/V layout.
+
+    Shared by ordinary SDPA (including text encoders) and the audited native
+    denoiser shortcuts. No math-backend trial or device synchronization.
+    """
+    if not q.is_cuda or q.device != k.device or q.device != v.device:
+        return None
+    try:
+        from torch.nn.attention import SDPBackend
+        cuda = torch.backends.cuda
+        with torch.cuda.device(q.device):
+            params = cuda.SDPAParams(q, k, v, mask, dropout_p, is_causal, True)
+            for requested, name, flag, probe in (
+                (flash, "FLASH_ATTENTION", "flash_sdp_enabled", "can_use_flash_attention"),
+                (cudnn, "CUDNN_ATTENTION", "cudnn_sdp_enabled", "can_use_cudnn_attention"),
+                (efficient, "EFFICIENT_ATTENTION", "mem_efficient_sdp_enabled", "can_use_efficient_attention"),
+            ):
+                if not requested:
+                    continue
+                backend = getattr(SDPBackend, name, None)
+                enabled = getattr(cuda, flag, None)
+                supports = getattr(cuda, probe, None)
+                if backend is not None and enabled is not None and supports is not None and enabled() and supports(params):
+                    return backend
+    except (AttributeError, ImportError, TypeError):
+        return None
+    return None
+
+
+def _run_native_gqa(q, k, v, backend):
+    from torch.nn.attention import sdpa_kernel
+    with torch.cuda.device(q.device), sdpa_kernel(backend):
+        out = torch.nn.functional.scaled_dot_product_attention(
+            q, k, v, dropout_p=0.0, is_causal=False, enable_gqa=True)
+    return out.transpose(1, 2).reshape(q.shape[0], q.shape[2], -1)
 
 
 def compatible_gqa(q, k, v, mask, options, *, rectangular=False):
@@ -49,20 +88,8 @@ def try_flash_gqa(q, k, v, mask, options, *, rectangular=False):
     if (not compatible_gqa(q, k, v, mask, options, rectangular=rectangular) or not q.is_cuda
             or torch.is_grad_enabled() or torch.is_autocast_enabled(q.device.type)):
         return None
-    try:
-        from torch.nn.attention import SDPBackend, sdpa_kernel
-        params = torch.backends.cuda.SDPAParams(q, k, v, None, 0.0, False, True)
-        if (not torch.backends.cuda.flash_sdp_enabled()
-                or not torch.backends.cuda.can_use_flash_attention(params)):
-            return None
-    except (AttributeError, ImportError, TypeError):
-        return None
-    # Explicit opt-in. Do not accidentally dispatch a math kernel which
-    # materializes the very KV expansion this path is intended to avoid.
-    with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
-        out = torch.nn.functional.scaled_dot_product_attention(q, k, v, dropout_p=0.0,
-                                                               is_causal = False, enable_gqa=True)
-    return out.transpose(1, 2).reshape(q.shape[0], q.shape[2], -1)
+    backend = native_gqa_backend(q, k, v, mask, cudnn=False, efficient=False)
+    return _run_native_gqa(q, k, v, backend) if backend is not None else None
 
 
 def grouped_attention(q, k, v):
@@ -96,23 +123,13 @@ def try_compact_gqa(q, k, v, mask, options, *, flash=True, rectangular=False):
     from backend.single_gpu_fastpaths import single_gpu_flag
     if (not single_gpu_flag("memory_safeguards") or not q.is_cuda
             or not compatible_gqa(q, k, v, mask, options, rectangular=rectangular)
-            or torch.is_grad_enabled() or torch.is_autocast_enabled(q.device.type)
-            or torch.compiler.is_compiling() or torch.cuda.is_current_stream_capturing()):
+            or not cuda_inference_context(q.device)):
         return None
-    # Try another truly native grouped kernel before considering a slower
-    # bounded fallback. Never silently admit the expanding math backend.
-    try:
-        from torch.nn.attention import SDPBackend, sdpa_kernel
-        params = torch.backends.cuda.SDPAParams(q, k, v, None, 0.0, False, True)
-        efficient = (torch.backends.cuda.mem_efficient_sdp_enabled()
-                     and torch.backends.cuda.can_use_efficient_attention(params))
-    except (AttributeError, ImportError, TypeError):
-        efficient = False
-    if efficient:
-        with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):
-            out = torch.nn.functional.scaled_dot_product_attention(q, k, v, dropout_p=0.0,
-                                                                   enable_gqa = True)
-        return out.transpose(1, 2).reshape(q.shape[0], q.shape[2], -1)
+    # Retain compact K/V whenever another admitted native backend is usable.
+    # Never select the expanding math backend as an optional shortcut.
+    backend = native_gqa_backend(q, k, v, mask, flash=False)
+    if backend is not None:
+        return _run_native_gqa(q, k, v, backend)
     from backend.execution.workspace.batch_runtime import batch_guard_active
     # The native Flash/efficient kernels above remain eligible. Avoid
     # serial head-group execution for the constrained batched Krea path.
@@ -122,6 +139,21 @@ def try_compact_gqa(q, k, v, mask, options, *, flash=True, rectangular=False):
     extra = (q.shape[1] // k.shape[1] - 1) * (k.numel() + v.numel()) * k.element_size()
     if extra >= 32 * 1024**2 and memory_management.get_free_memory(q.device) < extra + 512 * 1024**2:
         return grouped_attention(q, k, v)
+    return None
+
+
+def try_model_gqa(attention_fn, q, k, v, mask, options, *, flash, rectangular=False, ck_region):
+    """One compact-GQA route for native model adapters; honor their backend."""
+    from backend import attention as attention_backend
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    if attention_fn is attention_backend.attention_pytorch:
+        if flash or single_gpu_flag("memory_safeguards"):
+            return try_compact_gqa(q, k, v, mask, options, flash=flash, rectangular=rectangular)
+    elif ck_gqa_eligible(attention_fn, q, k, v, mask, options, rectangular=rectangular):
+        from backend.performance import record_region
+        with record_region(ck_region):
+            return attention_fn(q, k, v, q.shape[1], mask=mask, skip_reshape=True,
+                                transformer_options=options, enable_gqa=True)
     return None
 
 
@@ -160,8 +192,7 @@ def try_masked_gqa(q, k, v, mask, args, kwargs):
             or mask.ndim >= 3 and mask.shape[-3] not in (1, q.shape[1])
             or mask.ndim == 4 and mask.shape[0] not in (1, q.shape[0])
             or mask.shape[-2] not in (1, q.shape[-2]) or mask.shape[-1] not in (1, k.shape[-2])
-            or torch.is_grad_enabled() or torch.compiler.is_compiling()
-            or torch.cuda.is_current_stream_capturing() or torch.is_autocast_enabled(q.device.type)):
+            or not cuda_inference_context(q.device)):
         return None
     extra = (q.shape[1] // k.shape[1] - 1) * (k.numel() + v.numel()) * k.element_size()
     if extra < 16 * 1024**2 or memory_management.get_free_memory(q.device) >= extra + 512 * 1024**2:

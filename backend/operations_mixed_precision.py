@@ -421,19 +421,20 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                 return self._forward(input, *args, **kwargs)
 
             def _forward(self, input, *args, **kwargs):
+                from backend.performance.performance_profile import feature_value
                 aimdo_managed = aimdo_mapping_active(self)
-                if (not aimdo_managed and getattr(cli_args, "experimental_memory_optimizations", False)
+                if (not aimdo_managed and feature_value(cli_args, "experimental_memory_optimizations")
                         and getattr(self.weight, "_layout_cls", None) == "AsymW4A8Int8Layout"):
                     from backend.quantization.packing.small_m_layout import try_small_m_linear
                     optimized = try_small_m_linear(self, input)
                     if optimized is not None:
                         return optimized
-                if not aimdo_managed and getattr(cli_args, "krea_streamed_int8", False):
+                if not aimdo_managed and feature_value(cli_args, "krea_streamed_int8"):
                     from backend.model_specific.krea.krea_streamed_int8 import try_streamed_int8
                     streamed = try_streamed_int8(self, input)
                     if streamed is not None:
                         return streamed
-                if not aimdo_managed and getattr(cli_args, "krea_text_int8_activations", False):
+                if not aimdo_managed and feature_value(cli_args, "krea_text_int8_activations"):
                     from backend.text_processing.krea_text_experiments import try_int8_activations
                     accelerated = try_int8_activations(self, input)
                     if accelerated is not None:
@@ -442,7 +443,7 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                 reshaped_nd = False
 
                 activation_loras = None
-                if self.weight_function and cli_args.activation_space_lora:
+                if self.weight_function and feature_value(cli_args, "activation_space_lora"):
                     if type(input) is torch.Tensor:
                         activation_loras = native_mixed_activation_lora(self)
                     if activation_loras is None:
@@ -507,7 +508,6 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                         if full_precision and isinstance(weight, QuantizedTensor):
                             weight = weight.dequantize()
                         output = None
-                        from backend.performance.performance_profile import feature_value
                         # The audited native linear consumes mapped storage
                         # within this lease. Optional caching/chunking paths
                         # may retain weight aliases beyond the call.

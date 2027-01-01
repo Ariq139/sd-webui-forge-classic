@@ -3,6 +3,8 @@ from contextlib import contextmanager
 from dataclasses import fields, replace
 
 import torch
+
+from backend.kernels.device_capability import cuda_inference_context
 import torch.nn.functional as F
 
 
@@ -75,8 +77,7 @@ def try_bounded_mixed_linear(layer, x, *, allow_lora=False):
     if (not single_gpu_flag("remaining_experiments") or not is_native_mixed_linear(layer)
             or type(x) is not torch.Tensor or not x.is_cuda or x.ndim < 2 or not x.is_contiguous()
             or x.dtype not in (torch.float16, torch.bfloat16, torch.float32)
-            or torch.is_grad_enabled() or torch.compiler.is_compiling()
-            or torch.cuda.is_current_stream_capturing() or torch.is_autocast_enabled(x.device.type)
+            or not cuda_inference_context(x.device)
             or (layer.weight_function and not allow_lora) or layer.bias_function or getattr(layer, "forge_force_cast_weights", False)
             or not cache_dependencies_safe(layer)):
         return None
@@ -181,8 +182,7 @@ def try_convrot_row_tiles(x, qdata, scale, bias, *, allow_safe=False, force=Fals
             or scale.numel() not in (1, qdata.shape[0])
             or bias is not None and (bias.shape != (qdata.shape[0],) or bias.dtype != x.dtype)
             or x.dtype not in (torch.float16, torch.bfloat16, torch.float32)
-            or torch.is_grad_enabled() or torch.compiler.is_compiling()
-            or torch.cuda.is_current_stream_capturing() or torch.is_autocast_enabled(x.device.type)):
+            or not cuda_inference_context(x.device)):
         return None
     n, k = qdata.shape
     dense = n * k * x.element_size()

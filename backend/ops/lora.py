@@ -181,12 +181,13 @@ def apply_activation_space_lora(output, inputs, patches, *, owned_output=False):
     from backend.quantization.layouts.activation_quantization import shared_lora_hidden
     from backend.ops.bounded_execution import try_bounded_lora
     from backend.performance.remaining_performance import try_lora_addmm
+    from backend.kernels.device_capability import cuda_capture_active
     # In-place writes are limited to callers that own a fresh native linear
     # output. The public helper remains out-of-place, including packed views.
     owned_output = (owned_output and type(output) is torch.Tensor
                     and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
                     and not torch.is_autocast_enabled(output.device.type)
-                    and (not output.is_cuda or not torch.cuda.is_current_stream_capturing()))
+                    and not cuda_capture_active(output.device))
     from backend.single_gpu_fastpaths import single_gpu_flag
     bypass_enabled = owned_output and single_gpu_flag("experimental_memory_optimizations")
     for up, down, scale in patches:

@@ -5,6 +5,7 @@
 import contextlib
 import inspect
 import time
+from functools import lru_cache
 from typing import Callable, Union
 
 import torch
@@ -57,24 +58,22 @@ def _attention_dtype_hint(error: RuntimeError) -> RuntimeError:
     message = str(error)
     lowered = message.lower()
     if "dtype" in lowered and all(term in lowered for term in ("query", "key", "value")):
-        message += " Enable Settings > Miscellaneous > Enable mixed-dtype attention alignment to convert mismatched Q/K/V dtypes."
-    return RuntimeError(message)
+        from backend.memory.recovery.memory_errors import memory_error_kind
+        if memory_error_kind(error) is None:
+            return RuntimeError(message + " Enable Settings > Miscellaneous > Enable mixed-dtype attention alignment to convert mismatched Q/K/V dtypes.")
+    # Keep the original allocator/context exception type for recovery owners.
+    return error
 
 
-def scaled_dot_product_attention(q, k, v, *args, **kwargs):
-    q, k, v = match_attention_dtypes(q, k, v)
-    attn_mask = args[0] if len(args) > 0 else kwargs.get("attn_mask")
-    if kwargs.get("enable_gqa", False) and attn_mask is not None:
-        from backend.kernels.attention.native_gqa import try_masked_gqa
-        grouped = try_masked_gqa(q, k, v, attn_mask, args, kwargs)
-        if grouped is not None:
-            return grouped
-        k, v = repeat_kv_for_gqa(k, v, q.shape[-3], -3)
-        kwargs["enable_gqa"] = False
-    try:
-        return torch.nn.functional.scaled_dot_product_attention(q, k, v, *args, **kwargs)
-    except RuntimeError as error:
-        raise _attention_dtype_hint(error) from error
+SDPA_BACKEND_PRIORITY = None
+SDPA_CONTIGUOUS_THRESHOLD = None
+_SDPA_CONTIGUOUS_DEVICE = None
+
+
+@lru_cache(maxsize=16)
+def _sdpa_contiguous_threshold(device):
+    props = torch.cuda.get_device_properties(device)
+    return getattr(props, "L2_cache_size", None) if getattr(props, "gcnArchName", "").split(":")[0] == "gfx1151" else None
 
 
 try:
@@ -88,42 +87,46 @@ try:
                 SDPBackend.EFFICIENT_ATTENTION,
                 SDPBackend.MATH,
             ]
-
-            SDPA_CONTIGUOUS_THRESHOLD = None
-
             if memory_management.is_amd():
-                props = torch.cuda.get_device_properties(memory_management.get_torch_device())
-                if props.gcnArchName.split(":")[0] == "gfx1151":
-                    SDPA_CONTIGUOUS_THRESHOLD = props.L2_cache_size
-
-            def scaled_dot_product_attention(q, k, v, *args, **kwargs):
-                q, k, v = match_attention_dtypes(q, k, v)
-                attn_mask = args[0] if len(args) > 0 else kwargs.get("attn_mask")
-                if kwargs.get("enable_gqa", False) and attn_mask is not None and not memory_management.is_nvidia():
-                    k, v = repeat_kv_for_gqa(k, v, q.shape[-3], -3)
-                    kwargs["enable_gqa"] = False
-                if SDPA_CONTIGUOUS_THRESHOLD and sum(t.shape[-2] * t.shape[-1] for t in (k, v)) * k.element_size() > SDPA_CONTIGUOUS_THRESHOLD:
-                    k, v = k.contiguous(), v.contiguous()
-                with sdpa_kernel(SDPA_BACKEND_PRIORITY, set_priority=True):
-                    if kwargs.get("enable_gqa", False) and attn_mask is not None and q.shape[-3] != k.shape[-3]:
-                        dropout_p = args[1] if len(args) > 1 else kwargs.get("dropout_p", 0.0)
-                        is_causal = args[2] if len(args) > 2 else kwargs.get("is_causal", False)
-                        params = torch.backends.cuda.SDPAParams(q, k, v, attn_mask, dropout_p, is_causal, True)
-                        supports_native_gqa = torch.backends.cuda.can_use_flash_attention(params) or torch.backends.cuda.can_use_cudnn_attention(params) or torch.backends.cuda.can_use_efficient_attention(params)
-                        if not supports_native_gqa:
-                            from backend.kernels.attention.native_gqa import try_masked_gqa
-                            grouped = try_masked_gqa(q, k, v, attn_mask, args, kwargs)
-                            if grouped is not None:
-                                return grouped
-                            k, v = repeat_kv_for_gqa(k, v, q.shape[-3], -3)
-                            kwargs["enable_gqa"] = False
-                    try:
-                        return torch.nn.functional.scaled_dot_product_attention(q, k, v, *args, **kwargs)
-                    except RuntimeError as error:
-                        raise _attention_dtype_hint(error) from error
-
+                _SDPA_CONTIGUOUS_DEVICE = memory_management.get_torch_device()
+                SDPA_CONTIGUOUS_THRESHOLD = _sdpa_contiguous_threshold(_SDPA_CONTIGUOUS_DEVICE)
 except Exception:
-    pass
+    SDPA_BACKEND_PRIORITY = None
+
+
+def scaled_dot_product_attention(q, k, v, *args, **kwargs):
+    """Shared exact SDPA dispatch for denoiser, text and VAE consumers."""
+    q, k, v = match_attention_dtypes(q, k, v)
+    attn_mask = args[0] if len(args) > 0 else kwargs.get("attn_mask")
+    scope = contextlib.nullcontext()
+    if SDPA_BACKEND_PRIORITY is not None and q.device.type == "cuda":
+        threshold = SDPA_CONTIGUOUS_THRESHOLD
+        if torch.version.hip and q.device != _SDPA_CONTIGUOUS_DEVICE:
+            threshold = _sdpa_contiguous_threshold(q.device)
+        if threshold and sum(t.shape[-2] * t.shape[-1] for t in (k, v)) * k.element_size() > threshold:
+            k, v = k.contiguous(), v.contiguous()
+        scope = sdpa_kernel(SDPA_BACKEND_PRIORITY, set_priority=True)
+    with scope:
+        if kwargs.get("enable_gqa", False) and attn_mask is not None and q.shape[-3] != k.shape[-3]:
+            from backend.kernels.attention.native_gqa import native_gqa_backend, try_masked_gqa
+            dropout_p = args[1] if len(args) > 1 else kwargs.get("dropout_p", 0.0)
+            is_causal = args[2] if len(args) > 2 else kwargs.get("is_causal", False)
+            native = (q.device.type == "cuda" and torch.version.cuda and not torch.version.hip
+                      and native_gqa_backend(q, k, v, attn_mask, dropout_p=dropout_p,
+                                             is_causal=is_causal) is not None)
+            if not native:
+                grouped = try_masked_gqa(q, k, v, attn_mask, args, kwargs)
+                if grouped is not None:
+                    return grouped
+                k, v = repeat_kv_for_gqa(k, v, q.shape[-3], -3)
+                kwargs["enable_gqa"] = False
+        try:
+            return torch.nn.functional.scaled_dot_product_attention(q, k, v, *args, **kwargs)
+        except RuntimeError as error:
+            hinted = _attention_dtype_hint(error)
+            if hinted is error:
+                raise
+            raise hinted from error
 
 
 # region Cast

@@ -30,7 +30,7 @@ from backend.sampling.krea_cache import cached_krea_text_features
 from backend.sampling.invariant_cache import cached_invariant, cache_dependencies_safe, invariants_enabled, retain_reference_sources
 from backend.single_gpu_fastpaths import device_flag, single_gpu_flag, reference_signature
 from backend.operations_mixed_precision import try_native_int8_input_act
-from backend.kernels.attention.native_gqa import try_compact_gqa
+from backend.kernels.attention.native_gqa import try_compact_gqa as try_compact_gqa, try_model_gqa
 from backend.quantization.packing.gate_up_packing import try_packed_gate_up, try_packed_projection_group
 from backend.utils import pad_to_patch_size
 
@@ -283,27 +283,14 @@ class Attention(nn.Module):
             gate = gate[:, query_start:]
         flash_gqa = device_flag("native_krea_gqa", q.device)
         def native_attention():
-            out = None
-            if (type(self) is Attention and (flash_gqa or single_gpu_flag("memory_safeguards"))
-                    and attention_function is attention_pytorch):
-                out = try_compact_gqa(q, k, v, mask, transformer_options, flash=flash_gqa,
-                                      rectangular = bool(query_start))
+            out = (try_model_gqa(attention_function, q, k, v, mask, transformer_options,
+                                 flash=flash_gqa, rectangular=bool(query_start),
+                                 ck_region="forge::krea_ck_compact_gqa")
+                   if type(self) is Attention else None)
             if out is None:
-                from backend.kernels.attention.native_gqa import ck_gqa_eligible
-                if (type(self) is Attention and ck_gqa_eligible(
-                        attention_function, q, k, v, mask, transformer_options,
-                        rectangular = bool(query_start))):
-                    # CK 0.2.40+ quantizes grouped K/V natively. Repeating
-                    # 16-bit K/V before quantization wastes VRAM and bandwidth.
-                    with record_region("forge::krea_ck_compact_gqa"):
-                        out = attention_function(
-                            q, k, v, self.heads, mask=mask, skip_reshape=True,
-                            transformer_options = transformer_options, enable_gqa=True)
-                else:
-                    keys, values = repeat_kv_for_gqa(k, v, self.heads, 1)
-                    out = attention_function(
-                        q, keys, values, self.heads, mask=mask, skip_reshape=True,
-                        transformer_options = transformer_options)
+                keys, values = repeat_kv_for_gqa(k, v, self.heads, 1)
+                out = attention_function(q, keys, values, self.heads, mask=mask, skip_reshape=True,
+                                         transformer_options=transformer_options)
             return out
 
         from backend.execution.workspace.batch_runtime import batch_guard_active

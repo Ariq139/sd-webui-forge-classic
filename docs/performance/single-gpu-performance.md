@@ -22,6 +22,25 @@ Native prefetch lookahead uses completed transfer latency versus compute time an
 
 Fresh native Krea loads on CUDA/ROCm prefer main blocks over prompt-only text fusion in equal-size residency groups; a valid explicit trace plan takes precedence. Scratch-reserve arithmetic and live eviction order remain unchanged. CPU, unsupported backends and deterministic mode keep baseline behavior. GPU-only/high-VRAM/no-VRAM modes suppress transfers but retain eligible non-transfer shortcuts; FP32 modes retain memory improvements without half-precision/native INT8 experiments. Multiple visible GPUs no longer disable the single-device policy. Experimental features are admitted individually.
 
+## Shared execution admission
+
+Denoiser, text-encoder and VAE SDPA calls use the same exact dispatch and
+compact-GQA capability probe on the consumer device. Krea and Lumina share
+their native compact-K/V admission without replacing the selected attention
+backend or extension override. Native Flash, cuDNN and efficient attention
+are eligible only when PyTorch reports support for the actual inputs; the
+existing bounded fallback remains available under its original memory policy.
+Explicit CK, Sage, Flash, xformers, VAE slice and model-specific mask/causal
+contracts are not replaced with a universal kernel.
+
+Optional eager CUDA attention/MLP, text-prefix, VAE strip, packed projection
+and LoRA paths share actual-device capture, autocast, compiler and gradient
+admission. Mixed-precision linears use the current component profile rather
+than the primary denoiser's LoRA and experimental flags. Existing numerical,
+shape, ABI, hook, ownership and memory checks remain authoritative. No new
+performance switch is required; these are source-level consolidations, not
+a measured cross-model speedup.
+
 ## Public controls
 
 | Mode | Behavior |

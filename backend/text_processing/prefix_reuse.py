@@ -130,11 +130,11 @@ def prefix_arithmetic_safe(model):
 
 def try_shared_prefix_pair(encoder, left, right, prefix_length, device):
     from backend.single_gpu_fastpaths import single_gpu_flag
+    from backend.kernels.device_capability import cuda_inference_context
     if (not single_gpu_flag("remaining_experiments") or device.type != "cuda"
             or torch.version.cuda is None or torch.version.hip
             or torch.cuda.get_device_capability(device) < (8, 0)
-            or torch.is_grad_enabled() or torch.is_autocast_enabled(device.type)
-            or torch.compiler.is_compiling() or torch.cuda.is_current_stream_capturing()
+            or not cuda_inference_context(device)
             or not clip_wrapper_safe(encoder) or not encoder.enable_attention_masks
             or encoder.zero_out_masked or encoder.layer_norm_hidden_state):
         return None

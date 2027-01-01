@@ -12,7 +12,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from einops import repeat
 
-from backend.attention import attention_function, attention_pytorch
+from backend.attention import attention_function, attention_pytorch as attention_pytorch
 from backend.nn.flux import EmbedND
 from backend.operations import main_stream_worker, weights_manual_cast
 from backend.quant_ops import ck
@@ -23,7 +23,7 @@ from backend.kernels.fusion.fused_pointwise import silu_gate, scale_modulation, 
 from backend.single_gpu_fastpaths import dense_tokenwise_head, device_flag, single_gpu_flag, uniform_unpatchify
 from backend.sampling.invariant_cache import cache_dependencies_safe
 from backend.operations_mixed_precision import try_native_int8_input_act
-from backend.kernels.attention.native_gqa import try_compact_gqa
+from backend.kernels.attention.native_gqa import try_compact_gqa as try_compact_gqa, try_model_gqa
 from backend.quantization.packing.gate_up_packing import try_packed_gate_up
 from backend.utils import fp16_fix as clamp_fp16
 from backend.utils import pad_to_patch_size
@@ -132,19 +132,10 @@ class JointAttention(nn.Module):
         output = None
         if n_rep > 1 and type(self) is JointAttention:
             q, k, v = xq.movedim(1, 2), xk.movedim(1, 2), xv.movedim(1, 2)
-            from backend.kernels.attention.native_gqa import ck_gqa_eligible
-            if ck_gqa_eligible(attention_function, q, k, v, x_mask, transformer_options):
-                # The selected CK kernel consumes compact grouped K/V.
-                from backend.performance import record_region
-                with record_region("forge::lumina_ck_compact_gqa"):
-                    output = attention_function(
-                        q, k, v, self.n_local_heads, x_mask, skip_reshape=True,
-                        transformer_options = transformer_options, enable_gqa=True)
-            if output is None and attention_function is attention_pytorch:
-                flash_gqa = device_flag("native_lumina_gqa", xq.device)
-                if flash_gqa or single_gpu_flag("memory_safeguards"):
-                    output = try_compact_gqa(q, k, v, x_mask, transformer_options,
-                                             flash = flash_gqa)
+            output = try_model_gqa(
+                attention_function, q, k, v, x_mask, transformer_options,
+                flash=device_flag("native_lumina_gqa", q.device),
+                ck_region="forge::lumina_ck_compact_gqa")
             # Release the original compact views *before* allocating expanded
             # K/V on a declined optional route, not after the attention call.
             del q, k, v

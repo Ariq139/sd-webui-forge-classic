@@ -38,6 +38,7 @@ def try_lora_addmm(output, hidden, up, scale, *, owned_output=False):
 
 def _try_lora_addmm(output, hidden, up, scale, *, owned_output, addmm):
     from backend.single_gpu_fastpaths import single_gpu_flag
+    from backend.kernels.device_capability import cuda_inference_context
     enabled = single_gpu_flag("remaining_experiments")
     if not enabled and output.is_cuda:
         from backend.args import args
@@ -56,8 +57,7 @@ def _try_lora_addmm(output, hidden, up, scale, *, owned_output, addmm):
             or not output.is_contiguous() or output.ndim < 2 or hidden.ndim != output.ndim
             or up.ndim != 2 or output.shape[:-1] != hidden.shape[:-1]
             or (output.shape[-1], hidden.shape[-1]) != tuple(up.shape)
-            or torch.is_grad_enabled() or torch.is_autocast_enabled(output.device.type)
-            or torch.compiler.is_compiling() or torch.cuda.is_current_stream_capturing()):
+            or not cuda_inference_context(output.device)):
         return None
     # The fused GEMM changes rounding relative to separate scale and addition.
     # Keep the existing activation-space path as the non-experimental baseline.

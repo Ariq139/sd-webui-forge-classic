@@ -11,6 +11,7 @@ def can_inplace_ck_rope(owner, q, k, *source_modules):
     if type(q) is not torch.Tensor or type(k) is not torch.Tensor or not q.is_cuda:
         return False
     from backend.single_gpu_fastpaths import single_gpu_flag
+    from backend.kernels.device_capability import cuda_inference_context
     # Normal non-experimental inference should avoid all metadata work.
     if not single_gpu_flag("remaining_experiments"):
         return False
@@ -19,8 +20,7 @@ def can_inplace_ck_rope(owner, q, k, *source_modules):
             or q.ndim != 4 or k.ndim != 4
             or q.shape[-1] != k.shape[-1] or q.shape[-1] % 2
             or q.stride(-1) != 1 or k.stride(-1) != 1
-            or owner.training or torch.is_grad_enabled()
-            or torch.compiler.is_compiling() or torch.is_autocast_enabled(q.device.type)
+            or owner.training or not cuda_inference_context(q.device)
             or owner._forward_hooks or owner._forward_pre_hooks
             or any(name in vars(owner) for name in ("forward", "_forward", "_call_impl"))):
         return False
@@ -33,7 +33,7 @@ def can_inplace_ck_rope(owner, q, k, *source_modules):
     # be mistaken for a new CUDA throughput path.
     if not ck.registry.is_available("cuda"):
         return False
-    if torch.cuda.is_current_stream_capturing() or q.data_ptr() == k.data_ptr():
+    if q.data_ptr() == k.data_ptr():
         return False
     from backend.sampling.invariant_cache import cache_dependencies_safe
     return cache_dependencies_safe(*source_modules)

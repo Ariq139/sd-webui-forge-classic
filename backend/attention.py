@@ -11,6 +11,7 @@ from torch import einsum
 from backend import memory_management, operations
 from backend.args import args
 from backend.logging import setup_logger
+from backend.memory.recovery.memory_errors import memory_error_kind, is_device_allocation_oom
 
 logger = logging.getLogger("attention")
 setup_logger(logger)
@@ -447,8 +448,10 @@ def attention_xformers(q, k, v, heads, mask=None, attn_precision=None, skip_resh
     dim_head = q.shape[-1]
 
     if torch.jit.is_tracing() or torch.jit.is_scripting():
-        return attention_pytorch(q, k, v, heads, mask, skip_reshape=skip_reshape, **kwargs)
+        return attention_pytorch(q, k, v, heads, mask, attn_precision=attn_precision,
+                                 skip_reshape=skip_reshape, skip_output_reshape=skip_output_reshape, **kwargs)
 
+    original = (q, k, v, mask)
     if skip_reshape:
         q, k, v = map(
             lambda t: t.permute(0, 2, 1, 3),
@@ -476,6 +479,8 @@ def attention_xformers(q, k, v, heads, mask=None, attn_precision=None, skip_resh
         out = xmea(q, k, v, attn_bias=mask)
         _fallback = False
     except Exception as e:
+        if memory_error_kind(e) in ("fatal", "host"):
+            raise
         if "(too new)" in str(e):
             logger.warning("xformers does not work on RTX 50s")
         else:
@@ -483,12 +488,10 @@ def attention_xformers(q, k, v, heads, mask=None, attn_precision=None, skip_resh
         _fallback = True
 
     if _fallback:
-        if not skip_reshape:
-            q, k, v = map(
-                lambda t: t.transpose(1, 2),
-                (q, k, v),
-            )
-        return attention_pytorch(q, k, v, heads, mask=mask, skip_reshape=True, **kwargs)
+        # The xformers layout/padded mask are not the original SDPA contract.
+        q, k, v, mask = original
+        return attention_pytorch(q, k, v, heads, mask=mask, attn_precision=attn_precision,
+                                 skip_reshape=skip_reshape, skip_output_reshape=skip_output_reshape, **kwargs)
 
     if skip_output_reshape:
         out = out.permute(0, 2, 1, 3)
@@ -528,14 +531,17 @@ def attention_pytorch(q, k, v, heads, mask=None, attn_precision=None, skip_resha
         if not skip_output_reshape:
             out = out.transpose(1, 2).reshape(b, -1, heads * dim_head)
     else:
-        out = torch.empty((b, q.shape[2], heads * dim_head), dtype=q.dtype, layout=q.layout, device=q.device)
+        shape = (b, heads, q.shape[2], dim_head) if skip_output_reshape else (b, q.shape[2], heads * dim_head)
+        out = torch.empty(shape, dtype=q.dtype, layout=q.layout, device=q.device)
         for i in range(0, b, SDP_BATCH_LIMIT):
             m = mask
             if mask is not None:
                 if mask.shape[0] > 1:
                     m = mask[i : i + SDP_BATCH_LIMIT]
 
-            out[i : i + SDP_BATCH_LIMIT] = operations.scaled_dot_product_attention(q[i : i + SDP_BATCH_LIMIT], k[i : i + SDP_BATCH_LIMIT], v[i : i + SDP_BATCH_LIMIT], attn_mask=m, dropout_p=0.0, is_causal=causal, **sdpa_extra).transpose(1, 2).reshape(-1, q.shape[2], heads * dim_head)
+            part = operations.scaled_dot_product_attention(q[i : i + SDP_BATCH_LIMIT], k[i : i + SDP_BATCH_LIMIT], v[i : i + SDP_BATCH_LIMIT], attn_mask=m, dropout_p=0.0, is_causal=causal, **sdpa_extra)
+            out[i : i + SDP_BATCH_LIMIT] = part if skip_output_reshape else part.transpose(1, 2).reshape(-1, q.shape[2], heads * dim_head)
+            del part
 
     return out.to(output_dtype) if out.dtype != output_dtype else out
 
@@ -573,6 +579,8 @@ def attention_sage(q, k, v, heads, mask=None, attn_precision=None, skip_reshape=
         if not _fallback:
             out = sage_kernel(q, k, v, attn_mask=mask, is_causal=False, tensor_layout=tensor_layout).to(in_dtype)
     except Exception as e:
+        if memory_error_kind(e) in ("fatal", "host"):
+            raise
         logger.error(f"Error running sageattn: {e}")
         _fallback = True
 
@@ -645,6 +653,8 @@ def attention_sage_varlen(q, k, v, heads, mask=None, attn_precision=None, skip_r
         )
         out = _unpack_attention_output(out, q_lens, batch, query_length)
     except Exception as e:
+        if memory_error_kind(e) in ("fatal", "host"):
+            raise
         logger.error(f"Error running varlen sageattn: {e}")
         return attention_sage(original_q, original_k, original_v, heads, mask=mask, attn_precision=attn_precision, skip_reshape=skip_reshape, skip_output_reshape=skip_output_reshape, **fallback_kwargs).to(output_dtype)
 
@@ -694,6 +704,8 @@ def attention_sage3(q, k, v, heads, mask=None, attn_precision=None, skip_reshape
     try:
         out = SAGE3_ATTN(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)).transpose(1, 2)
     except Exception as e:
+        if memory_error_kind(e) in ("fatal", "host"):
+            raise
         logger.error(f"Error running sageattn3: {e}")
         return attention_sage(original_q, original_k, original_v, heads, mask=mask, attn_precision=attn_precision, skip_reshape=skip_reshape, skip_output_reshape=skip_output_reshape, **kwargs).to(output_dtype)
 
@@ -737,6 +749,8 @@ def attention_flash(q, k, v, heads, mask=None, attn_precision=None, skip_reshape
         ).transpose(1, 2)
         _fallback = False
     except Exception as e:
+        if memory_error_kind(e) in ("fatal", "host"):
+            raise
         logger.error(f"Error running flash_attn: {e}")
         _fallback = True
 
@@ -805,6 +819,8 @@ def attention_flash_varlen(q, k, v, heads, mask=None, attn_precision=None, skip_
             out = out[0]
         out = _unpack_attention_output(out, q_lens, batch, query_length)
     except Exception as e:
+        if memory_error_kind(e) in ("fatal", "host"):
+            raise
         logger.error(f"Error running varlen flash_attn: {e}")
         return attention_flash(original_q, original_k, original_v, heads, mask=mask, attn_precision=attn_precision, skip_reshape=skip_reshape, skip_output_reshape=skip_output_reshape, **fallback_kwargs).to(output_dtype)
 
@@ -845,6 +861,8 @@ def attention_radial(q, k, v, heads, mask=None, attn_precision=None, skip_reshap
     try:
         out = RADIAL_ATTN(q, k, v, mask_id=mask_id, scale=kwargs.get("scale"), tensor_layout="NHD", output_dtype=output_dtype)
     except Exception as error:
+        if memory_error_kind(error) in ("fatal", "host"):
+            raise
         logger.warning("Radial Sage2 attention failed; using SageAttention 2: %s", error)
         return attention_sage2(original_q, original_k, original_v, heads, mask=mask, attn_precision=attn_precision, skip_reshape=skip_reshape, skip_output_reshape=skip_output_reshape, **kwargs)
     if skip_output_reshape:
@@ -937,7 +955,9 @@ def slice_attention_vae(q, k, v):
                 del s2
             break
         except Exception as e:
-            if not (memory_management.is_oom(e) or "INT_MAX" in str(e)):
+            kind = memory_error_kind(e)
+            if (kind == "fatal" or kind == "host" and q.device.type != "cpu"
+                    or not (is_device_allocation_oom(e, q.device) or "INT_MAX" in str(e))):
                 raise e
             if steps > 128:
                 raise e
@@ -978,7 +998,9 @@ def xformers_attention_vae(q, k, v):
         out = xmea(q, k, v, attn_bias=None)
         out = out.transpose(1, 2).reshape(orig_shape)
         _fallback = False
-    except Exception:
+    except Exception as error:
+        if memory_error_kind(error) in ("fatal", "host"):
+            raise
         _fallback = True
 
     if _fallback:
@@ -1001,8 +1023,8 @@ def pytorch_attention_vae(q, k, v):
         out = out.transpose(2, 3).reshape(orig_shape)
         _fallback = False
     except Exception as e:
-        if not memory_management.is_oom(e):
-            raise e
+        if not is_device_allocation_oom(e, q.device):
+            raise
         logger.warning("Out of Memory Error; retrying with Slice Attention")
         _fallback = True
 

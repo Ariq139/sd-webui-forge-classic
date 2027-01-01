@@ -1,7 +1,7 @@
 """Experimental CUDA packed GEMMs; compiler target and integer geometry gated."""
 import logging
 from collections import OrderedDict
-from backend.kernels.device_capability import triton_cuda_supported, gemm_index_geometry
+from backend.kernels.device_capability import cuda_inference_context, triton_cuda_supported, gemm_index_geometry
 
 import torch
 
@@ -37,9 +37,8 @@ def supported_device(device):
 
 def launch_allowed(x):
     return (type(x) is torch.Tensor and x.is_cuda
-            and x.is_contiguous() and not x.requires_grad and not torch.is_grad_enabled()
-            and not torch.is_autocast_enabled(x.device.type) and not torch.compiler.is_compiling()
-            and not torch.cuda.is_current_stream_capturing() and supported_device(x.device))
+            and x.is_contiguous() and not x.requires_grad
+            and cuda_inference_context(x.device) and supported_device(x.device))
 
 
 def _launch(route, fn):

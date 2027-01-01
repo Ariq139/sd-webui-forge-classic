@@ -28,12 +28,12 @@ def tile_plan(tokens, result_width, temporary_width, element, offload, native_tr
 def safe_input(x):
     from backend.single_gpu_fastpaths import single_gpu_flag
     from backend.execution.workspace.batch_runtime import batch_guard_active, optional_failed
+    from backend.kernels.device_capability import cuda_inference_context
     return (single_gpu_flag("experimental_memory_optimizations") and not batch_guard_active() and not optional_failed(_FEATURE)
             and type(x) is torch.Tensor and x.is_cuda and x.is_contiguous() and x.ndim >= 2
             and x.numel() > 0 and x.shape[-1] > 0
             and x.dtype in (torch.float16, torch.bfloat16, torch.float32) and not x.requires_grad
-            and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
-            and not torch.is_autocast_enabled(x.device.type) and not torch.cuda.is_current_stream_capturing())
+            and cuda_inference_context(x.device))
 
 
 def linear_plan(layer, x, *, allow_convrot=False):
@@ -94,7 +94,8 @@ def linear_plan(layer, x, *, allow_convrot=False):
     loras = None
     if getattr(layer, "weight_function", None):
         from backend.args import args
-        if not args.activation_space_lora or not manual or type(layer) is torch.nn.Linear:
+        from backend.performance.performance_profile import feature_value
+        if not feature_value(args, "activation_space_lora") or not manual or type(layer) is torch.nn.Linear:
             return None
         loras = native_mixed_activation_lora(layer) if packed else linear_activation_lora(layer, allow_low_vram=True)
         if loras is None:
