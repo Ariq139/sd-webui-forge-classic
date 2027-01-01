@@ -1769,7 +1769,7 @@ def _process_images_inner(p: StableDiffusionProcessing, conditioning_group: Opti
                 script_image_index = original_index if batch_plan is not None else i + p.iteration * p.batch_size
                 p._current_output_index = original_index if batch_plan is not None else None
                 prompt_index = min(sample_index, len(batch_prompts) - 1)
-                image_prompt = batch_prompts[prompt_index]
+                image_prompt = info_prompts[prompt_index]
                 output_start = len(output_images)
                 x_sample = x_sample.cpu().numpy()
                 if x_sample.ndim != 3 or x_sample.shape[0] not in (1, 3, 4):
@@ -2411,8 +2411,17 @@ class StableDiffusionProcessingTxt2Img(StableDiffusionProcessing):
             if not isinstance(image, Image.Image):
                 image = sd_samplers.sample_to_image(image, index, approximation=0)
 
-            info = create_infotext(self, self.all_prompts, self.all_seeds, self.all_subseeds, [], index=inf.intermediate_index(self, index))
-            images.save_image(image, self.outpath_samples, "", seeds[index], prompts[index], opts.samples_format, info=info, p=self, suffix="-before-highres-fix")
+            sample_index = inf.intermediate_index(self, index)
+            all_prompts = self.all_prompts
+            negatives = self.all_negative_prompts
+            save_prompt = prompts[index]
+            if opts.save_prompt_comments and not self.infinite_generation:
+                indices = range(len(all_prompts))
+                all_prompts = forge_prompt_metadata.matching_comments(self, "prompts", indices, all_prompts)
+                negatives = forge_prompt_metadata.matching_comments(self, "negative_prompts", indices, negatives)
+                save_prompt = all_prompts[sample_index]
+            info = create_infotext(self, all_prompts, self.all_seeds, self.all_subseeds, index=sample_index, all_negative_prompts=negatives)
+            images.save_image(image, self.outpath_samples, "", seeds[index], save_prompt, opts.samples_format, info=info, p=self, suffix="-before-highres-fix")
 
         img2img_sampler_name = self.hr_sampler_name or self.sampler_name
 
@@ -2712,6 +2721,9 @@ class StableDiffusionProcessingImg2Img(StableDiffusionProcessing):
                     self.sd_model.comments.append(massage)
                     logger.warning(massage)
             else:
+                if self.resize_mode == 3:
+                    logger.warning('"Latent Upscale" is not supported for "Whole picture" inpainting; falling back to "Just Resize"')
+                    self.resize_mode = 0
                 image_mask = images.resize_image(self.resize_mode, image_mask, self.width, self.height)
                 np_mask = np.array(image_mask, dtype=np.float32) / 255.0
                 np_mask = np.clip((np.power(np_mask, 0.5) * 255.0).round(), 0, 255).astype(np.uint8)

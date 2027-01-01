@@ -246,7 +246,7 @@ The bundled Windows and Linux user launch scripts opt into the experimental memo
     - speed up `Wan 2.2`
 - [X] Implement fast `state_dict` switching for Refiner
     - enable in **Settings/Refiner**
-- [X] Implement [Spectrum](https://github.com/hanjq17/Spectrum)
+- [X] Implement [Spectrum](https://github.com/hanjq17/Spectrum) and [ForecastCache](https://github.com/Comfy-Org/ComfyUI/pull/18626)
     - speed up inference
 - [X] Implement `torch.compile`
     - speed up inference after compilation
@@ -315,6 +315,11 @@ The bundled Windows and Linux user launch scripts opt into the experimental memo
     - generation metadata, saved image/video outputs and preset integration
 - [X] Improve video export
     - stream frames through FFmpeg instead of accumulating a second full frame buffer; support native video/audio workflows
+
+- [X] Implement **Batched Conditioning**
+    - encode multiple prompts before offloading the text encoder
+    - support `X/Y/Z Plot`, `Prompt Matrix`, `Prompts from File or Textbox`
+    - enable in **Settings/Optimizations**
 
 ### ControlNet and LoRA
 
@@ -613,6 +618,7 @@ The checked-in user launch scripts include `--experimental --aimdo --pynvml --cu
 
 - `--use-ck-attention`: Use the Comfy-Kitchen attention to speed up generation
     - override other attention packages
+- `--ck-anima`: Speed up inference for Anima (change result)
 - `--enable-triton-backend`: Enable the use of Triton backend in `comfy-kitchen` and `gguf`
     - *might* speed up inference
 - `--pynvml`: Use the NVIDIA Management Library to determine the actual amount of free VRAM
