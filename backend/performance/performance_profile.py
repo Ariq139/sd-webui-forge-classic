@@ -1,7 +1,8 @@
 """Hardware-adaptive performance policy; no CUDA imports at parse time."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from copy import copy
+from functools import wraps
 
 _GIB = 1024 ** 3
 
@@ -53,7 +54,7 @@ def _probe(fn, default):
     try:
         return fn()
     except (AttributeError, RuntimeError, TypeError, ValueError, OSError, ImportError, KeyError) as error:
-        from backend.memory.recovery.memory_errors import fatal_cuda_error
+        from backend.memory_errors import fatal_cuda_error
         if fatal_cuda_error(error):
             raise
         return default
@@ -105,6 +106,7 @@ def prefetch_budget_mib(vram_bytes, ram_bytes=None):
 _DEVICE_LOCAL = frozenset(("native_krea_gqa", "native_lumina_gqa", "qwen_intermediate_only"))
 _SUPPRESSED = ContextVar("forge_suppressed_features", default=frozenset())
 _COMPONENT = ContextVar("forge_component_performance", default=None)
+_EXECUTION_DEVICE = ContextVar("forge_execution_device", default=None)
 # Host registration is a process-owned resource, not a device-local flag.
 _GLOBAL_FIELDS = frozenset(("pin_shared_memory", "pin_quantized_weights", "pin_memory_limit_bytes", "cuda_stream"))
 _PROFILE_FIELDS = frozenset((*_BOOLEAN_FIELDS, "invariant_cache_mib", "weight_prefetch_mib",
@@ -118,7 +120,7 @@ def _device_key(device):
             import torch
             return f"{key}:{getattr(torch, key).current_device()}"
         except (AttributeError, RuntimeError, AssertionError) as error:
-            from backend.memory.recovery.memory_errors import fatal_cuda_error
+            from backend.memory_errors import fatal_cuda_error
             if fatal_cuda_error(error):
                 raise
     return key
@@ -146,7 +148,20 @@ def execution_component_scope(device, component, mode="single"):
     target = torch.device(device) if device is not None else None
     cuda_scope = torch.cuda.device(target) if target is not None and target.type == "cuda" else nullcontext()
     with cuda_scope, component_scope(target, component, mode):
-        yield
+        # Single-device native callers already established the CUDA device.
+        # Distributed and sharded consumers still check their actual device.
+        from backend.args import args
+        local = (target if target is not None and target.type == "cuda"
+                 and mode == "single" and not distributed_execution(args) else None)
+        token = _EXECUTION_DEVICE.set(local)
+        try:
+            yield
+        finally:
+            _EXECUTION_DEVICE.reset(token)
+
+
+def current_execution_device():
+    return _EXECUTION_DEVICE.get()
 
 
 def current_component():
@@ -304,7 +319,7 @@ def _configure_device(args, *, backend, capability, vram_bytes, ram_bytes, gpu_c
     # stability report for native Krea/Anima on Ampere. Compilation and
     # broad umbrella experiments remain separate from the default policy.
     established = ampere_plus and not fp32
-    from backend.execution.workspace.compute_capacity import scaled_compute_capacity
+    from backend.compute_capacity import scaled_compute_capacity
     if established or experimental:
         baseline = 16 if vram_bytes < 6 * _GIB else 32
         args.invariant_cache_mib = scaled_compute_capacity(vram_bytes, baseline * 1024**2) // 1024**2
@@ -403,3 +418,95 @@ def configure_performance(args, *, backend, capability, vram_bytes, ram_bytes, g
 def should_stage_second(budget, charged, first_pending):
     """Never let deeper look-ahead consume the last half of the staging budget."""
     return first_pending and budget > 0 and 0 < charged <= budget // 2
+
+
+# Native execution boundaries
+
+
+@contextmanager
+def sampling_request_scope(patcher):
+    """Own model-revision-dependent caches for one processing sample pass."""
+    from backend.args import args
+    from backend.sampling.krea_cache import sampling_krea_cache_scope
+    from backend.sampling.invariant_cache import sampling_invariant_scope
+
+    model = getattr(patcher, "model", None)
+    namespace = (id(model), id(patcher), getattr(patcher, "patches_uuid", None))
+    position_embedder = getattr(getattr(model, "diffusion_model", None), "pe_embedder", None)
+    mode = patcher_execution_mode(patcher, preparing=True)
+    with component_scope(getattr(patcher, "load_device", None), "denoiser", mode):
+        invariant_bytes = feature_value(args, "invariant_cache_mib", 0) * 1024 * 1024
+        adaptive_adapters = bool(invariant_bytes and feature_value(args, "activation_space_lora")
+                                 and (getattr(patcher, "patches", None) or getattr(patcher, "weight_wrapper_patches", None)))
+        adapter_reserve = invariant_bytes // 2 if adaptive_adapters else 0
+        with sampling_krea_cache_scope(namespace, position_embedder=position_embedder), sampling_invariant_scope(
+                invariant_bytes, adapter_reserve=adapter_reserve, adaptive_adapters=adaptive_adapters):
+            yield
+
+
+@contextmanager
+def sampling_execution_scope(patcher):
+    """Own graph, transfer and residency scopes for one sampler invocation."""
+    from backend.resident_denoiser_graph import sampling_graph_scope
+    from backend.runtime_residency import sampling_residency_scope
+    from backend.prefetch_runtime import sampling_prefetch_scope
+
+    scope = (execution_component_scope(patcher.load_device, "denoiser", patcher_execution_mode(patcher))
+             if patcher is not None else nullcontext())
+    with scope, sampling_graph_scope(), sampling_prefetch_scope(), sampling_residency_scope():
+        yield
+
+
+def denoiser_forward_scope(function):
+    @wraps(function)
+    def run(self, x, *args, **kwargs):
+        outer = current_component()
+        mode = ("sharded" if getattr(self.diffusion_model, "_multi_gpu_shard_devices", None) else
+                "replica" if outer is not None and outer[2] == "replica" else "single")
+        with execution_component_scope(x.device, "denoiser", mode):
+            from backend.batch_admission import native_forward_batch_guard
+            with native_forward_batch_guard(self, x, mode=mode):
+                return function(self, x, *args, **kwargs)
+    return run
+
+
+def sampling_prepare_scope(function):
+    @wraps(function)
+    def run(unet, x, *args, **kwargs):
+        with execution_component_scope(unet.load_device, "denoiser", patcher_execution_mode(unet, preparing=True)):
+            return function(unet, x, *args, **kwargs)
+    return run
+
+
+def sampling_step_scope(function):
+    @wraps(function)
+    def run(self, denoiser_params, *args, **kwargs):
+        patcher = self.inner_model.inner_model.forge_objects.unet
+        with execution_component_scope(denoiser_params.x.device, "denoiser", patcher_execution_mode(patcher)):
+            return function(self, denoiser_params, *args, **kwargs)
+    return run
+
+
+def placement_component_scope(function):
+    @wraps(function)
+    def run(loaded, *args, **kwargs):
+        from backend.vae_phase_policy import phase_kind
+        patcher = loaded.model
+        root = patcher.model
+        kind = phase_kind(root)
+        if kind == "denoiser":
+            component = "denoiser"
+            outer = current_component()
+            mode = ("replica" if outer is not None and outer[2] == "replica"
+                    else patcher_execution_mode(patcher, preparing=True))
+        elif kind == "auxiliary":
+            component = "text" if type(root).__name__ == "JointTextEncoder" else "vae"
+            mode = "single"
+        else:
+            from backend.args import args as forge_args
+            if not distributed_execution(forge_args):
+                return function(loaded, *args, **kwargs)
+            component, mode = "unknown", "unknown"
+        with execution_component_scope(loaded.device, component, mode):
+            return function(loaded, *args, **kwargs)
+    return run

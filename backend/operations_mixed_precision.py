@@ -421,7 +421,7 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                 return self._forward(input, *args, **kwargs)
 
             def _forward(self, input, *args, **kwargs):
-                from backend.performance.performance_profile import feature_value
+                from backend.performance_profile import feature_value
                 aimdo_managed = aimdo_mapping_active(self)
                 if (not aimdo_managed and feature_value(cli_args, "experimental_memory_optimizations")
                         and getattr(self.weight, "_layout_cls", None) == "AsymW4A8Int8Layout"):
@@ -894,7 +894,7 @@ def try_native_int8_input_act(linear, x, input_act, *, act_weight=None, act_eps=
     from backend.single_gpu_fastpaths import single_gpu_flag
     from backend.sampling.invariant_cache import cache_dependencies_safe
 
-    from backend.execution.workspace.batch_runtime import optional_failed
+    from backend.batch_runtime import optional_failed
     if (not single_gpu_flag("native_int8_mlp_activation") or torch.is_grad_enabled()
             or optional_failed("native_int8_mlp_activation")):
         return None
@@ -1003,7 +1003,7 @@ def try_native_int8_input_act(linear, x, input_act, *, act_weight=None, act_eps=
     # Keep all speculative allocations in the same read-only frame, so a
     # failed concatenation, projection or adapter releases its temporary
     # storage before the authoritative ordinary forward is attempted.
-    from backend.execution.workspace.batch_runtime import try_readonly_optional
+    from backend.batch_runtime import try_readonly_optional
 
     def project():
         if not capacity(sample.reshape(-1, sample.shape[-1]), k, 256):

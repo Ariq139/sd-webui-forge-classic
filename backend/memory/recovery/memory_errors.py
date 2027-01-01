@@ -3,11 +3,14 @@ from backend.memory.transfer.transfer_ownership import TransferOwnershipError
 
 
 def fatal_cuda_error(error):
-    # An explicitly chained rollback failure may wrap a poisoned owner.
-    # Do not infer a retryable allocation failure from an exception's cause.
-    for _ in range(8):
-        if error is None:
-            break
+    """Follow both explicit and implicit chains; never retry a poisoned owner."""
+    pending = [error]
+    seen = set()
+    while pending and len(seen) < 16:
+        error = pending.pop()
+        if error is None or id(error) in seen:
+            continue
+        seen.add(id(error))
         if isinstance(error, TransferOwnershipError):
             return True
         message = str(error).lower()
@@ -18,7 +21,7 @@ def fatal_cuda_error(error):
                 "misaligned address", "unspecified launch failure",
                 "launch timed out", "unmapped", "allocation not found")):
             return True
-        error = error.__cause__
+        pending.extend((error.__context__, error.__cause__))
     return False
 
 
@@ -87,3 +90,15 @@ def is_cpu_cache_allocation_failure(error):
             or isinstance(error, RuntimeError)
             and "DefaultCPUAllocator" in str(error)
             and ("can't allocate memory" in str(error) or "not enough memory" in str(error)))
+
+
+def native_first(run, fallback, is_allocation_oom, cleanup):
+    """Use a slow memory fallback only after a real allocation failure."""
+    try:
+        return run()
+    except RuntimeError as error:
+        if fatal_cuda_error(error) or not is_allocation_oom(error):
+            raise
+    # The failed native allocation frame is now unwound.
+    cleanup()
+    return fallback()

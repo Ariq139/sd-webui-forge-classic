@@ -19,9 +19,9 @@ def try_lora_bypass(output, inputs, up, down, scale):
     import torch
     from backend.single_gpu_fastpaths import single_gpu_flag
     from backend.quantization.layouts.kitchen_compat import native_abi_enabled, installed_release
-    from backend.execution.workspace.batch_runtime import batch_guard_active
-    from backend.memory.transfer.prefetch_runtime import current_prefetch_session
-    from backend.kernels.device_capability import cuda_inference_context
+    from backend.batch_runtime import batch_guard_active
+    from backend.prefetch_runtime import current_prefetch_session
+    from backend.device_capability import cuda_inference_context
     if (not single_gpu_flag("experimental_memory_optimizations") or batch_guard_active()
             or not native_abi_enabled() or installed_release() == "0.2.40"
             or type(output) is not torch.Tensor or type(inputs) is not torch.Tensor
@@ -45,7 +45,7 @@ def try_lora_bypass(output, inputs, up, down, scale):
     from backend.quantization.layouts.activation_quantization import lora_down_is_shared
     if lora_down_is_shared(inputs, down):
         return None
-    from backend.memory.pressure.physical_vram import cuda_free_bytes
+    from backend.physical_vram import cuda_free_bytes
     need = (output.numel() + up.numel() + down.numel()) * output.element_size()
     if cuda_free_bytes(output.device) < need + 512 * MIB:
         return None
@@ -69,7 +69,7 @@ def try_lora_bypass(output, inputs, up, down, scale):
     except NoCapableBackendError:
         return None
     except torch.cuda.OutOfMemoryError as error:
-        from backend.memory.recovery.memory_errors import is_device_allocation_oom
+        from backend.memory_errors import is_device_allocation_oom
         if not is_device_allocation_oom(error, output.device):
             raise
         # Public bypass is out-of-place. Retry the ordinary smaller path
@@ -83,10 +83,10 @@ def try_adapter_merge(weight, adapter, strength, computation_dtype):
     import torch
     from backend.quantization.layouts.kitchen_compat import native_abi_enabled, installed_release
     from backend.single_gpu_fastpaths import single_gpu_flag
-    from backend.execution.workspace.batch_runtime import batch_guard_active
+    from backend.batch_runtime import batch_guard_active
     from modules_forge.packages.comfy.weight_adapter.loha import LoHaAdapter
     from modules_forge.packages.comfy.weight_adapter.lokr import LoKrAdapter
-    from backend.kernels.device_capability import cuda_inference_context
+    from backend.device_capability import cuda_inference_context
     if (not single_gpu_flag("experimental_memory_optimizations") or batch_guard_active()
             or not native_abi_enabled() or installed_release() == "0.2.40"
             or type(weight) is not torch.Tensor or not weight.is_cuda
@@ -131,7 +131,7 @@ def try_adapter_merge(weight, adapter, strength, computation_dtype):
         return None
     if not math.isfinite(scale):
         return None
-    from backend.memory.pressure.physical_vram import cuda_free_bytes
+    from backend.physical_vram import cuda_free_bytes
     size = weight.numel() * weight.element_size()
     if not 4 * MIB <= size <= 64 * MIB:
         return None
@@ -159,7 +159,7 @@ def try_adapter_merge(weight, adapter, strength, computation_dtype):
     except NoCapableBackendError:
         return None
     except torch.cuda.OutOfMemoryError as error:
-        from backend.memory.recovery.memory_errors import is_device_allocation_oom
+        from backend.memory_errors import is_device_allocation_oom
         if not is_device_allocation_oom(error, weight.device):
             raise
         return None

@@ -1622,7 +1622,7 @@ def _process_images_inner(p: StableDiffusionProcessing, conditioning_group: Opti
                     predictor.set_sigmas(rescale_zero_terminal_snr_sigmas(sigmas_backup))
 
                 from backend.args import args as backend_args
-                from backend.performance.component_runtime import sampling_request_scope
+                from backend.performance_profile import sampling_request_scope
 
                 unet_patcher = getattr(getattr(p.sd_model, "forge_objects", None), "unet", None)
                 with sampling_request_scope(unet_patcher):

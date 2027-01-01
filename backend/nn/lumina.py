@@ -23,7 +23,7 @@ from backend.kernels.fusion.fused_pointwise import silu_gate, scale_modulation, 
 from backend.single_gpu_fastpaths import dense_tokenwise_head, device_flag, single_gpu_flag, uniform_unpatchify
 from backend.sampling.invariant_cache import cache_dependencies_safe
 from backend.operations_mixed_precision import try_native_int8_input_act
-from backend.kernels.attention.native_gqa import try_compact_gqa as try_compact_gqa, try_model_gqa
+from backend.attention_policy import try_compact_gqa as try_compact_gqa, try_model_gqa
 from backend.quantization.packing.gate_up_packing import try_packed_gate_up
 from backend.utils import fp16_fix as clamp_fp16
 from backend.utils import pad_to_patch_size
@@ -107,7 +107,7 @@ class JointAttention(nn.Module):
             k_scale, _, k_offload_stream = weights_manual_cast(self.k_norm, xk)
             epsilon = self.q_norm.eps if self.q_norm.eps is not None else torch.finfo(torch.float32).eps
             with main_stream_worker(q_scale, None, q_offload_stream), main_stream_worker(k_scale, None, k_offload_stream):
-                from backend.kernels.attention.ck_rope_policy import can_inplace_ck_rope
+                from backend.attention_policy import can_inplace_ck_rope
                 inplace = type(self) is JointAttention and can_inplace_ck_rope(
                     self, xq, xk, self.qkv, self.q_norm, self.k_norm)
                 if self.n_local_heads == self.n_local_kv_heads:

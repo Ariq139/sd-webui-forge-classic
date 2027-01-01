@@ -4,7 +4,7 @@ from dataclasses import fields, replace
 
 import torch
 
-from backend.kernels.device_capability import cuda_inference_context
+from backend.device_capability import cuda_inference_context
 import torch.nn.functional as F
 
 
@@ -30,7 +30,7 @@ def transfer_fields(raw, params, device):
     parts = (raw, *(getattr(params, name) for name in names))
     pool = ordinary_pool(device) if raw.device.type == "cpu" else None
     if pool is not None:
-        from backend.memory.transfer.prefetch_runtime import transfer_budget_with_activations
+        from backend.prefetch_runtime import transfer_budget_with_activations
         budget = transfer_budget_with_activations(pool.pool.budget)
         with pool.borrow(parts, device, budget, memory_management.get_free_memory(device)) as values:
             if values is not None:
@@ -73,7 +73,7 @@ def try_bounded_mixed_linear(layer, x, *, allow_lora=False):
     from backend.quantization.layouts.quantized_storage import rowwise_storage_supported
     from backend.sampling.invariant_cache import cache_dependencies_safe
     from backend.operations_mixed_precision import is_native_mixed_linear
-    from backend.execution.workspace.batch_runtime import optional_failed, try_readonly_optional
+    from backend.batch_runtime import optional_failed, try_readonly_optional
     if (not single_gpu_flag("remaining_experiments") or not is_native_mixed_linear(layer)
             or type(x) is not torch.Tensor or not x.is_cuda or x.ndim < 2 or not x.is_contiguous()
             or x.dtype not in (torch.float16, torch.bfloat16, torch.float32)
@@ -141,7 +141,7 @@ def retry_row_tiles(run, rows, cleanup, *, minimum=1, max_attempts=None, device=
         try:
             return run(rows)
         except torch.OutOfMemoryError as error:
-            from backend.memory.recovery.memory_errors import memory_error_kind, is_device_allocation_oom
+            from backend.memory_errors import memory_error_kind, is_device_allocation_oom
             if ((device is not None and not is_device_allocation_oom(error, device))
                     or (device is None and memory_error_kind(error) not in ("cuda", "unknown"))
                     or rows <= minimum or max_attempts is not None and attempts >= max_attempts):

@@ -603,7 +603,7 @@ class Sampler:
         state.sampling_step = 0
         state.preview_step = 0
 
-        from backend.performance.component_runtime import sampling_execution_scope
+        from backend.performance_profile import sampling_execution_scope
         inner = getattr(getattr(self, "model_wrap", None), "inner_model", None)
         patcher = getattr(getattr(inner, "forge_objects", None), "unet", None)
         state.sampling_active = True

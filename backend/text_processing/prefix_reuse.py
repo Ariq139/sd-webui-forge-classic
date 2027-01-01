@@ -130,7 +130,7 @@ def prefix_arithmetic_safe(model):
 
 def try_shared_prefix_pair(encoder, left, right, prefix_length, device):
     from backend.single_gpu_fastpaths import single_gpu_flag
-    from backend.kernels.device_capability import cuda_inference_context
+    from backend.device_capability import cuda_inference_context
     if (not single_gpu_flag("remaining_experiments") or device.type != "cuda"
             or torch.version.cuda is None or torch.version.hip
             or torch.cuda.get_device_capability(device) < (8, 0)
@@ -188,7 +188,7 @@ def try_shared_prefix_pair(encoder, left, right, prefix_length, device):
     required = (512 * 1024**2 + 4 * (length * (cfg.hidden_size * (16 + 4 * outputs)
                 + cfg.intermediate_size * 8 + cfg.num_attention_heads * cfg.head_dim * 8)
                 + 2 * cfg.num_attention_heads * length * length))
-    from backend.memory.pressure.physical_vram import cuda_free_bytes
+    from backend.physical_vram import cuda_free_bytes
     if cuda_free_bytes(device) < required:
         return None
 
@@ -213,7 +213,7 @@ def try_shared_prefix_pair(encoder, left, right, prefix_length, device):
     try:
         results = run()
     except torch.OutOfMemoryError as error:
-        from backend.memory.recovery.memory_errors import is_device_allocation_oom
+        from backend.memory_errors import is_device_allocation_oom
         if not is_device_allocation_oom(error, device):
             raise
         # The failed run owns all partial tensors; unwind it before fallback.

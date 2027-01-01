@@ -27,9 +27,11 @@ Fresh native Krea loads on CUDA/ROCm prefer main blocks over prompt-only text fu
 Denoiser, text-encoder and VAE SDPA calls use the same exact dispatch and
 compact-GQA capability probe on the consumer device. Krea and Lumina share
 their native compact-K/V admission without replacing the selected attention
-backend or extension override. Native Flash, cuDNN and efficient attention
-are eligible only when PyTorch reports support for the actual inputs; the
-existing bounded fallback remains available under its original memory policy.
+backend or extension override. Native compact Flash and efficient attention retain their audited eligibility;
+ordinary masked SDPA retains its established cuDNN route. Parallel GPU
+workers use PyTorch's own dispatch without changing process-wide backend
+flags. The existing bounded fallback remains available under its original
+memory policy.
 Explicit CK, Sage, Flash, xformers, VAE slice and model-specific mask/causal
 contracts are not replaced with a universal kernel.
 
@@ -40,6 +42,21 @@ than the primary denoiser's LoRA and experimental flags. Existing numerical,
 shape, ABI, hook, ownership and memory checks remain authoritative. No new
 performance switch is required; these are source-level consolidations, not
 a measured cross-model speedup.
+
+Transfer ownership is shared by ordinary linear staging, native denoiser
+prefetch, sharded stages and VAE prefetch. Destructive placement drains
+retired ordinary transfers before mutating weights or registrations;
+optional transfers decline during placement. Failed completion retains
+its owners and requires a process restart instead of speculative replay.
+Nested placement that would invalidate an active transfer is rejected.
+Ordinary allocator-only trimming remains available without retiring those
+owners.
+
+Common policy helpers are consolidated, with short imports such as
+`backend.attention_policy`, `backend.performance_profile`,
+`backend.memory_errors`, `backend.compute_capacity` and
+`backend.transfer_ownership`. Former nested and flat module names remain
+same-object aliases. No additional runtime package is required.
 
 ## Public controls
 

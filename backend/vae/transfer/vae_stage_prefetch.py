@@ -87,12 +87,13 @@ def vae_prefetch_scope(vae, samples, owner, kind, encode):
     from backend.args import args
     from backend.performance.performance_profile import feature_value
     from backend.single_gpu_fastpaths import single_gpu_flag
-    from backend.memory.transfer.weight_prefetch import WeightPrefetch, _ACTIVE as _WEIGHTS, prefetch_active
+    from backend.weight_prefetch import WeightPrefetch, _ACTIVE as _WEIGHTS, prefetch_active
+    from backend.transfer_ownership import transfer_scope, active_transfer_owners
     from backend.operations import ForgeOperations, native_aimdo_consumer
     from backend.sampling.invariant_cache import cache_dependencies_safe
     configured_mib = feature_value(args, "weight_prefetch_mib", 0)
     if (not single_gpu_flag("experimental_memory_optimizations") or not configured_mib
-            or _ACTIVE.get() is not None or prefetch_active()
+            or _ACTIVE.get() is not None or prefetch_active() or active_transfer_owners()
             or samples.ndim not in (4, 5) or samples.ndim == 5 and samples.shape[2] != 1
             or vae.vae_dtype != vae.vae_storage_dtype or mm.host_pressure_level()
             or not cache_dependencies_safe(owner)
@@ -126,14 +127,15 @@ def vae_prefetch_scope(vae, samples, owner, kind, encode):
     state = WeightPrefetch(vae.device, budget)
     state.activation_memory_margin = workspace
     state.cached_module_filter = lambda block: tuple(m for m in block.modules() if m not in eligible)
-    token = _WEIGHTS.set(state)
     dispatch = VAEStageDispatch(stages, state, vae.vae_dtype)
-    dispatch_token = _ACTIVE.set(dispatch)
-    try:
-        yield
-    finally:
+    with transfer_scope(state, lambda completed: dispatch.close()) as admitted:
+        if not admitted:
+            yield
+            return
+        token = _WEIGHTS.set(state)
+        dispatch_token = _ACTIVE.set(dispatch)
         try:
-            dispatch.close()
+            yield
         finally:
             _ACTIVE.reset(dispatch_token)
             _WEIGHTS.reset(token)

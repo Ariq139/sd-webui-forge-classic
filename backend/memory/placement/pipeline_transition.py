@@ -1,11 +1,13 @@
 """Retire request-owned optional storage at real pipeline boundaries."""
 
+from backend.transfer_ownership import active_transfer_owners, placement_boundary
+
 
 def _transfer_boundary_blocker(session):
     """A nested component call is not a safe boundary for active transfers."""
     from backend.memory.transfer.weight_prefetch import prefetch_active
     from backend.execution.stages.stage_runtime import native_stage_transfer_active
-    if prefetch_active():
+    if active_transfer_owners() or prefetch_active():
         return "an active weight transfer scope"
     if native_stage_transfer_active():
         return "an active native stage transfer"
@@ -24,6 +26,7 @@ def drain_auxiliary_transfers():
     return True
 
 
+@placement_boundary()
 def clear_model_transition(engine):
     """Release only optional cache owners; never mutate live reference inputs."""
     from backend.memory.transfer.transfer_ownership import ensure_transfer_healthy

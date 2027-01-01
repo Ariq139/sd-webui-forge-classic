@@ -30,7 +30,7 @@ from backend.sampling.krea_cache import cached_krea_text_features
 from backend.sampling.invariant_cache import cached_invariant, cache_dependencies_safe, invariants_enabled, retain_reference_sources
 from backend.single_gpu_fastpaths import device_flag, single_gpu_flag, reference_signature
 from backend.operations_mixed_precision import try_native_int8_input_act
-from backend.kernels.attention.native_gqa import try_compact_gqa as try_compact_gqa, try_model_gqa
+from backend.attention_policy import try_compact_gqa as try_compact_gqa, try_model_gqa
 from backend.quantization.packing.gate_up_packing import try_packed_gate_up, try_packed_projection_group
 from backend.utils import pad_to_patch_size
 
@@ -294,11 +294,11 @@ class Attention(nn.Module):
             return out
 
         from backend.execution.workspace.batch_runtime import batch_guard_active
-        from backend.memory.recovery.allocation_fallback import native_first
+        from backend.memory_errors import native_first, is_device_allocation_oom
         from backend.model_specific.krea.krea_txt2img import current_text_sampling, bounded_attention_after_oom
         text_only = current_text_sampling() is not None
         if (batch_guard_active() or text_only) and type(self) is Attention and attention_function is attention_pytorch:
-            from backend.kernels.attention.native_gqa import compatible_gqa, grouped_attention
+            from backend.attention_policy import compatible_gqa, grouped_attention
             if compatible_gqa(q, k, v, mask, transformer_options, rectangular=bool(query_start)):
                 from backend import memory_management
                 def bounded():
@@ -307,7 +307,7 @@ class Attention(nn.Module):
                             return bounded_attention_after_oom(q, k, v)
                         return grouped_attention(q, k, v)
                 out = native_first(native_attention, bounded,
-                                   lambda error: isinstance(error, torch.OutOfMemoryError),
+                                   lambda error: is_device_allocation_oom(error, q.device),
                                    lambda: memory_management.soft_empty_cache(force=True))
             else:
                 out = native_attention()

@@ -2,7 +2,7 @@
 import torch
 import torch.nn.functional as F
 
-from backend.kernels.device_capability import cuda_inference_context
+from backend.device_capability import cuda_inference_context
 
 
 def delta_triangular_inverse(strict_lower):
@@ -92,8 +92,8 @@ def try_resident_mlp(module, x):
     resident = all(w.device == x.device for w in weights)
     native = transfer_bytes + 3 * intermediate_bytes + result_bytes
     fixed = transfer_bytes + result_bytes + (0 if resident else intermediate_bytes)
-    from backend.execution.workspace.compute_capacity import pressure_rows
-    from backend.memory.pressure.physical_vram import cuda_free_bytes
+    from backend.compute_capacity import pressure_rows
+    from backend.physical_vram import cuda_free_bytes
     margin = 384 * 1024**2
     if cuda_free_bytes(x.device) >= native + margin:
         return None
@@ -106,7 +106,7 @@ def try_resident_mlp(module, x):
             return resident_mlp(x, *weights, module.activation, rows)
         return stationary_offloaded_mlp(x, *weights, module.activation, rows)
     except torch.OutOfMemoryError as error:
-        from backend.memory.recovery.memory_errors import is_device_allocation_oom
+        from backend.memory_errors import is_device_allocation_oom
         if not is_device_allocation_oom(error, x.device):
             raise
     memory_management.soft_empty_cache(force=True)
@@ -167,8 +167,8 @@ def try_owned_intermediate_norm(value, norm):
                 and getattr(norm.forward, "__func__", None) is not ForgeOperations.RMSNorm._forge_native_forward)):
         return None
     from backend import memory_management as mm
-    from backend.execution.workspace.compute_capacity import pressure_rows
-    from backend.memory.pressure.physical_vram import cuda_free_bytes
+    from backend.compute_capacity import pressure_rows
+    from backend.physical_vram import cuda_free_bytes
     native = value.numel() * value.element_size()
     margin = 384 * 1024**2
     if cuda_free_bytes(value.device) >= native + margin:
@@ -197,7 +197,7 @@ def lora_residual_tiles(output, hidden, up, scale, rows, *, owned_output=False):
 
 def try_bounded_lora(output, hidden, up, scale, *, owned_output=False):
     from backend.single_gpu_fastpaths import single_gpu_flag
-    from backend.execution.workspace.batch_runtime import batch_guard_active
+    from backend.batch_runtime import batch_guard_active
     enabled = (single_gpu_flag("remaining_experiments")
                or batch_guard_active() and single_gpu_flag("memory_safeguards"))
     if (not enabled or not output.is_cuda
@@ -209,12 +209,12 @@ def try_bounded_lora(output, hidden, up, scale, *, owned_output=False):
         return None
     count = output.numel() // output.shape[-1]
     row_bytes = max(1, output.shape[-1] * output.element_size() * 2)
-    from backend.execution.workspace.compute_capacity import device_compute_capacity, affordable_rows
-    from backend.memory.pressure.physical_vram import cuda_free_bytes
+    from backend.compute_capacity import device_compute_capacity, affordable_rows
+    from backend.physical_vram import cuda_free_bytes
     capacity = device_compute_capacity(output.device, (64 if owned_output else 16) * 1024**2)
     clone = 0 if owned_output else output.numel() * output.element_size()
     if batch_guard_active():
-        from backend.execution.workspace.batch_runtime import batch_optional_allowance
+        from backend.batch_runtime import batch_optional_allowance
         available = batch_optional_allowance(output.device, capacity + clone) - clone
     else:
         available = cuda_free_bytes(output.device) - 512 * 1024**2 - clone

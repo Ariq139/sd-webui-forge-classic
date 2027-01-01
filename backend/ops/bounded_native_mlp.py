@@ -16,7 +16,7 @@ _FEATURE = "bounded_native_mlp"
 def tile_plan(tokens, result_width, temporary_width, element, offload, native_transfer, free, margin=512 * MIB):
     if min(tokens, result_width, temporary_width, element) <= 0 or min(offload, native_transfer) < 0:
         return 0
-    from backend.execution.workspace.compute_capacity import pressure_rows
+    from backend.compute_capacity import pressure_rows
     result = tokens * result_width * element
     native = result + tokens * temporary_width * element + native_transfer
     fixed = result + offload
@@ -27,8 +27,8 @@ def tile_plan(tokens, result_width, temporary_width, element, offload, native_tr
 
 def safe_input(x):
     from backend.single_gpu_fastpaths import single_gpu_flag
-    from backend.execution.workspace.batch_runtime import batch_guard_active, optional_failed
-    from backend.kernels.device_capability import cuda_inference_context
+    from backend.batch_runtime import batch_guard_active, optional_failed
+    from backend.device_capability import cuda_inference_context
     return (single_gpu_flag("experimental_memory_optimizations") and not batch_guard_active() and not optional_failed(_FEATURE)
             and type(x) is torch.Tensor and x.is_cuda and x.is_contiguous() and x.ndim >= 2
             and x.numel() > 0 and x.shape[-1] > 0
@@ -94,7 +94,7 @@ def linear_plan(layer, x, *, allow_convrot=False):
     loras = None
     if getattr(layer, "weight_function", None):
         from backend.args import args
-        from backend.performance.performance_profile import feature_value
+        from backend.performance_profile import feature_value
         if not feature_value(args, "activation_space_lora") or not manual or type(layer) is torch.nn.Linear:
             return None
         loras = native_mixed_activation_lora(layer) if packed else linear_activation_lora(layer, allow_low_vram=True)
@@ -190,7 +190,7 @@ def run_chain(flat, rows, width, first, last, activation):
 
 def _rows(x, plans, result_width, temporary_width):
     from backend import memory_management as mm
-    from backend.memory.pressure.physical_vram import cuda_free_bytes
+    from backend.physical_vram import cuda_free_bytes
     count = x.numel() // x.shape[-1]
     transfer = sum(p[4] for p in plans)
     native_transfer = max(p[4] for p in plans)
@@ -223,7 +223,7 @@ def try_mlp(module, x, first, last, activation, temporary_width, *, allow_last_c
     rows = _rows(x, plans, last.out_features, temporary_width)
     if not rows:
         return None
-    from backend.execution.workspace.batch_runtime import try_readonly_optional
+    from backend.batch_runtime import try_readonly_optional
     from backend.performance import record_region
     from backend import memory_management as mm
 
@@ -257,7 +257,7 @@ def try_packed_modulated_projection(x, norm, scale, shift, linear, widths):
     rows = _rows(x, (plan,), linear.out_features, 3 * x.shape[-1] + linear.out_features)
     if not rows:
         return None
-    from backend.execution.workspace.batch_runtime import try_readonly_optional
+    from backend.batch_runtime import try_readonly_optional
     from backend.performance import record_region
     from backend import memory_management as mm
 
@@ -286,7 +286,7 @@ def try_segmented_projection(layer, a, b):
     rows = _rows(a, (plan,), layer.out_features, 2 * layer.in_features)
     if not rows:
         return None
-    from backend.execution.workspace.batch_runtime import try_readonly_optional
+    from backend.batch_runtime import try_readonly_optional
     from backend.performance import record_region
     from backend import memory_management as mm
 

@@ -11,7 +11,7 @@ from torch import einsum
 from backend import memory_management, operations
 from backend.args import args
 from backend.logging import setup_logger
-from backend.memory.recovery.memory_errors import memory_error_kind, is_device_allocation_oom
+from backend.memory_errors import memory_error_kind, is_device_allocation_oom
 
 logger = logging.getLogger("attention")
 setup_logger(logger)
@@ -224,7 +224,7 @@ if memory_management.ck_enabled():
     @wrap_attn
     @torch.compiler.disable
     def attention_comfy_kitchen_int8(q, k, v, heads, mask=None, attn_precision=None, skip_reshape=False, skip_output_reshape=False, **kwargs):
-        from backend.kernels.attention.ck_attention_policy import ck_int8_layout_supported, ck_causal_fallback_options
+        from backend.attention_policy import ck_int8_layout_supported, ck_causal_fallback_options
         from backend.performance import record_region
         # CK is approximate noncausal attention. Qwen-Image 2.1 passes a
         # separate causal *hint* together with an explicit segment mask; that

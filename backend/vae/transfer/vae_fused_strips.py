@@ -37,7 +37,7 @@ def native_norm_conv(x, norm, conv, rows, ck):
 
 def try_fused_norm_conv(x, norm, conv, activation, owner):
     from backend.single_gpu_fastpaths import single_gpu_flag
-    from backend.kernels.device_capability import cuda_inference_context
+    from backend.device_capability import cuda_inference_context
     if (not single_gpu_flag("remaining_experiments") or type(x) is not torch.Tensor
             or not x.is_cuda or x.ndim != 4 or x.dtype not in (torch.float16, torch.bfloat16)
             or not x.is_contiguous(memory_format=torch.channels_last) or x.data_ptr() % 16
@@ -99,7 +99,7 @@ def try_fused_norm_conv(x, norm, conv, activation, owner):
             return None
     except (AttributeError, NoCapableBackendError):
         return None
-    from backend.execution.workspace.batch_runtime import try_readonly_optional
+    from backend.batch_runtime import try_readonly_optional
     from backend.performance import record_region
 
     def run():

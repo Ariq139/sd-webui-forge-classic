@@ -1,12 +1,46 @@
-"""Compact GQA only when native Flash SDPA is explicitly eligible."""
+"""Shared attention admission: compact GQA, CK geometry and safe SDPA scopes."""
+from contextlib import contextmanager
+from threading import RLock
+
 import torch
 
-from backend.execution.stages.stage_architectures import STAGE_SAFE_OPTIONS as _SAFE_OPTIONS
-from backend.kernels.device_capability import cuda_inference_context
+from backend.stage_architectures import STAGE_SAFE_OPTIONS as _SAFE_OPTIONS
+from backend.device_capability import cuda_inference_context
+
+_SDPA_LOCK = RLock()
+
+
+def scoped_sdpa_allowed():
+    """Never change process-wide SDPA flags from independent GPU workers."""
+    from backend.args import args
+    from backend.performance_profile import current_component, distributed_execution
+    scope = current_component()
+    return (not torch.compiler.is_compiling() and not distributed_execution(args)
+            and (scope is None or scope[2] == "single"))
+
+
+@contextmanager
+def sdpa_dispatch_scope(backends=None, *, set_priority=False):
+    # Single-device Forge dispatchers share the lock; distributed callers
+    # do not take a process-global override or serialize GPU submissions.
+    if not scoped_sdpa_allowed():
+        yield
+        return
+    with _SDPA_LOCK:
+        if backends is None:
+            yield
+        else:
+            from torch.nn.attention import sdpa_kernel
+            if set_priority:
+                with sdpa_kernel(backends, set_priority=True):
+                    yield
+            else:
+                with sdpa_kernel(backends):
+                    yield
 
 
 def native_gqa_backend(q, k, v, mask, *, dropout_p=0.0, is_causal=False,
-                       flash=True, cudnn=True, efficient=True):
+                       flash=True, cudnn=False, efficient=True):
     """Select only a kernel that admits the actual compact Q/K/V layout.
 
     Shared by ordinary SDPA (including text encoders) and the audited native
@@ -37,10 +71,19 @@ def native_gqa_backend(q, k, v, mask, *, dropout_p=0.0, is_causal=False,
 
 
 def _run_native_gqa(q, k, v, backend):
-    from torch.nn.attention import sdpa_kernel
-    with torch.cuda.device(q.device), sdpa_kernel(backend):
-        out = torch.nn.functional.scaled_dot_product_attention(
-            q, k, v, dropout_p=0.0, is_causal=False, enable_gqa=True)
+    try:
+        with torch.cuda.device(q.device), sdpa_dispatch_scope(backend):
+            out = torch.nn.functional.scaled_dot_product_attention(
+                q, k, v, dropout_p=0.0, is_causal=False, enable_gqa=True)
+    except RuntimeError as error:
+        from backend.memory_errors import memory_error_kind
+        message = str(error).lower()
+        # A capability probe may still be declined by the actual dispatcher.
+        # Never reinterpret an allocator, context, or arbitrary kernel error.
+        if memory_error_kind(error) is not None or not any(marker in message for marker in (
+                "no available kernel", "no viable backend", "no suitable kernel")):
+            raise
+        return None
     return out.transpose(1, 2).reshape(q.shape[0], q.shape[2], -1)
 
 
@@ -67,7 +110,7 @@ def ck_gqa_eligible(attention_fn, q, k, v, mask, options, *, rectangular=False):
     ck_attention = getattr(attention_backend, "attention_comfy_kitchen_int8", None)
     if ck_attention is None or attention_fn is not ck_attention:
         return False
-    from backend.quantization.layouts.kitchen_compat import installed_release, AUDITED_RELEASES
+    from backend.kitchen_compat import installed_release, AUDITED_RELEASES
     if installed_release() not in AUDITED_RELEASES:
         return False
     if (not q.is_cuda or q.shape[-1] > 256 or torch.is_grad_enabled()
@@ -79,17 +122,18 @@ def ck_gqa_eligible(attention_fn, q, k, v, mask, options, *, rectangular=False):
         return True
     # CK's pinned native attention supports broadcastable bool/additive masks
     # for grouped Q/K heads. Preserve mask semantics without expanding K/V.
-    from backend.kernels.attention.ck_attention_policy import ck_int8_layout_supported
     return (type(mask) is torch.Tensor and
             ck_int8_layout_supported(q, k, v, q.shape[1], mask, True, True))
 
 
 def try_flash_gqa(q, k, v, mask, options, *, rectangular=False):
     if (not compatible_gqa(q, k, v, mask, options, rectangular=rectangular) or not q.is_cuda
-            or torch.is_grad_enabled() or torch.is_autocast_enabled(q.device.type)):
+            or torch.is_grad_enabled() or torch.is_autocast_enabled(q.device.type)
+            or not scoped_sdpa_allowed()):
         return None
-    backend = native_gqa_backend(q, k, v, mask, cudnn=False, efficient=False)
-    return _run_native_gqa(q, k, v, backend) if backend is not None else None
+    with sdpa_dispatch_scope():
+        backend = native_gqa_backend(q, k, v, mask, efficient=False)
+        return _run_native_gqa(q, k, v, backend) if backend is not None else None
 
 
 def grouped_attention(q, k, v):
@@ -109,7 +153,8 @@ def grouped_attention(q, k, v):
         query = q[:, first:last]
         keys = k[:, index:index + 1].expand(-1, repeat, -1, -1)
         values = v[:, index:index + 1].expand(-1, repeat, -1, -1)
-        part = torch.nn.functional.scaled_dot_product_attention(query, keys, values, dropout_p=0.0)
+        with sdpa_dispatch_scope():
+            part = torch.nn.functional.scaled_dot_product_attention(query, keys, values, dropout_p=0.0)
         out[:, :, first:last].copy_(part.transpose(1, 2))
         del part
     return out.reshape(b, length, heads * width)
@@ -125,12 +170,16 @@ def try_compact_gqa(q, k, v, mask, options, *, flash=True, rectangular=False):
             or not compatible_gqa(q, k, v, mask, options, rectangular=rectangular)
             or not cuda_inference_context(q.device)):
         return None
-    # Retain compact K/V whenever another admitted native backend is usable.
-    # Never select the expanding math backend as an optional shortcut.
-    backend = native_gqa_backend(q, k, v, mask, flash=False)
-    if backend is not None:
-        return _run_native_gqa(q, k, v, backend)
-    from backend.execution.workspace.batch_runtime import batch_guard_active
+    # Retain the established efficient route, without introducing a forced
+    # cuDNN GQA workspace or changing backend flags from parallel workers.
+    if scoped_sdpa_allowed():
+        with sdpa_dispatch_scope():
+            backend = native_gqa_backend(q, k, v, mask, flash=False)
+            if backend is not None:
+                out = _run_native_gqa(q, k, v, backend)
+                if out is not None:
+                    return out
+    from backend.batch_runtime import batch_guard_active
     # The native Flash/efficient kernels above remain eligible. Avoid
     # serial head-group execution for the constrained batched Krea path.
     if batch_guard_active():
@@ -170,8 +219,9 @@ def grouped_masked_attention(q, k, v, mask, *, scale=None):
             local_mask = mask[..., first:last, :, :]
         keys = k[:, index:index + 1].expand(-1, repeat, -1, -1)
         values = v[:, index:index + 1].expand(-1, repeat, -1, -1)
-        out[:, first:last].copy_(torch.nn.functional.scaled_dot_product_attention(
-            q[:, first:last], keys, values, attn_mask=local_mask, dropout_p=0.0, scale=scale))
+        with sdpa_dispatch_scope():
+            out[:, first:last].copy_(torch.nn.functional.scaled_dot_product_attention(
+                q[:, first:last], keys, values, attn_mask=local_mask, dropout_p=0.0, scale=scale))
     return out
 
 
@@ -198,3 +248,111 @@ def try_masked_gqa(q, k, v, mask, args, kwargs):
     if extra < 16 * 1024**2 or memory_management.get_free_memory(q.device) >= extra + 512 * 1024**2:
         return None
     return grouped_masked_attention(q, k, v, mask, scale=kwargs.get("scale"))
+
+
+# Comfy-Kitchen attention geometry
+
+_FLOAT_DTYPES = frozenset((torch.float16, torch.bfloat16, torch.float32))
+_MASK_DTYPES = _FLOAT_DTYPES | frozenset((torch.bool,))
+
+
+def ck_int8_layout_supported(q, k, v, heads, mask, skip_reshape, enable_gqa=False):
+    if (not isinstance(heads, int) or heads <= 0
+            or not all(isinstance(t, torch.Tensor) or hasattr(t, "is_cuda") for t in (q, k, v))
+            or not q.is_cuda or q.device != k.device or q.device != v.device
+            or q.dtype not in _FLOAT_DTYPES or q.dtype != k.dtype or q.dtype != v.dtype):
+        return False
+
+    if skip_reshape:
+        if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
+            return False
+        batch, query_heads, query_length, head_dim = q.shape
+        if (query_heads != heads or k.shape[0] != batch
+                or k.shape[-1] != head_dim or k.shape != v.shape):
+            return False
+        key_heads, key_length = k.shape[1], k.shape[2]
+        if any(t.stride(-1) != 1 for t in (q, k, v)):
+            return False
+    else:
+        if q.ndim != 3 or k.ndim != 3 or v.ndim != 3:
+            return False
+        batch, query_length, q_width = q.shape
+        if q_width <= 0 or q_width % heads:
+            return False
+        query_heads, head_dim = heads, q_width // heads
+        if k.shape[0] != batch or k.shape != v.shape or k.shape[-1] % head_dim:
+            return False
+        key_heads, key_length = k.shape[-1] // head_dim, k.shape[1]
+
+    if (batch <= 0 or query_length <= 0 or key_length <= 0
+            or head_dim <= 0 or head_dim > 256 or key_heads <= 0
+            or query_heads % key_heads or (key_heads != query_heads and not enable_gqa)):
+        return False
+
+    if mask is not None:
+        if (mask.device != q.device or mask.dtype not in _MASK_DTYPES
+                or mask.ndim not in (2, 3, 4)):
+            return False
+        # Match _comfy_kitchen_int8_inputs, not a different mask convention.
+        dims = tuple(mask.shape)
+        if mask.ndim == 2:
+            dims = (1, 1, *dims)
+        elif mask.ndim == 3:
+            dims = (dims[0], 1, dims[1], dims[2])
+        target = (batch, query_heads, query_length, key_length)
+        try:
+            if torch.broadcast_shapes(dims, target) != target:
+                return False
+        except RuntimeError:
+            return False
+    return True
+
+
+def ck_causal_fallback_options(kwargs, mask):
+    """Keep masked Qwen segment hints separate from strict Forge causal SDPA."""
+    hint = bool(kwargs.get("causal", False))
+    explicit = bool(kwargs.get("_forge_causal", False))
+    if not hint:
+        return explicit, kwargs
+    options = dict(kwargs)
+    options.pop("causal", None)
+    if mask is None:
+        options["_forge_causal"] = True
+        return True, options
+    # Qwen-Image 2.1's segment mask already includes the causal restriction.
+    # Keep the selected native CK masked kernel rather than silently sending
+    # a potentially huge rectangular segment to the SDPA math fallback.
+    return explicit, options
+
+
+# Comfy-Kitchen in-place rotary admission
+
+def can_inplace_ck_rope(owner, q, k, *source_modules):
+    if type(q) is not torch.Tensor or type(k) is not torch.Tensor or not q.is_cuda:
+        return False
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    # Normal non-experimental inference should avoid all metadata work.
+    if not single_gpu_flag("remaining_experiments"):
+        return False
+    if (q.device != k.device
+            or q.dtype not in (torch.float16, torch.bfloat16) or k.dtype != q.dtype
+            or q.ndim != 4 or k.ndim != 4
+            or q.shape[-1] != k.shape[-1] or q.shape[-1] % 2
+            or q.stride(-1) != 1 or k.stride(-1) != 1
+            or owner.training or not cuda_inference_context(q.device)
+            or owner._forward_hooks or owner._forward_pre_hooks
+            or any(name in vars(owner) for name in ("forward", "_forward", "_call_impl"))):
+        return False
+
+    from backend.kitchen_compat import installed_release, AUDITED_RELEASES
+    if installed_release() not in AUDITED_RELEASES:
+        return False
+    from backend.quant_ops import ck
+    # The eager fallback also exports in-place operations, but should never
+    # be mistaken for a new CUDA throughput path.
+    if not ck.registry.is_available("cuda"):
+        return False
+    if q.data_ptr() == k.data_ptr():
+        return False
+    from backend.sampling.invariant_cache import cache_dependencies_safe
+    return cache_dependencies_safe(*source_modules)

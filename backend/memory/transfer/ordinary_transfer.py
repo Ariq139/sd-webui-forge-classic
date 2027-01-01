@@ -3,8 +3,12 @@ from contextlib import contextmanager
 
 import torch
 
-from backend.memory.transfer.staging_buffer_pool import StagingBufferPool
-from backend.memory.transfer.transfer_ownership import query_owned, synchronize_owned, record_owned
+from backend.staging_buffer_pool import StagingBufferPool
+from backend.transfer_ownership import (
+    query_owned, synchronize_owned, record_owned, transfer_scope, active_transfer_owners,
+    defer_transfer_owner, forget_transfer_owner,
+)
+from backend.memory_errors import is_device_allocation_oom
 
 
 class OrdinaryTransferPool:
@@ -18,20 +22,23 @@ class OrdinaryTransferPool:
         return self.borrowed_bytes + sum(size for _, _, _, size in self.pending)
 
     def retire(self, values, sources, event):
-        from backend.memory.transfer.transfer_arena import owned_storage_bytes
+        from backend.transfer_arena import owned_storage_bytes
         size = owned_storage_bytes(values)
         self.pending.append((values, sources, event, size))
+        defer_transfer_owner(self)
 
     def reap(self, budget, *, reuse=True):
         remaining, completed = [], []
         for item in self.pending:
             (completed if query_owned(item[2], self, "Ordinary transfer completion query") else remaining).append(item)
         self.pending = remaining
+        if not remaining:
+            forget_transfer_owner(self)
         available = max(0, budget - self.charged)
         self.pool.trim(available)
         if reuse:
             for values, _, _, _ in completed:
-                from backend.memory.transfer.transfer_arena import arena_enabled
+                from backend.transfer_arena import arena_enabled
                 self.pool.offer(values, available, allow_arena=arena_enabled(values))
 
     def release_idle(self):
@@ -43,6 +50,7 @@ class OrdinaryTransferPool:
         for _, _, event, _ in self.pending:
             synchronize_owned(event, self, "Ordinary transfer drain")
         self.pending.clear()
+        forget_transfer_owner(self)
         self.pool.clear()
 
     @contextmanager
@@ -52,48 +60,14 @@ class OrdinaryTransferPool:
         if self.borrowed_bytes:
             yield None
             return
-        budget = min(self.pool.budget, budget)
-        self.reap(budget)
-        if (not parts or len(self.pending) >= 16
-                or any(type(t) is not torch.Tensor or t.device.type != "cpu"
-                       or not t.is_contiguous() or not t.numel() for t in parts)):
-            yield None
-            return
-        from backend.memory.transfer.transfer_arena import transfer_size, allocate_parts
-        size = transfer_size(parts)
-        if size + self.charged > budget:
-            yield None
-            return
-        values = self.pool.take(parts, device, max_bytes=size)
-        if values is None:
-            self.pool.trim(budget - self.charged - size)
-            from backend.single_gpu_fastpaths import single_gpu_flag
-            if single_gpu_flag("experimental_memory_optimizations"):
-                from backend.memory.pressure.physical_vram import cuda_free_bytes
-                free = min(free, cuda_free_bytes(device))
-            if free < size + 384 * 1024**2:
-                yield None
+        lease = []
+
+        def cleanup(completed):
+            if not lease:
                 return
+            values, owners, stream = lease
+            owner = (self, values, owners, stream)
             try:
-                values = allocate_parts(parts, device)
-            except torch.OutOfMemoryError:
-                self.pool.clear()
-                values = None
-            if values is None:
-                yield None
-                return
-        stream = torch.cuda.current_stream(device)
-        owners = tuple(t.detach() for t in parts)
-        self.borrowed_bytes = size
-        try:
-            for dst, source in zip(values, owners):
-                dst.record_stream(stream)
-                dst.copy_(source, non_blocking=True)
-            yield values
-        finally:
-            # Never recycle before both copy and consuming compute complete.
-            try:
-                owner = (self, values, owners)
                 event = record_owned(stream, owner, "Ordinary transfer completion recording")
                 try:
                     self.retire(values, owners, event)
@@ -103,13 +77,58 @@ class OrdinaryTransferPool:
             finally:
                 self.borrowed_bytes = 0
 
+        with transfer_scope((self, parts, lease), cleanup) as admitted:
+            if not admitted:
+                yield None
+                return
+            budget = min(self.pool.budget, budget)
+            self.reap(budget)
+            if (not parts or len(self.pending) >= 16
+                    or any(type(t) is not torch.Tensor or t.device.type != "cpu"
+                           or not t.is_contiguous() or not t.numel() for t in parts)):
+                yield None
+                return
+            from backend.transfer_arena import transfer_size, allocate_parts
+            size = transfer_size(parts)
+            if size + self.charged > budget:
+                yield None
+                return
+            values = self.pool.take(parts, device, max_bytes=size)
+            if values is None:
+                self.pool.trim(budget - self.charged - size)
+                from backend.single_gpu_fastpaths import single_gpu_flag
+                if single_gpu_flag("experimental_memory_optimizations"):
+                    from backend.physical_vram import cuda_free_bytes
+                    free = min(free, cuda_free_bytes(device))
+                if free < size + 384 * 1024**2:
+                    yield None
+                    return
+                try:
+                    values = allocate_parts(parts, device)
+                except torch.OutOfMemoryError as error:
+                    if not is_device_allocation_oom(error, device):
+                        raise
+                    self.pool.clear()
+                    values = None
+                if values is None:
+                    yield None
+                    return
+            stream = torch.cuda.current_stream(device)
+            owners = tuple(t.detach() for t in parts)
+            lease.extend((values, owners, stream))
+            self.borrowed_bytes = size
+            for dst, source in zip(values, owners):
+                dst.record_stream(stream)
+                dst.copy_(source, non_blocking=True)
+            yield values
+
 
 def ordinary_pool(device):
     from backend.single_gpu_fastpaths import single_gpu_flag
-    from backend.memory.transfer.prefetch_runtime import current_prefetch_session
-    from backend.memory.transfer.weight_prefetch import prefetch_active
+    from backend.prefetch_runtime import current_prefetch_session
+    from backend.weight_prefetch import prefetch_active
     if (device.type != "cuda" or not single_gpu_flag("remaining_experiments")
-            or not single_gpu_flag("reuse_prefetch_buffers") or prefetch_active()
+            or not single_gpu_flag("reuse_prefetch_buffers") or prefetch_active() or active_transfer_owners()
             or torch.cuda.is_current_stream_capturing() or torch.compiler.is_compiling()):
         return None
     session = current_prefetch_session()
@@ -148,7 +167,7 @@ def try_pooled_dense_linear(layer, x, *, allow_lora=False):
         return None
     offloaded_bias = b is not None and b.device.type == "cpu"
     parts = (w.detach(), b.detach()) if offloaded_bias else (w.detach(),)
-    from backend.memory.transfer.prefetch_runtime import transfer_budget_with_activations
+    from backend.prefetch_runtime import transfer_budget_with_activations
     budget = transfer_budget_with_activations(pool.pool.budget, consumer="ordinary")
     with pool.borrow(parts, x.device, budget, memory_management.get_free_memory(x.device)) as values:
         if values is None:

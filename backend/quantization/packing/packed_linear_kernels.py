@@ -1,7 +1,7 @@
 """Experimental CUDA packed GEMMs; compiler target and integer geometry gated."""
 import logging
 from collections import OrderedDict
-from backend.kernels.device_capability import cuda_inference_context, triton_cuda_supported, gemm_index_geometry
+from backend.device_capability import cuda_inference_context, triton_cuda_supported, gemm_index_geometry
 
 import torch
 

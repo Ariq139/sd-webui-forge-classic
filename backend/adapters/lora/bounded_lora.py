@@ -38,11 +38,11 @@ def try_lora_addmm(output, hidden, up, scale, *, owned_output=False):
 
 def _try_lora_addmm(output, hidden, up, scale, *, owned_output, addmm):
     from backend.single_gpu_fastpaths import single_gpu_flag
-    from backend.kernels.device_capability import cuda_inference_context
+    from backend.device_capability import cuda_inference_context
     enabled = single_gpu_flag("remaining_experiments")
     if not enabled and output.is_cuda:
         from backend.args import args
-        from backend.execution.workspace.batch_runtime import batch_workspace_ready, batch_optional_allowance
+        from backend.batch_runtime import batch_workspace_ready, batch_optional_allowance
         # The broad experimental flag stays suppressed in constrained batches.
         # Admit just the small, out-of-place fused residual under live headroom.
         need = (0 if owned_output else output.numel() * output.element_size()) + 16 * 1024**2

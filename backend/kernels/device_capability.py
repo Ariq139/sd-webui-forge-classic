@@ -1,6 +1,8 @@
 """Explicit CUDA compiler-target and index-geometry checks for native kernels."""
 from functools import lru_cache
 
+from backend.performance_profile import current_execution_device
+
 INT32_MAX = 2**31 - 1
 CUDA_GRID_Y_MAX = 65535
 
@@ -27,7 +29,7 @@ def triton_cuda_supported(device):
             target = triton.runtime.driver.active.get_current_target()
         return cuda_target_matches(cap, target)
     except (AttributeError, ImportError, OSError, RuntimeError, TypeError, ValueError) as error:
-        from backend.memory.recovery.memory_errors import fatal_cuda_error
+        from backend.memory_errors import fatal_cuda_error
         if fatal_cuda_error(error):
             raise
         return False
@@ -38,7 +40,8 @@ def cuda_capture_active(device):
     import torch
     if device.type != "cuda":
         return False
-    if device.index is None or device.index == torch.cuda.current_device():
+    if (device.index is None or device == current_execution_device()
+            or device.index == torch.cuda.current_device()):
         return torch.cuda.is_current_stream_capturing()
     with torch.cuda.device(device):
         return torch.cuda.is_current_stream_capturing()

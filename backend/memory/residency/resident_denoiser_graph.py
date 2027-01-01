@@ -6,6 +6,9 @@ import weakref
 
 import torch
 
+from backend.memory_errors import fatal_cuda_error
+from backend.transfer_ownership import ensure_transfer_healthy, synchronize_owned, poison_transfer
+
 _SLOT = ContextVar("forge_resident_graph_slot", default=None)
 _CANDIDATE = ContextVar("forge_resident_graph_candidate", default=False)
 _HEADROOM = 512 * 1024**2
@@ -91,17 +94,16 @@ class ReplaySlot:
         self.capture_margin = _HEADROOM
 
     def clear(self):
-        try:
-            if self.stream is not None:
-                self.stream.synchronize()
-        finally:
-            self.key = self.stream = self.graph = self.inputs = self.output = None
-            self.owner_refs = ()
-            self.stage_mirror = None
-            self.external_bytes = 0
-            self.native_stage_block_ref = None
-            self.native_stage_span_count = 1
-            self.warmup_allocation_bound = None
+        ensure_transfer_healthy(self)
+        if self.stream is not None:
+            synchronize_owned(self.stream, self, "Resident graph retirement")
+        self.key = self.stream = self.graph = self.inputs = self.output = None
+        self.owner_refs = ()
+        self.stage_mirror = None
+        self.external_bytes = 0
+        self.native_stage_block_ref = None
+        self.native_stage_span_count = 1
+        self.warmup_allocation_bound = None
 
     def disable(self):
         self.disabled = True
@@ -276,12 +278,17 @@ def sampling_graph_scope():
     token = _SLOT.set(slot)
     try:
         yield
-    except BaseException:
+    except BaseException as error:
         if slot is not None:
-            try:
-                slot.clear()
-            except Exception:
-                logging.getLogger(__name__).exception("Failed to release CUDA graph after sampling error")
+            if fatal_cuda_error(error):
+                poison_transfer(slot, error, "Resident graph after fatal sampling error")
+            else:
+                try:
+                    slot.clear()
+                except Exception as cleanup_error:
+                    if fatal_cuda_error(cleanup_error):
+                        raise
+                    logging.getLogger(__name__).exception("Failed to release CUDA graph after sampling error")
         raise
     else:
         if slot is not None:

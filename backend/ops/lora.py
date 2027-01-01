@@ -5,7 +5,7 @@ import torch.nn.functional as functional
 from backend import memory_management
 from backend.sampling.invariant_cache import cached_adapter_cast
 from backend.performance import record_region
-from backend.performance.performance_profile import feature_value
+from backend.performance_profile import feature_value
 
 _activation_lora_logged = False
 
@@ -181,7 +181,7 @@ def apply_activation_space_lora(output, inputs, patches, *, owned_output=False):
     from backend.quantization.layouts.activation_quantization import shared_lora_hidden
     from backend.ops.bounded_execution import try_bounded_lora
     from backend.performance.remaining_performance import try_lora_addmm
-    from backend.kernels.device_capability import cuda_capture_active
+    from backend.device_capability import cuda_capture_active
     # In-place writes are limited to callers that own a fresh native linear
     # output. The public helper remains out-of-place, including packed views.
     owned_output = (owned_output and type(output) is torch.Tensor

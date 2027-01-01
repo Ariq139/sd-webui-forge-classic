@@ -4,8 +4,8 @@ from contextvars import ContextVar
 
 import torch
 
-from backend.execution.stages.stage_architectures import has_legacy_prefetch, ordered_stages
-from backend.execution.stages.stage_architectures import STAGE_SAFE_OPTIONS as _SAFE_OPTIONS
+from backend.stage_architectures import has_legacy_prefetch, ordered_stages, STAGE_SAFE_OPTIONS as _SAFE_OPTIONS
+from backend.transfer_ownership import active_transfer_owners, transfer_scope
 
 _ACTIVE = ContextVar("forge_native_stages", default=None)
 _TRANSFER_ACTIVE = ContextVar("forge_native_stage_transfer_active", default=False)
@@ -115,6 +115,7 @@ def native_stage_scope(model, x, options, *, enabled):
             and x.device.type == "cuda" and not model.training and not torch.is_grad_enabled()
             and not torch.is_autocast_enabled(x.device.type) and not torch.compiler.is_compiling()
             and not torch.cuda.is_current_stream_capturing() and _ACTIVE.get() is None
+            and not active_transfer_owners()
             and not dynamic_args.ref_latents and inactive_native_context(model, x)
             and type(options) is dict and options.keys() <= _SAFE_OPTIONS):
         from backend.multi_gpu.stage_pipeline import StagePipeline, model_hooks_safe
@@ -140,26 +141,23 @@ def native_stage_scope(model, x, options, *, enabled):
     with scope as prefetch:
         if prefetch is not None:
             runtime = StageDispatch(stages, prefetch=prefetch)
-        token = _ACTIVE.set(runtime)
-        transfer_token = _TRANSFER_ACTIVE.set(True) if runtime is not None else None
-        completed = False
-        try:
-            yield
-            completed = True
-        finally:
-            try:
-                if runtime is not None and runtime.pipeline is not None:
-                    preserve = completed and not runtime.disabled and stage_session is not None
-                    runtime.pipeline.close(preserve_pool=preserve)
-                    if stage_session is not None:
-                        if preserve:
-                            stage_session.trim_stage_idle()
-                        else:
-                            stage_session.reset_stages()
-            except BaseException:
-                if stage_session is not None:
+        def cleanup(completed):
+            preserve = completed and not runtime.disabled and stage_session is not None
+            runtime.pipeline.close(preserve_pool=preserve)
+            if stage_session is not None:
+                if preserve:
+                    stage_session.trim_stage_idle()
+                else:
                     stage_session.reset_stages()
-                raise
+
+        owner_scope = (transfer_scope((runtime.pipeline, stage_session), cleanup)
+                       if runtime is not None and runtime.pipeline is not None else nullcontext(True))
+        with owner_scope as admitted:
+            active = runtime if admitted else None
+            token = _ACTIVE.set(active)
+            transfer_token = _TRANSFER_ACTIVE.set(True) if active is not None else None
+            try:
+                yield
             finally:
                 if transfer_token is not None:
                     _TRANSFER_ACTIVE.reset(transfer_token)

@@ -4,7 +4,9 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 import math
 
-from backend.memory.transfer.staging_buffer_pool import StagingBufferPool
+from backend.staging_buffer_pool import StagingBufferPool
+from backend.transfer_ownership import ensure_transfer_healthy, poison_transfer, placement_boundary
+from backend.memory_errors import fatal_cuda_error
 
 _SESSION = ContextVar("forge_prefetch_session", default=None)
 _MAX_PENDING = 16
@@ -234,6 +236,7 @@ class PrefetchSession:
         self.stage_headrooms = {}
 
     def reset(self, *, remember=False):
+        ensure_transfer_healthy(self)
         try:
             if remember and self.profile_key is not None and self.timing is not None:
                 from backend.model_specific.krea.krea_transfer_policy import remember_timing
@@ -251,7 +254,12 @@ class PrefetchSession:
                         bulk.timing.move_to_end(self.bulk_key)
                         while len(bulk.timing) > 8:
                             bulk.timing.popitem(last=False)
+        except BaseException as error:
+            if fatal_cuda_error(error):
+                poison_transfer(self, error, "Prefetch timing retirement")
+            raise
         finally:
+            ensure_transfer_healthy(self)
             self.release_weight_idle()
             self.key = self.owner = self.pool = self.timing = self.headroom = None
             self.bulk_key = self.profile_key = None
@@ -264,21 +272,25 @@ class PrefetchSession:
 def sampling_prefetch_scope():
     session = PrefetchSession()
     token = _SESSION.set(session)
-    completed = False
     try:
         yield session
-        completed = True
+    except BaseException as error:
+        if fatal_cuda_error(error):
+            poison_transfer(session, error, "Sampling transfer retirement")
+        else:
+            session.reset()
+        raise
+    else:
+        session.reset(remember=True)
     finally:
-        try:
-            session.reset(remember=completed)
-        finally:
-            _SESSION.reset(token)
+        _SESSION.reset(token)
 
 
 def current_prefetch_session():
     return _SESSION.get()
 
 
+@placement_boundary(on_active=lambda: None, drain=False)
 def release_idle_prefetch():
     session = _SESSION.get()
     if session is not None:
@@ -287,6 +299,7 @@ def release_idle_prefetch():
     clear_activation_scratch()
 
 
+@placement_boundary()
 def reset_sampling_prefetch():
     session = _SESSION.get()
     if session is not None:

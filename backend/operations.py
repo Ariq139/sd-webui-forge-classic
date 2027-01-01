@@ -13,11 +13,11 @@ import torch
 from backend import memory_management, stream, utils
 from backend.args import args, dynamic_args
 from backend.ops.lora import activation_space_lora_patches, apply_activation_space_lora, linear_activation_lora
-from backend.memory.transfer.weight_prefetch import take_prefetched_weight
+from backend.weight_prefetch import take_prefetched_weight
 from backend.memory.residency.runtime_residency import begin_transfer
 from backend.performance import record_region, record_module_region
-from backend.performance.performance_profile import feature_value
-from backend.memory.transfer.transfer_ownership import ensure_transfer_healthy, quarantine, synchronize_owned
+from backend.performance_profile import feature_value
+from backend.transfer_ownership import ensure_transfer_healthy, quarantine, synchronize_owned
 
 
 def gqa_repeat_factor(query_heads: int, key_heads: int, value_heads: int) -> int:
@@ -58,7 +58,7 @@ def _attention_dtype_hint(error: RuntimeError) -> RuntimeError:
     message = str(error)
     lowered = message.lower()
     if "dtype" in lowered and all(term in lowered for term in ("query", "key", "value")):
-        from backend.memory.recovery.memory_errors import memory_error_kind
+        from backend.memory_errors import memory_error_kind
         if memory_error_kind(error) is None:
             return RuntimeError(message + " Enable Settings > Miscellaneous > Enable mixed-dtype attention alignment to convert mismatched Q/K/V dtypes.")
     # Keep the original allocator/context exception type for recovery owners.
@@ -78,7 +78,7 @@ def _sdpa_contiguous_threshold(device):
 
 try:
     if torch.cuda.is_available():
-        from torch.nn.attention import SDPBackend, sdpa_kernel
+        from torch.nn.attention import SDPBackend, sdpa_kernel as sdpa_kernel
 
         if "set_priority" in inspect.signature(sdpa_kernel).parameters:
             SDPA_BACKEND_PRIORITY = [
@@ -95,31 +95,39 @@ except Exception:
 
 
 def scaled_dot_product_attention(q, k, v, *args, **kwargs):
-    """Shared exact SDPA dispatch for denoiser, text and VAE consumers."""
+    """Shared exact SDPA dispatch; parallel devices keep PyTorch's own policy."""
     q, k, v = match_attention_dtypes(q, k, v)
     attn_mask = args[0] if len(args) > 0 else kwargs.get("attn_mask")
     scope = contextlib.nullcontext()
-    if SDPA_BACKEND_PRIORITY is not None and q.device.type == "cuda":
+    if q.device.type == "cuda":
+        from backend.attention_policy import sdpa_dispatch_scope
         threshold = SDPA_CONTIGUOUS_THRESHOLD
-        if torch.version.hip and q.device != _SDPA_CONTIGUOUS_DEVICE:
+        if SDPA_BACKEND_PRIORITY is not None and torch.version.hip and q.device != _SDPA_CONTIGUOUS_DEVICE:
             threshold = _sdpa_contiguous_threshold(q.device)
         if threshold and sum(t.shape[-2] * t.shape[-1] for t in (k, v)) * k.element_size() > threshold:
             k, v = k.contiguous(), v.contiguous()
-        scope = sdpa_kernel(SDPA_BACKEND_PRIORITY, set_priority=True)
+        scope = sdpa_dispatch_scope(SDPA_BACKEND_PRIORITY, set_priority=True)
     with scope:
-        if kwargs.get("enable_gqa", False) and attn_mask is not None and q.shape[-3] != k.shape[-3]:
-            from backend.kernels.attention.native_gqa import native_gqa_backend, try_masked_gqa
-            dropout_p = args[1] if len(args) > 1 else kwargs.get("dropout_p", 0.0)
-            is_causal = args[2] if len(args) > 2 else kwargs.get("is_causal", False)
-            native = (q.device.type == "cuda" and torch.version.cuda and not torch.version.hip
-                      and native_gqa_backend(q, k, v, attn_mask, dropout_p=dropout_p,
-                                             is_causal=is_causal) is not None)
-            if not native:
-                grouped = try_masked_gqa(q, k, v, attn_mask, args, kwargs)
-                if grouped is not None:
-                    return grouped
-                k, v = repeat_kv_for_gqa(k, v, q.shape[-3], -3)
+        if kwargs.get("enable_gqa", False) and attn_mask is not None:
+            if q.shape[-3] == k.shape[-3] == v.shape[-3]:
+                # Equal head counts need no grouped backend, including on CPU.
                 kwargs["enable_gqa"] = False
+            else:
+                from backend.attention_policy import native_gqa_backend, try_masked_gqa
+                dropout_p = args[1] if len(args) > 1 else kwargs.get("dropout_p", 0.0)
+                is_causal = args[2] if len(args) > 2 else kwargs.get("is_causal", False)
+                # Keep the original modern-SDPA admission; do not add a
+                # forced cuDNN route to optional denoiser GQA or older Torch.
+                native = (SDPA_BACKEND_PRIORITY is not None and q.device.type == "cuda"
+                          and torch.version.cuda and not torch.version.hip
+                          and native_gqa_backend(q, k, v, attn_mask, dropout_p=dropout_p,
+                                                 is_causal=is_causal, cudnn=True) is not None)
+                if not native:
+                    grouped = try_masked_gqa(q, k, v, attn_mask, args, kwargs)
+                    if grouped is not None:
+                        return grouped
+                    k, v = repeat_kv_for_gqa(k, v, q.shape[-3], -3)
+                    kwargs["enable_gqa"] = False
         try:
             return torch.nn.functional.scaled_dot_product_attention(q, k, v, *args, **kwargs)
         except RuntimeError as error:
@@ -330,7 +338,7 @@ def weights_manual_cast(
         # If bias allocation, a wait, or a weight callback fails before the
         # worker context starts, it still owns any already submitted copy.
         if target_device.type == "cuda":
-            from backend.memory.recovery.memory_errors import fatal_cuda_error
+            from backend.memory_errors import fatal_cuda_error
             owners = (layer.weight, layer.bias, weight, bias, weight_a, bias_a)
             if fatal_cuda_error(error):
                 quarantine((owners, offload_stream), error, "Manual cast CUDA context failure")
@@ -464,7 +472,7 @@ class ForgeOperations:
                     and not self._forward_hooks and not self._forward_pre_hooks
                     and not torch.nn.modules.module._global_forward_hooks
                     and not torch.nn.modules.module._global_forward_pre_hooks):
-                from backend.memory.transfer.weight_prefetch import mark_native_prefetch_consumed
+                from backend.weight_prefetch import mark_native_prefetch_consumed
                 mark_native_prefetch_consumed(self)
             return output
 

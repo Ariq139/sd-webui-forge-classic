@@ -40,7 +40,7 @@ from backend.logging import setup_logger
 from backend.performance.preparation_timing import timed
 from backend.memory.placement.placement_scope import applied_scope, requested_scope, placement_size
 from backend.quant_ops import QuantizedTensor, ck
-from backend.memory.transfer.transfer_ownership import ensure_transfer_healthy, quarantine
+from backend.transfer_ownership import ensure_transfer_healthy, quarantine, placement_boundary
 
 if TYPE_CHECKING:
     from backend.patcher.base import ModelPatcher
@@ -816,6 +816,7 @@ def reconcile_placement_scope(patcher, *, force_full_load=False):
 
 
 @timed("placement/reclaim VRAM")
+@placement_boundary(on_active=lambda *args, **kwargs: [])
 def free_memory(memory_required: float, device: torch.device, keep_loaded: list["LoadedModel"] = []):
     ensure_transfer_healthy()
     from backend.memory.transfer.prefetch_runtime import release_idle_prefetch
@@ -897,6 +898,7 @@ def free_memory(memory_required: float, device: torch.device, keep_loaded: list[
 
 
 @timed("placement/models")
+@placement_boundary()
 def load_models_gpu(models: list["ModelPatcher"], memory_required: float = 0, force_patch_weights: bool = False, minimum_memory_required: float = None, force_full_load: bool = False, *, strict_minimum_memory=False, memory_required_by_device=None):
     ensure_transfer_healthy()
     from backend.memory.recovery.cuda_oom_recovery import (conservative_kind, conservative_text_reserve, conservative_placement,
@@ -1949,17 +1951,28 @@ def synchronize():
 signal_empty_cache = False
 
 
+def _defer_allocator_cleanup(force=True):
+    global signal_empty_cache
+    if force or signal_empty_cache:
+        signal_empty_cache = True
+        # Allocator-only trimming cannot retire live model/transfer owners.
+        # Leave the full placement cleanup pending for the next safe boundary.
+        if torch.cuda.is_initialized() and not torch.cuda.is_current_stream_capturing():
+            torch.cuda.empty_cache()
+
+
 @timed("placement/allocator cleanup")
 def soft_empty_cache(force=True):
     ensure_transfer_healthy()
+    if force or signal_empty_cache:
+        _soft_empty_cache()
+
+
+@placement_boundary(on_active=_defer_allocator_cleanup)
+def _soft_empty_cache():
     global signal_empty_cache
-
-    requested = force or signal_empty_cache
     signal_empty_cache = False
-    if not requested:
-        return
-
-    from backend.memory.transfer.prefetch_runtime import release_idle_prefetch
+    from backend.prefetch_runtime import release_idle_prefetch
     from modules.generation.batch.batch_resources import evict_bulk_graph
     release_idle_prefetch()
     evict_bulk_graph()
@@ -1977,6 +1990,7 @@ def soft_empty_cache(force=True):
         torch.cuda.ipc_collect()
 
 
+@placement_boundary()
 def unload_model(model: "ModelPatcher") -> bool:
     index = None
     for i, p in enumerate(current_loaded_models):
@@ -1997,6 +2011,7 @@ def unload_all_models():
         free_memory(1e30, device)
 
 
+@placement_boundary()
 def unload_models_except(models: list["ModelPatcher"], device: torch.device = None):
     """Unload every tracked model on the target device except the requested models."""
     cleanup_models_gc(target=models)

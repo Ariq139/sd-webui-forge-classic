@@ -10,7 +10,11 @@ import sys
 
 import torch
 
-from backend.quantization.packing.packed_weight_identity import TransferSource
+from backend.packed_weight_identity import TransferSource
+from backend.memory_errors import fatal_cuda_error, is_device_allocation_oom
+from backend.transfer_ownership import (
+    ensure_transfer_healthy, query_owned, synchronize_owned, record_owned, quarantine,
+)
 
 _TEMPORARY = ContextVar("forge_temporary_stage", default=None)
 _MIN_HEADROOM = 384 * 1024**2
@@ -157,7 +161,9 @@ def snapshot_sources(block):
                     return None
                 addresses.add(pointer)
             sources.append(source)
-        except (RuntimeError, TypeError, ValueError, AttributeError):
+        except (RuntimeError, TypeError, ValueError, AttributeError) as error:
+            if fatal_cuda_error(error):
+                raise
             return None
     return tuple(sources) if sources else None
 
@@ -191,7 +197,9 @@ def output_storage_disjoint(output, raw):
                 return all(check(item) for item in value.values())
             return value is None or type(value) in (bool, int, float)
         return check(output)
-    except (AttributeError, TypeError, RuntimeError):
+    except (AttributeError, TypeError, RuntimeError) as error:
+        if fatal_cuda_error(error):
+            raise
         return False
 
 
@@ -220,7 +228,7 @@ class StagePipeline:
     def reap(self):
         remaining, completed = [], []
         for copy, done in self.retired:
-            if done.query():
+            if query_owned(done, self, "Sharded stage retirement query"):
                 completed.append(copy)
             else:
                 remaining.append((copy, done))
@@ -233,6 +241,7 @@ class StagePipeline:
                 + sum(copy.size for copy, _ in self.retired if copy.device == device))
 
     def stage(self, index):
+        ensure_transfer_healthy(self)
         if index in self.pending:
             return True
         spec = self.specs.get(index)
@@ -260,6 +269,9 @@ class StagePipeline:
             stream = self.streams[spec.device] = torch.cuda.Stream(device=spec.device)
         values, raw = {}, []
         allocated = 0
+        # Register all destinations before the first asynchronous copy. A
+        # partial submission must not lose an earlier destination or source.
+        owners = (self, sources, raw, values, stream)
         with torch.cuda.device(spec.device), torch.cuda.stream(stream):
             try:
                 for source in sources:
@@ -268,26 +280,26 @@ class StagePipeline:
                     if parts is None:
                         if pool is not None:
                             pool.trim(spec.budget - charged - allocated - required)
-                        parts = tuple(part.to(device=spec.device, non_blocking=True) for part in source.parts)
-                    else:
-                        for dst, src in zip(parts, source.parts):
-                            dst.copy_(src, non_blocking=True)
+                        parts = tuple(torch.empty_like(part, device=spec.device) for part in source.parts)
                     raw.extend(parts)
+                    for dst, src in zip(parts, source.parts):
+                        dst.copy_(src, non_blocking=True)
                     allocated += required
                     values[source.name] = source.rebuild(parts)
                 ready = torch.cuda.Event()
                 ready.record(stream)
-            except torch.cuda.OutOfMemoryError:
-                stream.synchronize()
+                self.pending[index] = StageCopy(spec.device, size, sources, values, tuple(raw), ready)
+            except BaseException as error:
+                if fatal_cuda_error(error):
+                    quarantine(owners, error, "Sharded stage copy submission")
+                synchronize_owned(stream, owners, "Sharded stage copy recovery")
+                if not is_device_allocation_oom(error, spec.device):
+                    raise
                 if headroom is not None:
                     headroom.failed()
                 if pool is not None:
                     pool.clear()
                 return False
-            except BaseException:
-                stream.synchronize()
-                raise
-        self.pending[index] = StageCopy(spec.device, size, sources, values, tuple(raw), ready)
         if headroom is not None:
             headroom.succeeded()
         return True
@@ -297,12 +309,12 @@ class StagePipeline:
         # budget on that device. Do not synchronize unrelated devices.
         for index, copy in list(self.pending.items()):
             if copy.device == device:
-                copy.ready.synchronize()
+                synchronize_owned(copy.ready, self, "Sharded stage pending copy drain")
                 del self.pending[index]
         remaining = []
         for copy, done in self.retired:
             if copy.device == device:
-                done.synchronize()
+                synchronize_owned(done, self, "Sharded stage consumer drain")
             else:
                 remaining.append((copy, done))
         self.retired = remaining
@@ -332,32 +344,41 @@ class StagePipeline:
         # large blocks on the same GPU therefore never overcommit staging.
         self.stage(index + 1)
         current = torch.cuda.current_stream(spec.device)
-        current.wait_event(copy.ready)
-        for part in copy.raw:
-            part.record_stream(current)
-        del self.pending[index]
+        try:
+            current.wait_event(copy.ready)
+            for part in copy.raw:
+                part.record_stream(current)
+        except BaseException as error:
+            quarantine((self, copy, current), error, "Sharded stage consumer handoff")
+        fatal = False
         try:
             output = invoke_temporary(block, copy.values, args, kwargs)
             if self.pools.get(spec.device) is not None:
                 copy.reusable = output_storage_disjoint(output, copy.raw)
             return output
+        except BaseException as error:
+            fatal = fatal_cuda_error(error)
+            if fatal:
+                quarantine((self, copy, current), error, "Sharded stage compute")
+            raise
         finally:
-            done = torch.cuda.Event()
-            done.record(current)
-            self.retired.append((copy, done))
+            if not fatal:
+                done = record_owned(current, (self, copy), "Sharded stage consumer retirement")
+                try:
+                    self.retired.append((copy, done))
+                except BaseException:
+                    synchronize_owned(done, (self, copy), "Sharded stage retirement recovery")
+                    raise
+                self.pending.pop(index)
+
 
     def close(self, *, preserve_pool=False):
-        # Copies may read pageable or pinned CPU storage. Keep all sources
-        # alive until the copy streams finish. record_stream protects GPU
-        # allocations used by in-flight native compute after this scope exits.
-        error = None
+        # Never discard copy owners after an unproven synchronization.
+        # Consumer allocations already have record_stream ownership.
+        ensure_transfer_healthy(self)
         for stream in self.streams.values():
-            try:
-                stream.synchronize()
-            except BaseException as failure:
-                if error is None:
-                    error = failure
-        if preserve_pool and error is None:
+            synchronize_owned(stream, self, "Sharded stage copy drain")
+        if preserve_pool:
             self.reap()
             unused = tuple(self.pending.values())
             self.pending.clear()
@@ -369,6 +390,3 @@ class StagePipeline:
         self.pending.clear()
         self.retired.clear()
         self.streams.clear()
-        if error is not None:
-            raise error
-

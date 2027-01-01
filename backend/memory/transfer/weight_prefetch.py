@@ -8,7 +8,11 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 
 import torch
-from backend.memory.transfer.transfer_ownership import query_owned, synchronize_owned, record_owned, quarantine
+from backend.transfer_ownership import (
+    query_owned, synchronize_owned, record_owned, quarantine, transfer_scope,
+    active_transfer_owners, ensure_transfer_healthy,
+)
+from backend.memory_errors import is_device_allocation_oom
 
 from backend.args import args
 from backend.quantization.packing.packed_weight_identity import TransferSource
@@ -472,7 +476,9 @@ class WeightPrefetch:
             if self.stream is None:
                 try:
                     self.stream = torch.cuda.Stream(device=self.device)
-                except torch.cuda.OutOfMemoryError:
+                except torch.cuda.OutOfMemoryError as error:
+                    if not is_device_allocation_oom(error, self.device):
+                        raise
                     # Stream allocation is speculative for every model.
                     # Ordinary transfers can succeed without prefetch.
                     if guarded:
@@ -494,7 +500,9 @@ class WeightPrefetch:
                             pass
                     size = owned_storage_bytes(values)
                     value = values if packed == "quantized" else values[0]
-                except torch.cuda.OutOfMemoryError:
+                except torch.cuda.OutOfMemoryError as error:
+                    if not is_device_allocation_oom(error, self.device):
+                        raise
                     # Only a failed speculative allocation is recoverable here.
                     if self.headroom is not None:
                         self.headroom.failed()
@@ -601,6 +609,7 @@ class WeightPrefetch:
         self._reap()
 
     def close(self, *, preserve_pool=False):
+        ensure_transfer_healthy(self)
         # CPU weight owners may be unpinned immediately after a failed or
         # completed forward. Wait only for outstanding H2D work, not compute.
         # record_stream protects consumed GPU storage after this scope exits.
@@ -640,7 +649,7 @@ def weight_prefetch_scope(device, options, enabled=True, *, owner=None, signatur
                and not torch.nn.modules.module._global_forward_hooks
                and not torch.nn.modules.module._global_forward_pre_hooks
                and isinstance(options, dict) and options.keys() <= _SAFE_OPTIONS
-               and single_component_execution(args))
+               and single_component_execution(args) and not active_transfer_owners())
     if enabled:
         from backend.execution.stages.stage_architectures import speculative_prefetch_safe
         enabled = speculative_prefetch_safe(owner, device)
@@ -656,7 +665,7 @@ def weight_prefetch_scope(device, options, enabled=True, *, owner=None, signatur
                                                        or getattr(args, "experimental_performance", False))))
         if not feature_value(args, "adaptive_prefetch"):
             timing = None
-    elif not enabled and session is not None:
+    elif not enabled and session is not None and not active_transfer_owners():
         session.release_weight_idle()
     headroom = session.headroom if shared else None
     state = WeightPrefetch(device, budget, reuse_buffers=reuse, pool=pool, timing=timing, headroom=headroom) if enabled else None
@@ -664,26 +673,25 @@ def weight_prefetch_scope(device, options, enabled=True, *, owner=None, signatur
         from backend.single_gpu_fastpaths import single_gpu_flag
         state.keep_native_contents = bool(shared and not batch_guard_active()
                                           and single_gpu_flag("experimental_memory_optimizations"))
-    token = _ACTIVE.set(state)
-    completed = clean = False
-    try:
-        yield state
-        completed = True
-    finally:
-        try:
-            if state is not None:
-                state.close(preserve_pool=completed and pool is not None)
-            if shared and completed:
+    def cleanup(completed):
+        if state is None:
+            return
+        state.close(preserve_pool=completed and pool is not None)
+        if shared:
+            if completed:
                 session.trim_idle(activation_margin=state.activation_memory_margin)
-            clean = True
+            else:
+                session.reset()
+
+    from contextlib import nullcontext
+    owner_scope = transfer_scope((state, session), cleanup) if state is not None else nullcontext(False)
+    with owner_scope as admitted:
+        active = state if admitted else None
+        token = _ACTIVE.set(active)
+        try:
+            yield active
         finally:
-            # Even when cleanup itself raises, do not leak this request's
-            # active prefetch object into the next generation.
-            try:
-                if shared and (not completed or not clean):
-                    session.reset()
-            finally:
-                _ACTIVE.reset(token)
+            _ACTIVE.reset(token)
 
 
 def take_prefetched_weight(module, source, device, dtype):
