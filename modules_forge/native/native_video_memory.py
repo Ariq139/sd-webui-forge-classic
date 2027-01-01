@@ -65,12 +65,21 @@ def choose_offload(model_path, requested, device, dtype, width, height, frames, 
     from backend import memory_management as mm
     from backend.memory.pressure.physical_vram import sample_cuda_memory
     import torch
+    pressure = mm.host_pressure_level(force=True)
+    if requested != "automatic" and not video_retry.get():
+        return requested, pressure
     element = torch.empty((), dtype=dtype, device="cpu").element_size()
     largest, prequantized, config = checkpoint_estimates(model_path, element)
     workspace = ltx_workspace(width, height, frames, element, config)
-    memory = sample_cuda_memory(device)
-    pressure = mm.host_pressure_level(force=True)
-    selected = offload_plan(requested, available=memory.available, total=memory.total,
+    try:
+        memory = sample_cuda_memory(device)
+        available, total = memory.available, memory.total
+    except (RuntimeError, AttributeError, KeyError) as error:
+        from backend.memory.recovery.memory_errors import fatal_cuda_error
+        if fatal_cuda_error(error):
+            raise
+        available, total = 0, 0
+    selected = offload_plan(requested, available=available, total=total,
         largest_component=largest, workspace=workspace, host_pressure=pressure,
         retry=video_retry.get(), quantized=prequantized or quantization != "Checkpoint",
         two_stage=two_stage)

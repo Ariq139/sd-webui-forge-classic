@@ -93,3 +93,47 @@ Process-owned host pin registration and maximum stream scratch accounting remain
 The implementation lives in `backend/performance/performance_profile.py` and `component_runtime.py`. Replica placement additionally selects a live memory-feasible subset and reserves workspace for each assigned slice instead of charging every GPU for the original batch. If the parallel path declines, ordinary sampling restores its full-workload reserve (including updated activation/conditioning bounds) before prediction. Recoverable placement failures can retry a smaller group only after replica cleanup; fatal device and uncertain CUDA completion errors cannot authorize placement replay.
 
 Individual experimental switches and the separate stream/pinning and allocator switches are removed from the parser. Remove them from existing launch scripts. Internal feature fields remain to preserve guarded call sites and focused tests. The individual legacy experiments and earlier CPU-only validation history are available in [the previous documentation](https://github.com/Ariq139/sd-webui-forge-classic/blob/3adf079063dba7264bd1bb8a4c810159d2891f9a/docs/performance/single-gpu-performance.md).
+
+### Video-specific memory paths
+
+Wan uses the shared Forge loader, pressure budgets, adaptive placement, and
+eligible AIMDO weight consumers. Its UMT5 encoder can keep an audited embedding
+table on CPU and gather only requested token rows. The dedicated Video page
+creates one prompt/seed stream for a clip and does not duplicate the first
+image across the frame count. Endpoint masks are compact temporal values;
+eligible native Wan VAEs encode first/last/neutral frames as causal windows.
+This preserves the actual encoded neutral frames and causal feature history,
+rather than substituting zero latent frames. Unsupported and explicitly tiled
+VAEs use the existing path.
+
+Under the experimental memory profile, eligible multi-frame native Wan
+decoders release each decoded temporal chunk after CPU transfer. Dedicated
+video requests that do not retain individual frames or require image callbacks
+can send those chunks directly to the atomic movie writer. Allocation failure
+unwinds the causal history before the existing tiled VAE recovery. Latent-only
+I2V can use the native text/geometry invariant and resident-block graph paths
+when its exact geometry, native model and sampler guards pass. Shared
+activation quantization and compatible packed cross-attention projections
+remain subject to the normal quantization and hook guards.
+
+LTX uses a separate Diffusers owner. Automatic CPU offload considers local
+checkpoint metadata, live physical VRAM, temporal/spatial workspace and host
+pressure; explicit offload choices are respected on the first attempt.
+A confirmed CUDA allocation retry can select stricter existing offload,
+enable VAE tiling and disable compilation without changing resolution,
+frames, dtype or seed. Host exhaustion and fatal CUDA context errors are
+not replayed as ordinary CUDA allocation failures. Quantized and two-stage
+workflows retain their existing offload compatibility constraints.
+LTX prompt-cache and latent-upsampler retention use live host/commit
+headroom; streamed group transfers reduce speculative pinning under pressure.
+With compilation explicitly enabled, an eligible fully resident native
+transformer can use the compiler's static-shape reduce-overhead mode;
+Inductor decides whether CUDA graph capture is supported.
+
+Direct Forge AIMDO leases and Forge packed-weight kernels are **not** installed
+into arbitrary Diffusers/Accelerate modules: those modules do not implement
+the audited ModelPatcher lease and transfer ownership contract. LTX continues
+to use its native checkpoint quantization/NF4 and offload hooks. Its VAE
+decoding remains Diffusers-owned; supported RGB/audio export streams conversion
+and encoding without allocating a second full uint8 clip. These paths require
+GPU parity and performance validation on the respective models and devices.

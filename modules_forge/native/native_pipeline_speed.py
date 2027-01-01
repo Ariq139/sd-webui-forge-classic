@@ -80,12 +80,22 @@ def resolve_vae_tiling_mode(auto: bool, force: bool) -> str:
 def _auto_tile_vae(device: torch.device, width: int, height: int, frames: int) -> bool:
     width, height, frames = int(width or 0), int(height or 0), int(frames or 1)
     if frames > 1:
-        from backend.memory.pressure.video_budget import available_host_bytes, video_tiling_needed, video_retry
+        from backend.memory.pressure.video_budget import GIB, available_host_bytes, video_tiling_needed, video_retry
         if video_retry.get():
             return True
         if device.type == "cuda":
             from backend.memory.pressure.physical_vram import sample_cuda_memory
-            free = sample_cuda_memory(device).available
+            from backend.memory.recovery.memory_errors import fatal_cuda_error
+            try:
+                free = sample_cuda_memory(device).available
+            except (RuntimeError, AttributeError, KeyError) as error:
+                if fatal_cuda_error(error):
+                    raise
+                return True
+            # Preserve the established conservative low-VRAM admission until
+            # an audited LTX decoder activation estimator is available.
+            if free < 8 * GIB or ((width > 768 or height > 512) and free < 12 * GIB):
+                return True
         else:
             free, _ = available_host_bytes()
         return video_tiling_needed(width, height, frames, free)

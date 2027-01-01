@@ -139,10 +139,7 @@ def generate_wan(*, mode, first, last, prompt, negative_prompt, width, height,
         first = images.fix_image(first)
     opts = shared.opts
     settings = dict(
-        # Frames are temporal extent, not independent prompt/seed slots.
-        # A singleton prompt list retains batch_size for temporal geometry
-        # while preparing exactly one conditioning and RNG stream.
-        prompt=[prompt], negative_prompt=[negative_prompt], seed=seed, n_iter=1,
+        prompt=prompt, negative_prompt=negative_prompt, seed=seed, n_iter=1,
         batch_size=frames, width=width, height=height, steps=steps,
         cfg_scale=cfg, distilled_cfg_scale=shift, sampler_name=sampler, scheduler=scheduler,
         outpath_samples=opts.outdir_samples or (opts.outdir_img2img_samples if first is not None else opts.outdir_txt2img_samples),

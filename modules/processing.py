@@ -401,6 +401,17 @@ class StableDiffusionProcessing:
         return self.token_merging_ratio or opts.token_merging_ratio
 
     def setup_prompts(self):
+        # Dedicated Wan requests represent one temporal clip, not one
+        # independent image per output frame. Keep the requested frame
+        # count in batch_size, but build just one prompt and RNG stream.
+        if getattr(self, "_forge_video_request", None) is not None:
+            if not isinstance(self.prompt, str) or not isinstance(self.negative_prompt, str):
+                raise ValueError("Dedicated video requires a single prompt and negative prompt")
+            self.all_prompts = [shared.prompt_styles.apply_styles_to_prompt(self.prompt, self.styles)]
+            self.all_negative_prompts = [shared.prompt_styles.apply_negative_styles_to_prompt(self.negative_prompt, self.styles)]
+            self.main_prompt = self.all_prompts[0]
+            self.main_negative_prompt = self.all_negative_prompts[0]
+            return
         if isinstance(self.prompt, list):
             self.all_prompts = self.prompt
         elif isinstance(self.negative_prompt, list):

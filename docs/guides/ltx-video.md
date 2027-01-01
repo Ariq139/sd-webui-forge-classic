@@ -63,3 +63,20 @@ encoder, connectors, video/audio VAEs, and vocoder from the selected model.
 
 The current page generates a single LTX-2.3 stage. Two-stage latent upscaling
 and LTX-specific control modules remain separate work.
+
+### Adaptive video memory
+
+Select **automatic** in CPU offload to choose a policy from available GPU
+memory, model-file metadata, video geometry and host pressure. Existing saved
+offload choices are preserved. A confirmed CUDA allocation retry may use
+stricter offload, force VAE tiling and disable compilation. Quantized and
+two-stage refinement pipelines retain their supported hook combinations.
+Duration, frame count, resolution, precision and seed are not silently reduced.
+
+Automatic tiling considers the actual output size and live memory, retaining
+conservative low-VRAM guards. The host prompt cache and latent upsampler
+are budgeted by current RAM/commit headroom. With FFmpeg available and
+compatible RGB/audio layout, encoding streams frames and temporary float audio;
+unsupported layouts retain the Diffusers writer. The Diffusers VAE can still
+materialize a full decoded clip. AIMDO leases and Forge-specific packed kernels
+are not installed on Diffusers modules; this is a distinct native pipeline.
