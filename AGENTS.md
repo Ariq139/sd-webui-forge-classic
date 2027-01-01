@@ -40,8 +40,8 @@ Stable Diffusion WebUI Forge - Neo (branch `neo`). An A1111 WebUI fork with a Co
 
 ## Check
 
-- There is no tracked test suite; keep local tests under the ignored `tests/` directory.
-- Do not add regression-test workflows or commit test fixtures.
+- Do not create, add, or commit tests, test suites, test fixtures, test scripts, or automated regression-test workflows, including local tests.
+- Keep the ignored `tests/` directory untracked; do not recreate the removed suites. Use source review, targeted linting, and runtime inspection for verification instead.
 - Lint only the files you changed: `ruff check <paths>`
 - Config lives in `pyproject.toml`
 - The project has pre-existing errors inherited from legacy A1111 code

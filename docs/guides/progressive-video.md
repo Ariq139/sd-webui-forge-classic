@@ -147,12 +147,3 @@ intentionally not implemented. No new launch arguments are required. The
 experimental UI is opt-in and ordinary sampling routes remain the default.
 Real checkpoint GPU parity, memory measurements, long-video quality and
 full browser integration validation are still required.
-
-## Tests
-
-Run `python -m unittest discover -s tests/interface -p "test_progressive*.py"`
-from the repository root. Tests cover planning, history bounds, resource
-admission, cancellation, persistent recovery, native-adapter routing with
-injected generators, sample-aligned audio and real FFmpeg export (when
-installed). They require NumPy and Pillow but no weights or GPU. These
-tests do not establish real checkpoint quality or constant VRAM.
