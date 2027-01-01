@@ -1641,6 +1641,36 @@ def _process_images_inner(p: StableDiffusionProcessing, conditioning_group: Opti
                 samples_ddim = ps.samples
                 del ps  # Do not retain this batch through the next sampling call.
 
+            from modules.generation import video_output
+            dedicated_output = _is_video and video_request is not None and video_output.direct_output_allowed(p)
+
+            def finish_video_output(path, text):
+                # Video page consumes the movie, not an image gallery.
+                p.latents_after_sampling.clear()
+                p.pixels_after_sampling.clear()
+                infotexts.append(text)
+                if n == 0 and not cmd_opts.no_prompt_history:
+                    with open(os.path.join(paths.data_path, "params.txt"), "w", encoding="utf8") as file:
+                        file.write(text)
+                state.nextjob()
+
+            if dedicated_output:
+                p.prompts = list(batch_prompts)
+                p.negative_prompts = list(batch_negative_prompts)
+                text = create_infotext(p, info_prompts, p.seeds, p.subseeds,
+                                       use_main_prompt=True, index=0, all_negative_prompts=info_negative_prompts)
+                try:
+                    video_output.check_active()
+                    video_path = video_output.try_causal_output(p, samples_ddim, text)
+                except video_output.VideoInterrupted:
+                    video_path = None
+                    break
+                if video_path is not None:
+                    del samples_ddim
+                    finish_video_output(video_path, text)
+                    devices.torch_gc(force=False)
+                    continue
+
             direct_pixels = False
             if getattr(samples_ddim, "already_decoded", False):
                 x_samples_ddim = samples_ddim
@@ -1684,6 +1714,18 @@ def _process_images_inner(p: StableDiffusionProcessing, conditioning_group: Opti
             devices.test_for_nans(x_samples_ddim)
             devices.torch_gc(force=False)
 
+            if dedicated_output:
+                try:
+                    # Tiled/custom VAE fallback still streams normalized
+                    # CPU frames without building a second RGB/PIL gallery.
+                    video_path = video_output.save_normalized(p, x_samples_ddim, text)
+                except video_output.VideoInterrupted:
+                    video_path = None
+                    break
+                del x_samples_ddim
+                finish_video_output(video_path, text)
+                continue
+
             state.nextjob()
 
             if p.scripts is not None:
@@ -1711,7 +1753,7 @@ def _process_images_inner(p: StableDiffusionProcessing, conditioning_group: Opti
 
             for i, x_sample in enumerate(x_samples_ddim):
                 p.batch_index = i
-                sample_index = i // _times if _is_video else i
+                sample_index = 0 if video_request is not None and _is_video else i // _times if _is_video else i
                 original_index = batch_indices[min(sample_index, len(batch_indices) - 1)]
                 script_image_index = original_index if batch_plan is not None else i + p.iteration * p.batch_size
                 p._current_output_index = original_index if batch_plan is not None else None
@@ -2727,8 +2769,14 @@ class StableDiffusionProcessingImg2Img(StableDiffusionProcessing):
 
             imgs.append(image)
 
+        from backend.diffusion_engine.wan import Wan
+        single_video_source = (getattr(self, "_forge_video_request", None) is not None
+                               and type(self.sd_model) is Wan and len(imgs) == 1
+                               and opts.sd_vae_encode_method == "Full" and image_mask is None)
         if len(imgs) == 1:
-            batch_images = np.expand_dims(imgs[0], axis=0).repeat(self.batch_size, axis=0)
+            batch_images = np.expand_dims(imgs[0], axis=0)
+            if not single_video_source:
+                batch_images = batch_images.repeat(self.batch_size, axis=0)
             if self.overlay_images is not None:
                 self.overlay_images = self.overlay_images * self.batch_size
 
@@ -2747,7 +2795,13 @@ class StableDiffusionProcessingImg2Img(StableDiffusionProcessing):
         if opts.sd_vae_encode_method != "Full":
             self.extra_generation_params["VAE Encoder"] = opts.sd_vae_encode_method
 
-        self.init_latent = images_tensor_to_samples(image, approximation_indexes.get(opts.sd_vae_encode_method), self.sd_model)
+        if single_video_source:
+            signed = image.to(shared.device, dtype=devices.dtype_vae) * 2 - 1
+            self.init_latent = self.sd_model.get_first_stage_encoding(
+                self.sd_model.encode_video_start(signed, self.batch_size))
+            del signed
+        else:
+            self.init_latent = images_tensor_to_samples(image, approximation_indexes.get(opts.sd_vae_encode_method), self.sd_model)
         devices.torch_gc()
 
         if self.resize_mode == 3:

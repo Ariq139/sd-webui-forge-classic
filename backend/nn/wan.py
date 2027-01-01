@@ -72,20 +72,41 @@ class WanSelfAttention(nn.Module):
             k = self.norm_k(self.k(x)).view(b, s, n, d)
             return ck.apply_rope1(k, freqs)
 
-        q = qkv_fn_q(x)
-        k = qkv_fn_k(x)
-
+        from backend.single_gpu_fastpaths import single_gpu_flag
+        from backend.quantization.layouts.activation_quantization import shared_activation_scope
+        # Reuse exact activation quantization while preserving the sequential
+        # projection/normalization order. Avoid a combined QKV allocation on
+        # long video sequences unless the packed path can afford it.
+        scope = shared_activation_scope(x, (self.q, self.k, self.v)) if (
+            type(self) is WanSelfAttention and single_gpu_flag("remaining_experiments")) else nullcontext()
+        with scope:
+            q = qkv_fn_q(x)
+            k = qkv_fn_k(x)
+            v = self.v(x)
         x = attention(
             q.view(b, s, n * d),
             k.view(b, s, n * d),
-            self.v(x).view(b, s, n * d),
+            v.view(b, s, n * d),
             heads=self.num_heads,
             transformer_options=transformer_options,
         )
 
-        del q, k
+        del q, k, v
         x = self.o(x)
         return x
+
+
+def project_kv(context, key, value, norm):
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    from backend.quantization.layouts.activation_quantization import shared_activation_scope
+    from backend.quantization.packing.gate_up_packing import try_packed_projection_group
+    if single_gpu_flag("remaining_experiments"):
+        with shared_activation_scope(context, (key, value)):
+            packed = try_packed_projection_group(context, key, value)
+            if packed is not None:
+                return norm(packed[0]), packed[1]
+            return norm(key(context)), value(context)
+    return norm(key(context)), value(context)
 
 
 class WanT2VCrossAttention(WanSelfAttention):
@@ -108,11 +129,10 @@ class WanT2VCrossAttention(WanSelfAttention):
         if candidate:
             from backend.sampling.invariant_cache import cached_invariant
             k, v = cached_invariant(self, "wan_text_kv", context, options,
-                                    lambda: (self.norm_k(self.k(context)), self.v(context)),
+                                    lambda: project_kv(context, self.k, self.v, self.norm_k),
                                     geometry = (x.device, x.dtype), dependencies=(self.k, self.v, self.norm_k), bounded=True)
         else:
-            k = self.norm_k(self.k(context))
-            v = self.v(context)
+            k, v = project_kv(context, self.k, self.v, self.norm_k) if type(self) is WanT2VCrossAttention else (self.norm_k(self.k(context)), self.v(context))
 
         # compute attention
         x = attention_function(q, k, v, heads=self.num_heads)
@@ -157,10 +177,10 @@ class WanI2VCrossAttention(WanSelfAttention):
         geometry = (x.device, x.dtype, context_img_len, vision_stamp)
 
         def text_kv():
-            return self.norm_k(self.k(context)), self.v(context)
+            return project_kv(context, self.k, self.v, self.norm_k)
 
         def vision_kv():
-            return self.norm_k_img(self.k_img(context_img)), self.v_img(context_img)
+            return project_kv(context_img, self.k_img, self.v_img, self.norm_k_img)
 
         if not late_text:
             k, v = text_kv()
@@ -427,7 +447,13 @@ class WanModel(nn.Module):
         context_img_len = None
         if clip_fea is not None:
             if self.img_emb is not None:
-                context_clip = self.img_emb(clip_fea)  # bs x 257 x dim
+                if _native_cache_options is not None and _native_vision_stamp is not None:
+                    from backend.sampling.invariant_cache import cached_invariant
+                    context_clip = cached_invariant(self.img_emb, "wan_vision_projection", clip_fea, _native_cache_options,
+                        lambda: self.img_emb(clip_fea), geometry=(_native_vision_stamp,),
+                        dependencies=(self.img_emb,), bounded=True)
+                else:
+                    context_clip = self.img_emb(clip_fea)  # bs x 257 x dim
                 context = torch.concat([context_clip, context], dim=1)
             context_img_len = clip_fea.shape[-2]
 
@@ -503,7 +529,14 @@ class WanModel(nn.Module):
         cache_options = None
         vision_stamp = None
         from backend.single_gpu_fastpaths import single_gpu_flag
-        t2v = self.model_type == "t2v" and c == self.in_dim and clip_fea is None
+        concat = args.dynamic_args.concat_latent
+        latent_i2v = (self.model_type == "t2v" and self.in_dim == 36 and c == 16
+                      and type(concat) is torch.Tensor and concat.ndim == 5
+                      and concat.shape[0] == 1 and concat.shape[1] == 20
+                      and tuple(concat.shape[2:]) == tuple(x.shape[2:]))
+        # Modern latent-only I2V uses the same text cross-attention blocks.
+        # These invariants depend on text/geometry, not the endpoint latent.
+        t2v = self.model_type == "t2v" and (c == self.in_dim or latent_i2v) and clip_fea is None
         i2v = (single_gpu_flag("experimental_memory_optimizations") and self.model_type == "i2v"
                and c <= self.in_dim and type(clip_fea) is torch.Tensor and clip_fea.ndim == 3
                and clip_fea.device == x.device and clip_fea.shape[0] == bs
@@ -524,9 +557,10 @@ class WanModel(nn.Module):
         if c < self.in_dim:
             assert args.dynamic_args.concat_latent is not None
             r = args.dynamic_args.concat_latent.to(x)
-            if x.shape[0] == 2:  # batch_cond_uncond
-                r = torch.cat((r, r), dim=0)
+            if x.shape[0] == 2 and r.shape[0] == 1:  # batch_cond_uncond
+                r = r.expand(2, *r.shape[1:])
             x = torch.cat((x, r), dim=1)
+            del r
             bs, c, t, h, w = x.shape
 
         x = pad_to_patch_size(x, self.patch_size)

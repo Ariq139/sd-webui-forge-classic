@@ -695,6 +695,8 @@ class Sampler:
             p.batch_size,
             getattr(p, "_current_batch_indices", None),
         )
+        if getattr(p, "_forge_video_request", None) is not None:
+            current_iter_seeds = current_iter_seeds[:x.shape[0]]
         return BrownianTreeNoiseSampler(x, sigma_min, sigma_max, seed=current_iter_seeds)
 
     def sample(self, p, x, conditioning, unconditional_conditioning, steps=None, image_conditioning=None):

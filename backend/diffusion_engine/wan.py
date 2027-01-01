@@ -154,6 +154,19 @@ class Wan(ForgeDiffusionEngine):
             self.image_to_video(length, [1, 16, (length - 1) // 4 + 1, h // 8, w // 8])
 
     @torch.inference_mode()
+    def encode_video_start(self, x: torch.Tensor, length: int):
+        """One actual source frame, not one replicated RGB tensor per frame."""
+        if x.ndim != 4 or x.shape[0] != 1 or length < 5 or (length-1) % 4:
+            raise ValueError("Invalid Wan first-frame geometry")
+        if self.forge_objects.unet.model.diffusion_model.in_dim != 36 or dynamic_args.is_referencing:
+            raise ValueError("First-frame conditioning requires a native Wan I2V request")
+        _, _, h, w = x.shape
+        self.start_image = x[0].mul(.5).add(.5).unsqueeze(0).cpu()
+        latent = torch.zeros((1, 16, (length-1)//4+1, h//8, w//8), device=self.forge_objects.vae.device)
+        self.image_to_video(length, list(latent.shape))
+        return self.forge_objects.vae.first_stage_model.process_in(latent).to(x)
+
+    @torch.inference_mode()
     def encode_first_stage(self, x: torch.Tensor):
         b, _, h, w = x.shape
         x = x[0].mul(0.5).add(0.5).unsqueeze(0)  # enforce batch_size of 1

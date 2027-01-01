@@ -363,9 +363,10 @@ def extra_scope_valid(binding):
     p, encoder = binding.patcher, binding.encoder
     first = binding.scope[0][0]
     extras = tuple(name for name, _ in binding.scope[1:])
-    if first == "t5xxl.transformer.shared":
-        scalar = p.model.t5xxl.logit_scale
-        return (extras == ("t5xxl.logit_scale",) and t5_contract(p, encoder)
+    if first in ("t5xxl.transformer.shared", "umt5xxl.transformer.shared"):
+        component = first.split(".")[0]
+        scalar = getattr(p.model, component).logit_scale
+        return (extras == (component + ".logit_scale",) and t5_contract(p, encoder, component)
                 and type(scalar) is torch.nn.Parameter and scalar.ndim == 0 and scalar.device.type == "cpu")
     if first == "qwen3vl_4b.model.embed_tokens":
         from backend.single_gpu_fastpaths import device_flag

@@ -30,7 +30,9 @@ def encode_frames(command, output_path, shape, frames):
         for frame in frames:
             if not isinstance(frame, np.ndarray) or frame.shape != shape or frame.dtype != np.uint8:
                 raise ValueError("All output video frames must have the same RGB shape and uint8 dtype.")
-            process.stdin.write(frame.tobytes())
+            # Write from the contiguous array buffer; don't allocate a
+            # second bytes object for every video frame.
+            process.stdin.write(memoryview(np.ascontiguousarray(frame)).cast("B"))
         process.stdin.close()
         code = process.wait()
         if code:

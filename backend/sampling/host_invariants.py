@@ -11,7 +11,7 @@ KINDS = {"anima_cross_kv": (0, 2), "qwen21_prefix_block": (2, 3),
 # These are existing audited text-only projections, not joint image K/V.
 SINGLE = frozenset({"flux_text_projection", "flux_guidance_projection",
                     "flux_pooled_projection", "lumina_text_projection",
-                    "lumina_context_refiner", "wan_text_projection",
+                    "lumina_context_refiner", "wan_text_projection", "wan_vision_projection",
                     "qwen21_text_projection", "qwen_text_projection",
                     "chroma_text_projection", "moss_text_features", "krea_text_features",
                     "pid_text_projection", "unet_label_projection"})

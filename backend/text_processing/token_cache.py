@@ -170,8 +170,8 @@ def signature(patcher, encoder, component):
             or hasattr(encoder, "gen_empty_tokens")):
         return None
     model = encoder.transformer
-    if component == "t5xxl":
-        if not t5_contract(patcher, encoder):
+    if component in ("t5xxl", "umt5xxl"):
+        if not t5_contract(patcher, encoder, component):
             return None
         from backend.nn import t5 as native
         cfg = model.config

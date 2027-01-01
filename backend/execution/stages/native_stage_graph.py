@@ -32,8 +32,13 @@ def native_stage_graph_inputs(model, x, options, extra):
     from backend.nn.qwen21 import QwenImage21Transformer2DModel
     from backend.memory.residency.resident_denoiser_graph import _SAFE_OPTIONS
     from backend.execution.stages.extended_stage_graphs import extended_candidate
-    native = ((not extra and (type(model) is WanModel and model.model_type == "t2v"
-              and x.ndim == 5 and x.shape[1] == model.in_dim
+    concat = dynamic_args.concat_latent
+    wan_input = (type(model) is WanModel and model.model_type == "t2v" and x.ndim == 5
+                 and (x.shape[1] == model.in_dim or
+                      (x.shape[1] == 16 and model.in_dim == 36
+                       and type(concat) is torch.Tensor and concat.ndim == 5
+                       and concat.shape[:2] == (1, 20) and concat.shape[2:] == x.shape[2:])))
+    native = ((not extra and (wan_input
               or type(model) is QwenImage21Transformer2DModel and x.ndim == 4
               or _lumina_partial_candidate(model, x)))
               or extended_candidate(model, x, extra))
