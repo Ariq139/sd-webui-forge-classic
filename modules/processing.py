@@ -1951,7 +1951,12 @@ def _process_images_inner(p: StableDiffusionProcessing, conditioning_group: Opti
                     video_path = images.save_video(p, frames, info=infotext(use_main_prompt=True))
                 elif (not state.interrupted and not state.skipped and not state.stopping_generation
                       and len(frames) == p.batch_size):
-                    video_path = images.save_video(p, frames, fps=video_request.fps, info=infotext(use_main_prompt=True))
+                    sink = getattr(video_request, "frame_sink", None)
+                    if sink is not None:
+                        sink(iter(frames))
+                        video_path = "progressive-section"
+                    else:
+                        video_path = images.save_video(p, frames, fps=video_request.fps, info=infotext(use_main_prompt=True))
                 del frames
 
             del x_samples_ddim

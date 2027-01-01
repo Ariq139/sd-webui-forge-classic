@@ -223,6 +223,19 @@ def create_ui():
                                 encoding = gr.Dropdown(["ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow"],
                                                        value=opts.video_preset, label="Encoding preset")
                                 profile = gr.Dropdown(["baseline", "main", "high"], value=opts.video_profile, label="Profile")
+                    with gr.Accordion("Progressive generation and resume", open=False):
+                        progressive = gr.Checkbox(label="Progressive video (experimental)", value=False,
+                                                  info="Generate bounded sections with the previous endpoint as context. Wan requires I2V; LTX supports T2V and I2V. Seams and drift are possible.")
+                        section_frames = gr.Number(label="Frames per section (including shared endpoint)", value=33, minimum=5, precision=0,
+                                                   info="Wan: 4n+1; LTX: 8n+1. Total clip length is unchanged.")
+                        job_identifier = gr.Textbox(label="Saved job ID", value=lambda: uuid4().hex,
+                                                   elem_id="forge_video_progressive_job",
+                                                   info="Copy this ID before generating. Saved jobs retain the original settings and images locally.")
+                        with gr.Row():
+                            new_job = gr.Button("New job ID", size="sm")
+                            resume_job = gr.Button("Resume saved job", size="sm")
+                            discard = gr.Button("Discard checkpoint", size="sm")
+                        gr.Markdown("Resume uses the saved settings, not current edits. Select the original model first. Discard frees scratch disk space without deleting completed videos. LTX audio is joined from independent sections; continuous dialogue is not guaranteed.")
                     gr.Markdown("Wan uses the global model, VAE, text encoder and VRAM settings. Long clips may require substantially more memory.")
                 with gr.Column(scale=2, min_width=280):
                     generate = gr.Button("Generate video", variant="primary", elem_id="forge_video_generate")
@@ -259,7 +272,21 @@ def create_ui():
                         stg, modality, audio_cfg, audio_stg, audio_modality, rescale, blocks,
                         include_audio, cross, workflow, quantization, upsampler, refine_lora]
 
-        def run_page(session_id, raw, authority, seconds, paths, *values):
+        def result_updates(result, paths, identifier=None):
+            if result is None:
+                message = main_thread.last_exception or "Video generation failed."
+                if identifier:
+                    message += f" | Saved job ID: {identifier} (resume if a checkpoint exists)"
+                result = None, message
+            path, message = result
+            status_html = "<p>" + html.escape(str(message)).replace("\n", "<br>") + "</p>"
+            if not path:
+                return gr.skip(), gr.skip(), gr.skip(), status_html
+            from os.path import basename
+            paths = [path, *(value for value in (paths or []) if value != path)]
+            return path, gr.update(choices=[(basename(value), value) for value in paths], value=path), paths, status_html
+
+        def run_page(session_id, raw, authority, seconds, paths, progressive_mode, section_size, identifier, *values):
             architecture = _assert_preset(raw)
             (mode, first, last, prompt, negative, width, height, frames, fps, steps, cfg, seed) = values[:len(core)]
             # Last input is hidden for LTX; ignore stale Wan images on model switch.
@@ -275,11 +302,51 @@ def create_ui():
                 raise ValueError("Enter a video prompt.")
             wan_values = values[len(core):len(core) + len(wan_controls)]
             ltx_values = values[len(core) + len(wan_controls):]
+            new = None
+            if progressive_mode:
+                from modules.video.progressive.plan import VideoRequest
+                from modules.video.progressive.resume import job_id
+                from modules.video.progressive.continuation import continuation_policy
+                from modules_forge.native.native_requests import positive_integer
+                identifier = job_id(identifier)
+                section_size = positive_integer(section_size, "Section frames")
+                width, height = positive_integer(width, "Width"), positive_integer(height, "Height")
+                multiple = 16 if architecture == "wan" else 32
+                if min(width, height) < 64 or width % multiple or height % multiple:
+                    raise ValueError(f"Dimensions must be at least 64 and divisible by {multiple}.")
+                if architecture == "wan":
+                    if mode != IMAGE_TO_VIDEO:
+                        raise ValueError("Wan progressive generation requires an I2V checkpoint and endpoint image(s).")
+                    keys = ("shift", "sampler", "scheduler", "denoising", "refiner", "switch_at",
+                            "refiner_cfg", "save_frames", "container", "crf", "preset", "profile")
+                    settings = dict(zip(keys, wan_values))
+                    if settings["save_frames"]:
+                        raise ValueError("Disable individual frame saving for progressive generation.")
+                    settings.update(prompt=prompt, negative_prompt=negative, width=width, height=height,
+                                    fps=fps, steps=steps, cfg=cfg)
+                    request = VideoRequest(frames, width, height, fps, seed)
+                    continuation_policy(request, section_size, 4, backward=first is None)
+                else:
+                    keys = ("offload", "attention_backend", "precision", "auto_vae_tiling", "tile_vae", "prompt_cache",
+                            "compile_enabled", "stg", "modality", "audio_guidance", "audio_stg", "audio_modality",
+                            "guidance_rescale", "guidance_blocks", "include_audio", "cross_timestep_mode", "workflow",
+                            "quantization", "upsampler_path", "refine_lora")
+                    settings = dict(zip(keys, ltx_values))
+                    settings.update(model_path=ltx._model_path(), prunavaed_path=ltx._prunavaed_value() or "",
+                                    prompt=prompt, negative_prompt=negative, width=width, height=height,
+                                    fps=fps, steps=steps, guidance=cfg)
+                    scale = 2 if settings["workflow"].endswith("2x") else 1
+                    request = VideoRequest(frames, width*scale, height*scale, fps, seed)
+                    continuation_policy(request, section_size, 8)
+                new = (architecture, settings, request, section_size, first, last)
 
             def work():
                 # Run only on the serialized model worker; no UI callback
                 # can inject references into another request.
                 _assert_preset(raw)
+                if new is not None:
+                    from modules.video.progressive.jobs import run_job
+                    return run_job(identifier, raw, new=new)
                 if architecture == "wan":
                     keys = ("shift", "sampler", "scheduler", "denoising", "refiner", "switch_at",
                             "refiner_cfg", "save_frames", "container", "crf", "preset", "profile")
@@ -298,19 +365,40 @@ def create_ui():
 
             with owner.active(session_id):
                 result = main_thread.run_and_wait_result(work)
-                if result is None:
-                    raise RuntimeError("Video generation failed.")
-                path, message = result
-                status_html = "<p>" + html.escape(str(message)).replace("\n", "<br>") + "</p>"
-                if not path:
-                    return gr.skip(), gr.skip(), gr.skip(), status_html
-                from os.path import basename
-                paths = [path, *(value for value in (paths or []) if value != path)]
-                return path, gr.update(choices=[(basename(value), value) for value in paths], value=path), paths, status_html
+                return result_updates(result, paths, identifier if new is not None else None)
+
+        def resume_page(session_id, raw, identifier, paths):
+            _assert_preset(raw)
+            from modules.video.progressive.resume import job_id
+            identifier = job_id(identifier)
+            def work():
+                _assert_preset(raw)
+                from modules.video.progressive.jobs import run_job
+                return run_job(identifier, raw)
+            with owner.active(session_id):
+                return result_updates(main_thread.run_and_wait_result(work), paths, identifier)
+
+        def discard_checkpoint(identifier):
+            if not identifier:
+                return gr.skip()
+            from modules.video.progressive.jobs import discard_job
+            try:
+                return "<p>" + html.escape(discard_job(identifier)) + "</p>"
+            except (ValueError, OSError, RuntimeError) as error:
+                return "<p>" + html.escape(str(error)) + "</p>"
+
+        new_job.click(lambda: uuid4().hex, outputs=[job_identifier], **events)
+        resume_job.click(wrap_gradio_gpu_call(resume_page, extra_outputs=[gr.skip(), gr.skip(), gr.skip()]),
+                         inputs=[session, config, job_identifier, history_paths],
+                         outputs=[player, history, history_paths, status], api_name=False)
+        discard.click(discard_checkpoint, inputs=[job_identifier], outputs=[status],
+                      js="(id) => [id && confirm('Discard the saved request and all section history? Completed movies will not be deleted.') ? id : '']",
+                      **events)
 
         # Main entry owns selection; the shared worker owns generation.
         wrapped = wrap_gradio_gpu_call(run_page, extra_outputs=[gr.skip(), gr.skip(), gr.skip()])
-        inputs = [session, config, basis, duration, history_paths, *core, *wan_controls, *ltx_controls]
+        inputs = [session, config, basis, duration, history_paths, progressive, section_frames, job_identifier,
+                  *core, *wan_controls, *ltx_controls]
         positions = {name: inputs.index(component) for name, component in
                      (("basis", basis), ("duration", duration), ("frames", frames), ("fps", fps))}
         generate.click(wrapped, inputs=inputs, outputs=[player, history, history_paths, status],

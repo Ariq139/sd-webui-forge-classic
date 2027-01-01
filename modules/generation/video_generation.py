@@ -23,6 +23,7 @@ class WanVideoRequest:
     crf: int
     preset: str
     profile: str
+    frame_sink: object = None
 
 
 def validate_wan_model(p):
@@ -107,7 +108,7 @@ def _configure_refiner(p, refiner, switch_at, refiner_cfg):
 def generate_wan(*, mode, first, last, prompt, negative_prompt, width, height,
                  frames, fps, steps, cfg, shift, seed, sampler, scheduler,
                  denoising, refiner, switch_at, refiner_cfg, save_frames,
-                 container, crf, preset, profile):
+                 container, crf, preset, profile, _frame_sink=None):
     from modules import images, processing, shared, sd_samplers, sd_schedulers
     from modules_forge.native.native_validation import finite_number
     from modules_forge.native.native_requests import positive_integer
@@ -149,7 +150,9 @@ def generate_wan(*, mode, first, last, prompt, negative_prompt, width, height,
     p = (processing.StableDiffusionProcessingImg2Img(init_images=[first], resize_mode=1,
                                                     denoising_strength=denoising, **settings)
          if first is not None else processing.StableDiffusionProcessingTxt2Img(**settings))
-    p._forge_video_request = WanVideoRequest(mode, last, fps, bool(save_frames), container, crf, preset, profile)
+    if _frame_sink is not None and save_frames:
+        raise ValueError("Progressive capture cannot also save individual section frames")
+    p._forge_video_request = WanVideoRequest(mode, last, fps, bool(save_frames), container, crf, preset, profile, _frame_sink)
     try:
         with closing(p):
             _configure_refiner(p, refiner, switch_at, refiner_cfg)

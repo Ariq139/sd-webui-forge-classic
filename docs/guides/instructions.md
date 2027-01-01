@@ -73,7 +73,11 @@ or directory batch interface.
 
 ## Video generation
 
-Developer reference: [progressive video foundation](progressive-video.md) (internal adapter layer; not an enabled generation mode).
+For longer videos, the optional **Progressive generation and resume**
+accordion supports bounded-section Wan I2V and LTX T2V/I2V generation,
+persistent checkpoints and LTX sample-aligned audio export.
+[Progressive workflow, limitations and adapter documentation](progressive-video.md).
+FramePack is not integrated; whole-clip generation remains the default.
 
 Open **Video** and choose a Wan or LTX preset and matching checkpoint in
 the global model selectors. The dedicated page adapts its controls to the

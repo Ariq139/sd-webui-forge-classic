@@ -37,11 +37,13 @@ class SectionPolicy:
     context_frames: int = 0
     direction: str = "forward"
     context_bytes_per_section: int = 0
+    initial_extra_frames: int = 0
 
     def __post_init__(self):
         integer(self.new_frames, "new_frames")
         integer(self.context_frames, "context_frames", 0)
         integer(self.context_bytes_per_section, "context_bytes_per_section", 0)
+        integer(self.initial_extra_frames, "initial_extra_frames", 0)
         if self.direction not in ("forward", "backward"):
             raise ValueError("Invalid section direction")
 
@@ -67,19 +69,27 @@ class Plan:
 
     @property
     def count(self):
-        return (self.request.frames + self.policy.new_frames - 1) // self.policy.new_frames
+        return 1 + (max(0, self.request.frames - self.initial_size) + self.policy.new_frames - 1) // self.policy.new_frames
+
+    @property
+    def initial_size(self):
+        return min(self.request.frames, self.policy.new_frames + self.policy.initial_extra_frames)
+
+    def completed_frames(self, count):
+        if type(count) is not int or not 0 <= count <= self.count:
+            raise ValueError("Invalid committed section count")
+        return 0 if count == 0 else min(self.request.frames, self.initial_size + (count-1)*self.policy.new_frames)
 
     def section(self, index):
         if type(index) is not int or not 0 <= index < self.count:
             raise IndexError("Section index out of range")
         total, size = self.request.frames, self.policy.new_frames
+        offset, end = self.completed_frames(index), self.completed_frames(index+1)
         if self.policy.direction == "forward":
-            start = index * size
-            stop = min(total, start + size)
+            start, stop = offset, end
             left, right = max(0, start - self.policy.context_frames), start
         else:
-            stop = total - index * size
-            start = max(0, stop - size)
+            start, stop = total-end, total-offset
             left, right = stop, min(total, stop + self.policy.context_frames)
         # Independent of Python's randomized hash and the global torch RNG.
         key = f"forge-progressive-v1:{self.request.seed}:{self.policy.direction}:{start}:{stop}"
@@ -95,9 +105,7 @@ class Plan:
         total, size = self.request.frames, self.policy.new_frames
         if type(frame) is not int or not 0 <= frame < total:
             raise IndexError("Frame index out of range")
-        if self.policy.direction == "forward":
-            return frame // size, frame
-        index = (total - 1 - frame) // size
-        stop = total - index * size
-        start = max(0, stop - size)
-        return index, total - stop + frame - start
+        distance = frame if self.policy.direction == "forward" else total-1-frame
+        index = 0 if distance < self.initial_size else 1 + (distance-self.initial_size)//size
+        section = self.section(index)
+        return index, self.completed_frames(index) + frame-section.start

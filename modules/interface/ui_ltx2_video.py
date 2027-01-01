@@ -423,6 +423,8 @@ def generate(
     upsampler_path: str = "",
     refine_lora: str = "",
     progress = gr.Progress(track_tqdm=True),
+    *,
+    _section_sink=None,
 ):
     if not model_path or not model_path.strip():
         return None, "Select a compatible LTX-2.3 Diffusers model from the global checkpoint dropdown."
@@ -639,16 +641,18 @@ def generate(
                     pipe.unload_lora_weights()
         if shared.state.interrupted or shared.state.stopping_generation or shared.state.skipped:
             raise _LTXInterrupted()
-        output_path = _output_path()
-
-        from modules_forge.native.native_video_export import encode_ltx_video
-
         audio_tensor = None
         audio_rate = None
         if include_audio and audio is not None:
             audio_tensor = audio[0].float().cpu()
             audio_rate = getattr(pipe.vocoder.config, "output_sampling_rate", 24000)
 
+        if _section_sink is not None:
+            _section_sink(video[0], audio_tensor, audio_rate)
+            shared.state.textinfo = "LTX-2.3: section decoded"
+            return "progressive-section", f"Section seed: {seed}"
+        output_path = _output_path()
+        from modules_forge.native.native_video_export import encode_ltx_video
         temporary = os.path.splitext(output_path)[0] + ".partial.mp4"
         try:
             def check_active():

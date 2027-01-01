@@ -52,14 +52,15 @@ def _noop(*args):
 
 def run_progressive(request, adapter, command, output_path, *, scratch_dir=None,
                     max_disk_bytes=None, reserve_bytes=0, check_cancelled=_noop, progress=_noop,
-                    admit_host=None):
+                    admit_host=None, resume_root=None, signature=None, prepare_export=None):
     """Run on the existing serialized generation worker, not a new GPU thread.
 
     The adapter must check cancellation inside long sampling operations and
     release all device/conditioning owners in its context manager, including
     on exceptions. The core never replays a failed section or changes quality.
     The caller supplies the existing raw RGB FFmpeg command (without output
-    filename). Audio and persistent resume require separate adapter contracts.
+    filename). A caller-owned locked resume_root retains committed sections;
+    prepare_export may add model-defined audio inputs before final encoding.
     """
     if not isinstance(request, VideoRequest):
         raise TypeError("Expected a VideoRequest")
@@ -85,23 +86,35 @@ def run_progressive(request, adapter, command, output_path, *, scratch_dir=None,
         from backend.memory.pressure.video_budget import require_host_room
         admit_host = require_host_room
     with ExitStack() as scratch:
-        root = scratch.enter_context(TemporaryDirectory(prefix="forge-progressive-", dir=scratch_dir))
-        history = scratch.enter_context(DiskHistory(
-            root, plan, max_disk_bytes=max_disk_bytes, reserve_bytes=reserve_bytes,
-            admit_host=admit_host))
+        if resume_root is None:
+            root = scratch.enter_context(TemporaryDirectory(prefix="forge-progressive-", dir=scratch_dir))
+            store = DiskHistory(root, plan, max_disk_bytes=max_disk_bytes, reserve_bytes=reserve_bytes,
+                                admit_host=admit_host)
+        else:
+            from .resume import PersistentHistory
+            if not isinstance(signature, str) or not signature:
+                raise ValueError("Persistent generation requires a settings fingerprint")
+            store = PersistentHistory(resume_root, plan, signature=signature, max_disk_bytes=max_disk_bytes,
+                                      reserve_bytes=reserve_bytes, admit_host=admit_host)
+        history = scratch.enter_context(store)
         check_cancelled()
-        with adapter.open(request, plan) as session:
-            for section in plan:
-                check_cancelled()
-                result = session.generate(section, history.view, check_cancelled)
-                if not isinstance(result, SectionResult):
-                    raise TypeError("Adapter must return a SectionResult")
-                history.commit(section, result, check_cancelled)
-                del result
-                progress(Progress(section, history.committed_frames, request.frames,
-                                  history.committed_sections, plan.count))
+        if history.committed_sections < plan.count:
+            with adapter.open(request, plan) as session:
+                for index in range(history.committed_sections, plan.count):
+                    section = plan.section(index)
+                    check_cancelled()
+                    result = session.generate(section, history.view, check_cancelled)
+                    if not isinstance(result, SectionResult):
+                        raise TypeError("Adapter must return a SectionResult")
+                    history.commit(section, result, check_cancelled)
+                    del result
+                    progress(Progress(section, history.committed_frames, request.frames,
+                                      history.committed_sections, plan.count))
         # Release the model session before starting output encoding.
         check_cancelled()
+        if prepare_export is not None:
+            export_dir = scratch.enter_context(TemporaryDirectory(prefix="forge-progressive-export-", dir=scratch_dir))
+            command = prepare_export(history.view, plan, command, Path(export_dir), check_cancelled)
 
         def before_publish():
             check_cancelled()

@@ -49,6 +49,11 @@ def rgb_frames(values, expected):
 def save_normalized(p, values, info):
     from modules import images
     with closing(rgb_frames(values, p.batch_size)) as frames:
+        sink = getattr(p._forge_video_request, "frame_sink", None)
+        if sink is not None:
+            sink(frames)
+            check_active()
+            return "progressive-section"
         return images.save_video(p, frames, fps=p._forge_video_request.fps, info=info,
                                  before_publish=check_active)
 
