@@ -22,7 +22,7 @@ from modules.ui_common import create_refresh_button  # noqa: F401
 from modules.ui_components import FormGroup, FormHTML, FormRow, InputAccordion, ResizeHandleRow, ToolButton
 from modules.ui_gradio_extensions import reload_javascript
 from modules.interface.ui_workspace import register_workspace
-from modules.interface import ui_generation_workflow
+from modules.interface import ui_generation_workflow, ui_video
 import json
 from modules_forge import main_entry
 from modules_forge.forge_canvas.canvas import ForgeCanvas, canvas_head
@@ -938,6 +938,7 @@ def create_ui():
         )
 
     modelmerger_ui = ui_checkpoint_merger.UiCheckpointMerger()
+    video_interface = ui_video.create_ui()
     ltx2_video_interface = ui_ltx2_video.create_ui()
     ideogram_interface = ui_ideogram.create_ui()
 
@@ -945,12 +946,13 @@ def create_ui():
     ui_settings_from_file = loadsave.ui_settings.copy()
 
     # Seed tab names before settings are built.
-    shared.tab_names = ["txt2img", "img2img", "Extras", "PNG Info", "Checkpoint Merger", "LTX Video", "Ideogram 4", "Settings", "Extensions", "Instructions"]
+    shared.tab_names = ["txt2img", "img2img", "Video", "Extras", "PNG Info", "Checkpoint Merger", "LTX Video", "Ideogram 4", "Settings", "Extensions", "Instructions"]
     settings.create_ui(loadsave, dummy_component)
 
     interfaces = [
         (txt2img_interface, "txt2img", "txt2img"),
         (img2img_interface, "img2img", "img2img"),
+        (video_interface, "Video", "video"),
         (extras_interface, "Extras", "extras"),
         (pnginfo_interface, "PNG Info", "pnginfo"),
         (modelmerger_ui.blocks, "Checkpoint Merger", "modelmerger"),

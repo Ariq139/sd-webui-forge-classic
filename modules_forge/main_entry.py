@@ -642,7 +642,7 @@ def forge_main_entry():
         "height": get_a1111_ui_component("txt2img", "hr_resize_y"),
     }
     preset_arch_marker = gr.HTML("", elem_id="forge_preset_architecture", elem_classes=["forge-workspace-hidden"])
-    from modules.interface import ui_generation_workflow
+    from modules.interface import ui_generation_workflow, ui_video
     output_targets = [
         ui_checkpoint,
         ui_vae,
@@ -677,6 +677,7 @@ def forge_main_entry():
         ui_img2img_batch_count,
         *[component for component in hires_preset_fields.values() if component is not None],
         *ui_generation_workflow.preset_components(),
+        *ui_video.preset_components(),
         preset_arch_marker,
     ]
 
@@ -695,6 +696,8 @@ def forge_main_entry():
             preset, checkpoint_choices(preset, shared_items.list_checkpoint_tiles(shared.opts.sd_checkpoint_dropdown_use_short)))
         updates.extend(ui_generation_workflow.preset_updates(
             preset, cadence, get_capabilities(preset, selected), preset_name=selected_preset_name()))
+        updates.extend(ui_video.preset_updates(
+            preset, selected_preset_name(), selected, defaults, preserve_values=checkpoint is not None))
         updates.append(f'<span data-forge-architecture="{html.escape(preset, quote=True)}"></span>')
         return updates
 
@@ -841,7 +844,7 @@ def on_preset_change(preset: str, checkpoint_override: str | None = None, *, app
     from modules.generation.video_workflow import frame_range
     if geometry := frame_range(preset, defaults.fps or _default_presets[preset].fps or 0):
         minimum, maximum, step = geometry
-        batch_args_t2i = {"minimum": minimum, "maximum": maximum, "step": step, "label": "Frames", "info": "Frame count, including the first frame. Use clip-length shortcuts below.", "value": defaults.t2i.batch_size}
+        batch_args_t2i = {"minimum": minimum, "maximum": maximum, "step": step, "label": "Frames", "info": "Frame count, including the first frame. Use the duration field below or the dedicated Video tab.", "value": defaults.t2i.batch_size}
     else:
         batch_args_t2i = {"minimum": 1, "maximum": 8, "step": 1, "label": "Batch Size", "info": None, "value": defaults.t2i.batch_size}
 

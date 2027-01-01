@@ -761,7 +761,7 @@ def create_ui():
                 with gr.Row():
                     width = gr.Number(value=_option("ltx2_t2i_width", 768), minimum=64, maximum=2048, step=32, label="Width")
                     height = gr.Number(value=_option("ltx2_t2i_height", 512), minimum=64, maximum=2048, step=32, label="Height")
-                    frames = gr.Number(value=_option("ltx2_t2i_batch_size", 121), minimum=9, maximum=241, step=8, label="Frames")
+                    frames = gr.Number(value=_option("ltx2_t2i_batch_size", 121), minimum=9, step=8, label="Frames")
                     fps = gr.Number(value=_option("ltx2_fps", 24), minimum=1, maximum=60, step=1, label="FPS")
                 from modules.interface.ui_generation_workflow import build_direct_video
                 build_direct_video(frames, fps, save_frames=lambda value: _save_option("ltx2_t2i_batch_size", value))

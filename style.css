@@ -2849,3 +2849,13 @@ div.xyz_entries button.secondary {
     [id^="img2img_copy_to_"] { flex-wrap: wrap !important; }
     [id^="img2img_copy_to_"] > * { flex: 1 1 42% !important; min-width: 0 !important; }
 }
+
+/* Native Video controls use the same responsive flow as the image editors. */
+#forge_video_controls { min-width: 0; }
+#forge_video_controls .row, #forge_video_controls .column { min-width: 0; }
+#forge_video_player { width: 100%; max-width: 100%; }
+@media (max-width: 700px), (pointer: coarse) {
+    #forge_video_controls .row { flex-wrap: wrap !important; }
+    #forge_video_controls button { min-height: 40px; }
+    #forge_video_first, #forge_video_last { min-width: min(140px, 100%) !important; }
+}

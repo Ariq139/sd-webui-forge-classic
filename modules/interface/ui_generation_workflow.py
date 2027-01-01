@@ -7,7 +7,7 @@ import json
 
 import gradio as gr
 
-from modules.generation.video_workflow import duration_text, frame_range, frames_for_seconds
+from modules.generation.video_workflow import duration_text, frame_range, frames_for_seconds, frames_from_duration, video_duration, align_video_frames
 
 
 _panels = []
@@ -84,12 +84,12 @@ def _shared_summary(raw, value):
 def _shared_apply(raw, seconds):
     spec = _spec(raw)
     if spec is None:
-        return gr.skip(), "Select a video preset before choosing a duration."
+        return gr.skip(), gr.skip(), "Select a video preset before choosing a duration."
     try:
         frames = frames_for_seconds(seconds, *spec)
     except (TypeError, ValueError, OverflowError):
-        return gr.skip(), "Invalid video duration or FPS."
-    return frames, duration_text(frames, *spec)
+        return gr.skip(), gr.skip(), "Invalid video duration or FPS."
+    return frames, frames / spec[0], duration_text(frames, *spec)
 
 
 def build_shared_video(tab, frames):
@@ -100,19 +100,20 @@ def build_shared_video(tab, frames):
             gr.Markdown("**Image to video** · Use the img2img tab with a starting image. Describe the motion you want, set the length and resolution, then Generate. Use a checkpoint that supports image conditioning.")
         guide = gr.Markdown()
         navigate = gr.Button("Open image-to-video" if tab == "txt2img" else "Open text-to-video", size="sm")
-        gr.Markdown("**Clip length** — shortcuts update the existing Frames control.")
-        with gr.Row(elem_classes=["forge-workflow-actions"]):
-            buttons = [(seconds, gr.Button(f"{seconds} s", size="sm")) for seconds in (1, 3, 5, 10)]
+        gr.Markdown("Use the dedicated **Video** tab for integrated frame inputs and unrestricted frame-count editing.")
+        duration = gr.Number(label="Duration (seconds)", minimum=0.001, value=5)
         summary = gr.Markdown()
         config = gr.Textbox(value="", visible=False)
     _panels.append((tab, (group, config, guide)))
     navigate.click(fn=None, js="switch_to_img2img" if tab == "txt2img" else "switch_to_txt2img",
                    inputs=[], outputs=[], queue=False, show_progress="hidden", api_name=False)
-    for seconds, button in buttons:
-        button.click(lambda raw, seconds=seconds: _shared_apply(raw, seconds), inputs=[config],
-                     outputs=[frames, summary], queue=False, show_progress="hidden", api_name=False)
+    duration.input(_shared_apply, inputs=[config, duration], outputs=[frames, duration, summary],
+                   queue=False, show_progress="hidden", api_name=False)
+    def sync(raw, value):
+        spec = _spec(raw)
+        return (value / spec[0], _shared_summary(raw, value)) if spec else (gr.skip(), "")
     for control in (config, frames):
-        control.change(_shared_summary, inputs=[config, frames], outputs=[summary],
+        control.change(sync, inputs=[config, frames], outputs=[duration, summary],
                        queue=False, show_progress="hidden", api_name=False)
 
 
@@ -146,27 +147,38 @@ def bind_inpaint_actions(group, retouch, replace, denoise, fill):
 
 
 def build_direct_video(frames, fps, *, save_frames):
-    gr.Markdown("**Clip length** — shortcuts update Frames at the selected FPS.")
-    with gr.Row(elem_classes=["forge-workflow-actions"]):
-        buttons = [(seconds, gr.Button(f"{seconds} s", size="sm")) for seconds in (1, 3, 5, 10)]
-    geometry = (frames.minimum, frames.maximum, frames.step)
+    duration = gr.Number(label="Duration (seconds)", minimum=0.001, value=float(frames.value) / float(fps.value))
+    summary = gr.Markdown()
 
-    def summary_for(value, rate):
-        return duration_text(value, rate, *geometry)
-
-    summary = gr.Markdown(summary_for(frames.value, fps.value))
-
-    def apply(rate, seconds):
+    def sync(value, rate):
         try:
-            value = frames_for_seconds(seconds, rate, *geometry)
-        except (TypeError, ValueError, OverflowError):
-            return gr.skip(), "Choose a valid FPS."
-        save_frames(value)
-        return value, summary_for(value, rate)
+            seconds = video_duration("ltx2", value, rate)
+            return seconds, f"{int(value)} frames · {seconds:.3f} s at {int(rate)} FPS."
+        except ValueError as error:
+            return gr.skip(), str(error)
 
-    for seconds, button in buttons:
-        button.click(lambda rate, seconds=seconds: apply(rate, seconds), inputs=[fps],
-                     outputs=[frames, summary], queue=False, show_progress="hidden", api_name=False)
+    def apply(seconds, rate):
+        try:
+            value = frames_from_duration("ltx2", seconds, rate)
+            save_frames(value)
+            actual, message = sync(value, rate)
+            return value, actual, message
+        except ValueError as error:
+            return gr.skip(), gr.skip(), str(error)
+
+    def align(value, rate):
+        try:
+            value = align_video_frames("ltx2", value)
+            save_frames(value)
+            actual, message = sync(value, rate)
+            return value, actual, message
+        except ValueError as error:
+            return gr.skip(), gr.skip(), str(error)
+
+    duration.input(apply, inputs=[duration, fps], outputs=[frames, duration, summary],
+                   queue=False, show_progress="hidden", api_name=False)
+    frames.input(align, inputs=[frames, fps], outputs=[frames, duration, summary],
+                 queue=False, show_progress="hidden", api_name=False)
     for control in (frames, fps):
-        control.change(summary_for, inputs=[frames, fps], outputs=[summary],
+        control.change(sync, inputs=[frames, fps], outputs=[duration, summary],
                        queue=False, show_progress="hidden", api_name=False)
