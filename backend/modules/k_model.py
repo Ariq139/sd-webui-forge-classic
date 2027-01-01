@@ -158,4 +158,15 @@ class KModel(torch.nn.Module):
             size = 0.15
             multiplier = 1.0
 
-        return (area * size * multiplier * self.config.memory_usage_factor) * (1024 * 1024)
+        baseline = (area * size * multiplier * self.config.memory_usage_factor) * (1024 * 1024)
+        if len(input_shape) == 5:
+            from backend.nn.wan import WanModel
+            from backend.single_gpu_fastpaths import single_gpu_flag
+            model = self.diffusion_model
+            if type(model) is WanModel and single_gpu_flag("memory_safeguards"):
+                from backend.memory.pressure.video_budget import transformer_workspace
+                return max(baseline, transformer_workspace(
+                    input_shape, model.patch_size, model.dim, model.ffn_dim,
+                    memory_management.dtype_size(self.computation_dtype),
+                    extra_channels=max(0, model.in_dim-input_shape[1])))
+        return baseline

@@ -524,6 +524,22 @@ class VAE:
         if memory_management.VAE_ALWAYS_TILED:
             return finish(self.decode_tiled(samples_in, output_device=output_device, _adaptive=self._adaptive_tile_retry()))
 
+        if self.is_wan and samples_in.ndim == 5 and samples_in.shape[2] > 1 and torch.device(output_device).type == "cpu":
+            from backend.model_specific.wan.video_memory import decode_to_host
+            try:
+                streamed = decode_to_host(self, samples_in)
+            except Exception as error:
+                if not is_device_allocation_oom(error, self.device):
+                    raise
+                from traceback import clear_frames
+                clear_frames(error.__traceback__)
+                streamed = None
+                # Retire the failed causal history before the existing tile retry.
+                release_retry_memory(self.device)
+                return finish(self.decode_tiled(samples_in, output_device=output_device, _adaptive=self._adaptive_tile_retry()))
+            if streamed is not None:
+                return finish(streamed).movedim(1, -1)
+
         pixel_samples = None
         completed = 0
         batch_number = 1

@@ -263,13 +263,14 @@ def clean_encoder(encoder):
                         or getattr(m, "forge_force_cast_weights", False) for m in encoder.transformer.modules()))
 
 
-def t5_contract(patcher, encoder):
+def t5_contract(patcher, encoder, component="t5xxl"):
     from backend.nn.t5 import T5, IntegratedT5
     from backend.nn.clip import IntegratedCLIP
     root = patcher.model
-    wrapper = getattr(root, "t5xxl", None)
-    return (set(root._modules) == {"clip_l", "t5xxl"}
-            and type(root.clip_l) is IntegratedCLIP and type(wrapper) is IntegratedT5
+    wrapper = getattr(root, component, None)
+    native_root = (set(root._modules) == {"clip_l", "t5xxl"} and type(root.clip_l) is IntegratedCLIP
+                   if component == "t5xxl" else set(root._modules) == {"umt5xxl"})
+    return (native_root and type(wrapper) is IntegratedT5
             and wrapper.transformer is encoder.transformer and type(wrapper.transformer) is T5
             and getattr(wrapper.transformer.get_input_embeddings, "__func__", None) is T5.get_input_embeddings
             and getattr(wrapper.transformer.forward, "__func__", None) is T5.forward
@@ -289,19 +290,20 @@ def plan_scope(patcher, encoder, component):
     from backend.memory.placement.placement_scope import applied_scope, build_scope
     from backend.text_processing.prefix_reuse import prefix_arithmetic_safe
     root, model = patcher.model, encoder.transformer
-    if component == "t5xxl":
-        if not t5_contract(patcher, encoder):
+    if component in ("t5xxl", "umt5xxl"):
+        if not t5_contract(patcher, encoder, component):
             return ()
         layer = model.get_input_embeddings()
         kind = table_kind(layer)
         if (kind is None or kind == "dense" and not prefix_arithmetic_safe(model)
                 or mm.module_size(layer) < MIN_TABLE_BYTES or not independent_table(root, layer.weight)):
             return ()
-        prefix = "t5xxl.transformer.shared"
+        prefix = component + ".transformer.shared"
+        scale = component + ".logit_scale"
         previous = applied_scope(root)
-        if previous and tuple(name for name, _ in previous) != (prefix, "t5xxl.logit_scale"):
+        if previous and tuple(name for name, _ in previous) != (prefix, scale):
             return ()
-        return build_scope(root, (prefix,), mm.module_size, cpu_ancestor_parameters=("t5xxl.logit_scale",), storage_parts=cpu_parts)
+        return build_scope(root, (prefix,), mm.module_size, cpu_ancestor_parameters=(scale,), storage_parts=cpu_parts)
     if (component not in ("qwen3_06b", "qwen3") or getattr(root, component, None) is not model
             or set(root._modules) != {component}
             or type(model) not in (Qwen3_06B, Qwen3_4B, Qwen3_8B)

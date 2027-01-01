@@ -338,19 +338,22 @@ class WanVAE(nn.Module, ProcessLatent, ConfigMixin):
         feat_map = None
         if iter_ > 1:
             feat_map = [None] * count_cache_layers(self.encoder)
+        parts = []
         for i in range(iter_):
             conv_idx = [0]
             if i == 0:
-                out = self.encoder(x[:, :, :1, :, :], feat_cache=feat_map, feat_idx=conv_idx)
+                part = self.encoder(x[:, :, :1, :, :], feat_cache=feat_map, feat_idx=conv_idx)
             else:
-                out_ = self.encoder(x[:, :, 1 + 2 * (i - 1) : 1 + 2 * i, :, :], feat_cache=feat_map, feat_idx=conv_idx, final=(i == (iter_ - 1)))
-                if out_ is None:
-                    continue
-                out = torch.cat([out, out_], 2)
-                del out_
+                part = self.encoder(x[:, :, 1 + 2 * (i - 1) : 1 + 2 * i, :, :], feat_cache=feat_map, feat_idx=conv_idx, final=(i == (iter_ - 1)))
+            if part is not None:
+                parts.append(part)
+            del part
 
-        # No subsequent operation consumes the causal feature history.
+        # Join once: repeated temporal cat previously copied all earlier
+        # encoded frames at every iteration.
         del feat_map, x
+        out = torch.cat(parts, 2) if len(parts) > 1 else parts[0]
+        parts.clear()
         mu, _ = self.conv1(out).chunk(2, dim=1)
         return mu
 

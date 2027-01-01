@@ -73,8 +73,10 @@ class Wan(ForgeDiffusionEngine):
     @native_text_oom_retry
     @torch.inference_mode()
     def get_learned_conditioning(self, prompt: list[str]):
-        memory_management.load_model_gpu(self.forge_objects.clip.patcher)
-        return self.text_processing_engine_t5(prompt)
+        from backend.text_processing.embedding_residency import text_encoder_scope
+        engine = self.text_processing_engine_t5
+        with text_encoder_scope(self.forge_objects.clip.patcher, engine.text_encoder, "umt5xxl"):
+            return engine(prompt)
 
     @torch.inference_mode()
     def get_prompt_lengths_on_ui(self, prompt: str) -> tuple[int, int]:
@@ -105,24 +107,16 @@ class Wan(ForgeDiffusionEngine):
         else:
             memory_management.logger.info("[Wan] LastFrameToVideo")
 
-        image = torch.ones((length, h, w, 3), device="cpu", dtype=torch.float32).mul(0.5)
-        mask = torch.ones((1, 1, latent_shape[2] * 4, latent_shape[-2], latent_shape[-1]), device="cpu", dtype=torch.float32)
-
-        if self.start_image is not None:
-            image[: start_image.shape[0]] = start_image
-            mask[:, :, : start_image.shape[0] + 3] = 0.0
-
-        if self.end_image is not None:
-            image[-end_image.shape[0] :] = end_image
-            mask[:, :, -end_image.shape[0] :] = 0.0
-
-        concat_latent_image = self.forge_objects.vae.encode(image[:, :, :, :3])
-        concat_mask = mask.view(1, mask.shape[2] // 4, 4, mask.shape[3], mask.shape[4]).transpose(1, 2)
-
-        # https://github.com/Comfy-Org/ComfyUI/blob/v0.20.1/comfy/model_base.py#L1291
-
-        image: torch.Tensor = concat_latent_image
-        mask: torch.Tensor = concat_mask
+        from backend.model_specific.wan.video_memory import EndpointClip, encode_endpoint_clip
+        from backend.memory.pressure.video_budget import pixel_bytes, require_host_room
+        clip = EndpointClip(length, h, w,
+                            start_image if self.start_image is not None else None,
+                            end_image if self.end_image is not None else None)
+        image = encode_endpoint_clip(self.forge_objects.vae, clip)
+        if image is None:
+            # The ordinary VAE still owns unsupported/explicitly tiled paths.
+            require_host_room(pixel_bytes(w, h, length) * 2, "Wan dense endpoint conditioning")
+            image = self.forge_objects.vae.encode(clip.read(0, length))
 
         extra_channels: int = 20
         latent_dim: int = 16
@@ -137,19 +131,18 @@ class Wan(ForgeDiffusionEngine):
         if image.shape[1] > (extra_channels - 4):
             image = image[:, : (extra_channels - 4)]
 
-        if mask.shape[1] != 4:
-            mask = torch.mean(mask, dim=1, keepdim=True)
-        mask = (1.0 - mask).to(image)
-        mask = adaptive_resize(mask, latent_shape[-1], latent_shape[-2], "bilinear", "center")
-        if mask.shape[-3] < latent_shape[-3]:
-            mask = torch.nn.functional.pad(mask, (0, 0, 0, 0, 0, latent_shape[-3] - mask.shape[-3]), mode="constant", value=0)
-        if mask.shape[1] == 1:
-            mask = mask.repeat(1, 4, 1, 1, 1)
-        mask = resize_to_batch_size(mask, latent_shape[0])
-
-        z = torch.cat((mask, image), dim=1)
-
-        dynamic_args.concat_latent = z.cpu()
+        # Endpoint masks are spatially constant, so only the temporal
+        # lattice needs storage before copying into the final CPU owner.
+        mask = clip.mask(latent_shape[2])
+        require_host_room(latent_shape[0] * extra_channels * image.shape[2] *
+                          latent_shape[-2] * latent_shape[-1] * image.element_size(), "Wan conditioning latent")
+        z = torch.empty((latent_shape[0], extra_channels, image.shape[2], *latent_shape[-2:]),
+                        device="cpu", dtype=image.dtype)
+        if image.shape[2] != latent_shape[2]:
+            raise RuntimeError("Wan conditioning latent and requested clip geometry differ")
+        z[:, :4].copy_(mask)
+        z[:, 4:].copy_(image)
+        dynamic_args.concat_latent = z
 
         self.start_image = None
 
