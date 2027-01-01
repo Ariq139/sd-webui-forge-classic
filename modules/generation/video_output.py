@@ -67,7 +67,7 @@ def try_causal_output(p, samples, info):
     from modules import shared
     from backend.diffusion_engine.base import ForgeDiffusionEngine
     from backend.diffusion_engine.wan import Wan
-    from backend.model_specific.wan.video_memory import consume_decoded_video, native_video_vae
+    from backend.model_specific.wan.video_memory import consume_decoded_video, decoded_chunk_to_host, native_video_vae
     from backend.memory.recovery.memory_errors import is_device_allocation_oom
     from backend.memory.recovery.cuda_oom_recovery import release_retry_memory
     from backend.sampling.invariant_cache import native_bound_method
@@ -92,7 +92,7 @@ def try_causal_output(p, samples, info):
         def values():
             for chunk in chunks:
                 check_active()
-                pixels = vae.process_output(chunk.to(device="cpu", dtype=torch.float32))
+                pixels = vae.process_output(decoded_chunk_to_host(chunk))
                 if not direct:
                     # Same signed-output and legacy dtype rounding as the
                     # normal decode_first_stage + CPU normalization.

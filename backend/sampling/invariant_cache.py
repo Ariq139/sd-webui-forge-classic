@@ -329,17 +329,27 @@ def current_invariant_revision():
 
 
 def stable_vision_source(module, source):
-    """One versioned weak source owner per revision, never a cache of images."""
+    """One versioned weak vision source per revision, never a cache of images."""
+    return stable_reference_source(module, source, "vision_source", max_bytes=16 * 1024**2)
+
+
+def stable_reference_source(module, source, kind, *, max_bytes=None):
+    """Weak, versioned identity for a request-owned immutable input.
+
+    Output storage is admitted separately by the existing invariant budget.
+    A replaced, mutated, or unversioned source declines reuse for this
+    revision; this registry never retains a strong reference to the input.
+    """
     from weakref import ref
     from backend.single_gpu_fastpaths import reference_signature
     cache = _CACHE.get()
     if (cache is None or _REVISION.get() is None or type(source) is not torch.Tensor
-            or source.numel() * source.element_size() > 16 * 1024**2):
+            or max_bytes is not None and source.numel() * source.element_size() > max_bytes):
         return None
     stamp = reference_signature((source,))
     if stamp is None:
         return None
-    key = ("vision_source",module)
+    key = (kind, module)
     previous = cache.sources.get(key)
     if previous is None:
         cache.sources[key] = (ref(source), stamp)

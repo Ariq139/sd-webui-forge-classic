@@ -136,12 +136,17 @@ class Wan(ForgeDiffusionEngine):
         mask = clip.mask(latent_shape[2])
         require_host_room(latent_shape[0] * extra_channels * image.shape[2] *
                           latent_shape[-2] * latent_shape[-1] * image.element_size(), "Wan conditioning latent")
-        z = torch.empty((latent_shape[0], extra_channels, image.shape[2], *latent_shape[-2:]),
-                        device="cpu", dtype=image.dtype)
         if image.shape[2] != latent_shape[2]:
             raise RuntimeError("Wan conditioning latent and requested clip geometry differ")
-        z[:, :4].copy_(mask)
-        z[:, 4:].copy_(image)
+        # The sampling-scoped transfer cache requires a versioned source.
+        # Allocate the CPU owner outside inference mode; preserve its exact
+        # dtype and values so a refiner with a different dtype can still cast
+        # from the original conditioning, not a rounded GPU cache entry.
+        with torch.inference_mode(False), torch.no_grad():
+            z = torch.empty((latent_shape[0], extra_channels, image.shape[2], *latent_shape[-2:]),
+                            device="cpu", dtype=image.dtype)
+            z[:, :4].copy_(mask)
+            z[:, 4:].copy_(image)
         dynamic_args.concat_latent = z
 
         self.start_image = None

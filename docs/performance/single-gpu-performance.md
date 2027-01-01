@@ -111,6 +111,25 @@ Individual experimental switches and the separate stream/pinning and allocator s
 
 ### Video-specific memory paths
 
+The experimental native Wan path builds rotary matrices from separable
+temporal/height/width coordinates rather than evaluating identical
+trigonometry for every video token. The original coordinate precision and
+dense attention-facing layout are preserved. Per-frame modulation broadcasts
+over spatial token groups instead of allocating repeated scale/shift/gate
+tensors. Ordinary scalar modulation and unsupported shapes retain the
+original arithmetic.
+
+Eligible latent-only I2V requests reuse the CPU endpoint conditioning's
+device transfer within the existing sampling-revision invariant budget.
+The CPU source is versioned and weakly tracked; changed or unsupported
+sources and insufficient workspace retain the ordinary transfer path.
+No endpoint copy is kept across requests or model revisions. Native streamed
+VAE decoding can transfer the existing FP16/BF16 chunk to CPU before
+FP32 normalization using the existing host-tile transfer policy. These
+changes do not lower precision, change frame counts, approximate attention,
+or modify the separate LTX path. Actual speed and peak-memory improvements
+depend on the workload and device; GPU validation is required.
+
 Wan uses the shared Forge loader, pressure budgets, adaptive placement, and
 eligible AIMDO weight consumers. Its UMT5 encoder can keep an audited embedding
 table on CPU and gather only requested token rows. The dedicated Video page

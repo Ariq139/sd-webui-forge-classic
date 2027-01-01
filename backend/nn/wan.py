@@ -15,7 +15,7 @@ from einops import repeat
 from backend import args
 from backend.attention import attention_function
 from backend.memory_management import cast_to_device
-from backend.nn.flux import EmbedND, _shard_to
+from backend.nn.flux import EmbedND, _shard_to, rope as _NATIVE_AXIS_ROPE
 from backend.quant_ops import ck
 from backend.utils import pad_to_patch_size
 
@@ -227,6 +227,75 @@ def repeat_e(e, x):
     return torch.repeat_interleave(e, repeats, dim=1)
 
 
+def _frame_view(x, *values):
+    """View video tokens as [batch, temporal groups, spatial tokens, width]."""
+    if type(x) is not torch.Tensor or x.ndim != 3 or not values:
+        return None
+    e = values[0]
+    if type(e) is not torch.Tensor or e.ndim != 3:
+        return None
+    frames = e.shape[1]
+    if frames <= 1 or x.shape[1] <= frames or x.shape[1] % frames:
+        return None
+    if any(type(value) is not torch.Tensor or value.ndim != 3
+           or value.shape[0] not in (1, x.shape[0])
+           or value.shape[1] != frames or value.shape[2] != x.shape[2]
+           or value.device != x.device for value in values):
+        return None
+    return x.unflatten(1, (frames, x.shape[1] // frames))
+
+
+def _frame_affine(x, shift, scale, broadcast):
+    view = _frame_view(x, shift, scale) if broadcast else None
+    if view is None:
+        return x * (1 + repeat_e(scale, x)) + repeat_e(shift, x)
+    # Preserve the original multiply/add and dtype rounding order. Only
+    # broadcast the small modulation tensor, not a token-sized repeated copy.
+    return (view * (1 + scale.unsqueeze(2)) + shift.unsqueeze(2)).flatten(1, 2)
+
+
+def _frame_residual(x, y, gate, broadcast):
+    view = _frame_view(x, gate) if broadcast else None
+    if view is None or type(y) is not torch.Tensor or y.shape != x.shape:
+        return x + y * repeat_e(gate, x)
+    return (view + y.unflatten(1, view.shape[1:3]) * gate.unsqueeze(2)).flatten(1, 2)
+
+
+def _separable_video_rope(embedder, x, batch, grid):
+    """Compute the native rotary matrices once per axis coordinate.
+
+    The dense output retains the existing CK layout. Only the intermediate
+    coordinate grid and repeated FP64 trigonometry are avoided.
+    """
+    from backend.nn import flux
+    from backend.sampling.invariant_cache import cache_dependencies_safe, native_bound_method
+    if (type(embedder) is not EmbedND
+            or not native_bound_method(embedder.forward, _NATIVE_WAN_ROPE_FORWARD)
+            or flux.rope is not _NATIVE_AXIS_ROPE
+            or not cache_dependencies_safe(embedder)
+            or len(embedder.axes_dim) != 3
+            or any(type(d) is not int or d <= 0 or d % 2 for d in embedder.axes_dim)
+            or min(grid) <= 0
+            or not x.is_cuda or x.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+            or torch.is_grad_enabled() or torch.compiler.is_compiling()
+            or torch.is_autocast_enabled(x.device.type)):
+        return None
+    with torch.cuda.device(x.device):
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        parts = []
+        for axis, (length, dim) in enumerate(zip(grid, embedder.axes_dim)):
+            # Match the legacy coordinate dtype before calling the same
+            # rope helper (including its FP64 arithmetic and CPU fallback).
+            pos = torch.linspace(0, length - 1, steps=length, device=x.device, dtype=x.dtype).unsqueeze(0)
+            value = _NATIVE_AXIS_ROPE(pos, dim, embedder.theta)
+            extent = [1, 1, 1]
+            extent[axis] = length
+            parts.append(value.reshape(1, *extent, dim // 2, 2, 2)
+                         .expand(batch, *grid, dim // 2, 2, 2))
+        return torch.cat(parts, dim=-3).flatten(1, 3).unsqueeze(2)
+
+
 class WanAttentionBlock(nn.Module):
 
     def __init__(self, cross_attn_type, dim, ffn_dim, num_heads, window_size=(-1, -1), qk_norm=True, cross_attn_norm=False, eps=1e-6):
@@ -266,6 +335,9 @@ class WanAttentionBlock(nn.Module):
             freqs(Tensor): Rope freqs, shape [1024, C / num_heads / 2]
         """
         # assert e.dtype == torch.float32
+        from backend.single_gpu_fastpaths import single_gpu_flag
+        broadcast = (type(self) is WanAttentionBlock and e.ndim >= 4 and e.shape[1] > 1
+                     and single_gpu_flag("remaining_experiments"))
 
         if e.ndim < 4:
             e = (cast_to_device(self.modulation, dtype=x.dtype, device=x.device) + e).chunk(6, dim=1)
@@ -274,22 +346,21 @@ class WanAttentionBlock(nn.Module):
         # assert e[0].dtype == torch.float32
 
         # self-attention
-        y = self.self_attn(self.norm1(x) * (1 + repeat_e(e[1], x)) + repeat_e(e[0], x), freqs, transformer_options=transformer_options)
+        y = self.self_attn(_frame_affine(self.norm1(x), e[0], e[1], broadcast), freqs, transformer_options=transformer_options)
 
-        x = x + y * repeat_e(e[2], x)
+        x = _frame_residual(x, y, e[2], broadcast)
         del y
 
         # cross-attention & ffn
         x = x + self.cross_attn(self.norm3(x), context, context_img_len=context_img_len)
-        from backend.single_gpu_fastpaths import single_gpu_flag
-        ffn_input = self.norm2(x) * (1 + repeat_e(e[4], x)) + repeat_e(e[3], x)
+        ffn_input = _frame_affine(self.norm2(x), e[3], e[4], broadcast)
         if single_gpu_flag("remaining_experiments"):
             from backend.nn.flux import run_native_mlp
             y = run_native_mlp(self.ffn, ffn_input)
         else:
             y = self.ffn(ffn_input)
         del ffn_input
-        x = x + y * repeat_e(e[5], x)
+        x = _frame_residual(x, y, e[5], broadcast)
         return x
 
 
@@ -317,12 +388,15 @@ class Head(nn.Module):
             e(Tensor): Shape [B, C]
         """
         # assert e.dtype == torch.float32
+        from backend.single_gpu_fastpaths import single_gpu_flag
+        broadcast = (type(self) is Head and e.ndim >= 3 and e.shape[1] > 1
+                     and single_gpu_flag("remaining_experiments"))
         if e.ndim < 3:
             e = (cast_to_device(self.modulation, dtype=x.dtype, device=x.device) + e.unsqueeze(1)).chunk(2, dim=1)
         else:
             e = (cast_to_device(self.modulation, dtype=x.dtype, device=x.device).unsqueeze(0) + e.unsqueeze(2)).unbind(2)
 
-        x = self.head(self.norm(x) * (1 + repeat_e(e[1], x)) + repeat_e(e[0], x))
+        x = self.head(_frame_affine(self.norm(x), e[0], e[1], broadcast))
         return x
 
 
@@ -557,7 +631,20 @@ class WanModel(nn.Module):
 
         if c < self.in_dim:
             assert args.dynamic_args.concat_latent is not None
-            r = args.dynamic_args.concat_latent.to(x)
+            r = None
+            if (latent_i2v and cache_options is not None and concat.device.type == "cpu"
+                    and single_gpu_flag("experimental_memory_optimizations")):
+                from backend.sampling.invariant_cache import cached_invariant, stable_reference_source
+                stamp = stable_reference_source(self, concat, "wan_endpoint_source")
+                if stamp is not None:
+                    # Share the immutable transfer across CFG branches and
+                    # denoising steps, but only within this sampling revision.
+                    # A cache miss is the original required H2D operation.
+                    r = cached_invariant(self, "wan_endpoint_transfer", x[:1], cache_options,
+                                         lambda: concat.to(x), geometry_only=True,
+                                         geometry=(stamp,), bounded=True)
+            if r is None:
+                r = args.dynamic_args.concat_latent.to(x)
             if x.shape[0] == 2 and r.shape[0] == 1:  # batch_cond_uncond
                 r = r.expand(2, *r.shape[1:])
             x = torch.cat((x, r), dim=1)
@@ -577,6 +664,11 @@ class WanModel(nn.Module):
             t_len = (x.shape[2] + (patch_size[0] // 2)) // patch_size[0]
 
         def build_freqs():
+            if (type(self) is WanModel and single_gpu_flag("remaining_experiments")
+                    and getattr(self.forward, "__func__", None) is _NATIVE_WAN_FORWARD):
+                separable = _separable_video_rope(self.rope_embedder, x, bs, (t_len, h_len, w_len))
+                if separable is not None:
+                    return separable
             img_ids = torch.zeros((t_len, h_len, w_len, 3), device=x.device, dtype=x.dtype)
             img_ids[:, :, :, 0] = img_ids[:, :, :, 0] + torch.linspace(0, t_len - 1, steps=t_len, device=x.device, dtype=x.dtype).reshape(-1, 1, 1)
             img_ids[:, :, :, 1] = img_ids[:, :, :, 1] + torch.linspace(0, h_len - 1, steps=h_len, device=x.device, dtype=x.dtype).reshape(1, -1, 1)

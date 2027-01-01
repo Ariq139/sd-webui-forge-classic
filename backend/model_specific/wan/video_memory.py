@@ -164,6 +164,15 @@ def consume_decoded_video(vae, samples, consume):
                 return consume(chunks)
 
 
+def decoded_chunk_to_host(chunk):
+    """Transfer already-computed half precision before FP32 normalization."""
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    from backend.vae.tiling.vae_tile_transfer import float_tile
+    if single_gpu_flag("vae_host_tile_transfer"):
+        return float_tile(chunk, "cpu", enabled=True).to(device="cpu")
+    return chunk.to(device="cpu", dtype=torch.float32)
+
+
 def decode_to_host(vae, samples):
     """One output allocation on the host, not an entire clip on CUDA."""
     from backend.memory.pressure.video_budget import require_host_room, pixel_bytes
@@ -173,7 +182,7 @@ def decode_to_host(vae, samples):
         output = torch.empty(shape, dtype=torch.float32, device="cpu")
         offset = 0
         for chunk in chunks:
-            raw = chunk.to(device="cpu", dtype=torch.float32)
+            raw = decoded_chunk_to_host(chunk)
             stop = offset + raw.shape[2]
             if stop > shape[2] or raw.shape[:2] != shape[:2] or raw.shape[3:] != shape[3:]:
                 raise RuntimeError("Wan streaming decoder returned invalid geometry")
