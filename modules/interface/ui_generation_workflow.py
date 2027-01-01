@@ -38,7 +38,7 @@ def preset_updates(architecture, cadence, capabilities, *, preset_name):
         visible = geometry is not None and capabilities[tab] and capabilities[f"{tab}_batch_size"]
         spec = json.dumps([architecture, preset_name, *geometry]) if visible else ""
         if architecture == "wan":
-            guide = ("For first/last-frame video, use ImageStitch Integrated with a compatible checkpoint. "
+            guide = ("Open the Video tab for integrated first and last frames. ImageStitch remains available for legacy generation. "
                      "Use Refiner for models with separate high-noise and low-noise checkpoints."
                      if tab == "img2img" else "Use a compatible text-to-video checkpoint. For split high/low-noise models, configure Refiner.")
         elif architecture == "ltx2":
@@ -99,16 +99,18 @@ def build_shared_video(tab, frames):
         else:
             gr.Markdown("**Image to video** · Use the img2img tab with a starting image. Describe the motion you want, set the length and resolution, then Generate. Use a checkpoint that supports image conditioning.")
         guide = gr.Markdown()
-        navigate = gr.Button("Open image-to-video" if tab == "txt2img" else "Open text-to-video", size="sm")
+        navigate = gr.Button("Open Video tab", size="sm")
         gr.Markdown("Use the dedicated **Video** tab for integrated frame inputs and unrestricted frame-count editing.")
-        duration = gr.Number(label="Duration (seconds)", minimum=0.001, value=5)
+        duration = gr.Number(label="Duration (seconds)", minimum=0.001, value=5, step=.001,
+                             info="Uses this legacy slider's range. For longer clips use Video.")
         summary = gr.Markdown()
         config = gr.Textbox(value="", visible=False)
     _panels.append((tab, (group, config, guide)))
-    navigate.click(fn=None, js="switch_to_img2img" if tab == "txt2img" else "switch_to_txt2img",
+    navigate.click(fn=None, js="() => { switch_main_tab('video'); return []; }",
                    inputs=[], outputs=[], queue=False, show_progress="hidden", api_name=False)
-    duration.input(_shared_apply, inputs=[config, duration], outputs=[frames, duration, summary],
-                   queue=False, show_progress="hidden", api_name=False)
+    for trigger in (duration.blur, duration.submit):
+        trigger(_shared_apply, inputs=[config, duration], outputs=[frames, duration, summary],
+                queue=False, show_progress="hidden", api_name=False)
     def sync(raw, value):
         spec = _spec(raw)
         return (value / spec[0], _shared_summary(raw, value)) if spec else (gr.skip(), "")
@@ -147,7 +149,8 @@ def bind_inpaint_actions(group, retouch, replace, denoise, fill):
 
 
 def build_direct_video(frames, fps, *, save_frames):
-    duration = gr.Number(label="Duration (seconds)", minimum=0.001, value=float(frames.value) / float(fps.value))
+    duration = gr.Number(label="Duration (seconds)", minimum=0.001, step=.001,
+                         value=float(frames.value) / float(fps.value))
     summary = gr.Markdown()
 
     def sync(value, rate):
@@ -175,10 +178,12 @@ def build_direct_video(frames, fps, *, save_frames):
         except ValueError as error:
             return gr.skip(), gr.skip(), str(error)
 
-    duration.input(apply, inputs=[duration, fps], outputs=[frames, duration, summary],
-                   queue=False, show_progress="hidden", api_name=False)
-    frames.input(align, inputs=[frames, fps], outputs=[frames, duration, summary],
-                 queue=False, show_progress="hidden", api_name=False)
+    for trigger in (duration.blur, duration.submit):
+        trigger(apply, inputs=[duration, fps], outputs=[frames, duration, summary],
+                queue=False, show_progress="hidden", api_name=False)
+    for trigger in (frames.blur, frames.submit):
+        trigger(align, inputs=[frames, fps], outputs=[frames, duration, summary],
+                queue=False, show_progress="hidden", api_name=False)
     for control in (frames, fps):
         control.change(sync, inputs=[frames, fps], outputs=[duration, summary],
                        queue=False, show_progress="hidden", api_name=False)

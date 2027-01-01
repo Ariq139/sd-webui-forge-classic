@@ -155,11 +155,15 @@ class ImageStitch(scripts.Script):
 
         cache: tuple = None
         if references:
-            cache = (opts.reference_max_side, opts.klein_do_reference, opts.qwen21_do_reference, opts.anima_do_reference, opts.krea2_do_reference, opts.moss_do_reference, str(sd_models.model_data.forge_loading_parameters), opts.img2img_background_color, tuple(self.hash_image(ref) for ref in references), (p.width, p.height, p.batch_size) if is_WanT2I else None)
+            cache = (opts.reference_max_side, opts.klein_do_reference, opts.qwen21_do_reference, opts.anima_do_reference, opts.krea2_do_reference, opts.moss_do_reference, str(sd_models.model_data.forge_loading_parameters), sd_models.model_data.model_generation, opts.img2img_background_color, tuple(self.hash_image(ref) for ref in references), (p.width, p.height, p.batch_size) if is_WanT2I else None)
 
         # Wan endpoint latents are request-local (including dedicated Video
         # requests), unlike reusable reference images for image-edit models.
         if not dynamic_args.wan and ImageStitch.cached_parameters == cache:
+            return
+        if (dynamic_args.wan and not references and p.sd_model.start_image is None
+                and p.sd_model.end_image is None and dynamic_args.concat_latent is None):
+            ImageStitch.cached_parameters = None
             return
 
         self.reset_references(p)

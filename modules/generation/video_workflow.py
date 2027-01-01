@@ -1,4 +1,4 @@
-"""Frame-length shortcuts for existing video controls; no model imports."""
+"""Frame geometry for legacy and dedicated video controls; no model imports."""
 from math import floor, isfinite
 
 
@@ -41,6 +41,9 @@ def duration_text(frames, fps, minimum, maximum, step):
 # The dedicated page follows the actual temporal compression lattice, not
 # the legacy image-batch slider cadence or its convenience maximum.
 VIDEO_GEOMETRY = {"wan": (5, 4), "ltx2": (9, 8)}
+# Gradio's numeric fields use JavaScript Number. Beyond this bound integer
+# frame counts cannot be represented exactly; this is not a clip-length cap.
+MAX_SAFE_INTEGER = 2**53 - 1
 TEXT_TO_VIDEO = "Text to video"
 IMAGE_TO_VIDEO = "Image to video"
 
@@ -53,7 +56,7 @@ def video_fps(architecture, fps):
     from math import isfinite
     try:
         value = float(fps)
-        if not isfinite(value) or value < 1 or int(value) != value:
+        if not isfinite(value) or not 1 <= value <= MAX_SAFE_INTEGER or int(value) != value:
             raise ValueError
         if architecture == "ltx2" and value > 60:
             raise ValueError
@@ -69,11 +72,14 @@ def align_video_frames(architecture, frames):
     minimum, step = geometry
     try:
         value = float(frames)
-        if not isfinite(value) or value <= 0:
+        if not isfinite(value) or not 0 < value <= MAX_SAFE_INTEGER:
             raise ValueError
-        return minimum + max(0, floor((value - minimum) / step + 0.5)) * step
+        aligned = minimum + max(0, floor((value - minimum) / step + 0.5)) * step
+        if aligned > MAX_SAFE_INTEGER:
+            raise ValueError
+        return aligned
     except (TypeError, ValueError, OverflowError):
-        raise ValueError("Frames must be positive and finite.") from None
+        raise ValueError("Frames must be positive, finite and exactly representable by the UI.") from None
 
 
 def validate_video_frames(architecture, frames):

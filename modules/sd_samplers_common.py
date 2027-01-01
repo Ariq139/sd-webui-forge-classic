@@ -435,7 +435,10 @@ def apply_refiner(cfg_denoiser: "CFGDenoiser", x: torch.Tensor, sigma: torch.Ten
     cfg_denoiser.p.extra_generation_params["Refiner switch at"] = refiner_switch_at
     cfg_denoiser.clear_conditioning_cache()
 
-    if opts.refiner_fast_sd:
+    # Dedicated video jobs use the normal model reload path. The experimental
+    # in-place refiner needs a legacy script postprocess to restore weights;
+    # a cancelled dedicated job must not leave that mutable owner behind.
+    if opts.refiner_fast_sd and getattr(cfg_denoiser.p, "_forge_video_request", None) is None:
         sd_model: "ForgeDiffusionEngine" = shared.sd_model
 
         from backend.sampling.sampling_function import _invalidate_parallel_cfg_cache, _release_parallel_cfg

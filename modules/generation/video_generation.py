@@ -6,6 +6,7 @@ the reference latent. LTX continues to use its native Diffusers pipeline.
 """
 from contextlib import closing
 from dataclasses import dataclass
+from weakref import ref
 
 from modules.generation.video_workflow import (
     IMAGE_TO_VIDEO, select_video_inputs, validate_video_frames, video_fps,
@@ -60,14 +61,21 @@ def prepare_wan_conditioning(p):
     import torch
 
     model = validate_wan_model(p)
-    p._forge_video_engine = model
+    # A strong reference to the high-noise engine would pin it across a
+    # normal refiner reload. Retain only a weak reference for final cleanup.
+    p._forge_video_engine = ref(model)
+    from backend.args import dynamic_args
+    had_reference = model.start_image is not None or model.end_image is not None or dynamic_args.concat_latent is not None
     clear_wan_conditioning(model)
-    p.clear_prompt_cache()
+    if had_reference or p._forge_video_request.mode == IMAGE_TO_VIDEO:
+        p.clear_prompt_cache()
     request = p._forge_video_request
     p.extra_generation_params["Video mode"] = request.mode
     p.extra_generation_params["Video FPS"] = request.fps
     p.extra_generation_params["Video frames"] = p.batch_size
     if request.last is None:
+        if request.mode == IMAGE_TO_VIDEO:
+            p.extra_generation_params["Video endpoints"] = "First"
         return
     has_first = bool(getattr(p, "init_images", None))
     last = images.fix_image(request.last)
@@ -82,31 +90,18 @@ def prepare_wan_conditioning(p):
     p.extra_generation_params["Video endpoints"] = "First and last" if has_first else "Last"
 
 
-def _attach_refiner(p, refiner, switch_at, refiner_cfg, has_first):
-    """Reuse the existing built-in refiner lifecycle without activating
-    arbitrary scripts or stale ImageStitch/Prompt Randomizer UI state."""
-    from modules import scripts, shared, sd_models
+def _configure_refiner(p, refiner, switch_at, refiner_cfg):
+    """Use the ordinary full-checkpoint refiner, not in-place state swapping."""
+    from modules import sd_models, sd_samplers_common
+    if sd_samplers_common.ORIGINAL_CHECKPOINT is not None:
+        raise RuntimeError("An earlier in-place refiner swap is still active. Reload the model before generating.")
     if not refiner or refiner == "None":
         return
-    if sd_models.get_closet_checkpoint_match(refiner) is None:
-        raise ValueError("Select an available refiner checkpoint.")
-    source = scripts.scripts_img2img if has_first else scripts.scripts_txt2img
-    script = next((s for s in source.alwayson_scripts
-                   if type(s).__name__ == "ScriptRefiner"), None)
-    if script is None or script.args_to - script.args_from != 5:
-        raise ValueError("Enable the built-in Refiner in Settings and reload the UI.")
-    runner = scripts.ScriptRunner()
-    runner.scripts = [script]
-    runner.alwayson_scripts = [script]
-    values = [None] * max(1, script.args_to)
-    values[0] = 0
-    values[script.args_from:script.args_to] = [
-        True, refiner, switch_at, refiner_cfg, shared.opts.refiner_lora_replacement,
-    ]
-    p.scripts = runner
-    p.script_args = values
-    if p.refiner_checkpoint != refiner:
-        raise RuntimeError("Refiner setup failed; generation was not started.")
+    if switch_at <= 0 or sd_models.get_closet_checkpoint_match(refiner) is None:
+        raise ValueError("Choose an available refiner and a positive switch value.")
+    p.refiner_checkpoint = refiner
+    p.refiner_switch_at = switch_at
+    p.refiner_cfg = None if refiner_cfg < 1 else refiner_cfg
 
 
 def generate_wan(*, mode, first, last, prompt, negative_prompt, width, height,
@@ -157,7 +152,7 @@ def generate_wan(*, mode, first, last, prompt, negative_prompt, width, height,
     p._forge_video_request = WanVideoRequest(mode, last, fps, bool(save_frames), container, crf, preset, profile)
     try:
         with closing(p):
-            _attach_refiner(p, refiner, switch_at, refiner_cfg, first is not None)
+            _configure_refiner(p, refiner, switch_at, refiner_cfg)
             result = processing.process_images(p)
             if not result.video_path:
                 return None, "No completed video. Generation was interrupted or produced no clip."
@@ -165,5 +160,6 @@ def generate_wan(*, mode, first, last, prompt, negative_prompt, width, height,
     finally:
         # No reference survives failure, interruption, or a refiner switch.
         # The original engine's ownership is recorded by prepare_wan_conditioning.
-        clear_wan_conditioning(getattr(p, "_forge_video_engine", None))
+        engine_ref = getattr(p, "_forge_video_engine", None)
+        clear_wan_conditioning(engine_ref() if engine_ref is not None else None)
         shared.total_tqdm.clear()

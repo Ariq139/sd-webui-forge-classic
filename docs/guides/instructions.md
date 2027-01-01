@@ -71,43 +71,51 @@ rejected with a message instead of silently processing the wrong image.
 These input changes apply to the shared single-image UI path, not the API
 or directory batch interface.
 
-## Shared video workflow
+## Video generation
 
-Select an existing video-capable preset, then use **txt2img** for text-to-video
-or **img2img** for image-to-video. The video workflow panel provides shortcuts
-between the tabs, approximate 1/3/5/10-second length buttons, and an export
-duration readout. The buttons update the ordinary Frames control using the
-preset's existing frame-count range and increments, rounded/clamped when
-necessary; the actual resulting frame count is displayed. They do not
-start generation, reset the checkpoint, or change sampler/steps.
+Open **Video** and choose a Wan or LTX preset and matching checkpoint in
+the global model selectors. The dedicated page adapts its controls to the
+active model.
 
-Native Forge video export currently uses 16 FPS; LTX uses its configured
-FPS. Wan image-to-video generally needs full denoising (the **Use full
-denoising** button sets 1.0). The LTX preset hides unsupported mask input
-tabs and exposes its advanced audio and performance controls on LTX Video.
-The same duration controls are available directly on that page. These
-workflow changes do not add support for new model architectures.
+1. Choose **Text to video** or **Image to video**.
+2. For I2V, upload the first frame, last frame, or both with a compatible
+   Wan I2V checkpoint. At least one is required. LTX uses the first frame
+   only. No ImageStitch configuration is needed in Video.
+3. Describe the scene, motion and camera movement in the prompt. Set the
+   resolution manually or use **Use source size**.
+4. Enter **Duration (seconds)**, **Frames**, or **FPS**. Duration and frame
+   count are synchronized; the actual export duration is displayed.
+   Wan uses 4n+1 frames (minimum 5), LTX uses 8n+1 (minimum 9).
+   The dedicated page has no fixed clip-length ceiling. Long requests
+   still depend on model geometry and available memory. Wan FPS controls
+   export playback; LTX FPS also conditions generation (1–60).
+5. Set steps, guidance and seed. Wan includes sampler, scheduler, shift,
+   denoising and Refiner controls. For split Wan high/low-noise models,
+   choose the matching low-noise checkpoint and switch point in the
+   Refiner accordion. Video uses the standard full-checkpoint refiner
+   reload path rather than the experimental in-place state-dict swap.
+   LTX includes its existing workflow, audio, decoder and memory options.
+6. Choose output settings and click **Generate video**. The player and
+   session clip history display completed outputs; Interrupt targets
+   the running request from this session. The existing output-directory
+   settings are used. Wan supports MP4/MKV and optional individual frame
+   saving; LTX retains its MP4/audio export path.
+
+The **Video** page uses the existing model backends and serialized GPU
+worker. It does not activate arbitrary image-tab extensions or scripts.
+LoRA prompt syntax remains available in the native Wan path. Existing
+txt2img/img2img and LTX Video pages remain available for older workflows
+and additional extension controls. Their fixed duration shortcut buttons
+are replaced by numeric duration fields. The legacy shared image-batch
+slider retains its preset-specific range; use Video for longer clips.
 
 ## Wan 2.2 text-to-video and image-to-video
 
-Neo uses the normal generation pages for Wan; there is no separate Wan page.
-Wan 2.2 support currently targets the 14B models, not the 5B models.
-
-1. Put the compatible Wan model in `models/Stable-diffusion` and refresh the
-   model list.
-2. Select **UI Preset → wan**, then select the Wan checkpoint.
-3. For text-to-video, open **txt2img**, enter a prompt, set the **Frames**
-   control, and click **Generate**.
-4. For image-to-video, open **img2img**, provide the source image, use high
-   denoising strength, and click **Generate**.
-5. For first/last-frame video, add the images through **ImageStitch
-   Integrated** and use the Wan img2img workflow.
-6. Use **Refiner** when the model requires Wan 2.2 high-noise/low-noise model
-   switching.
-
-FFmpeg must be installed to export the generated video. Video settings such as
-frame saving, container, CRF, and output directory are under **Settings →
-Saving Videos**.
+Neo's Wan backend currently targets the supported 14B models, not the
+5B models. Use the appropriate T2V or I2V checkpoint and matching text
+encoder/VAE. I2V normally uses full denoising (1.0). The dedicated Video
+page takes both endpoint images directly; the legacy ImageStitch extension
+still accepts the last frame when generating through txt2img or img2img.
 
 ## LTX-2.3 text-to-video and image-to-video
 

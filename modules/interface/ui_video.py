@@ -39,8 +39,9 @@ def preset_updates(architecture, preset_name, checkpoint, defaults, *, preserve_
         if frames <= video_geometry(architecture)[0]:
             frames = align_video_frames(architecture, fps * 5)
         updates.update(
-            width=sampling.width, height=sampling.height, frames=frames,
-            fps=gr.update(value=fps, maximum=60 if ltx else None),
+            width=gr.update(value=sampling.width, step=32 if ltx else 16),
+            height=gr.update(value=sampling.height, step=32 if ltx else 16), frames=frames,
+            fps=fps,
             duration=video_duration(architecture, frames, fps),
             steps=sampling.step, cfg=sampling.cfg,
             shift=sampling.shift or 5.0,
@@ -63,24 +64,6 @@ def _architecture(raw):
         return arch
     except (TypeError, ValueError, OverflowError):
         raise ValueError("Select a supported video preset first.") from None
-
-
-def _duration_edit(raw, seconds, fps):
-    try:
-        arch = _architecture(raw)
-        frames = frames_from_duration(arch, seconds, fps)
-        return frames, video_duration(arch, frames, fps), _summary(arch, frames, fps)
-    except ValueError as error:
-        return gr.skip(), gr.skip(), str(error)
-
-
-def _frames_edit(raw, frames, fps):
-    try:
-        arch = _architecture(raw)
-        frames = align_video_frames(arch, frames)
-        return frames, video_duration(arch, frames, fps), _summary(arch, frames, fps)
-    except ValueError as error:
-        return gr.skip(), gr.skip(), str(error)
 
 
 def _assert_preset(raw):
@@ -117,7 +100,7 @@ def create_ui():
     from modules import shared, shared_items, sd_samplers, sd_schedulers
     from modules.call_queue import wrap_gradio_gpu_call
     from modules.interface import ui_ltx2_video as ltx
-    from modules_forge import main_thread
+    from modules_forge import main_entry, main_thread
     from modules_forge.native.native_requests import PageJobOwner
     from modules_forge.native.native_validation import actual_seed
     from modules.generation.video_generation import generate_wan
@@ -130,6 +113,8 @@ def create_ui():
     with gr.Blocks(analytics_enabled=False) as interface:
         session = gr.State(value=lambda: uuid4().hex)
         config = gr.Textbox(value="", visible=False)
+        basis = gr.Textbox(value="frames", visible=False)
+        history_paths = gr.State([])
         guide = gr.Markdown("Select a Wan or LTX video preset.")
         with gr.Group(visible=False, elem_id="forge_video_controls") as body:
             with gr.Row():
@@ -140,9 +125,9 @@ def create_ui():
                         gr.Markdown("Add a first frame, a last frame, or both (where supported).")
                         with gr.Row():
                             first = gr.Image(label="First frame", type="pil", sources=["upload", "clipboard"],
-                                             height=220, min_width=140, elem_id="forge_video_first")
+                                             height=220, min_width=140, format="png", elem_id="forge_video_first")
                             last = gr.Image(label="Last frame (optional)", type="pil", sources=["upload", "clipboard"],
-                                            height=220, min_width=140, elem_id="forge_video_last")
+                                            height=220, min_width=140, format="png", elem_id="forge_video_last")
                         source_size = gr.Button("Use source size", size="sm")
                     prompt = gr.Textbox(label="Prompt", lines=5, elem_id="forge_video_prompt",
                                         placeholder="Describe the subject, movement, scene and camera direction.")
@@ -151,10 +136,13 @@ def create_ui():
                         width = gr.Number(label="Width", value=768, minimum=64, step=16, precision=0)
                         height = gr.Number(label="Height", value=512, minimum=64, step=16, precision=0)
                     with gr.Row():
-                        duration = gr.Number(label="Duration (seconds)", value=5.0625, minimum=0.001)
+                        duration = gr.Number(label="Duration (seconds)", value=5.0625, minimum=0.001,
+                                             step=.001, elem_id="forge_video_duration")
                         frames = gr.Number(label="Frames", value=81, minimum=1, precision=0,
-                                           info="Aligned to the selected model. No fixed maximum.")
-                        fps = gr.Number(label="FPS", value=16, minimum=1, precision=0)
+                                           info="Aligned to the selected model. No fixed clip-length ceiling.",
+                                           elem_id="forge_video_frames")
+                        fps = gr.Number(label="FPS", value=16, minimum=1, precision=0, elem_id="forge_video_fps",
+                                        info="Wan: export playback rate. LTX: generation and export (1–60).")
                     summary = gr.Markdown()
                     with gr.Row():
                         steps = gr.Number(label="Steps", value=20, minimum=1, precision=0)
@@ -175,10 +163,13 @@ def create_ui():
                                 return ["None", *shared_items.list_checkpoint_tiles(opts.sd_checkpoint_dropdown_use_short)]
                             refiner = gr.Dropdown(choices=refiner_choices(), value="None", label="Refiner / low-noise checkpoint")
                             refresh_refiner = gr.Button("Refresh refiner list", size="sm")
-                            refresh_refiner.click(lambda value: gr.update(choices=(choices := refiner_choices()),
-                                                    value=value if value in choices else "None"), inputs=[refiner], outputs=[refiner], **events)
+                            def refresh_refiners(value):
+                                choices = refiner_choices()
+                                return gr.update(choices=choices, value=value if value in choices else "None")
+                            refresh_refiner.click(refresh_refiners, inputs=[refiner], outputs=[refiner], **events)
+                            main_entry.on_refresh_checkpoint(refresh_refiners, inputs=[refiner], outputs=[refiner])
                             switch_at = gr.Slider(label="Refiner switch", minimum=0, maximum=1, step=.025, value=.875,
-                                                  info="Uses the existing Refiner switch convention from Settings.")
+                                                  info="Uses the existing sigma/step convention. Dedicated video uses full checkpoint reload, not experimental in-place swapping.")
                             refiner_cfg = gr.Number(label="Refiner CFG (0 = inherit)", value=0, minimum=0, maximum=24)
                             gr.Markdown("LoRA prompt syntax uses native extra networks. Other image-tab scripts are not automatically enabled here.")
                     with gr.Group(visible=False) as ltx_group:
@@ -226,8 +217,9 @@ def create_ui():
                     interrupt = gr.Button("Interrupt", variant="stop")
                     player = gr.Video(label="Generated video", autoplay=opts.video_player_auto,
                                       include_audio=True, elem_id="forge_video_player")
+                    history = gr.Dropdown(label="Completed clips in this session", choices=[], interactive=True)
                     status = gr.HTML(elem_id="forge_video_status")
-                    gr.Markdown("The last completed clip stays visible if a later request fails or is interrupted.")
+                    gr.Markdown("The last completed clip stays visible if a later request fails or is interrupted. Use the player to scrub and download.")
 
         _fields.update(config=config, guide=guide, body=body, wan=wan_group, ltx=ltx_group,
                        wan_output=wan_output, last=last, width=width, height=height, frames=frames,
@@ -236,9 +228,17 @@ def create_ui():
         mode.change(lambda value: gr.update(visible=value == IMAGE_TO_VIDEO),
                     inputs=[mode], outputs=[endpoints], **events)
         source_size.click(_source_size, inputs=[first, last, mode, config], outputs=[width, height], **events)
-        duration.input(_duration_edit, inputs=[config, duration, fps], outputs=[frames, duration, summary], **events)
-        frames.input(_frames_edit, inputs=[config, frames, fps], outputs=[frames, duration, summary], **events)
-        fps.input(_frames_edit, inputs=[config, frames, fps], outputs=[frames, duration, summary], **events)
+        length_inputs = [config, frames, duration, fps]
+        for control, authority in ((duration, "duration"), (frames, "frames"), (fps, "frames")):
+            control.input(fn=None, js=f"(raw, f, d, fps) => forgeVideoLengthInput(raw, f, d, fps, {json.dumps(authority)})",
+                          inputs=length_inputs, outputs=[frames if authority == "duration" else duration, summary], **events)
+            for trigger in (control.blur, control.submit):
+                trigger(fn=None, js=f"(raw, f, d, fps) => forgeVideoLengthCommit(raw, f, d, fps, {json.dumps(authority)})",
+                        inputs=length_inputs, outputs=[frames, duration, summary], **events)
+
+        def play_completed(path, paths):
+            return path if path in (paths or []) else gr.skip()
+        history.change(play_completed, inputs=[history, history_paths], outputs=[player], **events)
 
         core = [mode, first, last, prompt, negative, width, height, frames, fps, steps, cfg, seed]
         wan_controls = [shift, sampler, scheduler, denoise, refiner, switch_at, refiner_cfg,
@@ -247,15 +247,17 @@ def create_ui():
                         stg, modality, audio_cfg, audio_stg, audio_modality, rescale, blocks,
                         include_audio, cross, workflow, quantization, upsampler, refine_lora]
 
-        def run_page(session_id, raw, *values):
+        def run_page(session_id, raw, authority, seconds, paths, *values):
             architecture = _assert_preset(raw)
             (mode, first, last, prompt, negative, width, height, frames, fps, steps, cfg, seed) = values[:len(core)]
             # Last input is hidden for LTX; ignore stale Wan images on model switch.
             if architecture == "ltx2":
                 last = None
             first, last = select_video_inputs(architecture, mode, first, last)
-            frames = validate_video_frames(architecture, frames)
             fps = video_fps(architecture, fps)
+            frames = (frames_from_duration(architecture, seconds, fps) if authority == "duration"
+                      else align_video_frames(architecture, frames))
+            frames = validate_video_frames(architecture, frames)
             seed = actual_seed(seed)
             if not isinstance(prompt, str) or not prompt.strip():
                 raise ValueError("Enter a video prompt.")
@@ -287,12 +289,21 @@ def create_ui():
                 if result is None:
                     raise RuntimeError("Video generation failed.")
                 path, message = result
-                return path or gr.skip(), "<p>" + html.escape(str(message)).replace("\n", "<br>") + "</p>"
+                status_html = "<p>" + html.escape(str(message)).replace("\n", "<br>") + "</p>"
+                if not path:
+                    return gr.skip(), gr.skip(), gr.skip(), status_html
+                from os.path import basename
+                paths = [path, *(value for value in (paths or []) if value != path)]
+                return path, gr.update(choices=[(basename(value), value) for value in paths], value=path), paths, status_html
 
         # Main entry owns selection; the shared worker owns generation.
-        wrapped = wrap_gradio_gpu_call(run_page, extra_outputs=[gr.skip()])
-        generate.click(wrapped, inputs=[session, config, *core, *wan_controls, *ltx_controls],
-                       outputs=[player, status], api_name=False)
+        wrapped = wrap_gradio_gpu_call(run_page, extra_outputs=[gr.skip(), gr.skip(), gr.skip()])
+        inputs = [session, config, basis, duration, history_paths, *core, *wan_controls, *ltx_controls]
+        positions = {name: inputs.index(component) for name, component in
+                     (("basis", basis), ("duration", duration), ("frames", frames), ("fps", fps))}
+        generate.click(wrapped, inputs=inputs, outputs=[player, history, history_paths, status],
+                       js=f"(...args) => forgeVideoSubmitArgs(args.slice(0, {len(inputs)}), {json.dumps(positions)})",
+                       api_name=False)
         interrupt.click(lambda token: owner.interrupt(token, shared.state.interrupt),
                         inputs=[session], outputs=[], **events)
     return interface

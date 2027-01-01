@@ -189,7 +189,7 @@ The bundled Windows and Linux user launch scripts opt into the experimental memo
 - [X] Streamline img2img, inpainting and video workflows
     - direct edit-strength and inpaint starting points, effective mask previews and validated source/mask handling
     - source replacement clears old masks; visible eraser and normal gallery-to-editor actions
-    - preset-aware text-to-video/image-to-video navigation and clip-duration shortcuts for shared video presets and LTX Video
+    - dedicated [Video generation page](docs/guides/instructions.md#video-generation) for Wan and LTX, with integrated first/last-frame conditioning where supported, editable duration/frames/FPS, native advanced controls and session clip history
 
 ### Presets and interface
 

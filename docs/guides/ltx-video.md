@@ -1,6 +1,6 @@
 # LTX-2.3 video
 
-Neo includes an **LTX Video** page and an `ltx2` UI preset for Diffusers-format
+Neo includes a unified **Video** page, an advanced **LTX Video** page and an `ltx2` UI preset for Diffusers-format
 LTX-2.3 models. It supports text-to-video and image-to-video generation,
 optional audio output, CPU offload, VAE tiling, and an optional PrunaVAED
 decoder.
@@ -53,10 +53,11 @@ encoder, connectors, video/audio VAEs, and vocoder from the selected model.
 2. Select the model from the global checkpoint quicksetting.
 3. Optionally select a compatible PrunaVAED decoder.
 4. Enter a prompt. Add an image for image-to-video generation.
-5. Set resolution, frame count, FPS, steps, and guidance values. Use the shared
-   clip-length shortcuts to choose approximately 1, 3, 5 or 10 seconds; the
-   resulting legal frame count and actual export duration are shown. Performance
-   and memory controls are grouped under their own accordion.
+5. Set resolution, duration (including decimal seconds), frame count, FPS,
+   steps and guidance. Duration and frames are synchronized to the model's
+   8n+1 geometry without fixed clip-length buttons. Performance and memory
+   controls are grouped under their own accordion. The unified Video page
+   exposes the same native LTX generation and advanced settings.
 6. Enable sequential offload when VRAM is limited.
 7. Click **Generate**.
 
