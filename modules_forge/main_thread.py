@@ -70,13 +70,22 @@ class Task:
             last_exception = None
         except Exception as e:
             from backend.memory_management import is_oom, logger
+            from backend.memory.recovery.memory_errors import memory_error_kind, is_cuda_allocation_oom
+            from backend.memory.pressure.video_budget import video_retry
 
-            if not is_oom(e):
+            kind = memory_error_kind(e)
+            if kind == "fatal" or not is_oom(e):
                 if isinstance(e, ModuleNotFoundError) and "recognize" in str(e):
                     logger.error("Failed to recognize diffusion model... (check README for supported models)")
                 else:
                     traceback.print_exc()
                 last_exception = f"{type(e).__name__}: {e}"
+                return
+
+            if kind == "host":
+                traceback.clear_frames(e.__traceback__)
+                _recover_from_oom()
+                last_exception = f"Host out of memory: {e}"
                 return
 
             if not _oom_retry_enabled():
@@ -105,17 +114,20 @@ class Task:
                 last_exception = "Generation interrupted during OOM recovery"
                 return
 
+            token = video_retry.set(is_cuda_allocation_oom(e))
             try:
                 self.result = self.func(*self.args, **self.kwargs)
                 last_exception = None
             except Exception as retry_error:
-                if is_oom(retry_error):
+                if memory_error_kind(retry_error) != "fatal" and is_oom(retry_error):
                     logger.error("Out of Memory persisted after automatic retry")
                     _recover_from_oom()
                     last_exception = "OOM"
                 else:
                     traceback.print_exc()
                     last_exception = f"{type(retry_error).__name__}: {retry_error}"
+            finally:
+                video_retry.reset(token)
 
 
 def loop():

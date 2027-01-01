@@ -24,21 +24,26 @@ def retain_upsampler(model):
     if not experimental_host_memory():
         return True
     size = sum(t.numel() * t.element_size() for t in (*model.parameters(), *model.buffers()))
-    return 0 < size <= 512 * MIB and host_cache_room(size)
+    from backend.memory.pressure.video_budget import available_host_bytes
+    free, total = available_host_bytes()
+    return 0 < size <= min(total//16, free//4) and host_cache_room(size)
 
 
-def park_audio(audio):
+def park_audio(audio, *, workspace=0):
     if (not experimental_host_memory() or type(audio) is not torch.Tensor
             or not audio.is_cuda or audio.requires_grad or audio.ndim != 4
             or not audio.numel()):
         return audio, None
     size = audio.numel() * audio.element_size()
-    if size < 4 * MIB or not host_cache_room(size):
+    if not host_cache_room(size):
         return audio, None
     from backend.memory.pressure.physical_vram import cuda_free_bytes
-    if cuda_free_bytes(audio.device) >= 2 * 1024 * MIB:
+    if cuda_free_bytes(audio.device) >= max(workspace, size):
         return audio, None
     try:
         return audio.detach().to("cpu", non_blocking=False), audio.device
-    except (MemoryError, torch.OutOfMemoryError):
+    except (MemoryError, RuntimeError) as error:
+        from backend.memory.recovery.memory_errors import is_cpu_cache_allocation_failure
+        if not is_cpu_cache_allocation_failure(error):
+            raise
         return audio, None

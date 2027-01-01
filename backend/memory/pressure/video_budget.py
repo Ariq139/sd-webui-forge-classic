@@ -1,5 +1,9 @@
 """Video workspace estimates and admission; never reduce requested geometry."""
 from math import prod
+from contextvars import ContextVar
+
+# The serialized worker owns replay; never persist a failed request's policy.
+video_retry = ContextVar("video_memory_retry", default=False)
 
 MIB = 1024**2
 GIB = 1024**3
@@ -80,11 +84,12 @@ def offload_plan(requested, *, available, total, largest_component, workspace,
     if two_stage:
         return "model" if requested == "automatic" else requested
     if quantized:
-        return "model" if requested == "automatic" else requested
+        return "model" if requested == "automatic" or (retry and requested == "none") else requested
     if requested != "automatic" and not retry:
         return requested
     if retry:
-        return "sequential" if requested in ("group", "sequential") or host_pressure else "group"
+        # Automatic may already have selected group on its first attempt.
+        return "sequential" if requested in ("automatic", "group", "sequential") or host_pressure else "group"
     margin = max(256*MIB, total // 16)
     if largest_component > 0 and largest_component + workspace + margin <= available:
         return "model"

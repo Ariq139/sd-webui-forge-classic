@@ -79,8 +79,18 @@ def resolve_vae_tiling_mode(auto: bool, force: bool) -> str:
 
 def _auto_tile_vae(device: torch.device, width: int, height: int, frames: int) -> bool:
     width, height, frames = int(width or 0), int(height or 0), int(frames or 1)
+    if frames > 1:
+        from backend.memory.pressure.video_budget import available_host_bytes, video_tiling_needed, video_retry
+        if video_retry.get():
+            return True
+        if device.type == "cuda":
+            from backend.memory.pressure.physical_vram import sample_cuda_memory
+            free = sample_cuda_memory(device).available
+        else:
+            free, _ = available_host_bytes()
+        return video_tiling_needed(width, height, frames, free)
     if device.type != "cuda":
-        return width > 1024 or height > 1024 or frames > 121
+        return width > 1024 or height > 1024
 
     try:
         free_memory, _ = torch.cuda.mem_get_info(device)
@@ -91,10 +101,6 @@ def _auto_tile_vae(device: torch.device, width: int, height: int, frames: int) -
     twelve_gb = 12 * 1024**3
     if free_memory < eight_gb:
         return True
-    if frames > 121:
-        return True
-    if frames > 1:
-        return (width > 768 or height > 512) and free_memory < twelve_gb
     return (width > 1024 or height > 1024) and free_memory < twelve_gb
 
 
@@ -142,21 +148,26 @@ def configure_attention(pipe, requested: str, device: torch.device, logger: logg
 def _enable_group_offload(pipe, device: torch.device):
     # Diffusers 0.39.0 requires a single block when transfer streams are enabled.
     extra = {}
+    use_stream = True
     # Diffusers 0.39.0 supports demand-pinned group sources rather than
     # retaining pinned copies of every model tensor on a pressured host.
     from modules_forge.native.native_host_memory import experimental_host_memory
     if experimental_host_memory():
         import diffusers
         from backend import memory_management as mm
-        if diffusers.__version__ == "0.39.0" and mm.host_pressure_level(force=True):
+        pressure = mm.host_pressure_level(force=True)
+        if pressure >= 2:
+            # Critical pressure: no speculative pinned copy or transfer stream.
+            use_stream = False
+        elif diffusers.__version__ == "0.39.0" and pressure:
             extra["low_cpu_mem_usage"] = True
     pipe.enable_group_offload(
         onload_device = device,
         offload_device=torch.device("cpu"),
         offload_type="block_level",
         num_blocks_per_group = 1,
-        non_blocking = True,
-        use_stream = True,
+        non_blocking = use_stream,
+        use_stream = use_stream,
         **extra,
     )
 
@@ -306,7 +317,10 @@ class PromptEmbeddingCache:
                 self._values[key] = value
                 try:
                     return _to_device(value, device)
-                except torch.OutOfMemoryError:
+                except torch.OutOfMemoryError as error:
+                    from backend.memory.recovery.memory_errors import is_device_allocation_oom
+                    if not is_device_allocation_oom(error, torch.device(device)):
+                        raise
                     self.clear()
 
         with torch.no_grad():
@@ -316,7 +330,10 @@ class PromptEmbeddingCache:
             return computed
         try:
             value = _to_cpu(computed)
-        except (MemoryError, torch.OutOfMemoryError):
+        except (MemoryError, RuntimeError) as error:
+            from backend.memory.recovery.memory_errors import is_cpu_cache_allocation_failure
+            if not is_cpu_cache_allocation_failure(error):
+                raise
             self.clear()
             return computed
 

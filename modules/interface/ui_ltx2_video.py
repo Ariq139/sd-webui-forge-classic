@@ -25,6 +25,8 @@ from modules_forge.native.native_pipeline_speed import (
 )
 
 
+LTX_OFFLOAD_CHOICES = ("automatic", *OFFLOAD_CHOICES)
+
 logger = logging.getLogger("ltx2_video")
 _pipeline = None
 _pipeline_key = None
@@ -121,7 +123,7 @@ def _sync_preset_controls(preset: str):
     return [
         _model_path(),
         _prunavaed_value(),
-        _option("ltx2_offload", "model"),
+        _option("ltx2_offload", "automatic"),
         _option("ltx2_attention_backend", "automatic"),
         _option("ltx2_precision", "automatic"),
         gr.update(value=auto_vae_tiling),
@@ -300,7 +302,7 @@ def _get_upsampler(path: str, dtype: torch.dtype):
     return upsampler, False
 
 
-def _get_pipeline(model_path: str, prunavaed_path: str, precision: str, offload: str, attention_backend: str, compile_enabled: bool, prompt_cache: bool, image_mode: bool, quantization: str = "Checkpoint"):
+def _get_pipeline(model_path: str, prunavaed_path: str, precision: str, offload: str, attention_backend: str, compile_enabled: bool, prompt_cache: bool, image_mode: bool, quantization: str = "Checkpoint", host_pressure: int = 0):
     global _pipeline, _pipeline_key
 
     from diffusers import LTX2ImageToVideoPipeline, LTX2Pipeline
@@ -309,7 +311,7 @@ def _get_pipeline(model_path: str, prunavaed_path: str, precision: str, offload:
     prunavaed_path = _resolve_prunavaed_path(prunavaed_path)
     device = _device()
     dtype = _default_dtype(precision)
-    key = (model_path, prunavaed_path, str(dtype), str(device), offload, attention_backend, bool(compile_enabled), bool(prompt_cache), bool(image_mode), quantization)
+    key = (model_path, prunavaed_path, str(dtype), str(device), offload, attention_backend, bool(compile_enabled), bool(prompt_cache), bool(image_mode), quantization, host_pressure if offload == "group" else 0)
 
     with _pipeline_lock:
         if _upsampler is not None and memory_management.host_pressure_level():
@@ -437,7 +439,7 @@ def generate(
         distilled = workflow.startswith("Distilled")
         two_stage = workflow.endswith("2x")
         if two_stage:
-            if offload != "model" or compile_enabled:
+            if offload not in ("automatic", "model") or compile_enabled:
                 raise ValueError("Two-stage LTX currently requires model CPU offload and compile disabled.")
             upsampler_path = os.path.abspath(resolve_model_path(upsampler_path) if upsampler_path else os.path.join(resolve_model_path(model_path), "latent_upsampler"))
             if not os.path.isfile(os.path.join(upsampler_path, "config.json")):
@@ -475,8 +477,24 @@ def generate(
         shared.state.sampling_step = 0
         shared.state.sampling_steps = steps + (len(STAGE_2_DISTILLED_SIGMA_VALUES) if two_stage else 0)
         shared.state.textinfo = "LTX-2.3: loading model"
+        from modules_forge.native.native_video_memory import choose_offload, refinement_workspace
+        from backend.memory.pressure.video_budget import video_retry
+        requested_offload = offload
+        offload, host_pressure = choose_offload(resolve_model_path(model_path), offload, _device(), _default_dtype(precision),
+                                                width * (2 if two_stage else 1), height * (2 if two_stage else 1),
+                                                frames, quantization, two_stage)
+        if video_retry.get():
+            # Retry with less transient residency, without reducing precision,
+            # frame count, guidance or resolution. Explicit tiling is retained
+            # on the first attempt; recovery may enable it.
+            auto_vae_tiling, tile_vae = False, True
+            compile_enabled = False
+        logger.info("LTX memory policy: %s -> %s (host pressure %s, retry=%s)",
+                    requested_offload, offload, host_pressure, video_retry.get())
         pipeline_attempted = True
-        pipe = _get_pipeline(model_path, prunavaed_path, precision, offload, attention_backend, compile_enabled, prompt_cache, image is not None, quantization)
+        pipe = _get_pipeline(model_path, prunavaed_path, precision, offload, attention_backend, compile_enabled, prompt_cache, image is not None, quantization, host_pressure)
+        pipe._forge_runtime.update(requested_offload=requested_offload, host_pressure=host_pressure,
+                                   memory_retry=video_retry.get())
         temporal_ratio = getattr(pipe, "vae_temporal_compression_ratio", 8)
         spatial_ratio = getattr(pipe, "vae_spatial_compression_ratio", 32)
         native_validation.ltx_dimensions(width, height, frames, fps, steps, temporal_ratio)
@@ -561,7 +579,7 @@ def generate(
                     # Stage-one audio is not consumed by the video upsampler.
                     # Restore its original device before the refinement call.
                     from modules_forge.native.native_host_memory import park_audio
-                    audio, audio_device = park_audio(audio)
+                    audio, audio_device = park_audio(audio, workspace=refinement_workspace(video))
                     if shared.state.interrupted or shared.state.stopping_generation or shared.state.skipped:
                         raise _LTXInterrupted()
                     shared.state.textinfo = "LTX-2.3: latent upsampling"
@@ -618,7 +636,7 @@ def generate(
             raise _LTXInterrupted()
         output_path = _output_path()
 
-        from diffusers.utils import encode_video
+        from modules_forge.native.native_video_export import encode_ltx_video
 
         audio_tensor = None
         audio_rate = None
@@ -628,7 +646,10 @@ def generate(
 
         temporary = os.path.splitext(output_path)[0] + ".partial.mp4"
         try:
-            encode_video(video[0], fps=fps, audio=audio_tensor, audio_sample_rate=audio_rate, output_path=temporary)
+            def check_active():
+                if shared.state.interrupted or shared.state.stopping_generation or shared.state.skipped:
+                    raise _LTXInterrupted()
+            encode_ltx_video(video[0], fps, audio_tensor, audio_rate, temporary, check_active)
             if shared.state.interrupted or shared.state.stopping_generation or shared.state.skipped:
                 raise _LTXInterrupted()
             os.replace(temporary, output_path)
@@ -667,9 +688,16 @@ def generate(
         if isinstance(error, _LTXInterrupted):
             shared.state.textinfo = "LTX-2.3: interrupted"
             return None, "LTX-2.3 generation interrupted."
+        from backend.memory.recovery.memory_errors import memory_error_kind, is_cuda_allocation_oom
+        kind = memory_error_kind(error)
+        if kind == "fatal":
+            raise
+        if kind == "host":
+            shared.state.textinfo = "LTX-2.3: host out of memory"
+            return None, f"LTX-2.3 host memory exhausted: {error}"
         if memory_management.is_oom(error):
             logger.exception("LTX-2.3 generation ran out of memory")
-            if getattr(shared.opts, "forge_oom_retry_enabled", True):
+            if is_cuda_allocation_oom(error) and getattr(shared.opts, "forge_oom_retry_enabled", True):
                 raise
             shared.state.textinfo = "LTX-2.3: out of memory"
             return None, "LTX-2.3 ran out of memory. Reduce resolution, frames, or enable sequential CPU offload."
@@ -683,7 +711,7 @@ def generate_from_preset(prompt: str, negative_prompt: str, image=None, *, width
     return generate(
         _model_path(),
         _prunavaed_value() or "",
-        _option("ltx2_offload", "model"),
+        _option("ltx2_offload", "automatic"),
         _option("ltx2_attention_backend", "automatic"),
         _option("ltx2_precision", "automatic"),
         _auto_vae_tiling_value(),
@@ -735,7 +763,7 @@ def create_ui():
         prunavaed_path = gr.Textbox(value=_prunavaed_value() or "", visible=False)
 
         with gr.Accordion("Performance and memory", open=False), gr.Row():
-            offload = gr.Radio(OFFLOAD_CHOICES, value=_option("ltx2_offload", "model"), label="CPU offload")
+            offload = gr.Radio(LTX_OFFLOAD_CHOICES, value=_option("ltx2_offload", "automatic"), label="CPU offload")
             attention_backend = gr.Dropdown(ATTENTION_BACKEND_CHOICES, value=_option("ltx2_attention_backend", "automatic"), label="Attention backend")
             precision = gr.Radio(["automatic", "bfloat16", "float16"], value=_option("ltx2_precision", "automatic"), label="Precision")
             auto_vae_tiling = gr.Checkbox(value=_auto_vae_tiling_value(), label="Automatic VAE tiling")

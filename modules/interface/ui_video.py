@@ -186,7 +186,7 @@ def create_ui():
                             gr.Markdown("LoRA prompt syntax uses native extra networks. Other image-tab scripts are not automatically enabled here.")
                     with gr.Group(visible=False) as ltx_group:
                         with gr.Accordion("LTX performance and memory", open=False):
-                            offload = gr.Radio(ltx.OFFLOAD_CHOICES, value=ltx._option("ltx2_offload", "model"), label="CPU offload")
+                            offload = gr.Radio(ltx.LTX_OFFLOAD_CHOICES, value=ltx._option("ltx2_offload", "automatic"), label="CPU offload")
                             attention = gr.Dropdown(ltx.ATTENTION_BACKEND_CHOICES, value=ltx._option("ltx2_attention_backend", "automatic"), label="Attention backend")
                             precision = gr.Radio(["automatic", "bfloat16", "float16"], value=ltx._option("ltx2_precision", "automatic"), label="Precision")
                             auto_tile = gr.Checkbox(value=ltx._auto_vae_tiling_value(), label="Automatic VAE tiling")
