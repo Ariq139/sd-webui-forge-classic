@@ -938,7 +938,8 @@ def create_ui():
         )
 
     modelmerger_ui = ui_checkpoint_merger.UiCheckpointMerger()
-    video_interface = ui_video.create_ui()
+    ui_video.reset()
+    video_interface = ui_video.create_ui() if "Video" not in shared.opts.hidden_tabs else None
     ltx2_video_interface = ui_ltx2_video.create_ui()
     ideogram_interface = ui_ideogram.create_ui()
 

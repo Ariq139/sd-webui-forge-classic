@@ -13,12 +13,18 @@ from modules.generation.video_workflow import (
 _fields = {}
 
 
+def reset():
+    _fields.clear()
+
+
 def preset_components():
     return list(_fields.values())
 
 
 def preset_updates(architecture, preset_name, checkpoint, defaults, *, preserve_values=False):
     """Hydrate only the browser UI; model selection remains in quicksettings."""
+    if not _fields:
+        return []
     from modules import shared
     supported = video_geometry(architecture) is not None
     wan, ltx = architecture == "wan", architecture == "ltx2"
@@ -34,8 +40,14 @@ def preset_updates(architecture, preset_name, checkpoint, defaults, *, preserve_
     }
     if supported and not preserve_values:
         sampling = defaults.t2i
-        fps = int(getattr(shared.opts, "ltx2_fps", 24)) if ltx else 16
-        frames = align_video_frames(architecture, sampling.batch_size or (121 if ltx else 81))
+        try:
+            fps = video_fps(architecture, getattr(shared.opts, "ltx2_fps", 24) if ltx else 16)
+        except ValueError:
+            fps = 24 if ltx else 16
+        try:
+            frames = align_video_frames(architecture, sampling.batch_size or (121 if ltx else 81))
+        except ValueError:
+            frames = align_video_frames(architecture, fps * 5)
         if frames <= video_geometry(architecture)[0]:
             frames = align_video_frames(architecture, fps * 5)
         updates.update(
@@ -238,7 +250,7 @@ def create_ui():
 
         def play_completed(path, paths):
             return path if path in (paths or []) else gr.skip()
-        history.change(play_completed, inputs=[history, history_paths], outputs=[player], **events)
+        history.input(play_completed, inputs=[history, history_paths], outputs=[player], **events)
 
         core = [mode, first, last, prompt, negative, width, height, frames, fps, steps, cfg, seed]
         wan_controls = [shift, sampler, scheduler, denoise, refiner, switch_at, refiner_cfg,

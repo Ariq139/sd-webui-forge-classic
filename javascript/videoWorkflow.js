@@ -37,6 +37,7 @@ function forgeVideoLengthCommit(raw, frames, duration, fps, basis) {
 // A click on Generate can arrive before the framework's blur callback
 // delivers derived values. Read the actual editor values and last field.
 document.addEventListener("input", event => {
+    if (!event.isTrusted) return;
     const ids = event.composedPath().map(node => node?.id);
     if (ids.includes("forge_video_duration")) forgeVideoLengthBasis = "duration";
     else if (ids.includes("forge_video_frames") || ids.includes("forge_video_fps")) forgeVideoLengthBasis = "frames";

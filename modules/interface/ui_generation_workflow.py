@@ -149,8 +149,12 @@ def bind_inpaint_actions(group, retouch, replace, denoise, fill):
 
 
 def build_direct_video(frames, fps, *, save_frames):
+    try:
+        initial_duration = video_duration("ltx2", align_video_frames("ltx2", frames.value), fps.value)
+    except ValueError:
+        initial_duration = 5.0
     duration = gr.Number(label="Duration (seconds)", minimum=0.001, step=.001,
-                         value=float(frames.value) / float(fps.value))
+                         value=initial_duration)
     summary = gr.Markdown()
 
     def sync(value, rate):
