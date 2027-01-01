@@ -52,6 +52,28 @@ def video_geometry(architecture):
     return VIDEO_GEOMETRY.get(architecture)
 
 
+def legacy_video_controls(architecture, options):
+    """Legacy image-tab controls are opt-in for actual video architectures.
+
+    If the dedicated Video tab is explicitly hidden, retain the legacy
+    route so an existing installation does not lose its generation UI.
+    A custom image preset's FPS field alone does not make it a video model.
+    """
+    return video_geometry(architecture) is not None and (
+        bool(getattr(options, "forge_legacy_video_controls", False))
+        or "Video" in (getattr(options, "hidden_tabs", ()) or ())
+    )
+
+
+def image_tab_batch_size(architecture, options, value):
+    # Wan still-image requests have exactly one temporal frame. Batch Count
+    # remains available. Ignore hidden/stale frame values restored from old
+    # UI configs, infotext or a saved browser workspace.
+    if architecture == "wan" and not legacy_video_controls(architecture, options):
+        return 1
+    return value
+
+
 def video_fps(architecture, fps):
     from math import isfinite
     try:

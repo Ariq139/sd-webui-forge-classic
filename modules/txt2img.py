@@ -15,6 +15,7 @@ from modules.shared import opts
 from modules.ui import plaintext_to_html
 from modules_forge import main_thread, native_requests, native_validation
 from modules_forge.presets import get_capabilities
+from modules.generation.video_workflow import image_tab_batch_size
 
 
 def txt2img_create_processing(id_task: str, request: gr.Request, prompt: str, negative_prompt: str, prompt_styles, n_iter: int, batch_size: int, cfg_scale: float, distilled_cfg_scale: float, height: int, width: int, enable_hr: bool, denoising_strength: float, hr_scale: float, hr_upscaler: str, hr_second_pass_steps: int, hr_resize_x: int, hr_resize_y: int, hr_checkpoint_name: str, hr_additional_modules: list, hr_sampler_name: str, hr_scheduler: str, hr_prompt: str, hr_negative_prompt, hr_cfg: float, hr_distilled_cfg: float, override_settings_texts, *args, force_enable_hr=False):
@@ -44,6 +45,7 @@ def txt2img_create_processing(id_task: str, request: gr.Request, prompt: str, ne
         infinite_generation = False
     if not capabilities["txt2img_batch_size"]:
         batch_size = 1
+    batch_size = image_tab_batch_size(opts.forge_preset, opts, batch_size)
 
     override_settings = create_override_settings_dict(override_settings_texts)
 

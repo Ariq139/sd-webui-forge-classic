@@ -702,7 +702,8 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
 
                     with main_stream_worker(qdata, None, signal):
                         if self.quant_format == "int8_tensorwise":
-                            return get_layout_class(self.layout_type).dequantize_embedding(qdata, params, input)
+                            from backend.quantization.layouts.embedding_rows import int8_embedding_from_cast
+                            return int8_embedding_from_cast(self, qdata, input)
 
                         if self.quant_format == "nvfp4":
                             if (

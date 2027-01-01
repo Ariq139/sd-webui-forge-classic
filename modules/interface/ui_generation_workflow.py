@@ -7,7 +7,7 @@ import json
 
 import gradio as gr
 
-from modules.generation.video_workflow import duration_text, frame_range, frames_for_seconds, frames_from_duration, video_duration, align_video_frames
+from modules.generation.video_workflow import duration_text, frame_range, frames_for_seconds, frames_from_duration, video_duration, align_video_frames, legacy_video_controls
 
 
 _panels = []
@@ -21,8 +21,8 @@ def preset_components():
     return [component for _, components in _panels for component in components]
 
 
-def preset_updates(architecture, cadence, capabilities, *, preset_name):
-    geometry = frame_range(architecture, cadence)
+def preset_updates(architecture, cadence, capabilities, *, preset_name, legacy_video=False):
+    geometry = frame_range(architecture, cadence) if legacy_video else None
     result = []
     for kind, _ in _panels:
         if kind == "image":
@@ -63,7 +63,8 @@ def _spec(raw):
         architecture, preset_name, minimum, maximum, step = json.loads(raw)
         from modules.shared import opts
         from modules_forge.main_entry import selected_preset_name
-        if architecture != opts.forge_preset or preset_name != selected_preset_name():
+        if (architecture != opts.forge_preset or preset_name != selected_preset_name()
+                or not legacy_video_controls(architecture, opts)):
             return None
         # The values are only used for UI shortcuts. Still refuse malformed
         # schemas and a stale browser preset instead of setting image batches.

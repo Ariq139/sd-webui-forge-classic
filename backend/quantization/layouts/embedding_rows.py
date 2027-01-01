@@ -134,8 +134,29 @@ def mixed_row_source(layer, *, resident_equivalent=False, indices=None):
     return packed_storage(weight)
 
 
+def int8_embedding_from_cast(layer, weight, indices):
+    """Keep the quantized wrapper out of the low-level Comfy-Kitchen op.
+
+    A QuantizedTensor advertises its logical floating dtype. Passing the
+    wrapper instead of its packed storage triggers __torch_dispatch__'s
+    dense fallback before the kernel sees it. Retain the cast owner's
+    actual params (including ConvRot and tiled layout flags).
+    """
+    from backend.quant_ops import QuantizedTensor, get_layout_class
+    if isinstance(weight, QuantizedTensor):
+        return get_layout_class(weight._layout_cls).dequantize_embedding(
+            weight._qdata, weight._params, indices)
+    # A weight transform may already have produced a dense table. Do not
+    # dequantize or apply its original scale a second time.
+    if not weight.is_floating_point():
+        raise TypeError("INT8 embedding cast returned storage without quantization metadata")
+    return torch.nn.functional.embedding(
+        indices, weight, layer.padding_idx, layer.max_norm, layer.norm_type,
+        layer.scale_grad_by_freq, layer.sparse).to(dtype=layer.weight._params.orig_dtype)
+
+
 def decode_mixed_embedding_rows(weight, indices, device):
-    from backend.quant_ops import (QuantizedTensor, get_layout_class,
+    from backend.quant_ops import (get_layout_class,
                                    awq_w4a16_embedding_lookup, w4a8_embedding_lookup,
                                    nvfp4_embedding_lookup)
     selected = row_indices(indices, weight._params.orig_shape[0])
@@ -153,8 +174,7 @@ def decode_mixed_embedding_rows(weight, indices, device):
     raw = raw.to(device)
     inverse = inverse.to(device)
     if layout == "TensorWiseINT8Layout":
-        q = QuantizedTensor(raw, layout, params)
-        return get_layout_class(layout).dequantize_embedding(q, params, inverse)
+        return get_layout_class(layout).dequantize_embedding(raw, params, inverse)
     if layout == "TensorCoreAWQW4A16Layout":
         return awq_w4a16_embedding_lookup(raw, params, inverse)
     if layout == "TensorCoreNVFP4Layout":

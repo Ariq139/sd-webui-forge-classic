@@ -15,6 +15,7 @@ from modules import conditioning_batch, images
 from modules.generation.batch.batch_gallery import BatchGallery
 from modules.generation.batch.grid_policy import grid_request_scope
 from modules.generation.img2img_workflow import prepare_input, source_pair
+from modules.generation.video_workflow import image_tab_batch_size
 from modules.infotext_utils import (
     create_override_settings_dict,
     parse_generation_parameters,
@@ -235,6 +236,7 @@ def img2img_function(id_task: str, request: gr.Request, mode: int, prompt: str, 
         infinite_generation = False
     if not capabilities["img2img_batch_size"]:
         batch_size = 1
+    batch_size = image_tab_batch_size(opts.forge_preset, opts, batch_size)
     if not capabilities["img2img_denoising"]:
         denoising_strength = 1.0
 

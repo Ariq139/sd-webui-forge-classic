@@ -71,6 +71,10 @@ def check(browser, name, **device):
         page.evaluate("document.querySelector('#forge_preset_architecture span').dataset.forgeArchitecture='ltx2';forgeSyncScrollableTabs()")
         assert page.locator("#mode_img2img > .tab-wrapper > .overflow-menu .forge-hidden-overflow-tab").count() == 3
         assert page.locator("#tabs > .tab-wrapper > .overflow-menu .forge-hidden-overflow-tab").count() == 1
+        page.evaluate("document.querySelector('#forge_preset_architecture span').dataset.forgeLegacyVideo='0';forgeSyncScrollableTabs()")
+        assert page.locator("#tabs > .tab-wrapper > .overflow-menu .forge-hidden-overflow-tab").count() == 3
+        page.evaluate("document.querySelector('#forge_preset_architecture span').dataset.forgeLegacyVideo='1';forgeSyncScrollableTabs()")
+        assert page.locator("#tabs > .tab-wrapper > .overflow-menu .forge-hidden-overflow-tab").count() == 1
         page.evaluate("option='Overflow button';optionsChanged()")
         page.wait_for_function(f"document.querySelectorAll('{default}').length===6")
         if mobile:

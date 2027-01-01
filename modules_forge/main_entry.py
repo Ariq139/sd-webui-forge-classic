@@ -24,6 +24,7 @@ from modules import (
     ui_common,
 )
 from modules_forge.presets import Preset, PresetArch, get_capabilities, load_presets, reset_registration
+from modules.generation.video_workflow import frame_range, video_geometry, legacy_video_controls
 from modules_forge.native.native_models import compatible_model_directories, is_compatible_model, select_model_path
 
 logger = logging.getLogger("ui_models")
@@ -61,6 +62,8 @@ def register_native_tab(tab_id: str, tab: gr.TabItem):
 
 
 def preset_tab_visible(tab_id: str, preset: str) -> bool:
+    if tab_id in ("txt2img", "img2img") and preset == PresetArch.ltx2.name and not legacy_video_controls(preset, shared.opts):
+        return False
     if tab_id == "txt2img":
         return get_capabilities(preset)["txt2img"]
     if tab_id == "img2img":
@@ -694,11 +697,14 @@ def forge_main_entry():
         cadence = defaults.fps or _default_presets[preset].fps or 0
         selected = checkpoint or checkpoint_value_for_preset(
             preset, checkpoint_choices(preset, shared_items.list_checkpoint_tiles(shared.opts.sd_checkpoint_dropdown_use_short)))
+        legacy_video = legacy_video_controls(preset, shared.opts)
         updates.extend(ui_generation_workflow.preset_updates(
-            preset, cadence, get_capabilities(preset, selected), preset_name=selected_preset_name()))
+            preset, cadence, get_capabilities(preset, selected), preset_name=selected_preset_name(),
+            legacy_video=legacy_video))
         updates.extend(ui_video.preset_updates(
             preset, selected_preset_name(), selected, defaults, preserve_values=checkpoint is not None))
-        updates.append(f'<span data-forge-architecture="{html.escape(preset, quote=True)}"></span>')
+        updates.append(f'<span data-forge-architecture="{html.escape(preset, quote=True)}" '
+                       f'data-forge-legacy-video="{int(legacy_video)}"></span>')
         return updates
 
     # Only compare scalar controls whose updates need no schema changes.
@@ -841,8 +847,10 @@ def on_preset_change(preset: str, checkpoint_override: str | None = None, *, app
     }
     cfg2 = "dcfg" if is_flux else "shift"
 
-    from modules.generation.video_workflow import frame_range
-    if geometry := frame_range(preset, defaults.fps or _default_presets[preset].fps or 0):
+    legacy_video = legacy_video_controls(preset, shared.opts)
+    dedicated_video = video_geometry(preset) is not None and not legacy_video
+    geometry = frame_range(preset, defaults.fps or _default_presets[preset].fps or 0) if legacy_video else None
+    if geometry:
         minimum, maximum, step = geometry
         batch_args_t2i = {"minimum": minimum, "maximum": maximum, "step": step, "label": "Frames", "info": "Frame count, including the first frame. Use the duration field below or the dedicated Video tab.", "value": defaults.t2i.batch_size}
     else:
@@ -850,7 +858,10 @@ def on_preset_change(preset: str, checkpoint_override: str | None = None, *, app
 
     batch_args_i2i = batch_args_t2i.copy()
     batch_args_i2i["value"] = defaults.i2i.batch_size
-    if preset == PresetArch.ltx2.name:
+    if dedicated_video:
+        for frame_args in (batch_args_t2i, batch_args_i2i):
+            frame_args["value"] = 1
+    elif preset == PresetArch.ltx2.name and geometry:
         for frame_args in (batch_args_t2i, batch_args_i2i):
             # Bring legacy persisted frame values onto the supported UI lattice.
             value = int(frame_args["value"] or 121)
@@ -890,8 +901,10 @@ def on_preset_change(preset: str, checkpoint_override: str | None = None, *, app
     t2i_cfg = float(t2i_cfg) if capabilities["cfg"] else 1.0
     i2i_cfg = float(i2i_cfg) if capabilities["cfg"] else 1.0
     hr_cfg = float(hr_cfg) if capabilities["cfg"] else 1.0
-    t2i_batch_size_args = {**batch_args_t2i, "visible": capabilities["txt2img_batch_size"], "interactive": capabilities["txt2img_batch_size"]}
-    i2i_batch_size_args = {**batch_args_i2i, "visible": capabilities["img2img_batch_size"], "interactive": capabilities["img2img_batch_size"]}
+    t2i_batch_size_visible = capabilities["txt2img_batch_size"] and not dedicated_video
+    i2i_batch_size_visible = capabilities["img2img_batch_size"] and not dedicated_video
+    t2i_batch_size_args = {**batch_args_t2i, "visible": t2i_batch_size_visible, "interactive": t2i_batch_size_visible}
+    i2i_batch_size_args = {**batch_args_i2i, "visible": i2i_batch_size_visible, "interactive": i2i_batch_size_visible}
     batch_count_args = {
         "minimum": 0,
         "maximum": 128,
@@ -950,8 +963,8 @@ def on_preset_change(preset: str, checkpoint_override: str | None = None, *, app
         parameter_update(value=getattr(defaults.hr, cfg2), **d_args),
         parameter_update(value=getattr(defaults.i2i, cfg2), **d_args),
         # ui_txt2img_batch_size, ui_img2img_batch_size
-        parameter_update(force_value=not capabilities["txt2img_batch_size"], **t2i_batch_size_args),
-        parameter_update(force_value=not capabilities["img2img_batch_size"], **i2i_batch_size_args),
+        parameter_update(force_value=not t2i_batch_size_visible, **t2i_batch_size_args),
+        parameter_update(force_value=not i2i_batch_size_visible, **i2i_batch_size_args),
         parameter_update(force_value=not capabilities["txt2img_batch_count"], **t2i_batch_count_args),
         parameter_update(force_value=not capabilities["img2img_batch_count"], **i2i_batch_count_args),
     ]

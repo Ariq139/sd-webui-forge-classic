@@ -19,7 +19,8 @@ function forgeStopObservingTab(wrapper) {
 }
 
 function forgeFilterOverflowTabs(wrapper, root) {
-    const preset = root.querySelector("#forge_preset_architecture [data-forge-architecture]")?.dataset.forgeArchitecture;
+    const marker = root.querySelector("#forge_preset_architecture [data-forge-architecture]")?.dataset;
+    const preset = marker?.forgeArchitecture;
     const owner = wrapper.parentElement?.id;
     // Keep the existing preset-specific restrictions while the native menu
     // is rebuilding. Do not override Gradio's own visibility or disabled state.
@@ -28,7 +29,8 @@ function forgeFilterOverflowTabs(wrapper, root) {
         let hidden = false;
         if (owner === "tabs" && preset) {
             const required = {"ltx video": "ltx2", "ideogram 4": "ideogram"}[label];
-            hidden = !!required && required !== preset;
+            hidden = (!!required && required !== preset)
+                || (preset === "ltx2" && marker.forgeLegacyVideo === "0" && ["txt2img", "img2img"].includes(label));
         } else if (owner === "mode_img2img" && preset === "ltx2") {
             hidden = ["inpaint", "inpaint sketch", "inpaint upload"].includes(label);
         }

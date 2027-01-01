@@ -1,12 +1,27 @@
 """Focused video geometry and endpoint-routing contracts, independent of CUDA."""
 import unittest
+from types import SimpleNamespace
 from modules.generation.video_workflow import (
     IMAGE_TO_VIDEO, TEXT_TO_VIDEO, align_video_frames, frames_from_duration,
     select_video_inputs, validate_video_frames, video_duration, video_fps,
+    legacy_video_controls, image_tab_batch_size,
 )
 
 
 class DedicatedVideoTests(unittest.TestCase):
+    def test_image_tabs_only_offer_legacy_video_on_request(self):
+        for arch in ("wan", "ltx2"):
+            self.assertFalse(legacy_video_controls(arch, SimpleNamespace()))
+            self.assertTrue(legacy_video_controls(arch, SimpleNamespace(forge_legacy_video_controls=True)))
+            self.assertTrue(legacy_video_controls(arch, SimpleNamespace(hidden_tabs=["Video"])))
+        for arch in ("moss", "xl", "anima", "ideogram", "custom_image"):
+            self.assertFalse(legacy_video_controls(arch, SimpleNamespace(forge_legacy_video_controls=True)))
+        self.assertEqual(image_tab_batch_size("wan", SimpleNamespace(), 81), 1)
+        self.assertEqual(image_tab_batch_size("wan", SimpleNamespace(forge_legacy_video_controls=True), 81), 81)
+        self.assertEqual(image_tab_batch_size("wan", SimpleNamespace(hidden_tabs=["Video"]), 81), 81)
+        self.assertEqual(image_tab_batch_size("moss", SimpleNamespace(), 2), 2)
+        self.assertEqual(image_tab_batch_size("ltx2", SimpleNamespace(), 121), 121)
+
     def test_arbitrary_duration_and_no_legacy_maximum(self):
         self.assertEqual(frames_from_duration("wan", 22.5, 16), 361)
         self.assertEqual(frames_from_duration("ltx2", 40, 24), 961)

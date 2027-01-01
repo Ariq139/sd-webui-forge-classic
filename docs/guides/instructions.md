@@ -109,11 +109,15 @@ active model.
 
 The **Video** page uses the existing model backends and serialized GPU
 worker. It does not activate arbitrary image-tab extensions or scripts.
-LoRA prompt syntax remains available in the native Wan path. Existing
-txt2img/img2img and LTX Video pages remain available for older workflows
-and additional extension controls. Their fixed duration shortcut buttons
-are replaced by numeric duration fields. The legacy shared image-batch
-slider retains its preset-specific range; use Video for longer clips.
+LoRA prompt syntax remains available in the native Wan path. Video-specific
+duration, frame and motion controls are kept out of the image tabs by default.
+Wan still-image generation remains available (one frame per batch; Batch
+Count remains available). The LTX preset uses the Video and advanced LTX
+Video pages. To restore the old image-tab video workflows, enable
+**Settings → UI Alternatives → Show legacy video controls on image tabs**
+and reload the UI. Legacy controls also remain available if the dedicated
+Video tab is explicitly hidden. Existing API and native processing routes
+are retained; use Video for longer clips.
 
 ## Wan 2.2 text-to-video and image-to-video
 
