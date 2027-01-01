@@ -521,7 +521,9 @@ class StableDiffusionProcessing:
 
     def save_samples(self, *, is_video: bool = False) -> bool:
         """Returns whether generated images need to be written to disk"""
-        return opts.samples_save and (not self.do_not_save_samples) and (opts.save_incomplete_images or not state.interrupted and not state.skipped) and not (is_video and not opts.video_save_frames)
+        video_request = getattr(self, "_forge_video_request", None)
+        save_frames = video_request.save_frames if video_request is not None else opts.video_save_frames
+        return opts.samples_save and (not self.do_not_save_samples) and (opts.save_incomplete_images or not state.interrupted and not state.skipped) and not (is_video and not save_frames)
 
 
 class Processed:
@@ -1088,6 +1090,9 @@ def process_images(p: StableDiffusionProcessing, *, conditioning_group: Optional
         else:
             manage_model_and_prompt_cache(p)
             apply_model_capabilities(p)
+            if getattr(p, "_forge_video_request", None) is not None:
+                from modules.generation.video_generation import validate_wan_model
+                validate_wan_model(p)
             if _vae_override is not None:
                 global _overridden_modules
                 _overridden_modules = shared.opts.forge_additional_modules.copy()
@@ -1283,6 +1288,11 @@ def _process_images_inner(p: StableDiffusionProcessing, conditioning_group: Opti
 
     if hasattr(shared.sd_model, "fix_dimensions"):
         p.width, p.height = shared.sd_model.fix_dimensions(p.width, p.height)
+
+    video_request = getattr(p, "_forge_video_request", None)
+    if video_request is not None:
+        from modules.generation.video_generation import prepare_wan_conditioning
+        prepare_wan_conditioning(p)
 
     p.sd_model_name = shared.sd_model.sd_checkpoint_info.name_for_extra
     p.sd_model_hash = shared.sd_model.sd_model_hash
@@ -1884,7 +1894,11 @@ def _process_images_inner(p: StableDiffusionProcessing, conditioning_group: Opti
                         gallery_kept = len(output_images)
 
             if _is_video:
-                video_path = images.save_video(p, frames, info=infotext(use_main_prompt=True))
+                if video_request is None:
+                    video_path = images.save_video(p, frames, info=infotext(use_main_prompt=True))
+                elif (not state.interrupted and not state.skipped and not state.stopping_generation
+                      and len(frames) == p.batch_size):
+                    video_path = images.save_video(p, frames, fps=video_request.fps, info=infotext(use_main_prompt=True))
                 del frames
 
             del x_samples_ddim

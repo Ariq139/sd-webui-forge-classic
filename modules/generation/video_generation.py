@@ -1,0 +1,169 @@
+"""Dedicated video requests use the existing native processing owners.
+
+This is not a second sampler. Wan first-frame requests follow img2img,
+last-frame-only requests follow txt2img, and the normal Wan engine creates
+the reference latent. LTX continues to use its native Diffusers pipeline.
+"""
+from contextlib import closing
+from dataclasses import dataclass
+
+from modules.generation.video_workflow import (
+    IMAGE_TO_VIDEO, select_video_inputs, validate_video_frames, video_fps,
+)
+
+
+@dataclass(frozen=True)
+class WanVideoRequest:
+    mode: str
+    last: object
+    fps: int
+    save_frames: bool
+    container: str
+    crf: int
+    preset: str
+    profile: str
+
+
+def validate_wan_model(p):
+    from backend.args import dynamic_args
+    from backend.diffusion_engine.wan import Wan
+    request = p._forge_video_request
+    model = p.sd_model
+    if type(model) is not Wan or not dynamic_args.wan:
+        raise ValueError("The loaded checkpoint is not a supported Wan video model.")
+    in_dim = model.forge_objects.unet.model.diffusion_model.in_dim
+    expected = 36 if request.mode == IMAGE_TO_VIDEO else 16
+    if in_dim != expected:
+        raise ValueError("Select a Wan image-to-video checkpoint (36 channels)." if expected == 36
+                         else "Select a Wan text-to-video checkpoint (16 channels).")
+    validate_video_frames("wan", p.batch_size)
+    return model
+
+
+def clear_wan_conditioning(model=None):
+    """Release only Wan endpoint owners; do not invoke CUDA cleanup here."""
+    from backend.args import dynamic_args
+    from backend.diffusion_engine.wan import Wan
+    from modules import sd_models
+    current = sd_models.model_data.sd_model
+    for engine in (model, current):
+        if type(engine) is Wan:
+            engine.start_image = None
+            engine.end_image = None
+    dynamic_args.concat_latent = None
+
+
+def prepare_wan_conditioning(p):
+    """Called after model selection and resolution normalization, before init."""
+    from modules import images, shared
+    import numpy as np
+    import torch
+
+    model = validate_wan_model(p)
+    p._forge_video_engine = model
+    clear_wan_conditioning(model)
+    p.clear_prompt_cache()
+    request = p._forge_video_request
+    p.extra_generation_params["Video mode"] = request.mode
+    p.extra_generation_params["Video FPS"] = request.fps
+    p.extra_generation_params["Video frames"] = p.batch_size
+    if request.last is None:
+        return
+    has_first = bool(getattr(p, "init_images", None))
+    last = images.fix_image(request.last)
+    if not has_first:
+        # Exactly the legacy ImageStitch last-only sizing path.
+        last = images.resize_image(1, last, p.width, p.height)
+    last = images.flatten(last, shared.opts.img2img_background_color)
+    tensor = torch.from_numpy(np.moveaxis(np.asarray(last, dtype=np.float32) / 255.0, 2, 0)).unsqueeze(0)
+    # With a first image, img2img init will combine both endpoints. With
+    # only the last image, build the latent immediately for txt2img.
+    model.set_end_image(tensor, 1 if has_first else p.batch_size)
+    p.extra_generation_params["Video endpoints"] = "First and last" if has_first else "Last"
+
+
+def _attach_refiner(p, refiner, switch_at, refiner_cfg, has_first):
+    """Reuse the existing built-in refiner lifecycle without activating
+    arbitrary scripts or stale ImageStitch/Prompt Randomizer UI state."""
+    from modules import scripts, shared, sd_models
+    if not refiner or refiner == "None":
+        return
+    if sd_models.get_closet_checkpoint_match(refiner) is None:
+        raise ValueError("Select an available refiner checkpoint.")
+    source = scripts.scripts_img2img if has_first else scripts.scripts_txt2img
+    script = next((s for s in source.alwayson_scripts
+                   if type(s).__name__ == "ScriptRefiner"), None)
+    if script is None or script.args_to - script.args_from != 5:
+        raise ValueError("Enable the built-in Refiner in Settings and reload the UI.")
+    runner = scripts.ScriptRunner()
+    runner.scripts = [script]
+    runner.alwayson_scripts = [script]
+    values = [None] * max(1, script.args_to)
+    values[0] = 0
+    values[script.args_from:script.args_to] = [
+        True, refiner, switch_at, refiner_cfg, shared.opts.refiner_lora_replacement,
+    ]
+    p.scripts = runner
+    p.script_args = values
+    if p.refiner_checkpoint != refiner:
+        raise RuntimeError("Refiner setup failed; generation was not started.")
+
+
+def generate_wan(*, mode, first, last, prompt, negative_prompt, width, height,
+                 frames, fps, steps, cfg, shift, seed, sampler, scheduler,
+                 denoising, refiner, switch_at, refiner_cfg, save_frames,
+                 container, crf, preset, profile):
+    from modules import images, processing, shared, sd_samplers, sd_schedulers
+    from modules_forge.native.native_validation import finite_number
+    from modules_forge.native.native_requests import positive_integer
+
+    if shared.opts.forge_preset != "wan":
+        raise ValueError("Select the Wan preset before generating.")
+    first, last = select_video_inputs("wan", mode, first, last)
+    frames = validate_video_frames("wan", frames)
+    fps = video_fps("wan", fps)
+    width, height = positive_integer(width, "Width"), positive_integer(height, "Height")
+    if min(width, height) < 64 or width % 16 or height % 16:
+        raise ValueError("Wan dimensions must be at least 64 and divisible by 16.")
+    steps = positive_integer(steps, "Steps")
+    cfg = finite_number(cfg, "CFG", 0)
+    shift = finite_number(shift, "Shift", 0)
+    denoising = finite_number(denoising, "Denoising strength", 0, 1)
+    switch_at = finite_number(switch_at, "Refiner switch", 0, 1)
+    refiner_cfg = finite_number(refiner_cfg, "Refiner CFG", 0, 24)
+    if sampler not in [item.name for item in sd_samplers.visible_samplers()]:
+        raise ValueError("Choose an available sampler.")
+    if scheduler not in [item.label for item in sd_schedulers.schedulers]:
+        raise ValueError("Choose an available scheduler.")
+    if container not in ("mp4", "mkv") or profile not in ("baseline", "main", "high"):
+        raise ValueError("Invalid video format or profile.")
+    if preset not in ("ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow"):
+        raise ValueError("Invalid encoding preset.")
+    crf = int(finite_number(crf, "CRF", 0, 51))
+    if first is not None:
+        first = images.fix_image(first)
+    opts = shared.opts
+    settings = dict(
+        prompt=prompt, negative_prompt=negative_prompt, seed=seed, n_iter=1,
+        batch_size=frames, width=width, height=height, steps=steps,
+        cfg_scale=cfg, distilled_cfg_scale=shift, sampler_name=sampler, scheduler=scheduler,
+        outpath_samples=opts.outdir_samples or (opts.outdir_img2img_samples if first is not None else opts.outdir_txt2img_samples),
+        outpath_grids=opts.outdir_grids or opts.outdir_txt2img_grids,
+        do_not_save_grid=True, restore_faces=False, tiling=False,
+    )
+    p = (processing.StableDiffusionProcessingImg2Img(init_images=[first], resize_mode=1,
+                                                    denoising_strength=denoising, **settings)
+         if first is not None else processing.StableDiffusionProcessingTxt2Img(**settings))
+    p._forge_video_request = WanVideoRequest(mode, last, fps, bool(save_frames), container, crf, preset, profile)
+    try:
+        with closing(p):
+            _attach_refiner(p, refiner, switch_at, refiner_cfg, first is not None)
+            result = processing.process_images(p)
+            if not result.video_path:
+                return None, "No completed video. Generation was interrupted or produced no clip."
+            return result.video_path, result.info
+    finally:
+        # No reference survives failure, interruption, or a refiner switch.
+        # The original engine's ownership is recorded by prepare_wan_conditioning.
+        clear_wan_conditioning(getattr(p, "_forge_video_engine", None))
+        shared.total_tqdm.clear()

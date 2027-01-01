@@ -1014,7 +1014,8 @@ def save_video(p, frames, fps=16, *, basename: str = "", info: str = None, audio
     height, width, _ = shape
 
     folder = opts.outdir_samples or opts.outdir_videos
-    extension = opts.video_container
+    video_request = getattr(p, "_forge_video_request", None)
+    extension = video_request.container if video_request is not None else opts.video_container
     os.makedirs(folder, exist_ok=True)
 
     if isinstance(p, str):
@@ -1040,9 +1041,9 @@ def save_video(p, frames, fps=16, *, basename: str = "", info: str = None, audio
     else:
         fullfn = os.path.join(folder, f"{file_decoration}.{extension}")
 
-    crf = int(opts.video_crf)
-    preset = str(opts.video_preset)
-    profile = str(opts.video_profile)
+    crf = int(video_request.crf if video_request is not None else opts.video_crf)
+    preset = str(video_request.preset if video_request is not None else opts.video_preset)
+    profile = str(video_request.profile if video_request is not None else opts.video_profile)
 
     cmd = [
         "ffmpeg",

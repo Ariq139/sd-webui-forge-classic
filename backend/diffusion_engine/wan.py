@@ -67,6 +67,7 @@ class Wan(ForgeDiffusionEngine):
         # called by ImageStitch
         self.start_image = None
         self.end_image = None
+        dynamic_args.concat_latent = None
         memory_management.soft_empty_cache(force=True)
 
     @native_text_oom_retry

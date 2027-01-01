@@ -36,3 +36,79 @@ def duration_text(frames, fps, minimum, maximum, step):
     if frames == 1:
         return "1 frame — still image. Choose a longer duration for video."
     return f"{int(frames)} frames · about {frames / fps:.2f} s at {fps:g} FPS (export duration)."
+
+
+# The dedicated page follows the actual temporal compression lattice, not
+# the legacy image-batch slider cadence or its convenience maximum.
+VIDEO_GEOMETRY = {"wan": (5, 4), "ltx2": (9, 8)}
+TEXT_TO_VIDEO = "Text to video"
+IMAGE_TO_VIDEO = "Image to video"
+
+
+def video_geometry(architecture):
+    return VIDEO_GEOMETRY.get(architecture)
+
+
+def video_fps(architecture, fps):
+    from math import isfinite
+    try:
+        value = float(fps)
+        if not isfinite(value) or value < 1 or int(value) != value:
+            raise ValueError
+        if architecture == "ltx2" and value > 60:
+            raise ValueError
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("FPS must be a positive integer (LTX: 1–60).") from None
+
+
+def align_video_frames(architecture, frames):
+    geometry = video_geometry(architecture)
+    if geometry is None:
+        raise ValueError("Select a supported video preset.")
+    minimum, step = geometry
+    try:
+        value = float(frames)
+        if not isfinite(value) or value <= 0:
+            raise ValueError
+        return minimum + max(0, floor((value - minimum) / step + 0.5)) * step
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("Frames must be positive and finite.") from None
+
+
+def validate_video_frames(architecture, frames):
+    value = align_video_frames(architecture, frames)
+    if float(frames) != value:
+        minimum, step = video_geometry(architecture)
+        raise ValueError(f"Frames must be at least {minimum} and follow {step}n+1.")
+    return value
+
+
+def frames_from_duration(architecture, seconds, fps):
+    rate = video_fps(architecture, fps)
+    try:
+        value = float(seconds)
+        if not isfinite(value) or value <= 0:
+            raise ValueError
+        return align_video_frames(architecture, value * rate)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("Duration must be positive and finite.") from None
+
+
+def video_duration(architecture, frames, fps):
+    return validate_video_frames(architecture, frames) / video_fps(architecture, fps)
+
+
+def select_video_inputs(architecture, mode, first, last):
+    """Inactive images never leak into T2V; I2V requires real conditioning."""
+    if video_geometry(architecture) is None:
+        raise ValueError("Select a supported video preset.")
+    if mode == TEXT_TO_VIDEO:
+        return None, None
+    if mode != IMAGE_TO_VIDEO:
+        raise ValueError("Select Text to video or Image to video.")
+    if architecture == "ltx2" and last is not None:
+        raise ValueError("The current LTX pipeline does not support last-frame conditioning.")
+    if first is None and last is None:
+        raise ValueError("Add at least one frame for Image to video.")
+    return first, last
