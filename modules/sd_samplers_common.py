@@ -1,6 +1,5 @@
 import inspect
 import re
-import sys
 from collections import namedtuple
 from typing import TYPE_CHECKING
 
@@ -17,7 +16,8 @@ from PIL import Image
 
 from backend import memory_management
 from backend.args import dynamic_args
-from backend.sampling.sampling_function import sampling_cleanup, sampling_prepare
+from backend.sampling.sampling_function import release_sampling_replicas, sampling_cleanup, sampling_prepare
+from backend.memory.recovery.memory_errors import fatal_cuda_error
 from backend.model_specific.krea.krea_txt2img import krea_txt2img_sampling
 from modules import (
     batch_planning,
@@ -89,16 +89,17 @@ def cleanup_replica_on_error(function):
         original = current_unet()
         try:
             return function(self, *args, **kwargs)
-        except BaseException:
-            from backend import memory_management
-            from backend.sampling.sampling_function import _release_parallel_cfg
-
+        except BaseException as error:
+            if fatal_cuda_error(error):
+                raise
             current = current_unet()
             for unet in (original, current if current is not original else None):
                 if unet is not None:
                     try:
-                        _release_parallel_cfg(unet)
-                    except Exception:
+                        release_sampling_replicas(unet)
+                    except Exception as cleanup_error:
+                        if fatal_cuda_error(cleanup_error):
+                            raise
                         memory_management.logger.exception("Failed to release a CFG replica after sampler error")
             raise
     return wrapped
@@ -602,35 +603,35 @@ class Sampler:
         state.sampling_step = 0
         state.preview_step = 0
 
-        from backend.memory.residency.resident_denoiser_graph import sampling_graph_scope
-        from backend.memory.transfer.prefetch_runtime import sampling_prefetch_scope
-        from backend.memory.residency.runtime_residency import sampling_residency_scope
-        from contextlib import nullcontext
-        from backend.performance.performance_profile import execution_component_scope, patcher_execution_mode
+        from backend.performance.component_runtime import sampling_execution_scope
         inner = getattr(getattr(self, "model_wrap", None), "inner_model", None)
         patcher = getattr(getattr(inner, "forge_objects", None), "unet", None)
-        scope = (execution_component_scope(patcher.load_device, "denoiser", patcher_execution_mode(patcher))
-                 if patcher is not None else nullcontext())
         state.sampling_active = True
+        completed = fatal = False
         try:
-            with scope, sampling_graph_scope(), sampling_prefetch_scope(), sampling_residency_scope():
-                return func()
+            with sampling_execution_scope(patcher):
+                result = func()
+            completed = True
+            return result
         except RecursionError:
             print("Encountered RecursionError during sampling; try to use a smaller rho value instead")
             return state.current_latent
         except InterruptedException:
             return state.current_latent
+        except BaseException as error:
+            fatal = fatal_cuda_error(error)
+            raise
         finally:
             state.sampling_active = False
             self.model_wrap_cfg.clear_conditioning_cache()
-            # A sampler can be interrupted between model calls, before the
-            # ordinary sampling_cleanup path is reached.
-            inner = getattr(getattr(self, "model_wrap", None), "inner_model", None)
-            forge = getattr(inner, "forge_objects", None)
-            unet = getattr(forge, "unet", None)
-            if unet is not None:
-                from backend.sampling.sampling_function import _release_parallel_cfg
-                _release_parallel_cfg(unet, preserve_cpu=sys.exc_info()[0] is None)
+            # Do not publish warm replicas on interrupted work, or initiate
+            # fresh device teardown after a fatal CUDA/ownership error.
+            if not fatal:
+                inner = getattr(getattr(self, "model_wrap", None), "inner_model", None)
+                forge = getattr(inner, "forge_objects", None)
+                unet = getattr(forge, "unet", None)
+                if unet is not None:
+                    release_sampling_replicas(unet, preserve_cpu=completed)
 
     def number_of_needed_noises(self, p):
         return p.steps

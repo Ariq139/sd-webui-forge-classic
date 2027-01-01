@@ -17,10 +17,9 @@ from backend.memory.transfer.staging_buffer_pool import StagingBufferPool
 from backend.memory.transfer.prefetch_runtime import current_prefetch_session, transfer_budget_with_activations
 from backend.memory.residency.runtime_residency import begin_transfer
 
+from backend.execution.stages.stage_architectures import STAGE_SAFE_OPTIONS as _SAFE_OPTIONS
+
 _ACTIVE = ContextVar("forge_weight_prefetch", default=None)
-_SAFE_OPTIONS = frozenset({"cond_or_uncond", "sigmas", "cond_mark", "cond_indices",
-                           "uncond_indices", "sampling_sigmas", "total_blocks",
-                           "block_type", "block_index"})
 _MIN_HEADROOM = 384 * 1024 * 1024
 
 

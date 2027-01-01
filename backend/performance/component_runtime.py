@@ -1,7 +1,45 @@
 """Native execution boundaries for the component-local performance policy."""
+from contextlib import contextmanager, nullcontext
 from functools import wraps
 
-from backend.performance.performance_profile import execution_component_scope, current_component, patcher_execution_mode
+from backend.performance.performance_profile import (
+    component_scope, current_component, execution_component_scope,
+    feature_value, patcher_execution_mode,
+)
+
+
+@contextmanager
+def sampling_request_scope(patcher):
+    """Own model-revision-dependent caches for one processing sample pass."""
+    from backend.args import args
+    from backend.sampling.krea_cache import sampling_krea_cache_scope
+    from backend.sampling.invariant_cache import sampling_invariant_scope
+
+    model = getattr(patcher, "model", None)
+    namespace = (id(model), id(patcher), getattr(patcher, "patches_uuid", None))
+    position_embedder = getattr(getattr(model, "diffusion_model", None), "pe_embedder", None)
+    mode = patcher_execution_mode(patcher, preparing=True)
+    with component_scope(getattr(patcher, "load_device", None), "denoiser", mode):
+        invariant_bytes = feature_value(args, "invariant_cache_mib", 0) * 1024 * 1024
+        adaptive_adapters = bool(invariant_bytes and feature_value(args, "activation_space_lora")
+                                 and (getattr(patcher, "patches", None) or getattr(patcher, "weight_wrapper_patches", None)))
+        adapter_reserve = invariant_bytes // 2 if adaptive_adapters else 0
+        with sampling_krea_cache_scope(namespace, position_embedder=position_embedder), sampling_invariant_scope(
+                invariant_bytes, adapter_reserve=adapter_reserve, adaptive_adapters=adaptive_adapters):
+            yield
+
+
+@contextmanager
+def sampling_execution_scope(patcher):
+    """Own graph, transfer and residency scopes for one sampler invocation."""
+    from backend.memory.residency.resident_denoiser_graph import sampling_graph_scope
+    from backend.memory.residency.runtime_residency import sampling_residency_scope
+    from backend.memory.transfer.prefetch_runtime import sampling_prefetch_scope
+
+    scope = (execution_component_scope(patcher.load_device, "denoiser", patcher_execution_mode(patcher))
+             if patcher is not None else nullcontext())
+    with scope, sampling_graph_scope(), sampling_prefetch_scope(), sampling_residency_scope():
+        yield
 
 
 def denoiser_forward_scope(function):

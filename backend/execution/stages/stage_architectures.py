@@ -6,6 +6,12 @@ presence of a blocks attribute. Extension subclasses use the ordinary path.
 import sys
 
 
+STAGE_SAFE_OPTIONS = frozenset({
+    "cond_or_uncond", "sigmas", "cond_mark", "cond_indices", "uncond_indices",
+    "sampling_sigmas", "total_blocks", "block_type", "block_index",
+})
+
+
 # Each tuple is (native class, ordered stage containers). PiD's patch blocks
 # remain on the primary GPU in the sharded placement contract.
 _ARCHITECTURES = {

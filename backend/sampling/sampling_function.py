@@ -1048,6 +1048,15 @@ def _release_parallel_cfg(unet, preserve_cpu=False):
         _parallel_cfg_cache = (weakref.ref(unet.model, _clear_parallel_cfg_cache), replicas)
 
 
+def release_sampling_replicas(unet, *, preserve_cpu=False):
+    """Retire replica ownership and the transient selection for this sample pass."""
+    _release_parallel_cfg(unet, preserve_cpu=preserve_cpu)
+    unet._forge_replica_full_reserve = None
+    unet._forge_replica_counts = ()
+    unet._forge_replica_selection = None
+    unet._forge_replica_plan_key = None
+
+
 def _auto_sharded_fallback(unet):
     """Create or reuse a sharded patcher for an automatic replica placement."""
     from backend.patcher.unet import UnetPatcher
@@ -1509,11 +1518,7 @@ def sampling_prepare(unet: "UnetPatcher", x: torch.Tensor, cfg_scale=None, cfg1_
     global _parallel_cfg_cache
     from backend.memory.transfer.prefetch_runtime import reset_sampling_prefetch
     reset_sampling_prefetch()
-    _release_parallel_cfg(unet)
-    unet._forge_replica_full_reserve = None
-    unet._forge_replica_counts = ()
-    unet._forge_replica_selection = None
-    unet._forge_replica_plan_key = None
+    release_sampling_replicas(unet)
     from modules.generation.conditioning.lora_schedule import blocks_parallel
     scheduled = blocks_parallel()
     batch_mode = (not scheduled and cfg1_single_condition and cfg_scale == 1.0 and x.shape[0] > 1 and args.parallel_batch is not None
@@ -1680,18 +1685,14 @@ def sampling_prepare(unet: "UnetPatcher", x: torch.Tensor, cfg_scale=None, cfg1_
                 cnet.pre_run(real_model, percent_to_timestep_function)
         except BaseException as error:
             if not fatal_cuda_error(error):
-                _release_parallel_cfg(unet)
+                release_sampling_replicas(unet)
             raise
 
 
 def sampling_cleanup(unet: "UnetPatcher"):
     from backend.memory.transfer.prefetch_runtime import reset_sampling_prefetch
     reset_sampling_prefetch()
-    _release_parallel_cfg(unet, preserve_cpu=True)
-    unet._forge_replica_full_reserve = None
-    unet._forge_replica_counts = ()
-    unet._forge_replica_selection = None
-    unet._forge_replica_plan_key = None
+    release_sampling_replicas(unet, preserve_cpu=True)
     for cnet in unet.list_controlnets():
         cnet.cleanup()
 

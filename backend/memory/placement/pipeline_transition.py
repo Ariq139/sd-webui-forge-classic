@@ -1,17 +1,24 @@
 """Retire request-owned optional storage at real pipeline boundaries."""
 
 
+def _transfer_boundary_blocker(session):
+    """A nested component call is not a safe boundary for active transfers."""
+    from backend.memory.transfer.weight_prefetch import prefetch_active
+    from backend.execution.stages.stage_runtime import native_stage_transfer_active
+    if prefetch_active():
+        return "an active weight transfer scope"
+    if native_stage_transfer_active():
+        return "an active native stage transfer"
+    if session is not None and session.ordinary is not None and session.ordinary.borrowed_bytes:
+        return "an active ordinary transfer"
+    return None
+
+
 def drain_auxiliary_transfers():
     """Keep timing metadata but do not carry retired GPU copies into a VAE/TE."""
-    from backend.memory.transfer.weight_prefetch import prefetch_active
     from backend.memory.transfer.prefetch_runtime import current_prefetch_session
-    if prefetch_active():
-        return False
     session = current_prefetch_session()
-    if session is None or session.ordinary is None:
-        return False
-    if session.ordinary.borrowed_bytes:
-        # A nested extension call is not a safe ownership boundary.
+    if _transfer_boundary_blocker(session) or session is None or session.ordinary is None:
         return False
     session.close_ordinary()
     return True
@@ -21,13 +28,10 @@ def clear_model_transition(engine):
     """Release only optional cache owners; never mutate live reference inputs."""
     from backend.memory.transfer.transfer_ownership import ensure_transfer_healthy
     ensure_transfer_healthy()
-    from backend.memory.transfer.weight_prefetch import prefetch_active
     from backend.memory.transfer.prefetch_runtime import current_prefetch_session, reset_sampling_prefetch, release_idle_prefetch
-    if prefetch_active():
-        raise RuntimeError("Cannot replace a model during an active weight transfer scope")
-    session = current_prefetch_session()
-    if session is not None and session.ordinary is not None and session.ordinary.borrowed_bytes:
-        raise RuntimeError("Cannot replace a model during an active ordinary transfer")
+    blocker = _transfer_boundary_blocker(current_prefetch_session())
+    if blocker is not None:
+        raise RuntimeError(f"Cannot replace a model during {blocker}")
     from backend.memory.residency.resident_denoiser_graph import discard_resident_graph
     from modules.generation.batch.batch_resources import current_bulk, evict_bulk_graph
     from backend.sampling.invariant_cache import clear_invariants

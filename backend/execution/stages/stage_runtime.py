@@ -5,10 +5,15 @@ from contextvars import ContextVar
 import torch
 
 from backend.execution.stages.stage_architectures import has_legacy_prefetch, ordered_stages
+from backend.execution.stages.stage_architectures import STAGE_SAFE_OPTIONS as _SAFE_OPTIONS
 
 _ACTIVE = ContextVar("forge_native_stages", default=None)
-_SAFE_OPTIONS = frozenset({"cond_or_uncond", "sigmas", "cond_mark", "cond_indices",
-                           "uncond_indices", "sampling_sigmas", "total_blocks", "block_type", "block_index"})
+_TRANSFER_ACTIVE = ContextVar("forge_native_stage_transfer_active", default=False)
+
+
+def native_stage_transfer_active():
+    """Keep transition guards active even when nested dispatch is suppressed."""
+    return _TRANSFER_ACTIVE.get()
 
 
 class StageDispatch:
@@ -136,6 +141,7 @@ def native_stage_scope(model, x, options, *, enabled):
         if prefetch is not None:
             runtime = StageDispatch(stages, prefetch=prefetch)
         token = _ACTIVE.set(runtime)
+        transfer_token = _TRANSFER_ACTIVE.set(True) if runtime is not None else None
         completed = False
         try:
             yield
@@ -155,4 +161,6 @@ def native_stage_scope(model, x, options, *, enabled):
                     stage_session.reset_stages()
                 raise
             finally:
+                if transfer_token is not None:
+                    _TRANSFER_ACTIVE.reset(transfer_token)
                 _ACTIVE.reset(token)
