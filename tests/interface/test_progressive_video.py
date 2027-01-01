@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -13,6 +14,7 @@ from modules.video.progressive import (
     ContextRecord, Plan, SectionPolicy, SectionResult, VideoRequest, run_progressive,
 )
 from modules.video.progressive.history import DiskHistory
+from modules.video.progressive import runner
 
 
 def admit(*args):
@@ -72,6 +74,31 @@ class ToyAdapter:
             if self.fail == "oversize":
                 yield ContextRecord("big", np.zeros(32, dtype=np.uint8))
         return SectionResult(frames(), context())
+
+
+class CloseAwareIterator:
+    def __init__(self, values):
+        self.values = iter(values)
+        self.pulls = 0
+        self.closed = False
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        self.pulls += 1
+        return next(self.values)
+
+    def close(self):
+        self.closed = True
+
+
+class TrackedAdapter(ToyAdapter):
+    def generate(self, section, history, check_cancelled):
+        self.frames = CloseAwareIterator(np.zeros(self.request.frame_shape, dtype=np.uint8)
+                                         for _ in range(section.frames))
+        self.context = CloseAwareIterator((ContextRecord("latent", np.array([section.index])),))
+        return SectionResult(self.frames, self.context)
 
 
 class ProgressiveTests(unittest.TestCase):
@@ -215,6 +242,110 @@ class ProgressiveTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     history.commit(plan.section(0), SectionResult([frame]*4, [record]), admit)
             self.assertEqual(history.committed_sections, 0)
+
+    def test_geometry_across_short_and_partial_sections(self):
+        for total in range(1, 40):
+            for size in range(1, 15):
+                for context in (0, 1, 5, 80):
+                    for direction in ("forward", "backward"):
+                        plan = Plan(VideoRequest(total, 4, 2, 16, 42),
+                                    SectionPolicy(size, context, direction))
+                        committed = set()
+                        record = 0
+                        for section in plan:
+                            self.assertLessEqual(section.frames, size)
+                            self.assertTrue(set(range(section.context_start, section.context_stop)) <= committed)
+                            for frame in range(section.start, section.stop):
+                                self.assertNotIn(frame, committed)
+                                self.assertEqual(plan.location(frame), (section.index, record))
+                                committed.add(frame)
+                                record += 1
+                        self.assertEqual(committed, set(range(total)))
+
+    def test_cancel_after_generation_before_first_pull(self):
+        adapter = TrackedAdapter()
+        def check():
+            if hasattr(adapter, "frames"):
+                raise InterruptedError()
+        with self.assertRaises(InterruptedError):
+            self.run_clip(adapter, check_cancelled=check)
+        self.assertEqual(adapter.frames.pulls, 0)
+        self.assertEqual(adapter.context.pulls, 0)
+        self.assertTrue(adapter.frames.closed and adapter.context.closed and adapter.closed)
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_cancel_before_advancing_iterator(self):
+        iterator = CloseAwareIterator((1, 2))
+        cancelled = False
+        def check():
+            if cancelled:
+                raise InterruptedError()
+        checked = DiskHistory._checked_items(iterator, check)
+        self.assertEqual(next(checked), 1)
+        cancelled = True
+        with self.assertRaises(InterruptedError):
+            next(checked)
+        self.assertEqual(iterator.pulls, 1)
+
+    def test_disk_loss_closes_unconsumed_iterators(self):
+        adapter = TrackedAdapter()
+        original = DiskHistory._room
+        checks = 0
+        def lose_space(history, **kwargs):
+            nonlocal checks
+            checks += 1
+            if checks == 2:
+                raise OSError("disk filled before section commit")
+            return original(history, **kwargs)
+        with patch.object(DiskHistory, "_room", lose_space):
+            with self.assertRaisesRegex(OSError, "disk filled"):
+                self.run_clip(adapter)
+        self.assertEqual(adapter.frames.pulls, 0)
+        self.assertEqual(adapter.context.pulls, 0)
+        self.assertTrue(adapter.frames.closed and adapter.context.closed and adapter.closed)
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_scratch_cleanup_failure_preserves_previous_output(self):
+        self.output.write_bytes(b"previous")
+        class FailingCleanup(tempfile.TemporaryDirectory):
+            def __exit__(self, *args):
+                super().__exit__(*args)
+                raise OSError("scratch cleanup failed")
+        adapter = ToyAdapter()
+        with patch.object(runner, "TemporaryDirectory", FailingCleanup):
+            with self.assertRaisesRegex(OSError, "scratch cleanup failed"):
+                self.run_clip(adapter)
+        self.assertTrue(adapter.closed)
+        self.assertEqual(self.output.read_bytes(), b"previous")
+        self.assertEqual(list(self.root.iterdir()), [self.output])
+
+    def test_cancel_after_scratch_cleanup_before_publication(self):
+        self.output.write_bytes(b"previous")
+        cleaned = False
+        class TrackedCleanup(tempfile.TemporaryDirectory):
+            def __exit__(self, *args):
+                nonlocal cleaned
+                super().__exit__(*args)
+                cleaned = True
+        def check():
+            if cleaned:
+                raise InterruptedError()
+        with patch.object(runner, "TemporaryDirectory", TrackedCleanup):
+            with self.assertRaises(InterruptedError):
+                self.run_clip(ToyAdapter(), check_cancelled=check)
+        self.assertTrue(cleaned)
+        self.assertEqual(self.output.read_bytes(), b"previous")
+        self.assertEqual(list(self.root.iterdir()), [self.output])
+
+    def test_invalid_export_inputs_rejected_before_model_open(self):
+        adapter = ToyAdapter()
+        for command in (None, "ffmpeg", b"ffmpeg", [], iter(()), [""], ["ffmpeg", None], ["a\x00b"]):
+            with self.subTest(command=command), self.assertRaises(ValueError):
+                run_progressive(self.request, adapter, command, self.output, scratch_dir=self.root, admit_host=admit)
+        with self.assertRaises(ValueError):
+            run_progressive(self.request, adapter, raw_writer(), self.root, scratch_dir=self.root, admit_host=admit)
+        self.assertEqual(adapter.opens, 0)
+        self.assertEqual(list(self.root.iterdir()), [])
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg unavailable")
     def test_real_ffmpeg_export(self):

@@ -47,7 +47,9 @@ promise numerical reproducibility across devices or equivalence with a
 monolithic diffusion request.
 
 Return context records only after their corresponding frame iterable can
-finish. Both iterators are consumed synchronously and closed. A context record
+finish. Both iterators are owned before section admission, consumed synchronously
+and closed even when staging fails. Cancellation is checked before and after
+advancing them. A context record
 can contain latent tensors represented as CPU numeric arrays, packed tokens,
 position indices or anchor state; it is not necessarily a decoded image.
 Every adapter must bound its own retained device tensors and host arrays.
@@ -73,9 +75,12 @@ history alone. This trades disk use for bounded orchestration RAM; it does
 not bound an adapter's denoising activations or weight residency by itself.
 
 After all sections commit, the model session closes and the existing atomic
-video writer reads the spool in chronological order. Cancellation or errors
-discard the request-local scratch data and do not replace an existing output.
-Cancellation is cooperative; the adapter must interrupt its own GPU work.
+video writer reads the spool in chronological order. Scratch storage is closed
+and removed before atomic publication; a cleanup error or cancellation at
+that boundary preserves any earlier output. The runner attempts to remove
+request-local scratch data on failure. Cancellation is cooperative; the adapter
+must interrupt its own GPU work, and a blocking encoder pipe or final encoder
+flush may delay the next cancellation check.
 The runner does not automatically retry a partially generated section.
 Persistent crash recovery, audio continuity/muxing, streaming previews and
 live forward encoding are future contracts, not enabled functionality.

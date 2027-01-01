@@ -1,5 +1,5 @@
 """Synchronous progressive runner; adapters own all model-specific sampling."""
-from contextlib import AbstractContextManager, closing
+from contextlib import AbstractContextManager, ExitStack, closing
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -63,9 +63,19 @@ def run_progressive(request, adapter, command, output_path, *, scratch_dir=None,
     """
     if not isinstance(request, VideoRequest):
         raise TypeError("Expected a VideoRequest")
-    output_path = str(Path(output_path).absolute())
-    if not Path(output_path).parent.is_dir() or not command:
-        raise ValueError("Provide an existing output directory and encoder command")
+    output = Path(output_path).absolute()
+    if not output.parent.is_dir() or output.is_dir():
+        raise ValueError("Provide an output file in an existing directory")
+    if isinstance(command, (str, bytes)):
+        raise ValueError("Encoder command must be an argument sequence")
+    try:
+        command = tuple(command)
+    except TypeError:
+        raise ValueError("Encoder command must be an argument sequence") from None
+    if (not command or any(not isinstance(arg, str) or "\x00" in arg for arg in command)
+            or not command[0]):
+        raise ValueError("Provide a valid encoder argument sequence")
+    output_path = str(output)
     check_cancelled()
     policy = adapter.policy(request)
     if not isinstance(policy, SectionPolicy):
@@ -74,23 +84,34 @@ def run_progressive(request, adapter, command, output_path, *, scratch_dir=None,
     if admit_host is None:
         from backend.memory.pressure.video_budget import require_host_room
         admit_host = require_host_room
-    with TemporaryDirectory(prefix="forge-progressive-", dir=scratch_dir) as root:
-        with DiskHistory(root, plan, max_disk_bytes=max_disk_bytes, reserve_bytes=reserve_bytes,
-                         admit_host=admit_host) as history:
+    with ExitStack() as scratch:
+        root = scratch.enter_context(TemporaryDirectory(prefix="forge-progressive-", dir=scratch_dir))
+        history = scratch.enter_context(DiskHistory(
+            root, plan, max_disk_bytes=max_disk_bytes, reserve_bytes=reserve_bytes,
+            admit_host=admit_host))
+        check_cancelled()
+        with adapter.open(request, plan) as session:
+            for section in plan:
+                check_cancelled()
+                result = session.generate(section, history.view, check_cancelled)
+                if not isinstance(result, SectionResult):
+                    raise TypeError("Adapter must return a SectionResult")
+                history.commit(section, result, check_cancelled)
+                del result
+                progress(Progress(section, history.committed_frames, request.frames,
+                                  history.committed_sections, plan.count))
+        # Release the model session before starting output encoding.
+        check_cancelled()
+
+        def before_publish():
             check_cancelled()
-            with adapter.open(request, plan) as session:
-                for section in plan:
-                    check_cancelled()
-                    result = session.generate(section, history.view, check_cancelled)
-                    if not isinstance(result, SectionResult):
-                        raise TypeError("Adapter must return a SectionResult")
-                    history.commit(section, result, check_cancelled)
-                    del result
-                    progress(Progress(section, history.committed_frames, request.frames,
-                                      history.committed_sections, plan.count))
-            # Release the model session before starting output encoding.
+            # The writer has consumed every frame and closed its subprocess.
+            # Dispose of scratch before publication, so cleanup failure cannot
+            # replace an earlier completed clip or report a false success.
+            scratch.close()
             check_cancelled()
-            with closing(history.playback(check_cancelled)) as frames:
-                encode_frames(command, output_path, request.frame_shape, frames,
-                              before_publish=check_cancelled)
+
+        with closing(history.playback(check_cancelled)) as frames:
+            encode_frames(command, output_path, request.frame_shape, frames,
+                          before_publish=before_publish)
     return Report(output_path, request.frames, plan.count, request.seed)

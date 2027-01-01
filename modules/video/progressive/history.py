@@ -116,21 +116,38 @@ class DiskHistory:
             stack.callback(close)
         return iterator
 
+    @staticmethod
+    def _checked_items(iterator, check_cancelled):
+        while True:
+            # Advancing an adapter iterator can start expensive GPU work.
+            check_cancelled()
+            try:
+                value = next(iterator)
+            except StopIteration:
+                check_cancelled()
+                return
+            check_cancelled()
+            yield value
+            del value
+
     def commit(self, section, result, check_cancelled):
-        if section != self.plan.section(self.committed_sections):
-            raise ValueError("Section is not next in generation order")
         request = self.plan.request
         offset = self.committed_frames * request.frame_bytes
         pending = self.root / ".pending-context"
         written = payload = records = count = 0
-        self._room()
-        pending.mkdir()
+        staged = False
         try:
             with ExitStack() as stack:
+                # Own both iterators before any admission or staging failure.
                 frames = self._iterator(stack, result.frames)
                 contexts = self._iterator(stack, result.context)
-                for frame in frames:
-                    check_cancelled()
+                if section != self.plan.section(self.committed_sections):
+                    raise ValueError("Section is not next in generation order")
+                check_cancelled()
+                self._room()
+                pending.mkdir()
+                staged = True
+                for frame in self._checked_items(frames, check_cancelled):
                     if (count >= section.frames or not isinstance(frame, np.ndarray)
                             or frame.shape != request.frame_shape or frame.dtype != np.uint8):
                         raise ValueError("Unexpected progressive RGB frame count, shape or dtype")
@@ -141,11 +158,12 @@ class DiskHistory:
                         self.admit_host(request.frame_bytes, "contiguous progressive frame")
                     self._file.write(memoryview(np.ascontiguousarray(frame)).cast("B"))
                     count += 1
+                    del frame
                 if count != section.frames:
                     raise ValueError("Section returned an incomplete frame sequence")
                 self._file.flush()
-                for record in contexts:
-                    check_cancelled()
+                self._room(staged_frames=count)
+                for record in self._checked_items(contexts, check_cancelled):
                     if not isinstance(record, ContextRecord):
                         raise ValueError("Invalid context record")
                     value = record.value
@@ -167,6 +185,7 @@ class DiskHistory:
                         file.write(memoryview(value).cast("B"))
                     written += size
                     records += 1
+                    del record, value, header
                 check_cancelled()
                 self._room(staged_frames=count, staged_context=written)
             check_cancelled()
@@ -175,10 +194,13 @@ class DiskHistory:
             else:
                 pending.rmdir()
         except BaseException:
-            self._file.seek(offset)
-            self._file.truncate()
-            self._file.flush()
-            shutil.rmtree(pending, ignore_errors=True)
+            if staged:
+                try:
+                    self._file.seek(offset)
+                    self._file.truncate()
+                    self._file.flush()
+                finally:
+                    shutil.rmtree(pending, ignore_errors=True)
             raise
         self.committed_frames += count
         self.context_bytes += written
