@@ -73,6 +73,8 @@ or directory batch interface.
 
 ## Video generation
 
+Developer reference: [progressive video foundation](progressive-video.md) (internal adapter layer; not an enabled generation mode).
+
 Open **Video** and choose a Wan or LTX preset and matching checkpoint in
 the global model selectors. The dedicated page adapts its controls to the
 active model.
