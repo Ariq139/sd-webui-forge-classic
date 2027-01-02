@@ -56,6 +56,8 @@ options_templates.update(
         {
             "samples_save": OptionInfo(True, "Automatically save every generated image").info('if disabled, images will needed to be manually saved via the "Save Image" button'),
             "samples_format": OptionInfo("png", "Image Format", gr.Dropdown, {"choices": ("jpg", "jpeg", "png", "webp", "jxl", "avif", "heif")}).info('"webp" is recommended if supported').info("some format may not be shown in the Gallery"),
+            "jpeg_quality": OptionInfo(85, "Image Quality", gr.Slider, {"minimum": 1, "maximum": 100, "step": 1}).info(".jpg / .jpeg / .webp / .jxl / .avif"),
+            "webp_lossless": OptionInfo(False, "Lossless Format").info(".webp / .jxl"),
             "samples_filename_pattern": OptionInfo("", "Filename pattern for saving images", component_args=hide_dirs).link("wiki", "https://github.com/AUTOMATIC1111/stable-diffusion-webui/wiki/Custom-Images-Filename-Name-and-Subdirectory"),
             "save_images_add_number": OptionInfo(True, "Append an ascending number to the filename", component_args=hide_dirs),
             "save_images_replace_action": OptionInfo("Override", "Behavior when saving image to an existing filename", gr.Radio, {"choices": ("Override", "Number Suffix"), **hide_dirs}),
@@ -76,8 +78,6 @@ options_templates.update(
             "save_images_before_color_correction": OptionInfo(False, "Save a copy of the image before color correction"),
             "save_mask": OptionInfo(False, "For inpainting, save a copy of the greyscale mask"),
             "save_mask_composite": OptionInfo(False, "For inpainting, save the masked composite"),
-            "jpeg_quality": OptionInfo(85, "JPEG Quality", gr.Slider, {"minimum": 1, "maximum": 100, "step": 1}),
-            "webp_lossless": OptionInfo(False, "Lossless WebP"),
             "alpha_threshold": OptionInfo(16, "Alpha Threshold", gr.Slider, {"minimum": 0, "maximum": 255, "step": 1}).info("alpha below this value is considered fully transparent"),
             "export_for_4chan": OptionInfo(True, "Save copies of large images as JPG").info("if the following limits are met"),
             "img_downscale_threshold": OptionInfo(4.0, "File Size limit for the above option", gr.Number).info("in MB"),
@@ -334,6 +334,7 @@ options_templates.update(
             "hires_insert_index": OptionInfo(True, "When the above option is enabled, automatically select the upscaled image").info("otherwise select the original image"),
             "use_old_hires_fix_width_height": OptionInfo(False, "For Hires. Fix, use Width/Height sliders to set the final resolution").info("disable <b>Upscale by</b> / <b>Resize to</b>"),
             "hires_fix_use_firstpass_conds": OptionInfo(False, "For Hires. Fix, calculate conds of Hires. pass using Extra Networks of the normal pass").info("<b>i.e.</b> do not reload LoRA for the Hires. pass"),
+            "hires_fix_resize_mode": OptionInfo("Just Resize", "Hires. Fix Resize Mode", gr.Radio, {"choices": ("Just Resize", "Crop and Resize")}).info("for when hires pass dimension is different from txt2img pass dimension").info('latent resize always uses "Just Resize"').needs_reload_ui(),
         },
     )
 )
