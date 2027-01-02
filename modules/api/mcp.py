@@ -97,6 +97,9 @@ def tool_definitions():
         sampler: str | None = Field(default=None, max_length=128)
         scheduler: str | None = Field(default=None, max_length=128)
 
+        shift: float | None = Field(default=None, gt=0, le=24, allow_inf_nan=False,
+                                   description="Sampling shift; omitted uses the selected image preset.")
+
     class EditArgs(ImageArgs):
         image: str = Field(max_length=MAX_REQUEST, description="Base64 image or an owned forge://media/... image reference.")
         mask: str | None = Field(default=None, max_length=MAX_REQUEST)
@@ -114,6 +117,7 @@ def tool_definitions():
         denoising: float = Field(default=1.0, ge=0, le=1, allow_inf_nan=False)
         refiner: str | None = Field(default=None, max_length=512, description="Exact installed checkpoint title for Wan expert switching.")
         switch_at: float = Field(default=0.5, gt=0, lt=1, allow_inf_nan=False)
+        switch_unit: Literal["steps", "sigma"] = Field(default="steps", description="Fraction of denoiser evaluations, or an absolute sigma threshold.")
         refiner_cfg: float = Field(default=0.0, ge=0, le=24, allow_inf_nan=False)
 
     class UpscaleArgs(Args):
@@ -151,6 +155,23 @@ def file_identity(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
+def open_media_fd(path):
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    return os.open(path, flags)
+
+
+def image_shift(opts, architecture, kind):
+    from modules_forge.presets import load_presets, use_shift
+    defaults, presets = load_presets(set(), log=False, legacy_options=opts.data)
+    preset = presets.get(getattr(opts, "forge_preset_name", ""))
+    if preset is None or preset.arch != architecture:
+        preset = defaults.get(architecture)
+    if preset is None or not (preset.shift or use_shift(architecture)):
+        return None
+    sampling = preset.i2i if kind == "edit_image" else preset.t2i
+    return sampling.shift
+
+
 @dataclass
 class Media:
     mime: str
@@ -163,8 +184,7 @@ class Media:
         if self.data is not None:
             return BytesIO(self.data)
         try:
-            flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
-            fd = os.open(self.path, flags)
+            fd = open_media_fd(self.path)
             try:
                 info = os.fstat(fd)
                 if not stat.S_ISREG(info.st_mode) or file_identity(info) != self.identity:
@@ -214,10 +234,18 @@ def video_media(filename, directory):
     try:
         root = Path(directory).resolve(strict=True)
         path = Path(filename).resolve(strict=True)
-        info = path.stat()
-        if (not path.is_relative_to(root) or path.suffix.lower() != ".mp4"
-                or not stat.S_ISREG(info.st_mode) or not info.st_size):
+        if not path.is_relative_to(root) or path.suffix.lower() != ".mp4":
             raise ValueError
+        fd = open_media_fd(path)
+        try:
+            # Use the same descriptor stat API for registration and retrieval.
+            # Windows Path.stat and os.fstat can report different timestamps.
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or not info.st_size
+                    or path.resolve(strict=True) != path):
+                raise ValueError
+        finally:
+            os.close(fd)
     except (OSError, ValueError, TypeError):
         raise AgentError("The video workflow did not publish an available MP4.") from None
     return Media("video/mp4", info.st_size, path=path, identity=file_identity(info))
@@ -409,7 +437,7 @@ class AgentJobs:
         if native is not None:
             if native.marker != "Ideogram4":
                 raise AgentError("No agent image adapter is registered for this native pipeline.")
-            if name != "generate_image" or args["negative_prompt"] or args["sampler"] or args["scheduler"]:
+            if name != "generate_image" or args["negative_prompt"] or args["sampler"] or args["scheduler"] or args["shift"] is not None:
                 raise AgentError("The native Ideogram tool supports text-to-image, not edit or custom sampler controls.")
             response = self.api.native_ideogram(native_models.IdeogramRequest(
                 task_id=job.task_id, prompt=args["prompt"], width=args["width"], height=args["height"],
@@ -423,6 +451,9 @@ class AgentJobs:
             payload["sampler_name"] = args["sampler"]
         if args["scheduler"]:
             payload["scheduler"] = args["scheduler"]
+        shift = args["shift"] if args["shift"] is not None else image_shift(opts, job.preset, name)
+        if shift is not None:
+            payload["distilled_cfg_scale"] = shift
         if name == "edit_image":
             payload.update(init_images=[args["image"]], mask=args["mask"], denoising_strength=args["denoising"])
             response = self.api.img2imgapi(models.StableDiffusionImg2ImgProcessingAPI(**payload))
@@ -470,7 +501,7 @@ class AgentJobs:
         from modules.shared import opts
 
         from modules.api.api import decode_base64_to_image
-        from modules.generation.video_generation import generate_wan
+        from modules.generation.video_generation import REFINER_NOT_APPLIED, generate_wan
         from modules.generation.video_workflow import TEXT_TO_VIDEO, IMAGE_TO_VIDEO
         from modules_forge import main_thread
         first = decode_base64_to_image(args["first"]).convert("RGB") if args["first"] else None
@@ -487,9 +518,12 @@ class AgentJobs:
                 steps=args["steps"], cfg=args["cfg"], shift=5.0 if args["shift"] is None else args["shift"],
                 seed=args["seed"], sampler=args["sampler"] or "Euler", scheduler=args["scheduler"] or "Simple",
                 denoising=args["denoising"], refiner=refiner, switch_at=args["switch_at"],
+                switch_unit=args["switch_unit"],
                 refiner_cfg=args["refiner_cfg"], save_frames=False, container="mp4",
                 crf=opts.video_crf, preset=opts.video_preset, profile=opts.video_profile)
             if not result or not result[0]:
+                if result and result[1] == REFINER_NOT_APPLIED:
+                    raise AgentError(REFINER_NOT_APPLIED)
                 raise AgentError("Wan produced no completed video. See the local log.")
             return [video_media(result[0], root)]
 

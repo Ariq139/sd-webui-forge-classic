@@ -260,6 +260,8 @@ class CFGDenoiser(torch.nn.Module):
         with record_region("forge::preview_snapshot"):
             sd_samplers_common.store_latent(denoised.detach().clone())
 
+        if self._refiner_pass and getattr(self.p, "_forge_refiner_required", False):
+            self.p._forge_refiner_evaluations += 1
         self.step += 1
 
         if self.classic_ddim_eps_estimation:

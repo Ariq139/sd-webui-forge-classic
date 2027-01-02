@@ -413,7 +413,9 @@ def apply_refiner(cfg_denoiser: "CFGDenoiser", x: torch.Tensor, sigma: torch.Ten
     if not (refiner_switch_at := cfg_denoiser.p.refiner_switch_at):
         return False
 
-    if opts.refiner_use_steps:
+    switch_unit = getattr(cfg_denoiser.p, "_forge_refiner_switch_unit", None)
+    use_steps = opts.refiner_use_steps if switch_unit is None else switch_unit == "steps"
+    if use_steps:
         if refiner_switch_at > cfg_denoiser.step / cfg_denoiser.total_steps:
             return False
     else:
@@ -434,6 +436,7 @@ def apply_refiner(cfg_denoiser: "CFGDenoiser", x: torch.Tensor, sigma: torch.Ten
 
     cfg_denoiser.p.extra_generation_params["Refiner"] = refiner_checkpoint_info.short_title
     cfg_denoiser.p.extra_generation_params["Refiner switch at"] = refiner_switch_at
+    cfg_denoiser.p.extra_generation_params["Refiner switch unit"] = "steps" if use_steps else "sigma"
     cfg_denoiser.clear_conditioning_cache()
 
     # Dedicated video jobs use the normal model reload path. The experimental
@@ -644,6 +647,9 @@ class Sampler:
         self.model_wrap_cfg.mask = p.mask if hasattr(p, "mask") else None
         self.model_wrap_cfg.nmask = p.nmask if hasattr(p, "nmask") else None
         self.model_wrap_cfg.step = 0
+        self.model_wrap_cfg._refiner_pass = False
+        if getattr(p, "_forge_refiner_required", False):
+            p._forge_refiner_evaluations = 0
         self.model_wrap_cfg.clear_conditioning_cache()
         self.model_wrap_cfg.image_cfg_scale = getattr(p, "image_cfg_scale", None)
         self.eta = p.eta if p.eta is not None else getattr(opts, self.eta_option_field, 0.0)

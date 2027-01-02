@@ -1630,6 +1630,12 @@ def _process_images_inner(p: StableDiffusionProcessing, conditioning_group: Opti
                 samples_ddim = ps.samples
                 del ps  # Do not retain this batch through the next sampling call.
 
+            if (getattr(p, "_forge_refiner_required", False)
+                    and not getattr(p, "_forge_refiner_evaluations", 0)
+                    and not (state.interrupted or state.skipped or state.stopping_generation)):
+                from modules.generation.video_generation import RefinerNotApplied, REFINER_NOT_APPLIED
+                raise RefinerNotApplied(REFINER_NOT_APPLIED)
+
             from modules.generation import video_output
             dedicated_output = _is_video and video_request is not None and video_output.direct_output_allowed(p)
 

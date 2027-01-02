@@ -109,7 +109,14 @@ def prepare_wan_conditioning(p):
 _VIDEO_CONDITIONING = {"wan": prepare_wan_conditioning}
 
 
-def _configure_refiner(p, refiner, switch_at, refiner_cfg):
+REFINER_NOT_APPLIED = "Requested Wan refiner did not run; check the switch unit and threshold."
+
+
+class RefinerNotApplied(RuntimeError):
+    pass
+
+
+def _configure_refiner(p, refiner, switch_at, refiner_cfg, switch_unit=None):
     """Use the ordinary full-checkpoint refiner, not in-place state swapping."""
     from modules import sd_models, sd_samplers_common
     if sd_samplers_common.ORIGINAL_CHECKPOINT is not None:
@@ -118,6 +125,11 @@ def _configure_refiner(p, refiner, switch_at, refiner_cfg):
         return
     if switch_at <= 0 or sd_models.get_closet_checkpoint_match(refiner) is None:
         raise ValueError("Choose an available refiner and a positive switch value.")
+    if switch_unit not in (None, "steps", "sigma"):
+        raise ValueError("Refiner switch unit must be steps or sigma.")
+    p._forge_refiner_switch_unit = switch_unit
+    p._forge_refiner_required = switch_unit is not None
+    p._forge_refiner_evaluations = 0
     p.refiner_checkpoint = refiner
     p.refiner_switch_at = switch_at
     p.refiner_cfg = None if refiner_cfg < 1 else refiner_cfg
@@ -126,7 +138,7 @@ def _configure_refiner(p, refiner, switch_at, refiner_cfg):
 def generate_wan(*, mode, first, last, prompt, negative_prompt, width, height,
                  frames, fps, steps, cfg, shift, seed, sampler, scheduler,
                  denoising, refiner, switch_at, refiner_cfg, save_frames,
-                 container, crf, preset, profile, _frame_sink=None):
+                 container, crf, preset, profile, _frame_sink=None, switch_unit=None):
     from modules import images, processing, shared, sd_samplers, sd_schedulers
     from modules_forge.native.native_validation import finite_number
     from modules_forge.native.native_requests import positive_integer
@@ -173,8 +185,11 @@ def generate_wan(*, mode, first, last, prompt, negative_prompt, width, height,
     p._forge_video_request = WanVideoRequest(mode, last, fps, bool(save_frames), container, crf, preset, profile, _frame_sink)
     try:
         with closing(p):
-            _configure_refiner(p, refiner, switch_at, refiner_cfg)
-            result = processing.process_images(p)
+            _configure_refiner(p, refiner, switch_at, refiner_cfg, switch_unit)
+            try:
+                result = processing.process_images(p)
+            except RefinerNotApplied:
+                return None, REFINER_NOT_APPLIED
             if not result.video_path:
                 return None, "No completed video. Generation was interrupted or produced no clip."
             return result.video_path, result.info
