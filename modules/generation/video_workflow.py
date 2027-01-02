@@ -30,8 +30,50 @@ VIDEO_PROFILES = {
 }
 
 
+# Nominal 16:9 base resolutions. Both dimensions are aligned to the
+# selected model rather than introducing a separate geometry convention.
+VIDEO_SETTING_PRESETS = {
+    "360p / 15 FPS": (640, 360, 15),
+    "360p / 24 FPS": (640, 360, 24),
+    "480p / 15 FPS": (854, 480, 15),
+    "480p / 16 FPS": (854, 480, 16),
+    "480p / 24 FPS": (854, 480, 24),
+    "720p / 24 FPS": (1280, 720, 24),
+    "720p / 30 FPS": (1280, 720, 30),
+    "1080p / 24 FPS": (1920, 1080, 24),
+    "1080p / 30 FPS": (1920, 1080, 30),
+}
+
+
 def video_profile(architecture):
     return VIDEO_PROFILES.get(architecture)
+
+
+def aligned_video_size(architecture, width, height):
+    profile = video_profile(architecture)
+    if profile is None:
+        raise ValueError("Select a supported video preset.")
+    multiple = profile.resolution_multiple
+    dimensions = []
+    for side in (width, height):
+        if (not isfinite(side) or not 64 <= side <= MAX_SAFE_INTEGER
+                or int(side) != side):
+            raise ValueError("Invalid video dimensions.")
+        aligned = max(64, round(side / multiple) * multiple)
+        if aligned > MAX_SAFE_INTEGER:
+            raise ValueError("Video dimensions cannot be represented exactly.")
+        dimensions.append(aligned)
+    return tuple(dimensions)
+
+
+def video_setting_preset(architecture, name, width, height, seconds):
+    """Keep clip duration and portrait/landscape orientation when applying."""
+    w, h, fps = VIDEO_SETTING_PRESETS[name]
+    if width < height:
+        w, h = h, w
+    w, h = aligned_video_size(architecture, w, h)
+    frames = frames_from_duration(architecture, seconds, fps)
+    return w, h, frames, fps, video_duration(architecture, frames, fps)
 
 
 def video_default_fps(architecture, options):

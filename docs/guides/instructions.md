@@ -228,3 +228,26 @@ The combined workflow notes and Neo-specific behavior were written by Codex for
 this fork. They are not upstream Forge documentation and may change as Neo
 changes. Model authors, licenses, and upstream Forge documentation remain the
 authoritative sources for downloads and baseline inference guidance.
+
+### Dedicated Video workspace
+
+With **Remember generation workspace on this browser** enabled, the Video
+tab restores prompts, resolution, FPS, effective clip duration, sampler,
+seed, Wan refiner/export controls, LTX performance/audio settings and
+progressive job IDs after preset hydration. Source images and arbitrary
+local component paths are not saved; reattach source images for a new
+I2V job. Resume still uses the progressive checkpoint's saved inputs.
+
+**Apply video preset** offers nominal 360p, 480p, 720p and 1080p
+resolution/FPS combinations. It keeps the current clip duration as closely
+as the selected model's frame lattice permits, preserves landscape or
+portrait orientation, and aligns both dimensions. For LTX 2x workflows
+the preset describes the base resolution before refinement. It does not
+change the selected checkpoint or sampler, or automatically submit a job.
+
+Completed clip history stores only opaque file recovery receipts. Use
+**Play** to reopen a restored clip. Receipts expire under the existing
+generation-result recovery lifetime and entry limit, and are lost on
+server restart; completed videos on disk remain intact. Deleted or
+replaced files are not restored. The workspace does not reconnect an
+in-flight ordinary Video job or store source frames as browser payloads.

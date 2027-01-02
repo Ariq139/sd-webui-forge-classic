@@ -513,12 +513,12 @@ function forgeWorkspaceStatusLabel(entry) {
 function forgeRenderWorkspaceChooser(refresh = false) {
     const store = forgeWorkspaceStore();
     const root = gradioApp();
-    for (const tab of ["txt2img", "img2img"]) {
-        // Place workspace management after the entire output panel, not
-        // above the main image or between it and the completed gallery.
-        const anchor = root.getElementById(tab + "_results_panel");
+    for (const tab of ["txt2img", "img2img", "video"]) {
+        // Keep the video chooser inside its results column so it does
+        // not add a third child to the resizable settings/results row.
+        const anchor = root.getElementById(tab === "video" ? "forge_video_workspace_anchor" : tab + "_results_panel");
         if (!anchor?.isConnected) continue;
-        const id = tab === "txt2img" ? "forge_workspace_chooser" : "forge_workspace_chooser_img2img";
+        const id = tab === "txt2img" ? "forge_workspace_chooser" : "forge_workspace_chooser_" + tab;
         let box = root.getElementById(id);
         if (box && !refresh) {
             if (box.previousElementSibling !== anchor) anchor.after(box);
@@ -562,7 +562,7 @@ function forgeRenderWorkspaceChooser(refresh = false) {
             list.append(row);
         }
         const note = document.createElement("p");
-        note.textContent = "Current workspace: " + store.id.slice(0, 8) + ". Workspaces are local to this browser profile. Clearing does not remove images saved on the server.";
+        note.textContent = "Current workspace: " + store.id.slice(0, 8) + ". Workspaces are local to this browser profile. Clearing does not remove images or videos saved on the server.";
         box.replaceChildren(summary, controls, note, list);
         if (box.previousElementSibling !== anchor) anchor.after(box);
     }
@@ -587,7 +587,7 @@ if (typeof window !== "undefined") {
 let forgeViewRestoring = false, forgeViewReady = false, forgeViewTimer = null;
 function forgeViewNodes() {
     const root = gradioApp();
-    return [root.getElementById("tabs"), root.getElementById("tab_txt2img"), root.getElementById("tab_img2img"), document.querySelector("gradio-app")];
+    return [root.getElementById("tabs"), root.getElementById("tab_txt2img"), root.getElementById("tab_img2img"), document.querySelector("gradio-app"), root.getElementById("tab_video")];
 }
 
 function forgeSaveView() {
@@ -774,7 +774,7 @@ function forgeEnsurePresetHydration() {
             },
             success(remounted) {
                 if (remounted) {
-                    for (const tab of ["txt2img", "img2img"]) {
+                    for (const tab of ["txt2img", "img2img", "video"]) {
                         const state = forgeDraftState(tab);
                         if (state.timer !== null) clearTimeout(state.timer);
                         if (state.waiting !== null) clearTimeout(state.waiting);
@@ -790,7 +790,7 @@ function forgeEnsurePresetHydration() {
             status(failed) {
                 // A timeout can fire without any Gradio DOM mutation.
                 if (typeof forgeSyncStartupIndicator === "function") forgeSyncStartupIndicator();
-                for (const tab of ["txt2img", "img2img"]) {
+                for (const tab of ["txt2img", "img2img", "video"]) {
                     const root = gradioApp();
                     if (failed && root.getElementById(tab + "_workspace_status")?.querySelector("[data-forge-init-retry]")) continue;
                     forgeWorkspaceDraftMessage(tab, failed
@@ -839,8 +839,16 @@ function forgePresetReady() {
     return !!gradioApp().querySelector("#forge_preset_hydrated [data-forge-preset-ready]");
 }
 
+function forgeVideoWorkspaceAvailable() {
+    const root = gradioApp();
+    const architecture = root.querySelector("#forge_preset_architecture [data-forge-architecture]")?.dataset.forgeArchitecture;
+    return !!root.getElementById("forge_video_controls") &&
+        typeof forgeVideoGeometry !== "undefined" && !!forgeVideoGeometry[architecture];
+}
+
 function forgeWorkspaceDraftReady(tab) {
-    return forgePresetReady() && (!forgeWorkspaceEnabled() || forgeDraftState(tab).ready);
+    return forgePresetReady() && (tab === "video" && !forgeVideoWorkspaceAvailable() ||
+        !forgeWorkspaceEnabled() || forgeDraftState(tab).ready);
 }
 
 const forgePendingDrafts = new Map();
@@ -875,7 +883,8 @@ onOptionsChanged(() => {
 });
 
 function forgeWorkspaceField(tab, key, value, immediate = false) {
-    if (!forgeWorkspaceEnabled() || !forgeDraftState(tab).ready || !forgeDraftValue(value)) return [];
+    if (!forgeWorkspaceEnabled() || !forgeDraftState(tab).ready || !forgeDraftValue(value) ||
+            tab === "video" && key !== "forge_video_history_refs" && !forgeVideoWorkspaceAvailable()) return [];
     let pending = forgePendingDrafts.get(tab);
     if (!pending) {
         pending = {store: forgeWorkspaceStore(), fields: new Map(), timer: null};
@@ -905,7 +914,7 @@ function forgeWorkspaceDraftRequest(tab) {
 function forgeWorkspaceDraftMessage(tab, message) {
     // Draft completion/cancellation may not mutate a mounted gallery.
     if (typeof forgeSyncStartupIndicator === "function") forgeSyncStartupIndicator();
-    const root = gradioApp(), anchor = root.getElementById(tab + "_gallery_container");
+    const root = gradioApp(), anchor = root.getElementById(tab === "video" ? "forge_video_status" : tab + "_gallery_container");
     if (!anchor) return;
     let status = root.getElementById(tab + "_workspace_status");
     if (!message) { status?.remove(); return; }
@@ -926,6 +935,7 @@ function forgeWorkspaceDraftDone(tab, nonce) {
     state.timer = null;
     state.restoring = false;
     state.ready = true;
+    if (tab === "video" && typeof forgeVideoLengthBasis !== "undefined") forgeVideoLengthBasis = "frames";
     forgeWorkspaceDraftMessage(tab, "");
     return [];
 }
@@ -939,6 +949,7 @@ function forgeWorkspaceApply(tab, raw, count) {
     let payload;
     try { payload = JSON.parse(raw); } catch (_) { return skip(); }
     if (!forgeWorkspaceEnabled() || !forgePresetReady() || !state.restoring ||
+            tab === "video" && !forgeVideoWorkspaceAvailable() ||
             state.nonce !== payload?.nonce || !Array.isArray(payload.values) ||
             payload.values.length !== count) return skip();
     const nonce = state.nonce;
@@ -951,7 +962,7 @@ function forgeWorkspaceApply(tab, raw, count) {
 
 function forgeCancelDraft(tab, message) {
     const state = forgeDraftState(tab);
-    if (state.ready || !forgePresetReady()) return;
+    if (state.ready || !forgePresetReady() || tab === "video" && !state.restoring && !forgeVideoWorkspaceAvailable()) return;
     if (state.timer !== null) clearTimeout(state.timer);
     if (state.waiting !== null) clearTimeout(state.waiting);
     state.timer = state.waiting = null;
@@ -963,7 +974,7 @@ function forgeCancelDraft(tab, message) {
 
 function forgeRestoreDraft(tab) {
     const state = forgeDraftState(tab);
-    if (state.ready || state.restoring) return;
+    if (state.ready || state.restoring || tab === "video" && !forgeVideoWorkspaceAvailable()) return;
     // Native preset hydration updates component ranges and choices in the
     // Gradio session. Never unlock editing or generation before its marker.
     if (!forgeEnsurePresetHydration()) return;
@@ -992,8 +1003,9 @@ if (typeof document !== "undefined") {
     const generationInputs = {
         txt2img: "#txt2img_settings, #txt2img_prompt, #txt2img_neg_prompt",
         img2img: "#img2img_settings, #img2img_prompt, #img2img_neg_prompt",
+        video: "#forge_video_settings",
     };
-    const generateControls = "#txt2img_generate, #img2img_generate, #txt2img_upscale";
+    const generateControls = "#txt2img_generate, #img2img_generate, #txt2img_upscale, #forge_video_generate, #forge_video_resume";
     const pathMatches = (event, selector) => event.composedPath().some(node => node?.matches?.(selector));
     // Protect keyboard and accessibility interactions as well as pointer
     // clicks while startup's native Gradio output can still replace values.
@@ -1019,11 +1031,21 @@ if (typeof document !== "undefined") {
                     return;
                 }
             }
+            if (generating && pathMatches(event, "#forge_video_generate, #forge_video_resume") &&
+                    !forgeWorkspaceDraftReady("video")) {
+                if (event.cancelable) event.preventDefault();
+                event.stopImmediatePropagation();
+                forgeRestoreDraft("video");
+                return;
+            }
             // A real edit or preset selection invalidates the restore epoch.
             // Do not treat scrolling, focus or a Generate click as an edit.
             if (!generating && (presetCommit || (["click", "beforeinput", "input", "change"].includes(type) &&
                     (type !== "click" || pathMatches(event, "button, input[type=checkbox], input[type=radio], input[type=range], select, [role=option], [role=combobox], [role=checkbox], [role=slider]"))))) {
                 for (const tab of preset ? Object.keys(generationInputs) : tabs) {
+                    // Selecting the first video preset must not consume a
+                    // draft that was deferred while an image preset was active.
+                    if (preset && tab === "video" && !forgeDraftState(tab).restoring) continue;
                     forgeCancelDraft(tab, "Saved settings restore canceled by user input. Check the displayed fields before generating.");
                 }
             }
@@ -1034,9 +1056,9 @@ if (typeof document !== "undefined") {
     document.addEventListener("input", event => {
         const target = event.target;
         if (!(target instanceof HTMLTextAreaElement)) return;
-        const field = target.closest("#txt2img_prompt, #txt2img_neg_prompt, #img2img_prompt, #img2img_neg_prompt, #hires_prompt, #hires_neg_prompt");
+        const field = target.closest("#txt2img_prompt, #txt2img_neg_prompt, #img2img_prompt, #img2img_neg_prompt, #hires_prompt, #hires_neg_prompt, #forge_video_prompt, #forge_video_negative");
         if (!field) return;
-        const tab = field.id.startsWith("img2img_") ? "img2img" : "txt2img";
+        const tab = field.id.startsWith("forge_video_") ? "video" : field.id.startsWith("img2img_") ? "img2img" : "txt2img";
         forgeWorkspaceField(tab, field.id, target.value, true);
     }, true);
 }

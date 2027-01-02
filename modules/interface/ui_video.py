@@ -1,6 +1,8 @@
 """Unified, preset-aware video generation page. Uses the existing GPU queue."""
 import json
 import html
+import os
+import re
 from uuid import uuid4
 
 import gradio as gr
@@ -8,7 +10,8 @@ import gradio as gr
 from modules.generation.video_workflow import (
     IMAGE_TO_VIDEO, TEXT_TO_VIDEO, align_video_frames, frames_from_duration,
     select_video_inputs, validate_video_frames, video_duration, video_fps, video_geometry,
-    video_profile, video_default_fps,
+    video_profile, video_default_fps, aligned_video_size, video_setting_preset,
+    VIDEO_SETTING_PRESETS,
 )
 
 _fields = {}
@@ -97,6 +100,43 @@ def _assert_preset(raw):
     return architecture
 
 
+def _history_entries(raw):
+    from modules.interface.ui_result_recovery import recover_video
+    try:
+        tokens = json.loads(raw) if isinstance(raw, str) and len(raw) <= 4096 else []
+    except (ValueError, TypeError):
+        tokens = []
+    if not isinstance(tokens, list):
+        return []
+    entries = []
+    for token in dict.fromkeys(value for value in tokens[:32]
+                               if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{32}", value)):
+        path = recover_video(token)
+        if path is not None:
+            entries.append((token, path))
+    return entries
+
+
+def _history_update(entries):
+    return gr.update(choices=[(os.path.basename(path), token) for token, path in entries],
+                     value=entries[0][0] if entries else None)
+
+
+def _apply_settings_preset(name, raw, width, height, frames, fps):
+    if name not in VIDEO_SETTING_PRESETS:
+        return (gr.skip(),) * 7
+    try:
+        architecture = _architecture(raw)
+        seconds = video_duration(architecture, align_video_frames(architecture, frames), fps)
+        width, height, frames, fps, duration = video_setting_preset(
+            architecture, name, width, height, seconds)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise gr.Error(str(error)) from None
+    # The selector is an action; the actual dimensions/FPS are the saved
+    # settings. The user can apply the same preset again after manual edits.
+    return width, height, frames, fps, duration, _summary(architecture, frames, fps), gr.update(value="Custom")
+
+
 def _source_size(first, last, mode, raw):
     if mode != IMAGE_TO_VIDEO:
         return gr.skip(), gr.skip()
@@ -133,7 +173,11 @@ def create_ui():
         session = gr.State(value=lambda: uuid4().hex)
         config = gr.Textbox(value="", visible=False)
         basis = gr.Textbox(value="frames", visible=False)
-        history_paths = gr.State([])
+        # Keep only opaque server-issued receipts in the browser. Never
+        # restore raw paths or media payloads from a workspace draft.
+        history_refs = gr.Textbox(value="[]", elem_id="forge_video_history_refs",
+                                  elem_classes=["forge-workspace-hidden"])
+        history_refs.do_not_save_to_config = True
         guide = gr.Markdown("Select a video preset and checkpoint above.", elem_classes=["forge-video-guide"])
         with gr.Group(visible=False, elem_id="forge_video_controls") as body:
             with ResizeHandleRow(equal_height=False, elem_id="forge_video_split"):
@@ -161,6 +205,10 @@ def create_ui():
                                                     tooltip="Match the source image to the selected model's resolution alignment.")
                     with gr.Group(elem_classes=["forge-video-section"]):
                         gr.Markdown("**Resolution & length**", elem_classes=["forge-section-title"])
+                        settings_preset = gr.Dropdown(choices=["Custom", *VIDEO_SETTING_PRESETS], value="Custom",
+                                                      label="Apply video preset", interactive=True,
+                                                      info="Approximate 16:9 base resolution and FPS; keeps clip duration and portrait/landscape orientation. Dimensions and frames align to the model. LTX 2x workflows double the base size.")
+                        settings_preset.do_not_save_to_config = True
                         with FormRow(variant="compact"):
                             width = gr.Number(label="Width", value=768, minimum=64, step=16, precision=0)
                             height = gr.Number(label="Height", value=512, minimum=64, step=16, precision=0)
@@ -254,7 +302,8 @@ def create_ui():
                                                    info="Keep this ID to resume with the original settings and source images.")
                         with gr.Row(elem_classes=["forge-workflow-actions"]):
                             new_job = gr.Button("New ID", size="sm", tooltip="Create a new job identifier")
-                            resume_job = gr.Button("Resume", size="sm", tooltip="Resume the saved job using its original settings")
+                            resume_job = gr.Button("Resume", size="sm", elem_id="forge_video_resume",
+                                                   tooltip="Resume the saved job using its original settings")
                             discard = gr.Button("Discard", size="sm", tooltip="Delete saved section history, not completed videos")
                         gr.Markdown("Select the original model before resuming. Discard removes scratch data only. LTX section audio may contain discontinuities.", elem_classes=["forge-video-note"])
                 with gr.Column(scale=1, min_width=280, variant="compact", elem_id="forge_video_results"):
@@ -266,9 +315,17 @@ def create_ui():
                         player = gr.Video(label="Generated video", autoplay=opts.video_player_auto,
                                           include_audio=True, elem_id="forge_video_player")
                         status = gr.HTML(value="<p>Ready to generate.</p>", elem_id="forge_video_status")
-                        history = gr.Dropdown(label="Completed clips", choices=[], interactive=True,
-                                              info="Clips from this session. Select one to play or download.")
-                    gr.Markdown("The last completed clip stays visible on interruption or failure.", elem_classes=["forge-video-note"])
+                        with FormRow(variant="compact"):
+                            # Nonce-guarded browser restoration updates choices locally.
+                            # The Python replay callback validates receipt membership
+                            # and file identity instead of trusting the dropdown schema.
+                            history = gr.Dropdown(label="Completed clips", choices=[], interactive=True,
+                                                  allow_custom_value=True,
+                                                  info="Workspace history while recovery receipts remain valid.")
+                            play_history = gr.Button("Play", size="sm", tooltip="Open the selected saved clip")
+                        history.do_not_save_to_config = True
+                    gr.Markdown("The last completed clip stays visible on interruption or failure. Source images are not stored in browser workspaces.",
+                                elem_classes=["forge-video-note"], elem_id="forge_video_workspace_anchor")
 
         _fields.update(config=config, guide=guide, body=body, wan=wan_group, ltx=ltx_group,
                        wan_output=wan_output, last=last, width=width, height=height, frames=frames,
@@ -281,6 +338,8 @@ def create_ui():
         mode.change(lambda value: gr.update(visible=value == IMAGE_TO_VIDEO),
                     inputs=[mode], outputs=[endpoints], **events)
         source_size.click(_source_size, inputs=[first, last, mode, config], outputs=[width, height], **events)
+        settings_preset.input(_apply_settings_preset, inputs=[settings_preset, config, width, height, frames, fps],
+                              outputs=[width, height, frames, fps, duration, summary, settings_preset], **events)
         length_inputs = [config, frames, duration, fps]
         for control, authority in ((duration, "duration"), (frames, "frames"), (fps, "frames")):
             control.input(fn=None, js=f"(raw, f, d, fps) => forgeVideoLengthInput(raw, f, d, fps, {json.dumps(authority)})",
@@ -288,9 +347,14 @@ def create_ui():
             control.submit(fn=None, js=f"(raw, f, d, fps) => forgeVideoLengthCommit(raw, f, d, fps, {json.dumps(authority)})",
                     inputs=length_inputs, outputs=[frames, duration, summary], **events)
 
-        def play_completed(path, paths):
-            return path if path in (paths or []) else gr.skip()
-        history.input(play_completed, inputs=[history, history_paths], outputs=[player], **events)
+        def play_completed(token, raw):
+            path = next((path for key, path in _history_entries(raw) if key == token), None)
+            if path is None:
+                gr.Warning("This clip's recovery receipt expired or the saved file changed. Check your output folder.")
+                return gr.skip()
+            return path
+        history.input(play_completed, inputs=[history, history_refs], outputs=[player], **events)
+        play_history.click(play_completed, inputs=[history, history_refs], outputs=[player], **events)
 
         core = [mode, first, last, prompt, negative, width, height, frames, fps, steps, cfg, seed]
         wan_controls = [shift, sampler, scheduler, denoise, refiner, switch_at, refiner_cfg,
@@ -299,7 +363,7 @@ def create_ui():
                         stg, modality, audio_cfg, audio_stg, audio_modality, rescale, blocks,
                         include_audio, cross, workflow, quantization, upsampler, refine_lora]
 
-        def result_updates(result, paths, identifier=None):
+        def result_updates(result, refs, identifier=None):
             if result is None:
                 message = main_thread.last_exception or "Video generation failed."
                 if identifier:
@@ -309,11 +373,17 @@ def create_ui():
             status_html = "<p>" + html.escape(str(message)).replace("\n", "<br>") + "</p>"
             if not path:
                 return gr.skip(), gr.skip(), gr.skip(), status_html
-            from os.path import basename
-            paths = [path, *(value for value in (paths or []) if value != path)]
-            return path, gr.update(choices=[(basename(value), value) for value in paths], value=path), paths, status_html
+            from modules.interface.ui_result_recovery import remember_video, recovery_ttl
+            token = remember_video(path, ttl=recovery_ttl(opts.forge_recovery_minutes))
+            entries = [(key, value) for key, value in _history_entries(refs) if value != os.path.realpath(path)]
+            if token is not None:
+                entries.insert(0, (token, os.path.realpath(path)))
+            entries = entries[:32]
+            return path, _history_update(entries), json.dumps([key for key, _ in entries]), status_html
 
-        def run_page(session_id, raw, authority, seconds, paths, progressive_mode, section_size, identifier, *values):
+        def run_page(session_id, raw, authority, seconds, refs, progressive_mode, section_size, identifier, *values):
+            if raw == "forge-workspace-no-submit" or session_id == "forge-workspace-no-submit":
+                return (gr.skip(),) * 4
             architecture = _assert_preset(raw)
             (mode, first, last, prompt, negative, width, height, frames, fps, steps, cfg, seed) = values[:len(core)]
             profile = video_profile(architecture)
@@ -400,9 +470,11 @@ def create_ui():
 
             with owner.active(session_id):
                 result = main_thread.run_and_wait_result(work)
-                return result_updates(result, paths, identifier if new is not None else None)
+                return result_updates(result, refs, identifier if new is not None else None)
 
-        def resume_page(session_id, raw, identifier, paths):
+        def resume_page(session_id, raw, identifier, refs):
+            if raw == "forge-workspace-no-submit" or session_id == "forge-workspace-no-submit":
+                return (gr.skip(),) * 4
             _assert_preset(raw)
             from modules.video.progressive.resume import job_id
             identifier = job_id(identifier)
@@ -411,7 +483,7 @@ def create_ui():
                 from modules.video.progressive.jobs import run_job
                 return run_job(identifier, raw)
             with owner.active(session_id):
-                return result_updates(main_thread.run_and_wait_result(work), paths, identifier)
+                return result_updates(main_thread.run_and_wait_result(work), refs, identifier)
 
         def discard_checkpoint(identifier):
             if not identifier:
@@ -424,20 +496,98 @@ def create_ui():
 
         new_job.click(lambda: uuid4().hex, outputs=[job_identifier], **events)
         resume_job.click(wrap_gradio_gpu_call(resume_page, extra_outputs=[gr.skip(), gr.skip(), gr.skip()]),
-                         inputs=[session, config, job_identifier, history_paths],
-                         outputs=[player, history, history_paths, status], api_name=False)
+                         inputs=[session, config, job_identifier, history_refs],
+                         outputs=[player, history, history_refs, status], js="(...args) => forgeVideoResumeArgs(args.slice(0, 4))",
+                         api_name=False)
         discard.click(discard_checkpoint, inputs=[job_identifier], outputs=[status],
                       js="(id) => [id && confirm('Discard the saved request and all section history? Completed movies will not be deleted.') ? id : '']",
                       **events)
 
         # Main entry owns selection; the shared worker owns generation.
         wrapped = wrap_gradio_gpu_call(run_page, extra_outputs=[gr.skip(), gr.skip(), gr.skip()])
-        inputs = [session, config, basis, duration, history_paths, progressive, section_frames, job_identifier,
+        inputs = [session, config, basis, duration, history_refs, progressive, section_frames, job_identifier,
                   *core, *wan_controls, *ltx_controls]
+
+        # Paths (upsampler/LoRA), source images, global model selection and
+        # file outputs are not draft fields. Stable keys don't depend on
+        # label wording or Gradio's component IDs.
+        from modules.interface.ui_workspace import register_workspace
+        video_fields = {
+            "mode": mode, "prompt": prompt, "negative": negative, "width": width, "height": height,
+            "frames": frames, "duration": duration, "fps": fps, "basis": basis,
+            "steps": steps, "cfg": cfg, "seed": seed,
+            "shift": shift, "sampler": sampler, "scheduler": scheduler, "denoise": denoise,
+            "refiner": refiner, "switch_at": switch_at, "refiner_cfg": refiner_cfg,
+            "save_frames": save_frames, "container": container, "crf": crf, "encoding": encoding,
+            "profile": profile, "offload": offload, "attention": attention, "precision": precision,
+            "auto_tile": auto_tile, "tile": tile, "prompt_cache": prompt_cache, "compile": compile_enabled,
+            "stg": stg, "modality": modality, "audio_cfg": audio_cfg, "audio_stg": audio_stg,
+            "audio_modality": audio_modality, "rescale": rescale, "blocks": blocks,
+            "include_audio": include_audio, "cross": cross, "workflow": workflow, "quantization": quantization,
+            "progressive": progressive, "section_frames": section_frames, "progressive_job": job_identifier,
+            "history_refs": history_refs,
+        }
+        video_fields = {"forge_video_" + key: component for key, component in video_fields.items()}
+
+        def prepare_workspace(restored, raw, current_mode, w, h, count, seconds, rate,
+                              progressive_enabled, automatic_tile, section_size):
+            architecture = _architecture(raw)
+            profile = video_profile(architecture)
+
+            def effective(name, default):
+                value = restored["forge_video_" + name]
+                return default if isinstance(value, dict) else value
+
+            def put(name, value):
+                restored["forge_video_" + name] = value
+
+            def fallback(fn, value, default):
+                try:
+                    return fn(value)
+                except (TypeError, ValueError, OverflowError):
+                    return fn(default)
+
+            w, h = effective("width", w), effective("height", h)
+            try:
+                w, h = aligned_video_size(architecture, w, h)
+            except (TypeError, ValueError, OverflowError):
+                w, h = aligned_video_size(architecture, 768, 512)
+            count = fallback(lambda value: align_video_frames(architecture, value),
+                             effective("frames", count), profile.default_frames)
+            rate = fallback(lambda value: video_fps(architecture, value),
+                            effective("fps", rate), profile.default_fps)
+            if effective("basis", "frames") == "duration":
+                count = fallback(lambda value: frames_from_duration(architecture, value, rate),
+                                 effective("duration", seconds), count / rate)
+            put("basis", "frames")
+            for key, value in (("width", w), ("height", h), ("frames", count), ("fps", rate),
+                               ("duration", video_duration(architecture, count, rate))):
+                put(key, value)
+            enabled = effective("progressive", progressive_enabled)
+            automatic = effective("auto_tile", automatic_tile)
+            section_size = fallback(lambda value: align_video_frames(architecture, value),
+                                    effective("section_frames", section_size), 33)
+            # Restore the value and interaction state together.
+            put("section_frames", gr.update(value=section_size, interactive=enabled))
+            put("tile", gr.update(interactive=not automatic, **(
+                {"value": restored["forge_video_tile"]} if type(restored["forge_video_tile"]) is bool else {})))
+            identifier = effective("progressive_job", "")
+            if not isinstance(identifier, str) or re.fullmatch(r"[0-9a-f]{32}", identifier) is None:
+                put("progressive_job", gr.skip())
+            entries = _history_entries(effective("history_refs", "[]"))
+            put("history_refs", json.dumps([key for key, _ in entries]))
+            return (gr.update(visible=effective("mode", current_mode) == IMAGE_TO_VIDEO),
+                    _summary(architecture, count, rate), _history_update(entries))
+
+        workspace_dummy = gr.Textbox(visible=False)
+        workspace_positions = register_workspace(
+            "video", inputs, workspace_dummy, named_fields=video_fields, restore_inactive=True,
+            restore_context=[config, mode, width, height, frames, duration, fps, progressive, auto_tile, section_frames],
+            restore_outputs=[endpoints, summary, history], prepare_restore=prepare_workspace)
         positions = {name: inputs.index(component) for name, component in
                      (("basis", basis), ("duration", duration), ("frames", frames), ("fps", fps))}
-        generate.click(wrapped, inputs=inputs, outputs=[player, history, history_paths, status],
-                       js=f"(...args) => forgeVideoSubmitArgs(args.slice(0, {len(inputs)}), {json.dumps(positions)})",
+        generate.click(wrapped, inputs=inputs, outputs=[player, history, history_refs, status],
+                       js=f"(...args) => forgeVideoSubmitArgs(args.slice(0, {len(inputs)}), {json.dumps(positions)}, {json.dumps(workspace_positions)})",
                        api_name=False)
         interrupt.click(lambda token: owner.interrupt(token, shared.state.interrupt),
                         inputs=[session], outputs=[], **events)

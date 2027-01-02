@@ -792,7 +792,8 @@ function forgeSyncStartupIndicator() {
     const presetFailed = !!root.querySelector("#forge_preset_hydrated [data-forge-preset-error]") ||
         (typeof forgePresetStartup !== "undefined" && !!forgePresetStartup?.failed);
     const current = get_uiCurrentTabContent()?.id;
-    const tab = current === "tab_txt2img" ? "txt2img" : current === "tab_img2img" ? "img2img" : null;
+    const tab = current === "tab_txt2img" ? "txt2img" : current === "tab_img2img" ? "img2img" :
+        current === "tab_video" ? "video" : null;
     // Do not keep the banner open for a hidden generation tab or claim
     // readiness before the visible generation tab has restored its draft.
     const draftReady = !tab || (typeof forgeWorkspaceDraftReady === "function" && forgeWorkspaceDraftReady(tab));
@@ -846,6 +847,9 @@ function restoreProgressAfterPageResume(reload = false) {
         gallery.resume();
         showRestoreProgressButton(tab, !!controller.record);
     }
+    // Video drafts use the same hydration/nonce guard without attaching
+    // image-gallery recovery controllers to a different media contract.
+    forgeRestoreDraft("video");
     forgeRestoreView();
     forgeRenderWorkspaceChooser();
     forgeSyncStartupIndicator();
@@ -860,7 +864,8 @@ function reconcileRecoveryMounts() {
     forgeSyncStartupIndicator();
     if (!recoveryOptionsReady || recoveryMountTimer !== null) return;
     const root = gradioApp();
-    if (["txt2img", "img2img"].every(tab => recoveryMounts[tab] && recoveryMounts[tab] === root.getElementById(tab + "_gallery_container") && forgeWorkspaceDraftReady(tab))) return;
+    if (["txt2img", "img2img"].every(tab => recoveryMounts[tab] && recoveryMounts[tab] === root.getElementById(tab + "_gallery_container") && forgeWorkspaceDraftReady(tab)) &&
+            forgeWorkspaceDraftReady("video")) return;
     recoveryMountTimer = setTimeout(() => {
         recoveryMountTimer = null;
         restoreProgressAfterPageResume();

@@ -86,7 +86,7 @@ def validated_value(component, value):
     return _INVALID
 
 
-def restore_fields(raw, fields, session=None):
+def restore_fields(raw, fields, session=None, *, restore_inactive=False):
     data = {}
     nonce = ""
     if isinstance(raw, str) and len(raw.encode("utf-8")) <= MAX_DRAFT:
@@ -104,7 +104,9 @@ def restore_fields(raw, fields, session=None):
                 # Gradio 5.29 stores preset-updated component definitions in
                 # SessionState, not necessarily the original component object.
                 component = session[component._id]
-                if not isinstance(component, _ALLOWED_TYPES) or getattr(component, "interactive", None) is False or getattr(component, "visible", True) is False:
+                if (not isinstance(component, _ALLOWED_TYPES)
+                        or not restore_inactive and (getattr(component, "interactive", None) is False
+                                                     or getattr(component, "visible", True) is False)):
                     output.append(gr.skip())
                     continue
             value = validated_value(component, data[key]) if key in data else _INVALID
@@ -114,9 +116,20 @@ def restore_fields(raw, fields, session=None):
     return (*output, nonce if isinstance(nonce, str) and len(nonce) <= 64 else "")
 
 
-def register_workspace(tab, inputs, dummy):
-    """Native change events capture raw Gradio values; restore never runs GPU."""
-    fields, positions = select_fields(tab, inputs)
+def register_workspace(tab, inputs, dummy, *, named_fields=None, restore_inactive=False,
+                       restore_context=(), restore_outputs=(), prepare_restore=None):
+    """Capture an audited draft; optional derived outputs share its restore nonce.
+
+    Explicit named fields are supplied by native pages with different geometry.
+    The existing image-tab allowlists and validation remain the default.
+    """
+    if named_fields is None:
+        fields, positions = select_fields(tab, inputs)
+    else:
+        fields = {key: component for key, component in named_fields.items()
+                  if isinstance(component, _ALLOWED_TYPES)}
+        positions = [(index, key) for index, component in enumerate(inputs)
+                     for key, field in fields.items() if component is field]
     if not fields:
         return []
     for key, component in fields.items():
@@ -128,22 +141,32 @@ def register_workspace(tab, inputs, dummy):
                         elem_classes=["forge-workspace-hidden"])
     validated = gr.Textbox(visible=False)
     root = Context.root_block
+    outputs = [*fields.values(), *restore_outputs]
 
-    def validate_draft(raw, request: gr.Request):
+    def validate_draft(raw, request: gr.Request, *context):
         # Only this browser session's live schema is valid for restoration.
         if not request.session_hash or root is None:
-            return json.dumps({"nonce": "", "values": [gr.skip() for _ in fields]})
+            return json.dumps({"nonce": "", "values": [gr.skip() for _ in outputs]})
         session = root.state_holder[request.session_hash]
-        *values, nonce = restore_fields(raw, fields, session)
+        *values, nonce = restore_fields(raw, fields, session, restore_inactive=restore_inactive)
+        if prepare_restore is not None:
+            try:
+                restored = dict(zip(fields, values))
+                extra = prepare_restore(restored, *context)
+                values = [*(restored[key] for key in fields), *extra]
+                if len(values) != len(outputs):
+                    raise ValueError("Invalid workspace restore output count")
+            except (ValueError, TypeError, OverflowError, OSError):
+                values = [gr.skip() for _ in outputs]
         return json.dumps({"nonce": nonce, "values": values})
 
     restore.click(
         fn = validate_draft,
-        js=f"() => [forgeWorkspaceDraftRequest({json.dumps(tab)})]",
-        inputs = [dummy], outputs=[validated], queue=False,
+        js=f"(...args) => [forgeWorkspaceDraftRequest({json.dumps(tab)}), ...args.slice(1)]",
+        inputs = [dummy, *restore_context], outputs=[validated], queue=False,
         show_progress=False, api_name=False, trigger_mode="once",
     ).then(
-        fn=None, js=f"(payload) => forgeWorkspaceApply({json.dumps(tab)}, payload, {len(fields)})",
-        inputs = [validated], outputs=list(fields.values()), queue=False, show_progress=False, api_name=False,
+        fn=None, js=f"(payload) => forgeWorkspaceApply({json.dumps(tab)}, payload, {len(outputs)})",
+        inputs = [validated], outputs=outputs, queue=False, show_progress=False, api_name=False,
     )
     return positions

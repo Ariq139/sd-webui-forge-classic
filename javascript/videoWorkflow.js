@@ -25,12 +25,14 @@ function forgeVideoLengthUpdate(raw, frames, duration, fps, basis) {
 
 function forgeVideoLengthInput(raw, frames, duration, fps, basis) {
     forgeVideoLengthBasis = basis;
+    forgeWorkspaceField("video", "forge_video_basis", basis);
     const result = forgeVideoLengthUpdate(raw, frames, duration, fps, basis);
     return basis === "duration" ? [result[0], result[2]] : [result[1], result[2]];
 }
 
 function forgeVideoLengthCommit(raw, frames, duration, fps, basis) {
     forgeVideoLengthBasis = basis;
+    forgeWorkspaceField("video", "forge_video_basis", basis);
     return forgeVideoLengthUpdate(raw, frames, duration, fps, basis);
 }
 
@@ -43,7 +45,23 @@ document.addEventListener("input", event => {
     else if (ids.includes("forge_video_frames") || ids.includes("forge_video_fps")) forgeVideoLengthBasis = "frames";
 }, true);
 
-function forgeVideoSubmitArgs(args, positions) {
+function forgeVideoCanSubmit(args) {
+    if (!forgeWorkspaceDraftReady("video") || forgeWorkspaceStore().isRevoked()) {
+        // State inputs are server-owned; the config textbox carries the
+        // no-submit marker through Gradio's actual Python input contract.
+        args[1] = "forge-workspace-no-submit";
+        return false;
+    }
+    return true;
+}
+
+function forgeVideoResumeArgs(args) {
+    if (forgeVideoCanSubmit(args)) forgeWorkspaceField("video", "forge_video_progressive_job", args[2], true);
+    return args;
+}
+
+function forgeVideoSubmitArgs(args, positions, workspacePositions) {
+    if (!forgeVideoCanSubmit(args)) return args;
     const read = (id, fallback) => {
         const field = gradioApp().getElementById(id)?.querySelector("input");
         return field ? (field.value.trim() === "" ? null : Number(field.value)) : fallback;
@@ -51,5 +69,6 @@ function forgeVideoSubmitArgs(args, positions) {
     args[positions.basis] = forgeVideoLengthBasis;
     for (const name of ["duration", "frames", "fps"])
         args[positions[name]] = read("forge_video_" + name, args[positions[name]]);
+    if (workspacePositions) forgeWorkspaceSubmitted("video", workspacePositions, args);
     return args;
 }

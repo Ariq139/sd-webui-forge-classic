@@ -2745,7 +2745,8 @@ div.xyz_entries button.secondary {
     #setting_sd_model_checkpoint, #setting_sd_modules, #forge_refresh_checkpoint,
     #forge_ui_dtype, #forge_vram_mode, #txt2img_settings, #img2img_settings,
     #txt2img_prompt, #txt2img_neg_prompt, #img2img_prompt, #img2img_neg_prompt,
-    #txt2img_generate, #img2img_generate, #txt2img_upscale
+    #txt2img_generate, #img2img_generate, #txt2img_upscale,
+    #forge_video_settings, #forge_video_generate, #forge_video_resume
 ) { pointer-events: none; }
 .gradio-container:not(:has(#forge_preset_hydrated [data-forge-preset-ready])) #forge_ui_preset [role="option"] { cursor: wait; }
 

@@ -323,3 +323,57 @@ class ResultCache:
 
 
 results = ResultCache()
+
+
+# Video histories retain only server-issued file receipts. The browser never
+# supplies a filesystem path to replay. As with image recovery, these
+# capabilities expire and are invalidated by a server restart.
+_VIDEO_HISTORY_LIMIT = 256
+_video_history = OrderedDict()
+_video_history_lock = RLock()
+
+
+def _prune_video_history():
+    now = monotonic()
+    for token, (_, expires) in tuple(_video_history.items()):
+        if expires <= now:
+            _video_history.pop(token, None)
+
+
+def remember_video(path, *, ttl):
+    try:
+        path = os.path.realpath(os.fspath(path))
+        info = os.stat(path)
+        if (os.path.splitext(path)[1].lower() not in (".mp4", ".mkv")
+                or not stat.S_ISREG(info.st_mode) or info.st_size <= 0):
+            return None
+        saved = SavedImage(path, info.st_size, info.st_mtime_ns,
+                           device=info.st_dev, inode=info.st_ino)
+    except (OSError, TypeError, ValueError):
+        return None
+    with _video_history_lock:
+        _prune_video_history()
+        while len(_video_history) >= _VIDEO_HISTORY_LIMIT:
+            _video_history.popitem(last=False)
+        token = token_hex(16)
+        _video_history[token] = saved, monotonic() + ttl
+        return token
+
+
+def recover_video(token):
+    if not isinstance(token, str) or re.fullmatch(r"[0-9a-f]{32}", token) is None:
+        return None
+    with _video_history_lock:
+        _prune_video_history()
+        entry = _video_history.get(token)
+    if entry is None:
+        return None
+    saved = entry[0]
+    try:
+        if (os.path.realpath(saved.path) == saved.path
+                and stat.S_ISREG(os.stat(saved.path).st_mode) and saved.unchanged()):
+            return saved.path
+    except OSError:
+        pass
+    return None
+
