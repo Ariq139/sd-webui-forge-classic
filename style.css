@@ -2850,12 +2850,44 @@ div.xyz_entries button.secondary {
     [id^="img2img_copy_to_"] > * { flex: 1 1 42% !important; min-width: 0 !important; }
 }
 
-/* Native Video controls use the same responsive flow as the image editors. */
-#forge_video_controls { min-width: 0; }
-#forge_video_controls .row, #forge_video_controls .column { min-width: 0; }
+/* Video and Prompt Randomizer share the existing compact, theme-aware editor language. */
+#forge_video_controls, #forge_video_settings, #forge_video_results { min-width: 0; }
+#forge_video_controls .row, #forge_video_controls .column,
+.forge-prompt-randomizer .row, .forge-prompt-randomizer .column { min-width: 0; }
+.forge-video-guide, .forge-video-note, .forge-randomizer-note {
+    font-size: var(--text-sm, .85rem);
+    color: var(--body-text-color-subdued, var(--body-text-color));
+}
+.forge-video-guide { margin: 0 0 .35rem; }
+.forge-video-section, .forge-video-preview {
+    gap: .5rem !important;
+    min-width: 0;
+}
+.forge-section-title p { margin: 0; font-weight: 600; }
+.forge-video-summary, #forge_video_status {
+    overflow-wrap: anywhere;
+    font-size: var(--text-sm, .85rem);
+    color: var(--body-text-color-subdued, var(--body-text-color));
+}
+#forge_video_status p { margin: .2rem .45rem; }
 #forge_video_player { width: 100%; max-width: 100%; }
+#forge_video_player video { width: 100%; max-height: 65vh; object-fit: contain; }
+.forge-video-actions { gap: .35rem !important; align-items: stretch; }
+.forge-video-actions button { min-height: 3rem; }
+#forge_video_controls .tool, .forge-prompt-randomizer .tool {
+    flex: 0 0 auto;
+    align-self: flex-end;
+}
+.forge-wildcard-text textarea {
+    font-family: var(--font-mono, monospace);
+    line-height: 1.45;
+}
+.forge-wildcard-status textarea { font-size: var(--text-sm, .85rem); }
+.forge-randomizer-note table { width: 100%; }
+.forge-randomizer-note { overflow-wrap: anywhere; }
 @media (max-width: 700px), (pointer: coarse) {
-    #forge_video_controls .row { flex-wrap: wrap !important; }
-    #forge_video_controls button { min-height: 40px; }
+    #forge_video_controls .row:not(#forge_video_split), .forge-prompt-randomizer .row { flex-wrap: wrap !important; }
+    #forge_video_controls button, .forge-prompt-randomizer button { min-height: 40px; }
     #forge_video_first, #forge_video_last { min-width: min(140px, 100%) !important; }
+    .forge-video-actions > * { min-width: 0 !important; }
 }

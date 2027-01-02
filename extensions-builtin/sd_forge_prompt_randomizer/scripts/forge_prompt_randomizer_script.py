@@ -9,7 +9,7 @@ from forge_wildcard_editor import build_wildcard_editor
 from modules import infinite_generation, scripts, shared
 from modules.infotext_utils import PasteField
 from modules.paths_internal import data_path
-from modules.ui_components import InputAccordion
+from modules.ui_components import FormRow, InputAccordion, ToolButton
 
 
 def _style_sources(p, count, fields):
@@ -63,23 +63,44 @@ class ForgePromptRandomizer(scripts.Script):
 
     def ui(self, is_img2img):
         with InputAccordion(False, label=self.title(), elem_id=self.elem_id("enabled")) as self.enabled:
-            self.prompt_seed = gr.Textbox(label="Prompt seed", value="-1", elem_id=self.elem_id("seed"),
-                                          info="-1 uses image seeds; a fixed integer uses a separate prompt sequence. Ignored in True random.")
-            distribution = gr.Radio(label="Distribution", choices=("Balanced", "Random", "True random"), value="Balanced",
-                                    elem_id=self.elem_id("distribution"),
-                                    info="Balanced spreads choices across the request. Random uses seeded choices. True random draws fresh OS entropy, independently of image and prompt seeds.")
-            with gr.Accordion("Prompt prefix / suffix", open=False):
-                gr.Markdown("Optional independent templates added around the styled prompt. Also apply to explicit Hires.fix prompts; inherited prompts reuse the first-pass result.")
-                with gr.Row():
-                    positive_prefix = gr.Textbox(label="Positive prefix", lines=2, value="", elem_id=self.elem_id("positive_prefix"))
-                    positive_suffix = gr.Textbox(label="Positive suffix", lines=2, value="", elem_id=self.elem_id("positive_suffix"))
-                with gr.Row():
-                    negative_prefix = gr.Textbox(label="Negative prefix", lines=2, value="", elem_id=self.elem_id("negative_prefix"))
-                    negative_suffix = gr.Textbox(label="Negative suffix", lines=2, value="", elem_id=self.elem_id("negative_suffix"))
-            build_wildcard_editor(Path(data_path) / "wildcards", self.elem_id)
-            gr.Markdown("Choices: `{red|blue}`, weighted: `{3::red|blue}`, multi-select: `{2$$hat|scarf|coat}`, "
-                        "ranges: `{1-3$$hat|scarf|coat}`, nested wildcard paths `__folder/{a|b}__`, and `{2$$__colors__}`. "
-                        "Files go in the data directory's `wildcards/` folder. For still images; do not enable another prompt randomizer at the same time.")
+            with gr.Column(variant="compact", elem_classes=["forge-prompt-randomizer"]):
+                with FormRow(variant="compact"):
+                    distribution = gr.Radio(label="Distribution", choices=("Balanced", "Random", "True random"), value="Balanced",
+                                            elem_id=self.elem_id("distribution"),
+                                            info="Balanced spreads choices; Random is seeded; True random uses fresh entropy.")
+                with FormRow(variant="compact"):
+                    self.prompt_seed = gr.Textbox(label="Prompt seed", value="-1", elem_id=self.elem_id("seed"),
+                                                  info="-1 follows the image seed. A fixed seed creates a separate sequence.")
+                    reset_seed = ToolButton(value="\U0001f3b2", tooltip="Follow image seeds", elem_id=self.elem_id("reset_seed"))
+                with gr.Accordion("Prompt prefix / suffix", open=False):
+                    gr.Markdown("Optional templates around styled prompts. Explicit Hires.fix prompts use their own expansion; inherited prompts reuse the first pass.",
+                                elem_classes=["forge-randomizer-note"])
+                    with gr.Tabs():
+                        with gr.Tab("Positive"):
+                            positive_prefix = gr.Textbox(label="Positive prefix", lines=2, value="", elem_id=self.elem_id("positive_prefix"), placeholder="Before the positive prompt")
+                            positive_suffix = gr.Textbox(label="Positive suffix", lines=2, value="", elem_id=self.elem_id("positive_suffix"), placeholder="After the positive prompt")
+                        with gr.Tab("Negative"):
+                            negative_prefix = gr.Textbox(label="Negative prefix", lines=2, value="", elem_id=self.elem_id("negative_prefix"), placeholder="Before the negative prompt")
+                            negative_suffix = gr.Textbox(label="Negative suffix", lines=2, value="", elem_id=self.elem_id("negative_suffix"), placeholder="After the negative prompt")
+                build_wildcard_editor(Path(data_path) / "wildcards", self.elem_id)
+                with gr.Accordion("Template syntax", open=False):
+                    gr.Markdown(
+                        "| Syntax | Example |\n"
+                        "| --- | --- |\n"
+                        "| Choice | `{red\\|blue}` |\n"
+                        "| Weighted | `{3::red\\|blue}` |\n"
+                        "| Multiple | `{2$$hat\\|scarf\\|coat}` |\n"
+                        "| Range | `{1-3$$hat\\|scarf\\|coat}` |\n"
+                        "| Wildcard | `__folder/name__` |\n"
+                        "| Nested | `__folder/{a\\|b}__` |\n"
+                        "| Wildcard multiple | `{2$$__colors__}` |\n\n"
+                        "Files live in the data directory's `wildcards/` folder. Still images only; enable just one prompt randomizer.",
+                        elem_classes=["forge-randomizer-note"])
+            events = dict(queue=False, show_progress="hidden", api_name=False)
+            distribution.change(lambda mode: (gr.update(interactive=mode != "True random"),
+                                              gr.update(interactive=mode != "True random")),
+                                inputs=[distribution], outputs=[self.prompt_seed, reset_seed], **events)
+            reset_seed.click(lambda: "-1", outputs=[self.prompt_seed], **events)
         # Infotext contains resolved prompts, not executable templates. Do
         # not leave the randomizer armed when restoring a saved image.
         self.infotext_fields = [PasteField(self.enabled, lambda _: False)]

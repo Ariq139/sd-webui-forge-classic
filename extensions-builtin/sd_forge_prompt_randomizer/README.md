@@ -6,6 +6,8 @@ A built-in, opt-in local prompt expander for Forge Neo's standard txt2img and im
 
 Open **Prompt Randomizer Integrated** below the generation controls to enable it. Enter templates in the normal positive, negative, or explicit Hires.fix prompt fields. Styles containing templates are supported as well.
 
+Choose the distribution, then set the prompt seed (or use the dice button to follow image seeds). True random disables the unused seed control. The **Prompt prefix / suffix** panel separates positive and negative templates into tabs. **Wildcard library** contains the file editor and creation controls; **Template syntax** contains inline examples. The generation arguments and expansion behavior are unchanged.
+
 | Syntax | Meaning |
 | --- | --- |
 | `{red|blue|green}` | Choose one alternative per image. |

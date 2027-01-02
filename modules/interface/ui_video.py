@@ -32,8 +32,8 @@ def preset_updates(architecture, preset_name, checkpoint, defaults, *, preserve_
     wan, ltx = adapter == "wan", adapter == "ltx2"
     supported = wan or ltx
     config = json.dumps([architecture, preset_name, checkpoint]) if supported else ""
-    info = ("**Wan** · Select the matching T2V or I2V checkpoint. Both endpoints are optional in I2V; at least one is required."
-            if wan else "**LTX** · Select a complete compatible Diffusers model. I2V uses a starting image; last-frame conditioning is unavailable."
+    info = ("**Wan** · Use a matching T2V or I2V checkpoint. I2V requires at least one endpoint. FPS sets playback speed."
+            if wan else "**LTX** · Use a complete compatible Diffusers model. I2V uses a first frame. FPS controls generation and playback."
             if ltx else "Select a Wan or LTX video preset using the global preset and checkpoint selectors.")
     updates = {
         "config": config, "guide": info, "body": gr.update(visible=supported),
@@ -117,6 +117,7 @@ def _source_size(first, last, mode, raw):
 def create_ui():
     from modules import shared, shared_items, sd_samplers, sd_schedulers
     from modules.call_queue import wrap_gradio_gpu_call
+    from modules.ui_components import FormRow, ResizeHandleRow, ToolButton
     from modules.interface import ui_ltx2_video as ltx
     from modules_forge import main_entry, main_thread
     from modules_forge.native.native_requests import PageJobOwner
@@ -128,70 +129,84 @@ def create_ui():
     owner = PageJobOwner()
     events = dict(queue=False, show_progress="hidden", api_name=False)
 
-    with gr.Blocks(analytics_enabled=False) as interface:
+    with gr.Blocks(analytics_enabled=False, elem_id="forge_video_page") as interface:
         session = gr.State(value=lambda: uuid4().hex)
         config = gr.Textbox(value="", visible=False)
         basis = gr.Textbox(value="frames", visible=False)
         history_paths = gr.State([])
-        guide = gr.Markdown("Select a Wan or LTX video preset.")
+        guide = gr.Markdown("Select a video preset and checkpoint above.", elem_classes=["forge-video-guide"])
         with gr.Group(visible=False, elem_id="forge_video_controls") as body:
-            with gr.Row():
-                with gr.Column(scale=2, min_width=280):
-                    mode = gr.Radio([TEXT_TO_VIDEO, IMAGE_TO_VIDEO], value=TEXT_TO_VIDEO,
-                                    label="Video mode", elem_id="forge_video_mode")
-                    with gr.Group(visible=False) as endpoints:
-                        gr.Markdown("Add a first frame, a last frame, or both (where supported).")
-                        with gr.Row():
-                            first = gr.Image(label="First frame", type="pil", sources=["upload", "clipboard"],
-                                             height=220, min_width=140, format="png", elem_id="forge_video_first")
-                            last = gr.Image(label="Last frame (optional)", type="pil", sources=["upload", "clipboard"],
-                                            height=220, min_width=140, format="png", elem_id="forge_video_last")
-                        source_size = gr.Button("Use source size", size="sm")
-                    prompt = gr.Textbox(label="Prompt", lines=5, elem_id="forge_video_prompt",
-                                        placeholder="Describe the subject, movement, scene and camera direction.")
-                    negative = gr.Textbox(label="Negative prompt", lines=3, elem_id="forge_video_negative")
-                    with gr.Row():
-                        width = gr.Number(label="Width", value=768, minimum=64, step=16, precision=0)
-                        height = gr.Number(label="Height", value=512, minimum=64, step=16, precision=0)
-                    with gr.Row():
-                        duration = gr.Number(label="Duration (seconds)", value=5.0625, minimum=0.001,
-                                             step=.001, elem_id="forge_video_duration")
-                        frames = gr.Number(label="Frames", value=81, minimum=1, precision=0,
-                                           info="Aligned to the selected model. No fixed clip-length ceiling.",
-                                           elem_id="forge_video_frames")
-                        fps = gr.Number(label="FPS", value=16, minimum=1, precision=0, elem_id="forge_video_fps",
-                                        info="Wan: export playback rate. LTX: generation and export (1–60).")
-                    summary = gr.Markdown()
-                    with gr.Row():
-                        steps = gr.Number(label="Steps", value=20, minimum=1, precision=0)
-                        cfg = gr.Number(label="CFG", value=3.5, minimum=0)
-                        seed = gr.Textbox(label="Seed (-1 = random)", value="-1")
+            with ResizeHandleRow(equal_height=False, elem_id="forge_video_split"):
+                with gr.Column(scale=1, min_width=280, variant="compact", elem_id="forge_video_settings"):
+                    with gr.Group(elem_classes=["forge-video-section"]):
+                        with FormRow(variant="compact"):
+                            mode = gr.Radio([TEXT_TO_VIDEO, IMAGE_TO_VIDEO], value=TEXT_TO_VIDEO,
+                                            label="Mode", elem_id="forge_video_mode")
+                            clear_prompts = ToolButton(value="\U0001f5d1", tooltip="Clear positive and negative prompts", elem_id="forge_video_clear_prompts")
+                        with gr.Row(elem_classes=["prompt-row"]):
+                            prompt = gr.Textbox(label="Prompt", lines=4, max_lines=12,
+                                                elem_classes=["prompt"], elem_id="forge_video_prompt",
+                                                placeholder="Describe the subject, movement, scene and camera direction.")
+                        with gr.Row(elem_classes=["prompt-row"]):
+                            negative = gr.Textbox(label="Negative prompt", lines=2, max_lines=8,
+                                                  elem_classes=["prompt"], elem_id="forge_video_negative",
+                                                  placeholder="What to avoid (when supported by the model).")
+                        with gr.Group(visible=False, elem_classes=["forge-video-endpoints"]) as endpoints:
+                            with FormRow(variant="compact"):
+                                first = gr.Image(label="First frame", type="pil", sources=["upload", "clipboard"],
+                                                 height=180, min_width=140, format="png", elem_id="forge_video_first")
+                                last = gr.Image(label="Last frame (optional)", type="pil", sources=["upload", "clipboard"],
+                                                height=180, min_width=140, format="png", elem_id="forge_video_last")
+                            source_size = gr.Button("Use source size", size="sm",
+                                                    tooltip="Match the source image to the selected model's resolution alignment.")
+                    with gr.Group(elem_classes=["forge-video-section"]):
+                        gr.Markdown("**Resolution & length**", elem_classes=["forge-section-title"])
+                        with FormRow(variant="compact"):
+                            width = gr.Number(label="Width", value=768, minimum=64, step=16, precision=0)
+                            height = gr.Number(label="Height", value=512, minimum=64, step=16, precision=0)
+                            swap_size = ToolButton(value="\u21c4", tooltip="Swap width and height", elem_id="forge_video_swap_size")
+                        with FormRow(variant="compact"):
+                            duration = gr.Number(label="Duration (seconds)", value=5.0625, minimum=0.001,
+                                                 step=.001, elem_id="forge_video_duration")
+                            frames = gr.Number(label="Frames", value=81, minimum=1, precision=0,
+                                               elem_id="forge_video_frames")
+                            fps = gr.Number(label="FPS", value=16, minimum=1, precision=0, elem_id="forge_video_fps")
+                        summary = gr.Markdown(elem_id="forge_video_summary", elem_classes=["forge-video-summary"])
+                    with gr.Group(elem_classes=["forge-video-section"]):
+                        gr.Markdown("**Sampling**", elem_classes=["forge-section-title"])
+                        with FormRow(variant="compact"):
+                            steps = gr.Number(label="Steps", value=20, minimum=1, precision=0)
+                            cfg = gr.Number(label="CFG", value=3.5, minimum=0)
+                        with FormRow(variant="compact"):
+                            seed = gr.Textbox(label="Seed (-1 = random)", value="-1")
+                            random_seed = ToolButton(value="\U0001f3b2", tooltip="Use a random seed", elem_id="forge_video_random_seed")
 
-                    with gr.Group(visible=False) as wan_group:
-                        with gr.Row():
+                    with gr.Group(visible=False, elem_classes=["forge-video-section"]) as wan_group:
+                        with FormRow(variant="compact"):
                             sampler = gr.Dropdown([s.name for s in sd_samplers.visible_samplers()],
                                                   value="Euler", label="Sampler")
                             scheduler = gr.Dropdown([s.label for s in sd_schedulers.schedulers],
                                                     value="Simple", label="Scheduler")
                             shift = gr.Number(label="Shift", value=5, minimum=0)
-                        with gr.Accordion("Wan conditioning and refiner", open=False):
+                        with gr.Accordion("Conditioning & refiner", open=False):
                             denoise = gr.Slider(label="I2V denoising strength", minimum=0, maximum=1, step=.01, value=1,
                                                 info="Applies when a first frame is present; 1.0 is recommended.")
                             def refiner_choices():
                                 return ["None", *shared_items.list_checkpoint_tiles(opts.sd_checkpoint_dropdown_use_short)]
-                            refiner = gr.Dropdown(choices=refiner_choices(), value="None", label="Refiner / low-noise checkpoint")
-                            refresh_refiner = gr.Button("Refresh refiner list", size="sm")
+                            with FormRow(variant="compact"):
+                                refiner = gr.Dropdown(choices=refiner_choices(), value="None", label="Refiner / low-noise checkpoint")
+                                refresh_refiner = ToolButton(value="\U0001f504", tooltip="Refresh refiner list")
                             def refresh_refiners(value):
                                 choices = refiner_choices()
                                 return gr.update(choices=choices, value=value if value in choices else "None")
                             refresh_refiner.click(refresh_refiners, inputs=[refiner], outputs=[refiner], **events)
                             main_entry.on_refresh_checkpoint(refresh_refiners, inputs=[refiner], outputs=[refiner])
                             switch_at = gr.Slider(label="Refiner switch", minimum=0, maximum=1, step=.025, value=.875,
-                                                  info="Uses the existing sigma/step convention. Dedicated video uses full checkpoint reload, not experimental in-place swapping.")
+                                                  info="Switch point follows the existing sigma/step setting.")
                             refiner_cfg = gr.Number(label="Refiner CFG (0 = inherit)", value=0, minimum=0, maximum=24)
-                            gr.Markdown("LoRA prompt syntax uses native extra networks. Other image-tab scripts are not automatically enabled here.")
-                    with gr.Group(visible=False) as ltx_group:
-                        with gr.Accordion("LTX performance and memory", open=False):
+                            gr.Markdown("Native LoRA prompt tags are supported. Image-tab scripts are not run here.", elem_classes=["forge-video-note"])
+                    with gr.Group(visible=False, elem_classes=["forge-video-section"]) as ltx_group:
+                        with gr.Accordion("Performance & memory", open=False):
                             offload = gr.Radio(ltx.LTX_OFFLOAD_CHOICES, value=ltx._option("ltx2_offload", "automatic"), label="CPU offload")
                             attention = gr.Dropdown(ltx.ATTENTION_BACKEND_CHOICES, value=ltx._option("ltx2_attention_backend", "automatic"), label="Attention backend")
                             precision = gr.Radio(["automatic", "bfloat16", "float16"], value=ltx._option("ltx2_precision", "automatic"), label="Precision")
@@ -200,7 +215,7 @@ def create_ui():
                             auto_tile.change(lambda value: gr.update(interactive=not value), inputs=[auto_tile], outputs=[tile], **events)
                             prompt_cache = gr.Checkbox(value=ltx._option("ltx2_prompt_cache", True), label="Prompt cache")
                             compile_enabled = gr.Checkbox(value=ltx._option("ltx2_compile", False), label="Compile denoiser")
-                        with gr.Accordion("LTX workflow and audio", open=False):
+                        with gr.Accordion("Workflow & audio", open=False):
                             workflow = gr.Dropdown(ltx.native_recipes.LTX_MODES, value=ltx._option("ltx2_workflow", "Full"),
                                                    label="Workflow", info="Two-stage workflows double the base resolution; use a matching checkpoint.")
                             quantization = gr.Dropdown(ltx.native_recipes.QUANTIZATION_MODES, value=ltx._option("ltx2_quantization", "Checkpoint"), label="Native quantization")
@@ -217,8 +232,8 @@ def create_ui():
                                 audio_modality = gr.Number(value=ltx._option("ltx2_audio_modality", 3.0), minimum=0, label="Audio modality")
                             blocks = gr.Textbox(value=ltx._option("ltx2_guidance_blocks", "28"), label="Spatio-temporal guidance blocks")
                             cross = gr.Dropdown(["Automatic", "LTX-2.3", "LTX-2.0"], value=ltx._option("ltx2_cross_timestep_mode", "Automatic"), label="Cross timestep mode")
-                    with gr.Accordion("Output", open=False):
-                        gr.Markdown("Videos are saved using the existing output-directory settings. LTX exports MP4 with optional audio.")
+                    with gr.Accordion("Export", open=False):
+                        gr.Markdown("Uses your configured output folder. LTX exports MP4 with optional audio.", elem_classes=["forge-video-note"])
                         with gr.Group(visible=False) as wan_output:
                             save_frames = gr.Checkbox(value=opts.video_save_frames, label="Save individual frames",
                                                       info="Also requires image saving to be enabled in Settings.")
@@ -229,33 +244,40 @@ def create_ui():
                                 encoding = gr.Dropdown(["ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow"],
                                                        value=opts.video_preset, label="Encoding preset")
                                 profile = gr.Dropdown(["baseline", "main", "high"], value=opts.video_profile, label="Profile")
-                    with gr.Accordion("Progressive generation and resume", open=False):
+                    with gr.Accordion("Progressive generation & resume", open=False):
                         progressive = gr.Checkbox(label="Progressive video (experimental)", value=False,
-                                                  info="Generate bounded sections with the previous endpoint as context. Wan requires I2V; LTX supports T2V and I2V. Seams and drift are possible.")
-                        section_frames = gr.Number(label="Frames per section (including shared endpoint)", value=33, minimum=5, precision=0,
-                                                   info="Wan: 4n+1; LTX: 8n+1. Total clip length is unchanged.")
+                                                  info="Generate in bounded sections. Wan requires I2V. Section seams and drift are possible.")
+                        section_frames = gr.Number(label="Frames per section (including shared endpoint)", value=33, minimum=5, precision=0, interactive=False,
+                                                   info="Includes the shared endpoint. Total clip length is unchanged.")
                         job_identifier = gr.Textbox(label="Saved job ID", value=lambda: uuid4().hex,
                                                    elem_id="forge_video_progressive_job",
-                                                   info="Copy this ID before generating. Saved jobs retain the original settings and images locally.")
-                        with gr.Row():
-                            new_job = gr.Button("New job ID", size="sm")
-                            resume_job = gr.Button("Resume saved job", size="sm")
-                            discard = gr.Button("Discard checkpoint", size="sm")
-                        gr.Markdown("Resume uses the saved settings, not current edits. Select the original model first. Discard frees scratch disk space without deleting completed videos. LTX audio is joined from independent sections; continuous dialogue is not guaranteed.")
-                    gr.Markdown("Wan uses the global model, VAE, text encoder and VRAM settings. Long clips may require substantially more memory.")
-                with gr.Column(scale=2, min_width=280):
-                    generate = gr.Button("Generate video", variant="primary", elem_id="forge_video_generate")
-                    interrupt = gr.Button("Interrupt", variant="stop")
-                    player = gr.Video(label="Generated video", autoplay=opts.video_player_auto,
-                                      include_audio=True, elem_id="forge_video_player")
-                    history = gr.Dropdown(label="Completed clips in this session", choices=[], interactive=True)
-                    status = gr.HTML(elem_id="forge_video_status")
-                    gr.Markdown("The last completed clip stays visible if a later request fails or is interrupted. Use the player to scrub and download.")
+                                                   info="Keep this ID to resume with the original settings and source images.")
+                        with gr.Row(elem_classes=["forge-workflow-actions"]):
+                            new_job = gr.Button("New ID", size="sm", tooltip="Create a new job identifier")
+                            resume_job = gr.Button("Resume", size="sm", tooltip="Resume the saved job using its original settings")
+                            discard = gr.Button("Discard", size="sm", tooltip="Delete saved section history, not completed videos")
+                        gr.Markdown("Select the original model before resuming. Discard removes scratch data only. LTX section audio may contain discontinuities.", elem_classes=["forge-video-note"])
+                with gr.Column(scale=1, min_width=280, variant="compact", elem_id="forge_video_results"):
+                    with gr.Row(elem_id="forge_video_generate_box", elem_classes=["forge-video-actions"]):
+                        generate = gr.Button("Generate", variant="primary", elem_id="forge_video_generate", scale=3)
+                        interrupt = gr.Button("Interrupt", variant="stop", elem_id="forge_video_interrupt", scale=1,
+                                              tooltip="Interrupt this video job")
+                    with gr.Group(elem_classes=["forge-video-preview"]):
+                        player = gr.Video(label="Generated video", autoplay=opts.video_player_auto,
+                                          include_audio=True, elem_id="forge_video_player")
+                        status = gr.HTML(value="<p>Ready to generate.</p>", elem_id="forge_video_status")
+                        history = gr.Dropdown(label="Completed clips", choices=[], interactive=True,
+                                              info="Clips from this session. Select one to play or download.")
+                    gr.Markdown("The last completed clip stays visible on interruption or failure.", elem_classes=["forge-video-note"])
 
         _fields.update(config=config, guide=guide, body=body, wan=wan_group, ltx=ltx_group,
                        wan_output=wan_output, last=last, width=width, height=height, frames=frames,
                        fps=fps, duration=duration, steps=steps, cfg=cfg, shift=shift,
                        sampler=sampler, scheduler=scheduler, summary=summary)
+        clear_prompts.click(lambda: ("", ""), outputs=[prompt, negative], **events)
+        swap_size.click(lambda w, h: (h, w), inputs=[width, height], outputs=[width, height], **events)
+        random_seed.click(lambda: "-1", outputs=[seed], **events)
+        progressive.change(lambda enabled: gr.update(interactive=enabled), inputs=[progressive], outputs=[section_frames], **events)
         mode.change(lambda value: gr.update(visible=value == IMAGE_TO_VIDEO),
                     inputs=[mode], outputs=[endpoints], **events)
         source_size.click(_source_size, inputs=[first, last, mode, config], outputs=[width, height], **events)

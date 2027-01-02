@@ -1,7 +1,8 @@
 # Neo Instructions
 
-This page combines the edit/reference and video-generation workflows. It does
-not replace the upstream Forge documentation:
+This is the [Forge Neo project guide](https://github.com/Ariq139/sd-webui-forge-classic/tree/neo)
+for edit/reference and video-generation workflows. For model downloads and
+inference examples, the following pages remain maintained by upstream:
 
 - [Download Models](https://github.com/Haoming02/sd-webui-forge-classic/wiki/Download-Models)
   lists checkpoints, text encoders, VAEs, model folders, and model-specific

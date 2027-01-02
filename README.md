@@ -1,7 +1,7 @@
 <h1 align="center">Stable Diffusion WebUI Forge - Neo</h1>
 
 <p align="center"><sup>
-[ <b>Neo</b> | <a href="https://github.com/Haoming02/sd-webui-forge-classic/tree/classic#stable-diffusion-webui-forge---classic">Classic</a> ]
+[ <a href="https://github.com/Ariq139/sd-webui-forge-classic/tree/neo"><b>Neo</b></a> | <a href="docs/guides/instructions.md">Instructions</a> | <a href="https://github.com/Haoming02/sd-webui-forge-classic/tree/classic#stable-diffusion-webui-forge---classic">Upstream Classic</a> ]
 </sup></p>
 
 <p align="center"><img src="html/ui.webp" width=768 alt="UI"></p>
@@ -73,11 +73,11 @@ The bundled Windows and Linux user launch scripts opt into the experimental memo
 
 > [!Tip]
 > - For **AMD**, refer to <a href="https://github.com/CS1o/Stable-Diffusion-Info/wiki/Webui-Installation-Guides#amd-forge-neo-with-rocm"><ins>CS1o</ins> 's Guide</a>
-> - For **Linux** and **macOS**, refer to [Wiki](https://github.com/Haoming02/sd-webui-forge-classic/wiki/Unix)
+> - For **Linux** and **macOS**, refer to the [upstream Unix guide](https://github.com/Haoming02/sd-webui-forge-classic/wiki/Unix)
 > - For **Docker** (`Nvidia` / `AMD`), refer to [Docker](docker/)
 
 > [!Tip]
-> Check out [Extra Installations](https://github.com/Haoming02/sd-webui-forge-classic/wiki/Extra-Installations) for how to install `git`, `uv`, and `FFmpeg`
+> Check out [upstream Extra Installations](https://github.com/Haoming02/sd-webui-forge-classic/wiki/Extra-Installations) for how to install `git`, `uv`, and `FFmpeg`
 
 ## Features
 
@@ -169,10 +169,10 @@ The bundled Windows and Linux user launch scripts opt into the experimental memo
 > Ideogram and LTX use complete Diffusers model directories and their own pipeline options. Standard Forge checkpoint, sampler, module and extension controls do not all apply. Experimental on-load NF4 requires additional packages and compatible CUDA/offload settings.
 
 > [!Tip]
-> Check out [Download Models](https://github.com/Haoming02/sd-webui-forge-classic/wiki/Download-Models) for where to get each model and the accompanying modules
+> See upstream [Download Models](https://github.com/Haoming02/sd-webui-forge-classic/wiki/Download-Models) for where to get each model and the accompanying modules
 
 > [!Tip]
-> Check out [Inference References](https://github.com/Haoming02/sd-webui-forge-classic/wiki/Inference-References) for how to use each model and the recommended parameters
+> See upstream [Inference References](https://github.com/Haoming02/sd-webui-forge-classic/wiki/Inference-References) for how to use each model and the recommended parameters
 
 ### Reference editing and video inputs
 
@@ -557,7 +557,7 @@ The checked-in user launch scripts include `--experimental --aimdo --pynvml --cu
 #### Package installation
 
 - `--uv`: Replace the `python -m pip` calls with `uv pip` to massively speed up package installation
-    - require **uv** to be installed first *(see [Extra Installations](https://github.com/Haoming02/sd-webui-forge-classic/wiki/Extra-Installations))*
+    - require **uv** to be installed first *(see [upstream Extra Installations](https://github.com/Haoming02/sd-webui-forge-classic/wiki/Extra-Installations))*
 - `--uv-symlink`: Same as above; but additionally pass `--link-mode symlink` to the commands
     - significantly reduce installation size (`~7 GB` to `~100 MB`)
 - `--uv-local-cache`: Same as above; but additionally set `UV_CACHE_DIR` to a `.uv-cache` folder within WebUI directory
@@ -688,7 +688,7 @@ Explicit attention selections and compatible hardware/model-specific paths can o
 ## Credits
 
 > [!Tip]
-> Check out the [Wiki](https://github.com/Haoming02/sd-webui-forge-classic/wiki) & [FAQ](https://github.com/Haoming02/sd-webui-forge-classic/issues/414)
+> Project: [Forge Neo](https://github.com/Ariq139/sd-webui-forge-classic/tree/neo) · [Neo instructions](docs/guides/instructions.md) · [Upstream wiki](https://github.com/Haoming02/sd-webui-forge-classic/wiki) · [Upstream FAQ](https://github.com/Haoming02/sd-webui-forge-classic/issues/414)
 
 <p align="center">
 Special thanks to <b>AUTOMATIC1111</b>, <b>lllyasviel</b>, and <b>comfyanonymous</b>, <b>kijai</b>, <b>city96</b>, <br>

@@ -17,7 +17,7 @@ function forgeVideoLengthUpdate(raw, frames, duration, fps, basis) {
         const count = minimum + Math.max(0, Math.floor((requested - minimum) / step + 0.5)) * step;
         if (!Number.isSafeInteger(count)) throw new Error("Frame count cannot be represented exactly.");
         const seconds = count / fps;
-        return [count, seconds, `${count} frames · ${seconds.toFixed(3)} s at ${fps} FPS. Frame alignment: ${step}n+1.`];
+        return [count, seconds, `${count} frames · ${seconds.toFixed(3)} s at ${fps} FPS. Frame alignment: ${minimum}+${step}n.`];
     } catch (error) {
         return [frames, duration, error.message || "Invalid video length."];
     }
