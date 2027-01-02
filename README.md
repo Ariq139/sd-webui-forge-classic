@@ -705,3 +705,65 @@ Support Haoming with a <a href="https://ko-fi.com/Haoming">Coffee</a> ☕~
 Support Haoming via <a href="https://paypal.me/hmgamingdonation">PayPal</a> 💳~
 </i></sub>
 </p>
+
+## Agent access (MCP)
+
+Forge Neo includes an optional, dependency-free MCP adapter for trusted
+local agents and authenticated remote clients. It is disabled by default.
+Enable it only on an installation whose models, extensions and generation
+settings you trust.
+
+1. Generate a random secret (for example, `python -c "import secrets; print(secrets.token_hex(32))"`).
+2. Set the environment variable `FORGE_MCP_TOKEN` to that secret before
+   starting Forge. Keep it out of prompts, URLs, committed config and logs.
+3. Add `--api --forge-mcp` to your normal launch arguments, or use
+   `--nowebui --forge-mcp` for API-only operation. The API and MCP run on
+   the same configured host/port (normally 7860 with WebUI, 7861 API-only).
+4. Connect an MCP client to `http://127.0.0.1:7860/mcp` using
+   `Authorization: Bearer <your token>`.
+
+For stdio-only clients, run the following from the Forge repository root
+using the client's subprocess configuration (with the same environment
+secret). This is a lightweight proxy to the running Forge instance, not a
+second inference process:
+
+```sh
+python -m modules.api.mcp --url http://127.0.0.1:7860/mcp
+```
+
+For remote use, keep Forge on a private/loopback interface and put an
+authenticated TLS reverse proxy or private tunnel in front of the MCP
+endpoint. Explicitly set `FORGE_MCP_HOSTS` to the allowed external hostnames
+(without paths; optional ports) and, only for browser clients, set
+`FORGE_MCP_ORIGINS` to exact allowed origins. The default accepts loopback
+hosts and rejects browser origins. The bearer token is a single trusted
+operator credential, not OAuth or a multi-tenant permission system.
+Do not expose an unauthenticated ordinary Forge API or WebUI publicly.
+The MCP endpoint does not change existing REST authentication.
+
+Tools: `list_models`, `list_loras`, `get_memory`, `generate_image`,
+`edit_image`, `generate_video`, `upscale_image`, `get_progress`,
+`cancel_job`, `get_result`. Select the model and preset in Forge first;
+agents cannot install models, change global settings, run scripts, or
+choose arbitrary filesystem destinations. Prompt LoRA tags use the normal
+installed LoRA system. The video tool uses the dedicated Wan and LTX-2
+workflows; Wan supports optional first/last image conditioning and an
+installed refiner. Agent video requests have conservative frame and
+dimension limits independent of the unrestricted UI.
+
+Generation submissions return a private job handle immediately. Poll
+`get_progress` until complete, then call `get_result`. Images can be
+returned as MCP image content; large media uses the authenticated
+`/mcp/media/<job_id>/<index>` download route. Result references
+(`forge://media/...`) can be reused as image inputs. No arbitrary file
+paths or input URLs are accepted. Jobs share the existing Forge queue;
+cancellation is scoped to the submitted task. The adapter has a bounded
+queue and retains completed result handles for up to one hour, subject
+to its result budget. Handles disappear on restart; existing Forge
+output files follow normal Forge retention. A disconnected client does
+not automatically cancel an already submitted job.
+
+The JSON-response MCP transport supports the 2025-03-26, 2025-06-18,
+2025-11-25 and 2026-07-28 protocol revisions with static tool discovery.
+It does not implement OAuth discovery, SSE subscriptions, or the MCP
+Tasks extension; job handles are ordinary Forge tool results.

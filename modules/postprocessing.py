@@ -11,10 +11,11 @@ from modules import devices, images, infotext_utils, scripts, scripts_postproces
 from modules.shared import opts
 
 
-def run_postprocessing(extras_mode, image, image_folder, input_dir, output_dir, show_extras_results, _, *args, save_output: bool = True):
+def run_postprocessing(extras_mode, image, image_folder, input_dir, output_dir, show_extras_results, _, *args, save_output: bool = True, _state_owned: bool = False):
     devices.torch_gc()
 
-    shared.state.begin(job="extras")
+    if not _state_owned:
+        shared.state.begin(job="extras")
 
     outputs = []
 
@@ -108,7 +109,8 @@ def run_postprocessing(extras_mode, image, image_folder, input_dir, output_dir, 
                 outputs.append(pp.image)
 
     devices.torch_gc()
-    shared.state.end()
+    if not _state_owned:
+        shared.state.end()
     return outputs, ui_common.plaintext_to_html(infotext), ""
 
 
@@ -189,7 +191,7 @@ def run_postprocessing_webui(id_task, *args, **kwargs):
         return run_postprocessing(*args, **kwargs)
 
 
-def run_extras(extras_mode, resize_mode, image, image_folder, input_dir, output_dir, show_extras_results, gfpgan_visibility, codeformer_visibility, codeformer_weight, upscaling_resize, upscaling_resize_w, upscaling_resize_h, upscaling_crop, extras_upscaler_1, extras_upscaler_2, extras_upscaler_2_visibility, upscale_first: bool, save_output: bool = True, max_side_length: int = 0):
+def run_extras(extras_mode, resize_mode, image, image_folder, input_dir, output_dir, show_extras_results, gfpgan_visibility, codeformer_visibility, codeformer_weight, upscaling_resize, upscaling_resize_w, upscaling_resize_h, upscaling_crop, extras_upscaler_1, extras_upscaler_2, extras_upscaler_2_visibility, upscale_first: bool, save_output: bool = True, max_side_length: int = 0, *, _state_owned: bool = False):
     # Handler for API (does not support video)
 
     args = scripts.scripts_postproc.create_args_for_run(
@@ -218,4 +220,6 @@ def run_extras(extras_mode, resize_mode, image, image_folder, input_dir, output_
         }
     )
 
+    if _state_owned:
+        return run_postprocessing(extras_mode, image, image_folder, input_dir, output_dir, show_extras_results, "", *args, save_output=save_output, _state_owned=True)
     return run_postprocessing(extras_mode, image, image_folder, input_dir, output_dir, show_extras_results, "", *args, save_output=save_output)

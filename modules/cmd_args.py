@@ -50,6 +50,7 @@ parser.add_argument("--theme", type=str, help="launches the UI with light or dar
 parser.add_argument("--use-textbox-seed", action="store_true", help="use textbox for seeds in UI (no up/down, but possible to input long seeds)", default=False)
 parser.add_argument("--disable-console-progressbars", action="store_true", help="do not output progressbars to console", default=False)
 parser.add_argument("--api", action="store_true", help="use api=True to launch the API together with the webui (use --nowebui instead for only the API)")
+parser.add_argument("--forge-mcp", action="store_true", help="enable the authenticated agent MCP endpoint alongside the API (requires FORGE_MCP_TOKEN)")
 parser.add_argument("--api-auth", type=str, help='Set authentication for API like "username:password"; or comma-delimit multiple like "u1:p1,u2:p2,u3:p3"', default=None)
 parser.add_argument("--api-log", action="store_true", help="use api-log=True to enable logging of all API requests")
 parser.add_argument("--nowebui", action="store_true", help="use api=True to launch the API instead of the webui")

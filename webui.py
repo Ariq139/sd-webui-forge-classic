@@ -44,6 +44,10 @@ def create_api(app):
     from modules.call_queue import queue_lock
 
     api = Api(app, queue_lock)
+    from modules.shared_cmd_options import cmd_opts
+    if cmd_opts.forge_mcp:
+        from modules.api.mcp import mount_mcp
+        api.mcp_jobs = mount_mcp(api)
     return api
 
 
@@ -69,6 +73,8 @@ def webui_worker():
     from modules.shared_cmd_options import cmd_opts
 
     launch_api = cmd_opts.api
+    if cmd_opts.forge_mcp and not launch_api:
+        raise RuntimeError("--forge-mcp requires --api (or --nowebui for API-only operation).")
 
     from modules import (
         extensions,
@@ -150,8 +156,7 @@ def webui_worker():
         progress.setup_progress_api(app)
         ui.setup_ui_api(app)
 
-        if launch_api:
-            create_api(app)
+        api = create_api(app) if launch_api else None
 
         ui_extra_networks.add_pages_to_demo(app)
 
@@ -174,6 +179,12 @@ def webui_worker():
         except KeyboardInterrupt:
             print("Caught KeyboardInterrupt, stopping...")
             server_command = "stop"
+
+        # Close agent admission before replacing script/model state on UI
+        # restart. Wait outside its job lock for any cooperative cancellation.
+        jobs = getattr(api, "mcp_jobs", None)
+        if jobs is not None:
+            jobs.close(wait=True)
 
         if server_command == "stop":
             print("Stopping server...")

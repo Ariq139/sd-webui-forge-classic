@@ -5,7 +5,8 @@ import ipaddress
 import os
 import re
 import time
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
+from contextvars import ContextVar
 from io import BytesIO
 from secrets import compare_digest
 from threading import Lock
@@ -33,6 +34,17 @@ from modules.interface.ui_result_recovery import reserved_task_id
 from modules.shared import cmd_opts, opts
 
 
+_AGENT_TASK = ContextVar("forge_api_agent_task", default=None)
+
+
+def validate_agent_task_id(task_id):
+    """Only the adapter can create or directly control its reserved task IDs."""
+    if task_id.startswith("native-mcp-"):
+        agent = _AGENT_TASK.get()
+        if agent is None or agent[0] != task_id:
+            raise HTTPException(status_code=400, detail="Task ID is reserved for agent generation.")
+
+
 @contextmanager
 def api_generation_task(task_id, job, *, allow_native=False):
     """Finalize pending/active tasks even if construction or inference fails."""
@@ -43,7 +55,13 @@ def api_generation_task(task_id, job, *, allow_native=False):
         start_task(task_id)
         if not allow_native and opts.forge_preset in ("ltx2", "ideogram"):
             raise HTTPException(status_code=422, detail="This native preset is not supported by the standard image generation API. Use its native API endpoint or WebUI page.")
-        yield
+        agent = _AGENT_TASK.get()
+        owner_scope = agent[1].active(task_id) if agent is not None and agent[0] == task_id else nullcontext()
+        with owner_scope:
+            if agent is not None and agent[0] == task_id:
+                if str(opts.forge_preset) != agent[2] or str(opts.sd_model_checkpoint) != agent[3]:
+                    raise HTTPException(status_code=409, detail="The active model or preset changed while the agent was waiting.")
+            yield
     except scripts.ScriptInputError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     finally:
@@ -462,6 +480,7 @@ class Api:
 
     def text2imgapi(self, txt2imgreq: models.StableDiffusionTxt2ImgProcessingAPI):
         task_id = txt2imgreq.force_task_id or create_task_id("txt2img")
+        validate_agent_task_id(task_id)
         if reserved_task_id(task_id):
             raise HTTPException(status_code=400, detail="Task ID is reserved for private UI recovery")
 
@@ -520,6 +539,7 @@ class Api:
 
     def img2imgapi(self, img2imgreq: models.StableDiffusionImg2ImgProcessingAPI):
         task_id = img2imgreq.force_task_id or create_task_id("img2img")
+        validate_agent_task_id(task_id)
         if reserved_task_id(task_id):
             raise HTTPException(status_code=400, detail="Task ID is reserved for private UI recovery")
 
@@ -599,6 +619,7 @@ class Api:
             task_id = native_task_id(value)
         except ValueError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
+        validate_agent_task_id(task_id)
         try:
             with self.native_owner.reserve(task_id):
                 add_task_to_queue(task_id)
@@ -659,6 +680,7 @@ class Api:
             task_id = native_task_id(task_id)
         except ValueError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
+        validate_agent_task_id(task_id)
         return {"interrupted": self.native_owner.interrupt(task_id, shared.state.interrupt)}
 
     def extras_single_image_api(self, req: models.ExtrasSingleImageRequest):
@@ -666,7 +688,13 @@ class Api:
 
         reqDict["image"] = decode_base64_to_image(reqDict["image"])
 
-        with self.queue_lock:
+        agent = _AGENT_TASK.get()
+        if agent is not None:
+            add_task_to_queue(agent[0])
+        task_scope = api_generation_task(agent[0], "agent_upscale", allow_native=True) if agent is not None else nullcontext()
+        with self.queue_lock, task_scope:
+            if agent is not None:
+                reqDict["_state_owned"] = True
             result = postprocessing.run_extras(extras_mode=0, image_folder="", input_dir="", output_dir="", save_output=False, **reqDict)
 
         return models.ExtrasSingleImageResponse(image=encode_pil_to_base64(result[0][0]), html_info=result[1])
