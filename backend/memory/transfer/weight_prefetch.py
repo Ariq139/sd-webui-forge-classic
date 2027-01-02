@@ -161,6 +161,20 @@ class WeightPrefetch:
             if entry[4] is False and type(entry[2]) is torch.Tensor:
                 self._completed_consumers.add(module)
 
+    def mark_native_gguf_completed(self, module, weight, stream):
+        if not self.keep_native_contents or self.pool is None or module not in self.in_use:
+            return False
+        entry, consumer = self.in_use[module]
+        source, version, raw, _, packed, _ = entry
+        if (packed is not True or consumer != stream or weight.baked
+                or _gguf_metadata(weight) != _gguf_metadata(source)
+                or weight.data.data_ptr() != raw.data_ptr()
+                or weight.data.shape != raw.shape or weight.data.dtype != raw.dtype
+                or not version.matches(source, source.data, _gguf_metadata(source))):
+            return False
+        self._completed_consumers.add(module)
+        return True
+
     def mark_native_int8_completed(self, module, weight, scale, stream):
         # The pinned CUTLASS epilogue consumes raw INT8/scale on its explicit
         # CUDA stream. Do not acknowledge other packed dispatches or casts.
@@ -397,7 +411,10 @@ class WeightPrefetch:
             try:
                 version = storage if packed == "quantized" else TransferSource(
                     source, raw, _gguf_metadata(source) if packed else ())
-            except RuntimeError:
+            except RuntimeError as error:
+                from backend.memory_errors import fatal_cuda_error
+                if fatal_cuda_error(error):
+                    raise
                 continue
             parts = storage.transfer_parts if packed == "quantized" else (version.raw,)
             from backend.memory.transfer.transfer_arena import transfer_size, allocate_parts, owned_storage_bytes
@@ -568,7 +585,10 @@ class WeightPrefetch:
             valid = (version.matches(source) if packed == "quantized"
                      else original is source and version.matches(
                          source, source.data if packed else source, _gguf_metadata(source) if packed else ()))
-        except RuntimeError:
+        except RuntimeError as error:
+            from backend.memory_errors import fatal_cuda_error
+            if fatal_cuda_error(error):
+                raise
             valid = False
         incompatible = (dtype not in (None, version.orig_dtype) if packed == "quantized"
                         else dtype is not None if packed else dtype not in (None, value.dtype))
@@ -737,3 +757,23 @@ def mark_native_int8_prefetch_consumed(module, weight, scale, stream):
     if not is_native_mixed_linear(module) or not cache_dependencies_safe(module):
         return False
     return state.mark_native_int8_completed(module, weight, scale, stream)
+
+
+def mark_native_gguf_prefetch_consumed(module, weight):
+    """Publish only a successful audited packed (not dequantized) consumer."""
+    import sys
+    state = _ACTIVE.get()
+    stage = sys.modules.get("backend.multi_gpu.stage_pipeline")
+    copy_scope = getattr(stage, "_TEMPORARY_COPY", None)
+    if (state is None or not state.keep_native_contents) and (
+            copy_scope is None or copy_scope.get() is None):
+        return False
+    from backend.operations import native_gguf_linear
+    from backend.operations_gguf import ParameterGGUF
+    if (type(weight) is not ParameterGGUF or not weight.is_cuda
+            or weight.baked or not native_gguf_linear(module)):
+        return False
+    if state is not None and state.mark_native_gguf_completed(
+            module, weight, torch.cuda.current_stream(weight.device)):
+        return True
+    return stage.mark_native_gguf_completed(module, weight) if stage is not None else False

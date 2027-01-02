@@ -141,10 +141,16 @@ def try_dequantize(tensor: "ParameterGGUF", input: torch.Tensor):
     decode_dtype = tl.float16 if tensor.computation_dtype == torch.float16 else tl.bfloat16
 
     try:
-        _decode[(blocks,)](data, weight, qtype, decode_dtype, num_warps=4, num_stages=1, enable_fp_fusion=False)
+        with torch.cuda.device(input.device):
+            _decode[(blocks,)](data, weight, qtype, decode_dtype, num_warps=4, num_stages=1, enable_fp_fusion=False)
     except torch.OutOfMemoryError:
         raise
-    except Exception:
+    except Exception as error:
+        from backend.memory_errors import memory_error_kind
+        if memory_error_kind(error) is not None:
+            raise
+        if len(_failed_routes) >= 64:
+            _failed_routes.pop()
         _failed_routes.add(route)
         logger.warning("Triton %s decoding failed on %s, using PyTorch dequantization", qtype, input.device, exc_info=True)
         return None

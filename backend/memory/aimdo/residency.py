@@ -227,6 +227,9 @@ class AimdoResidencyManager:
             try:
                 plan = _capture_entry_plan(module, names.get(id(module)))
             except (RuntimeError, TypeError, ValueError, AttributeError) as error:
+                from backend.memory_errors import fatal_cuda_error
+                if fatal_cuda_error(error):
+                    raise
                 logger.debug("AIMDO skipped module %s during capture: %s",
                              names.get(id(module)), error)
                 continue

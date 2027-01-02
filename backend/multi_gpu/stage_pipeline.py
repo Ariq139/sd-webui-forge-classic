@@ -5,7 +5,7 @@ parameters never undergo a GPU-to-CPU copy. A per-device staging ceiling
 includes pending and compute-retired copies, not just the next block.
 """
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import sys
 
 import torch
@@ -17,6 +17,7 @@ from backend.transfer_ownership import (
 )
 
 _TEMPORARY = ContextVar("forge_temporary_stage", default=None)
+_TEMPORARY_COPY = ContextVar("forge_temporary_stage_copy", default=None)
 _MIN_HEADROOM = 384 * 1024**2
 
 
@@ -32,12 +33,19 @@ def is_temporary_stage(block):
     return _TEMPORARY.get() is block
 
 
-def invoke_temporary(block, values, args, kwargs):
+def invoke_temporary(block, values, args, kwargs, *, copy=None):
     token = _TEMPORARY.set(block)
+    copy_token = _TEMPORARY_COPY.set(copy)
     try:
         return torch.func.functional_call(block, values, args, kwargs, strict=True)
     finally:
+        _TEMPORARY_COPY.reset(copy_token)
         _TEMPORARY.reset(token)
+
+
+def mark_native_gguf_completed(module, weight):
+    copy = _TEMPORARY_COPY.get()
+    return copy.mark_gguf(module, weight) if copy is not None else False
 
 
 def model_hooks_safe(model, specs, blocks=None):
@@ -88,9 +96,12 @@ def native_child_safe(module):
         return getattr(sys.modules.get(cls.__module__), cls.__name__, None) is cls
     if cls is ForgeOperations.Linear:
         return getattr(module.forward, "__func__", None) is ForgeOperations.Linear._forge_native_forward
+    if cls is ForgeOperationsGGUF.Linear:
+        from backend.operations import native_gguf_linear
+        return native_gguf_linear(module)
     if cls in (ForgeOperations.Conv1d, ForgeOperations.Conv2d, ForgeOperations.Conv3d,
                ForgeOperations.LayerNorm, ForgeOperations.RMSNorm, ForgeOperations.GroupNorm,
-               ForgeOperationsFP8.Linear, ForgeOperationsGGUF.Linear,
+               ForgeOperationsFP8.Linear,
                ForgeOperationsGGUF.Conv2d, ForgeOperationsGGUF.Embedding):
         return True
     return is_native_mixed_linear(module)
@@ -177,6 +188,29 @@ class StageCopy:
     raw: tuple
     ready: object
     reusable: bool = False
+    readonly_gguf: set = field(default_factory=set, init=False)
+    gguf_values: dict = field(default_factory=dict, init=False)
+
+    def __post_init__(self):
+        from backend.gguf_stage_storage import GGUFStageStorage
+        offset = 0
+        for source in self.sources:
+            if type(source.stamp) is GGUFStageStorage and source.stamp.source.gguf_cls is not None:
+                self.gguf_values[id(self.values[source.name])] = (source, self.raw[offset])
+            offset += len(source.parts)
+
+    def mark_gguf(self, module, weight):
+        from backend.gguf_stage_storage import _metadata
+        item = self.gguf_values.get(id(module.weight))
+        if item is None or weight.device != self.device:
+            return False
+        source, raw = item
+        if (weight.baked or _metadata(weight) != source.stamp.metadata
+                or weight.data.data_ptr() != raw.data_ptr()
+                or weight.data.shape != raw.shape or weight.data.dtype != raw.dtype):
+            return False
+        self.readonly_gguf.add(source.name)
+        return True
 
     def valid(self, block):
         current = named_tensors(block)
@@ -212,29 +246,40 @@ class StagePipeline:
         self.pending = {}
         self.retired = []
 
-    def _offer(self, copy, *, unused=False):
+    def _offer(self, copy, *, unused=False, done=None):
         pool = self.pools.get(copy.device)
         if pool is None or not (unused or getattr(copy, "reusable", False)):
             return
         offset = 0
         for source in copy.sources:
             count = len(source.parts)
-            # Unconsumed copies have no GPU consumers. Otherwise only ordinary
-            # tensors are admitted; packed kernel ownership remains conservative.
-            if unused or not source.packed:
-                pool.offer(copy.raw[offset:offset + count], pool.budget - self.charged(copy.device))
+            # Only exact read-only native GGUF consumers (or unused copies)
+            # may publish packed content after the completion event.
+            from backend.gguf_stage_storage import GGUFStageStorage, _metadata
+            gguf = type(source.stamp) is GGUFStageStorage
+            readonly = gguf and source.name in copy.readonly_gguf
+            if readonly:
+                value = copy.values[source.name]
+                readonly = (not value.baked and _metadata(value) == source.stamp.metadata
+                            and value.data.data_ptr() == copy.raw[offset].data_ptr())
+            if unused or not source.packed or readonly:
+                tag = None
+                if gguf and source.stamp.matches(source.stamp.source):
+                    tag = (source.stamp, copy.ready if unused else done)
+                pool.offer(copy.raw[offset:offset + count], pool.budget - self.charged(copy.device),
+                           content=tag)
             offset += count
 
     def reap(self):
         remaining, completed = [], []
         for copy, done in self.retired:
             if query_owned(done, self, "Sharded stage retirement query"):
-                completed.append(copy)
+                completed.append((copy, done))
             else:
                 remaining.append((copy, done))
         self.retired = remaining
-        for copy in completed:
-            self._offer(copy)
+        for copy, done in completed:
+            self._offer(copy, done=done)
 
     def charged(self, device):
         return (sum(copy.size for copy in self.pending.values() if copy.device == device)
@@ -276,14 +321,22 @@ class StagePipeline:
             try:
                 for source in sources:
                     required = sum(part.numel() * part.element_size() for part in source.parts)
-                    parts = pool.take(source.parts, spec.device) if pool is not None else None
-                    if parts is None:
-                        if pool is not None:
-                            pool.trim(spec.budget - charged - allocated - required)
-                        parts = tuple(torch.empty_like(part, device=spec.device) for part in source.parts)
-                    raw.extend(parts)
-                    for dst, src in zip(parts, source.parts):
-                        dst.copy_(src, non_blocking=True)
+                    from backend.gguf_stage_storage import GGUFStageStorage
+                    cached = (pool.take_cached(source.parts, spec.device, source.stamp.source, max_bytes=required)
+                              if pool is not None and type(source.stamp) is GGUFStageStorage else None)
+                    if cached is not None:
+                        parts, ready = cached
+                        raw.extend(parts)
+                        stream.wait_event(ready)
+                    else:
+                        parts = pool.take(source.parts, spec.device) if pool is not None else None
+                        if parts is None:
+                            if pool is not None:
+                                pool.trim(spec.budget - charged - allocated - required)
+                            parts = tuple(torch.empty_like(part, device=spec.device) for part in source.parts)
+                        raw.extend(parts)
+                        for dst, src in zip(parts, source.parts):
+                            dst.copy_(src, non_blocking=True)
                     allocated += required
                     values[source.name] = source.rebuild(parts)
                 ready = torch.cuda.Event()
@@ -352,7 +405,7 @@ class StagePipeline:
             quarantine((self, copy, current), error, "Sharded stage consumer handoff")
         fatal = False
         try:
-            output = invoke_temporary(block, copy.values, args, kwargs)
+            output = invoke_temporary(block, copy.values, args, kwargs, copy=copy)
             if self.pools.get(spec.device) is not None:
                 copy.reusable = output_storage_disjoint(output, copy.raw)
             return output

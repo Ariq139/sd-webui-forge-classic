@@ -33,6 +33,10 @@ def _rules():
         return ()
 
 
+def calibration_active():
+    return bool(_rules())
+
+
 def should_skip_llamacpp(torch_version, capability, qtype, x, shape, baked):
     rules = _rules()
     if not rules or rules[0] != str(torch_version) or rules[1] != (

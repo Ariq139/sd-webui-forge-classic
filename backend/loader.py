@@ -1336,7 +1336,8 @@ def forge_loader(sd: os.PathLike, additional_state_dicts: list[os.PathLike] = No
     """Load a checkpoint through Forge's normal component loader."""
     from backend.single_gpu_fastpaths import single_gpu_flag
     from backend.metadata_checkpoint import (MetadataCheckpoint, MetadataPlanUnsupported,
-                                              component_metadata_supported, dense_component_streaming_supported)
+                                              component_metadata_supported, dense_component_streaming_supported,
+                                              mapped_gguf_component_supported)
     files = [sd, *(additional_state_dicts if isinstance(additional_state_dicts, list) else [])]
     suffixes = [os.path.splitext(str(path).lower())[1] for path in files]
     safe_suffixes = (".safetensors", ".sft")
@@ -1362,12 +1363,14 @@ def forge_loader(sd: os.PathLike, additional_state_dicts: list[os.PathLike] = No
                 if (type(estimated_config) not in supported or getattr(estimated_config, "nunchaku", False)
                         or not component_metadata_supported(state_dicts)):
                     raise MetadataPlanUnsupported("Unaudited component routing")
-                # Expert changes use the same ordinary loader and destination
-                # policy. Only admit Wan's dense, descriptor-backed transformer;
-                # GGUF and value-dependent quantized remaps keep their old path.
-                if (type(estimated_config) in (model_list.WAN21_T2V, model_list.WAN21_I2V)
-                        and not dense_component_streaming_supported(state_dicts.get("transformer"))):
-                    raise MetadataPlanUnsupported("Wan requires native dense descriptor streaming")
+                # Wan GGUF experts retain their ordinary packed leaf loader;
+                # eligible dense auxiliary safetensors remain deferred until
+                # their own component load. Do not retry a partial engine.
+                if type(estimated_config) in (model_list.WAN21_T2V, model_list.WAN21_I2V):
+                    transformer = state_dicts.get("transformer")
+                    if not (dense_component_streaming_supported(transformer)
+                            or mapped_gguf_component_supported(transformer)):
+                        raise MetadataPlanUnsupported("Unaudited Wan checkpoint storage")
             except (MetadataPlanUnsupported, AttributeError, TypeError, NotImplementedError, ModuleNotFoundError, KeyError, AssertionError):
                 # No model has been constructed yet. Drop descriptors/small
                 # tensors before the standard load; never retry a partial model.

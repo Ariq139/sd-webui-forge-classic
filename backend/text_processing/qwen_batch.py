@@ -17,7 +17,7 @@ def _resident_encoder(encoder):
         return None
     from backend.text_processing.embedding_residency import execution_device, fully_resident_except_table
     device = execution_device(encoder)
-    if device.type != "cuda" or not fully_resident_except_table(encoder, device):
+    if device.type != "cuda" or not fully_resident_except_table(encoder, device, batching=True):
         return None
     return device
 
@@ -31,10 +31,10 @@ def _offloaded_pair_device(encoder, count):
             or type(encoder.transformer.model) is not Llama2_):
         return None
     from backend.text_processing.embedding_residency import active_binding, patcher_safe, clean_encoder
-    from backend.text_processing.prefix_reuse import prefix_arithmetic_safe
+    from backend.text_processing.prefix_reuse import batch_arithmetic_safe
     binding = active_binding(encoder)
     if (binding is None or not patcher_safe(binding.patcher) or not clean_encoder(encoder)
-            or not prefix_arithmetic_safe(encoder.transformer)):
+            or not batch_arithmetic_safe(encoder.transformer, binding.patcher.load_device)):
         return None
     return binding.patcher.load_device
 
@@ -130,10 +130,13 @@ def encode_prompt_pairs(encoder, tokenizer, formatted_lines, format_condition, *
     for line, row in tokens.items():
         if row is not None:
             groups.setdefault(len(row), []).append(line)
-    from backend.text_processing.native_prompt_batch import encode_equal_length, qwen_workspace, context_length_ok
-    from backend.text_processing.prefix_reuse import prefix_arithmetic_safe
-    from backend.memory.pressure.physical_vram import cuda_free_bytes
-    if prefix_arithmetic_safe(encoder.transformer):
+    from backend.native_prompt_batch import encode_equal_length, qwen_workspace, context_length_ok
+    from backend.text_processing.prefix_reuse import batch_arithmetic_safe
+    from backend.physical_vram import cuda_free_bytes
+    from backend.nn.llm import llama
+    from backend import attention as attention_backend
+    if (llama.attention_function in (attention_backend.attention_pytorch, attention_backend.attention_basic)
+            and batch_arithmetic_safe(encoder.transformer, device)):
         cfg = encoder.transformer.model.config
         outputs = (len(encoder.layer) if type(encoder.layer) is list else
                    len(encoder.transformer.model.layers) + 1 if encoder.layer == "all" else 1)

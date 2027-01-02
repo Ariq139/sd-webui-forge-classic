@@ -18,6 +18,21 @@ def cuda_target_matches(capability, target):
 
 
 @lru_cache(maxsize=32)
+def _indexed_cuda_capability(device):
+    import torch
+    return tuple(torch.cuda.get_device_capability(device))
+
+
+def cuda_capability(device):
+    import torch
+    # A bare cuda device depends on the current worker. Cache only the
+    # resolved physical device's immutable capability.
+    if device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
+    return _indexed_cuda_capability(device)
+
+
+@lru_cache(maxsize=32)
 def triton_cuda_supported(device):
     import torch
     if device.type != "cuda" or not torch.version.cuda or torch.version.hip:
@@ -25,7 +40,7 @@ def triton_cuda_supported(device):
     try:
         import triton
         with torch.cuda.device(device):
-            cap = tuple(torch.cuda.get_device_capability(device))
+            cap = cuda_capability(device)
             target = triton.runtime.driver.active.get_current_target()
         return cuda_target_matches(cap, target)
     except (AttributeError, ImportError, OSError, RuntimeError, TypeError, ValueError) as error:

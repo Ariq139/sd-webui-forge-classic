@@ -23,10 +23,11 @@ def _nbytes(tensor):
 
 
 class DenseSnapshot:
-    __slots__ = ("source", "version", "dtype", "shape", "nbytes", "layout_key", "pointer", "stride")
+    __slots__ = ("source", "version", "dtype", "shape", "nbytes", "layout_key", "pointer", "stride", "owner_stamp")
 
-    def __init__(self, source):
+    def __init__(self, source, owner_stamp=None):
         self.source = source
+        self.owner_stamp = owner_stamp
         self.version = _version(source)
         self.dtype = source.dtype
         self.shape = tuple(source.shape)
@@ -37,6 +38,11 @@ class DenseSnapshot:
 
     @classmethod
     def capture(cls, source):
+        if type(source).__name__ == "ParameterGGUF" and getattr(source, "gguf_cls", None) is None:
+            from backend.loading.gguf.gguf_stage_storage import gguf_stage_storage
+            storage = gguf_stage_storage(source)
+            if storage is not None:
+                return cls(storage.parts[0], owner_stamp=storage)
         if policy._dense_decline(source, "tensor") is not None:
             return None
         try:
@@ -45,6 +51,8 @@ class DenseSnapshot:
             return None
 
     def matches(self, source):
+        if self.owner_stamp is not None:
+            return self.owner_stamp.matches(source)
         return (source is self.source and _version(source) == self.version
                 and source.dtype == self.dtype and tuple(source.shape) == self.shape
                 and source.device.type == "cpu" and source.is_contiguous()
@@ -69,16 +77,26 @@ class PackedSnapshot:
         if policy.quantized_decline(source) is not None:
             return None
         try:
-            from backend.quantization.layouts.quantized_storage import packed_storage
-            storage = packed_storage(source)
-        except Exception:
+            if type(source).__name__ == "ParameterGGUF":
+                from backend.loading.gguf.gguf_stage_storage import gguf_stage_storage
+                storage = gguf_stage_storage(source)
+            else:
+                from backend.quantization.layouts.quantized_storage import packed_storage
+                storage = packed_storage(source)
+        except Exception as error:
+            from backend.memory_errors import fatal_cuda_error
+            if fatal_cuda_error(error):
+                raise
             return None
         return None if storage is None else cls(storage)
 
     def matches(self, source):
         try:
             return bool(self.storage.matches(source))
-        except Exception:
+        except Exception as error:
+            from backend.memory_errors import fatal_cuda_error
+            if fatal_cuda_error(error):
+                raise
             return False
 
 
@@ -110,7 +128,7 @@ class EntryPlan:
 def _capture_entry_plan(module, name):
     source = getattr(module, "weight", None)
     bias = getattr(module, "bias", None)
-    if type(source).__name__ == "QuantizedTensor":
+    if type(source).__name__ in ("QuantizedTensor", "ParameterGGUF") and getattr(source, "gguf_cls", True) is not None:
         weight = PackedSnapshot.capture(source)
         if weight is None:
             return None

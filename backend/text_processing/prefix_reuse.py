@@ -128,6 +128,62 @@ def prefix_arithmetic_safe(model):
                         for m in model.modules()))
 
 
+def batch_arithmetic_safe(model, device):
+    """Equal-length batching is less restrictive than prefix replay.
+
+    GGUF weights decoded independently of activations are eligible. Do not
+    assume that an optional llama.cpp activation-quantizing kernel has the
+    same numerical contract for a larger prompt batch.
+    """
+    if prefix_arithmetic_safe(model):
+        return True
+    from backend.operations import ForgeOperationsGGUF, native_gguf_linear
+    from backend.operations_gguf import (
+        ParameterGGUF, QUANTS_MAPPING, gguf_cuda_qtype_supported,
+        gguf_cuda_linear_layout_compatible,
+    )
+    from backend.sampling.invariant_cache import cache_dependencies_safe
+    from modules_forge.packages.gguf import quants
+    if not cache_dependencies_safe(model):
+        return False
+    packed = False
+    for module in model.modules():
+        if (any(getattr(module, name, None) is not None for name in
+                ("layout_type", "weight_scale", "input_scale"))
+                or getattr(module, "weight_function", None) or getattr(module, "bias_function", None)
+                or getattr(module, "forge_force_cast_weights", False)):
+            return False
+        for name, value in module.named_parameters(recurse=False):
+            if type(value) is torch.nn.Parameter and value.dtype in (
+                    torch.float16, torch.bfloat16, torch.float32):
+                continue
+            if type(value) is not ParameterGGUF or not value.data.is_contiguous():
+                return False
+            if value.gguf_cls is None:
+                if (value.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+                        or tuple(value.data.shape) != tuple(value.real_shape)):
+                    return False
+                continue
+            if (name != "weight" or value.gguf_cls not in QUANTS_MAPPING.values()
+                    or value.gguf_cls in (quants.BF16, quants.NVFP4)
+                    or value.computation_dtype not in (torch.float16, torch.bfloat16)):
+                return False
+            if type(module) is ForgeOperationsGGUF.Linear:
+                if not native_gguf_linear(module):
+                    return False
+                if (gguf_cuda_linear_layout_compatible(value)
+                        and gguf_cuda_qtype_supported(value.tensor_type.name, device)):
+                    return False
+            elif type(module) is ForgeOperationsGGUF.Embedding:
+                if (getattr(module.forward, "__func__", None) is not ForgeOperationsGGUF.Embedding._forge_native_forward
+                        or module.max_norm is not None or module.scale_grad_by_freq or module.sparse):
+                    return False
+            else:
+                return False
+            packed = True
+    return packed
+
+
 def try_shared_prefix_pair(encoder, left, right, prefix_length, device):
     from backend.single_gpu_fastpaths import single_gpu_flag
     from backend.device_capability import cuda_inference_context

@@ -205,7 +205,8 @@ class PrefetchSession:
         if self.stage_key != key or self.stage_owner is not owner:
             self.reset_stages()
             self.stage_key, self.stage_owner = key, owner
-            self.stage_pools = {device: StagingBufferPool(budget) for device, budget in budgets.items()}
+            self.stage_pools = {device: StagingBufferPool(budget, content_slots=None)
+                                for device, budget in budgets.items()}
             self.stage_headrooms = {device: TransferHeadroom() for device in budgets}
         return self.stage_pools, self.stage_headrooms
 

@@ -81,7 +81,8 @@ class WanSelfAttention(nn.Module):
         scope = shared_activation_scope(x, (self.q, self.k, self.v)) if native else nullcontext()
         with scope:
             packed = None
-            if native and single_gpu_flag("pack_int8_qkv"):
+            if native and (single_gpu_flag("pack_int8_qkv")
+                           or type(getattr(self.q, "weight", None)).__name__ == "ParameterGGUF"):
                 from backend.device_capability import cuda_inference_context
                 from backend.sampling.invariant_cache import cache_dependencies_safe
                 from backend.gate_up_packing import try_packed_projection_group

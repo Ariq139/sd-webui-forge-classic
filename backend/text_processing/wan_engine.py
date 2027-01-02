@@ -59,7 +59,7 @@ def _batch_device(encoder, patcher, texts):
         return None
     from backend.device_capability import cuda_inference_context
     from backend.text_processing.embedding_residency import patcher_safe, t5_contract, execution_device
-    from backend.text_processing.prefix_reuse import prefix_arithmetic_safe
+    from backend.text_processing.prefix_reuse import batch_arithmetic_safe
     from backend.nn import t5
     from backend import attention as attention_backend
     # Do not assume row independence for a quantizing or custom attention
@@ -67,13 +67,13 @@ def _batch_device(encoder, patcher, texts):
     if t5.attention_function not in (attention_backend.attention_pytorch, attention_backend.attention_basic):
         return None
     if (not patcher_safe(patcher) or not t5_contract(patcher, encoder, "umt5xxl")
-            or not prefix_arithmetic_safe(encoder.transformer)
             or not encoder.enable_attention_masks or not encoder.zero_out_masked
             or encoder.return_attention_masks
             or encoder.transformer.config.get("model_type") != "umt5"):
         return None
     device = execution_device(encoder)
-    if device != patcher.load_device or not cuda_inference_context(device):
+    if (device != patcher.load_device or not cuda_inference_context(device)
+            or not batch_arithmetic_safe(encoder.transformer, device)):
         return None
     return device
 

@@ -233,6 +233,11 @@ def try_packed_rms_projection_group(source, norm, *layers):
 
 
 def _try_packed(source, layers, flag, *, equal_width=False, contiguous_outputs=False, allow_lora=False, rms_norm=None):
+    if (rms_norm is None and layers
+            and type(getattr(layers[0], "weight", None)).__name__ == "ParameterGGUF"):
+        from backend.operations_gguf import try_gguf_projection_group
+        return try_gguf_projection_group(source, layers, equal_width=equal_width,
+                                         contiguous_outputs=contiguous_outputs)
     from backend.single_gpu_fastpaths import single_gpu_flag
     from backend.args import args
     if (not single_gpu_flag(flag)

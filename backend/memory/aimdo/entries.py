@@ -90,7 +90,7 @@ class AimdoEntry:
         if source is None:
             self._disable("weight source is missing")
             return False
-        if type(source).__name__ == "QuantizedTensor":
+        if type(source).__name__ in ("QuantizedTensor", "ParameterGGUF") and getattr(source, "gguf_cls", True) is not None:
             if self.kind != "packed":
                 self._disable("weight changed from dense to quantized")
                 return False
@@ -204,7 +204,10 @@ class AimdoEntry:
         except AimdoOwnershipError:
             # Completion is uncertain; keep the native pin and source owner.
             raise
-        except BaseException:
+        except BaseException as error:
+            from backend.memory_errors import fatal_cuda_error
+            if fatal_cuda_error(error):
+                owner.fail(error, "Fatal CUDA failure during VBAR materialization")
             self.signature = None
             self.ready_event = None
             # Partial submissions may still be writing to these pages. Never

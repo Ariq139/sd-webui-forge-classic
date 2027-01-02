@@ -95,8 +95,17 @@ def _dense_decline(tensor, role):
 def quantized_decline(source):
     """Return a reason string when a quantized wrapper is not audited for VBAR."""
     import torch
+    if type(source).__name__ == "ParameterGGUF":
+        from backend.loading.gguf.gguf_stage_storage import gguf_stage_storage
+        from backend.operations_gguf import _packed_k_rows
+        storage = gguf_stage_storage(source)
+        if (storage is None or source.gguf_cls is None
+                or source.computation_dtype not in (torch.float16, torch.bfloat16)
+                or _packed_k_rows(source) is None):
+            return "GGUF packed storage audit declined"
+        return None
     if type(source).__name__ != "QuantizedTensor":
-        return "not a QuantizedTensor"
+        return "not an audited packed tensor"
     layout = getattr(source, "_layout_cls", None)
     if layout not in QUANTIZED_LAYOUTS:
         return f"unsupported quantized layout {layout!r}"
@@ -119,6 +128,14 @@ def quantized_decline(source):
     return None
 
 
+def bias_decline(bias):
+    if type(bias).__name__ == "ParameterGGUF":
+        from backend.loading.gguf.gguf_stage_storage import gguf_stage_storage
+        if getattr(bias, "gguf_cls", None) is None and gguf_stage_storage(bias) is not None:
+            return None
+    return _dense_decline(bias, "bias")
+
+
 def decline_reason(module):
     """Static admission check for one native module owned by ModelPatcher."""
     from backend.operations import native_aimdo_consumer
@@ -139,7 +156,7 @@ def decline_reason(module):
     source = getattr(module, "weight", None)
     if source is None:
         return "module has no weight"
-    if type(source).__name__ == "QuantizedTensor":
+    if type(source).__name__ in ("QuantizedTensor", "ParameterGGUF"):
         reason = quantized_decline(source)
         if reason:
             return reason
@@ -149,7 +166,7 @@ def decline_reason(module):
             return reason
     bias = getattr(module, "bias", None)
     if bias is not None:
-        reason = _dense_decline(bias, "bias")
+        reason = bias_decline(bias)
         if reason:
             return reason
     return None
@@ -158,7 +175,8 @@ def decline_reason(module):
 def execution_decline(module, device, dtype=None, bias_dtype=None):
     """Per-forward checks for a registered module."""
     import torch
-    if torch.is_grad_enabled() or graph_capture_declined():
+    from backend.device_capability import cuda_inference_context
+    if not cuda_inference_context(device):
         return "gradient execution, CUDA graph capture or compilation is active"
     if getattr(module, "training", True):
         return "training mode"

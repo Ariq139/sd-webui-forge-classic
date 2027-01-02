@@ -20,5 +20,8 @@ class TransferSource:
         try:
             return (owner is self.owner and owner._version == self.version
                     and _signature(raw) == self.signature and metadata == self.metadata)
-        except RuntimeError:
+        except RuntimeError as error:
+            from backend.memory_errors import fatal_cuda_error
+            if fatal_cuda_error(error):
+                raise
             return False

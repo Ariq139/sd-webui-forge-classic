@@ -160,21 +160,56 @@ or after a genuine device allocation OOM. Admitted fused kernels are
 preferred; explicit CK/Sage/Flash/xformers, extension overrides, masks and
 causal contracts are not replaced.
 
-Native dense UMT5 equal-length, unweighted integer-token prompts using
-native SDPA or basic attention can be encoded in groups up to eight under the existing physical VRAM and
+Native dense and audited weight-only UMT5 equal-length, unweighted
+integer-token prompts using native SDPA or basic attention can be encoded
+in groups up to eight under the existing physical VRAM and
 allocation-retry policy. The original per-prompt EOS/padding mask, output
 zeroing, token cache and conditioning order are preserved. Weighted,
-embedded, multi-section, quantized or otherwise unaudited prompts retain
-the original encode path. Quantizing or custom attention backends are not
+embedded, multi-section, unsupported quantized or otherwise unaudited
+prompts retain the original encode path. Quantizing or custom attention backends are not
 assumed to have independent per-row quantization statistics.
 
 Dense Wan safetensors experts can use the existing metadata-first component
 loader and streamed transformer parameter consumption, reducing the eager
 checkpoint materialization peak. Outgoing Wan refiner experts do not publish
-a warm replica immediately before full model retirement. GGUF and
-value-dependent quantized checkpoint paths remain unchanged; experts are
-not simultaneously retained and auxiliary components are not assumed
-identical across checkpoint revisions.
+a warm replica immediately before full model retirement. Eligible mapped
+GGUF Wan experts now retain their ordinary quantized leaf loader while
+dense auxiliary safetensors are deferred by the same metadata plan.
+Experts are not simultaneously retained and auxiliary components are not
+assumed identical across checkpoint revisions.
+
+## GGUF shared execution policy
+
+GGUF CUDA binding and Triton failures use the common fatal/host/allocation
+classification. Packed-row overlap retains source and destination owners
+until proven completion. Device-specific format support and calibration
+reuse immutable capability metadata; unsupported routes remain bounded
+and retain the existing native/dequantized fallback order.
+
+The existing prefetch and sharded-stage pools can retain exact unbaked
+GGUF contents after an audited packed consumer completes. Source identity,
+version, format, storage layout, device and completion event must match.
+AIMDO can lease eligible CPU-backed Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/Q4_0/Q8_0
+linear weights through the existing packed residency adapter. A dense
+fallback uses private storage rather than baking borrowed mapped pages.
+Unsupported codecs, callbacks, unsafe layouts and declined mappings
+remain ordinary.
+
+The shared projection dispatcher admits same-format GGUF QKV and gated
+MLP groups only when their individual packed kernel family, combined
+geometry and workspace fit. Combined packed operands can be reused on the
+same stream in the existing request pool. Small decoded fallback weights
+(up to 32 MiB, also limited by the shared cap) can use that pool when no
+native packed route is admitted. Neither creates a persistent model copy;
+prefetch, live workspace, source revisions and LoRA guards take priority.
+
+Eligible weight-only GGUF UMT5 and native Qwen equal-length prompt groups
+use the existing adaptive batching. Prefix replay remains dense-only.
+The new admission excludes llama.cpp linear routes whose batched
+activation-quantization equivalence is not established, unknown codecs,
+weight callbacks and unsupported embedding contracts. No GGUF file is
+requantized or converted into a different checkpoint format. These
+experimental routes require target-GPU numerical and throughput validation.
 
 ## Multiple GPUs
 

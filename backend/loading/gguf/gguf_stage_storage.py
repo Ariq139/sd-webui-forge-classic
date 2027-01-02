@@ -17,6 +17,18 @@ class GGUFStageStorage:
     stamp: TransferSource
 
     @property
+    def source(self):
+        return self.stamp.owner
+
+    @property
+    def metadata(self):
+        return self.stamp.metadata
+
+    @property
+    def parts(self):
+        return self.transfer_parts
+
+    @property
     def versions(self):
         return (self.stamp.version,)
 
@@ -27,7 +39,10 @@ class GGUFStageStorage:
     def matches(self, value):
         try:
             return self.stamp.matches(value, value.data, _metadata(value))
-        except (AttributeError, TypeError, RuntimeError):
+        except (AttributeError, TypeError, RuntimeError) as error:
+            from backend.memory_errors import fatal_cuda_error
+            if fatal_cuda_error(error):
+                raise
             return False
 
     def rebuild(self, parts):
@@ -54,5 +69,8 @@ def gguf_stage_storage(value):
               or tuple(raw.shape) != tuple(value.real_shape)):
             return None
         return GGUFStageStorage(TransferSource(value, raw, _metadata(value)))
-    except (AttributeError, TypeError, ValueError, RuntimeError):
+    except (AttributeError, TypeError, ValueError, RuntimeError) as error:
+        from backend.memory_errors import fatal_cuda_error
+        if fatal_cuda_error(error):
+            raise
         return None

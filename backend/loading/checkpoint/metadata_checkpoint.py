@@ -252,6 +252,35 @@ def dense_component_streaming_supported(state):
                for k, v in state.items())
 
 
+def mapped_gguf_component_supported(state):
+    """Keep the GGUF component's original mapped/quantized load contract.
+
+    The surrounding metadata plan can defer dense auxiliary components;
+    it must not invent descriptors or materialize the GGUF payload itself.
+    """
+    if type(state) is not dict or not state:
+        return False
+    from backend.operations_gguf import ParameterGGUF, QUANTS_MAPPING
+    packed = False
+    for value in state.values():
+        if type(value) in (torch.Tensor, torch.nn.Parameter):
+            if value.device.type != "cpu":
+                return False
+            continue
+        if type(value) is not ParameterGGUF or value.device.type != "cpu":
+            return False
+        raw = value.data
+        if value.gguf_cls is None:
+            if tuple(raw.shape) != tuple(value.real_shape):
+                return False
+        elif (value.baked or value.gguf_cls not in QUANTS_MAPPING.values()
+              or raw.dtype != torch.uint8 or not raw.is_contiguous()):
+            return False
+        else:
+            packed = True
+    return packed
+
+
 def dense_t5_streaming_supported(component_name, lib_name, cls_name, state):
     """Native dense T5 has no value-dependent pre-load tensor transforms."""
     return (component_name.startswith("text_encoder") and lib_name == "transformers"

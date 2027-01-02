@@ -13,7 +13,7 @@ import torch
 from backend import memory_management, stream, utils
 from backend.args import args, dynamic_args
 from backend.ops.lora import activation_space_lora_patches, apply_activation_space_lora, linear_activation_lora
-from backend.weight_prefetch import take_prefetched_weight
+from backend.weight_prefetch import take_prefetched_weight, mark_native_gguf_prefetch_consumed
 from backend.memory.residency.runtime_residency import begin_transfer
 from backend.performance import record_region, record_module_region
 from backend.performance_profile import feature_value
@@ -377,23 +377,30 @@ def _main_stream_worker_offload(weight, bias, offload_stream):
         lease = offload_stream[3] if len(offload_stream) > 3 else None
     else:
         stream, weight_a, bias_a, lease = offload_stream, None, None, None
+    fatal = False
     try:
         yield
+    except BaseException as error:
+        from backend.memory_errors import fatal_cuda_error
+        fatal = fatal_cuda_error(error)
+        if fatal:
+            quarantine((weight, bias, weight_a, bias_a, stream, lease), error,
+                       "Manual weight consumer failed")
+        raise
     finally:
-        if stream is not None:
-            source = weight_a if weight_a is not None else bias_a
-            if source is not None:
-                with record_region("forge::weight_transfer_wait"):
-                    try:
-                        stream.wait_stream(memory_management.current_stream(source.device))
-                    except BaseException as error:
-                        quarantine((weight, bias, weight_a, bias_a, stream, lease),
-                                   error, "Ordinary offload consumer handoff")
-        if lease is not None:
-            from backend import aimdo_runtime
-            # A failed stream lookup must not turn into an immediate unpin.
-            # The lease manager establishes completion or poisons the owner.
-            aimdo_runtime.release(lease)
+        if not fatal:
+            if stream is not None:
+                source = weight_a if weight_a is not None else bias_a
+                if source is not None:
+                    with record_region("forge::weight_transfer_wait"):
+                        try:
+                            stream.wait_stream(memory_management.current_stream(source.device))
+                        except BaseException as error:
+                            quarantine((weight, bias, weight_a, bias_a, stream, lease),
+                                       error, "Ordinary offload consumer handoff")
+            if lease is not None:
+                from backend import aimdo_runtime
+                aimdo_runtime.release(lease)
 
 
 current_device: torch.device = None
@@ -766,7 +773,14 @@ class ForgeOperationsGGUF(ForgeOperations):
                            and cache_dependencies_safe(self))
                 native_packed = (can_use_llamacpp_cuda_linear(self.weight, x, self.bias)
                                  or fused_gguf_linear_candidate(self.weight, x, self.bias))
-            if bounded:
+            mapped = (native_packed and getattr(self, "_aimdo_entry", None) is not None
+                      and native_gguf_linear(self) and aimdo_mapping_active(self, x.device))
+            if not native_packed and base_only and not self.bias_function:
+                from backend.operations_gguf import try_reused_gguf_dense
+                output = try_reused_gguf_dense(self, x)
+                if output is not None:
+                    return output
+            if bounded and not mapped:
                 transfer_pressure = packed_transfer_pressure(self.weight, x)
                 if transfer_pressure or not native_packed and chunked_gguf_linear_candidate(self.weight, x, self.bias):
                     output = try_chunked_gguf_linear(self.weight, x, self.bias, after_oom=transfer_pressure)
@@ -777,17 +791,23 @@ class ForgeOperationsGGUF(ForgeOperations):
                 def run_prepared():
                     # Read-only packed kernels need no extra resident copy.
                     weight, bias, signal = weights_manual_cast(
-                        self, x, weight_fn = None if bounded else lambda value: value,
+                        self, x, weight_fn = None if bounded or mapped else lambda value: value,
                         skip_weight_dtype = True, skip_bias_dtype=True,
                         skip_weight_functions = activation_loras is not None
                     )
                     with main_stream_worker(weight, bias, signal):
-                        fast_output = try_packed_linear_with_recovery(weight, x, bias, allow_chunked=not bounded)
+                        leased = isinstance(signal, tuple) and len(signal) > 3 and signal[3] is not None
+                        fast_output = try_packed_linear_with_recovery(
+                            weight, x, bias, allow_chunked=not bounded and not leased,
+                            on_native=lambda packed: mark_native_gguf_prefetch_consumed(self, packed))
                         if fast_output is not None:
                             return fast_output
-                        # Baking may mutate packed bytes. Clone only an
-                        # unbaked resident source at the actual dense fallback.
-                        if bounded and weight is self.weight and not weight.baked:
+                        # Mapped pages and staged canonical bytes cannot be
+                        # baked in place. The legacy decoder gets a private
+                        # wrapper and storage only on its actual fallback.
+                        if leased or (bounded and not weight.baked
+                                      and weight.device == self.weight.device
+                                      and weight.data.data_ptr() == self.weight.data.data_ptr()):
                             weight = weight.copy_with_data(weight.data.clone())
                         with record_region("forge::gguf_dequantize_fallback"):
                             dense = dequantize_tensor(weight, input=x) if args.enable_triton_backend else dequantize_tensor(weight)
@@ -1225,7 +1245,28 @@ def native_aimdo_consumer(layer, *, allow_wan_causal=False):
                 and getattr(cls, "_conv_forward", None) is conv
                 and not (cls is ForgeOperations.Embedding and
                          (layer.max_norm is not None or layer.sparse)))
-    # Packed kernels are admitted through the existing exact native mixed
-    # linear method contract. Mixed embedding and GGUF remain ordinary.
+    if cls is ForgeOperationsGGUF.Linear:
+        from backend.operations_gguf import gguf_cuda_linear_layout_compatible, _packed_k_rows
+        weight = getattr(layer, "weight", None)
+        return (native_gguf_linear(layer) and gguf_cuda_linear_layout_compatible(weight)
+                and _packed_k_rows(weight) is not None
+                and weight.computation_dtype in (torch.float16, torch.bfloat16))
+    # Packed mixed linears retain their audited native contract.
     from backend.operations_mixed_precision import is_native_mixed_linear
     return is_native_mixed_linear(layer)
+
+
+_NATIVE_GGUF_LINEAR_FORWARD = ForgeOperationsGGUF.Linear.forward
+
+
+def native_gguf_linear(layer):
+    """Exact unmodified GGUF linear consumer, not arbitrary tensor wrappers."""
+    from backend.sampling.invariant_cache import cache_dependencies_safe
+    return (type(layer) is ForgeOperationsGGUF.Linear
+            and getattr(layer.forward, "__func__", None) is _NATIVE_GGUF_LINEAR_FORWARD
+            and weights_manual_cast is _NATIVE_WEIGHTS_MANUAL_CAST
+            and main_stream_worker is _AIMDO_NATIVE_WORKER
+            and torch.nn.functional.linear is _NATIVE_TORCH_LINEAR
+            and not getattr(layer, "forge_force_cast_weights", False)
+            and not layer.weight_function and not layer.bias_function
+            and cache_dependencies_safe(layer))

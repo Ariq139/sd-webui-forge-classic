@@ -459,14 +459,14 @@ def lookup_rows(encoder, rows, device):
         return gather_rows(layer.weight, rows, device, getattr(layer, "out_dtype", None))
 
 
-def fully_resident_except_table(encoder, device):
-    """The pairing/prefix paths still require dense executed layers resident."""
+def fully_resident_except_table(encoder, device, *, batching=False):
+    """Require resident executed layers; prefix replay remains dense-only."""
     binding = active_binding(encoder)
     model = encoder.transformer
     if binding is None:
         return all(p.device == device for p in model.parameters())
-    from backend.text_processing.prefix_reuse import prefix_arithmetic_safe
-    if not prefix_arithmetic_safe(model):
+    from backend.text_processing.prefix_reuse import prefix_arithmetic_safe, batch_arithmetic_safe
+    if not (batch_arithmetic_safe(model, device) if batching else prefix_arithmetic_safe(model)):
         return False
     table = model.get_input_embeddings().weight
     if len(binding.scope) == 1:
