@@ -318,7 +318,7 @@ def images_tensor_to_samples(image, approximation=None, model=None):
 
         image = image.to(shared.device, dtype=devices.dtype_vae)
         image = image * 2 - 1
-        if len(image) > 1 and not model.is_wan:
+        if len(image) > 1 and not model.temporal_image_encoding:
             x_latent = torch.stack([model.get_first_stage_encoding(model.encode_first_stage(torch.unsqueeze(img, 0)))[0] for img in image])
         else:
             x_latent = model.get_first_stage_encoding(model.encode_first_stage(image))
@@ -505,12 +505,9 @@ def apply_refiner(cfg_denoiser: "CFGDenoiser", x: torch.Tensor, sigma: torch.Ten
 
         return True
 
-    # A Wan expert switch immediately retires the outgoing engine. Do not
-    # populate its warm replica cache just to discard it during model reload.
-    if getattr(shared.sd_model, "is_wan", False):
-        sampling_cleanup(shared.sd_model.forge_objects.unet, preserve_cpu=False)
-    else:
-        sampling_cleanup(shared.sd_model.forge_objects.unet)
+    # The full-checkpoint refiner retires the outgoing engine regardless
+    # of architecture. Do not publish replicas just before retirement.
+    sampling_cleanup(shared.sd_model.forge_objects.unet, preserve_cpu=False)
 
     original_checkpoint = getattr(shared.opts, "sd_model_checkpoint")
     checkpoint_changed = main_entry.checkpoint_change(refiner_checkpoint_info.short_title, preset=None, save=False, refresh=False)

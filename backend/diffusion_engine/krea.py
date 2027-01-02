@@ -22,6 +22,9 @@ from modules.shared import opts
 
 
 class Krea2(ForgeDiffusionEngine):
+    sampling_latent_dim = 3
+    video_temporal_stride = 0
+    pixel_space_sampling = False
     matched_guesses = [model_list.Krea2]
 
     def __init__(self, estimated_config, huggingface_components):
@@ -46,6 +49,11 @@ class Krea2(ForgeDiffusionEngine):
 
         self.is_wan = True
         self.use_shift = True
+
+    def bulk_image_allowed(self, *, gallery=False):
+        # Still-image gallery storage is audited for this temporal-VAE
+        # engine; do not implicitly admit its microbatch/replay paths.
+        return gallery and type(self) is Krea2
 
     def clear_raw_conditioning_cache(self):
         super().clear_raw_conditioning_cache()

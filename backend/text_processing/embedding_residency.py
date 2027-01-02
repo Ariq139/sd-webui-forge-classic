@@ -256,6 +256,33 @@ def patcher_safe(patcher):
         return not torch.cuda.is_current_stream_capturing()
 
 
+_NATIVE_TEXT_KINDS = {
+    ("backend.nn.llm.llama", "Qwen3_06B"): "causal",
+    ("backend.nn.llm.llama", "Qwen3_4B"): "causal",
+    ("backend.nn.llm.llama", "Qwen3_8B"): "causal",
+    ("backend.nn.t5", "IntegratedT5"): "t5_wrapper",
+}
+
+
+def native_text_encoder_kind(model):
+    """Exact native encoder contracts shared by batching and placement."""
+    import sys
+    cls = type(model)
+    key = cls.__module__, cls.__name__
+    if getattr(sys.modules.get(key[0]), key[1], None) is cls:
+        return _NATIVE_TEXT_KINDS.get(key)
+    return None
+
+
+def native_causal_encoder(model, *, require_core=True):
+    if native_text_encoder_kind(model) != "causal":
+        return False
+    if not require_core:
+        return True
+    from backend.nn.llm.llama import Llama2_
+    return type(model.model) is Llama2_
+
+
 def clean_encoder(encoder):
     from backend.text_processing.prefix_reuse import clip_wrapper_safe
     return (clip_wrapper_safe(encoder)
@@ -264,13 +291,13 @@ def clean_encoder(encoder):
 
 
 def t5_contract(patcher, encoder, component="t5xxl"):
-    from backend.nn.t5 import T5, IntegratedT5
+    from backend.nn.t5 import T5
     from backend.nn.clip import IntegratedCLIP
     root = patcher.model
     wrapper = getattr(root, component, None)
     native_root = (set(root._modules) == {"clip_l", "t5xxl"} and type(root.clip_l) is IntegratedCLIP
                    if component == "t5xxl" else set(root._modules) == {"umt5xxl"})
-    return (native_root and type(wrapper) is IntegratedT5
+    return (native_root and native_text_encoder_kind(wrapper) == "t5_wrapper"
             and wrapper.transformer is encoder.transformer and type(wrapper.transformer) is T5
             and getattr(wrapper.transformer.get_input_embeddings, "__func__", None) is T5.get_input_embeddings
             and getattr(wrapper.transformer.forward, "__func__", None) is T5.forward
@@ -286,7 +313,7 @@ def plan_scope(patcher, encoder, component):
     if not patcher_safe(patcher):
         return ()
     from backend import memory_management as mm
-    from backend.nn.llm.llama import BaseLlama, Llama2_, Qwen3_06B, Qwen3_4B, Qwen3_8B
+    from backend.nn.llm.llama import BaseLlama
     from backend.memory.placement.placement_scope import applied_scope, build_scope
     from backend.text_processing.prefix_reuse import prefix_arithmetic_safe
     root, model = patcher.model, encoder.transformer
@@ -306,8 +333,7 @@ def plan_scope(patcher, encoder, component):
         return build_scope(root, (prefix,), mm.module_size, cpu_ancestor_parameters=(scale,), storage_parts=cpu_parts)
     if (component not in ("qwen3_06b", "qwen3") or getattr(root, component, None) is not model
             or set(root._modules) != {component}
-            or type(model) not in (Qwen3_06B, Qwen3_4B, Qwen3_8B)
-            or type(model.model) is not Llama2_
+            or not native_causal_encoder(model)
             or getattr(model.get_input_embeddings, "__func__", None) is not BaseLlama.get_input_embeddings
             or "get_input_embeddings" in vars(model)
             or getattr(model.forward, "__func__", None) is not BaseLlama.forward

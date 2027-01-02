@@ -53,7 +53,8 @@ def api_generation_task(task_id, job, *, allow_native=False):
         shared.state.begin(job=job)
         started = True
         start_task(task_id)
-        if not allow_native and opts.forge_preset in ("ltx2", "ideogram"):
+        from modules_forge.presets import get_capabilities
+        if not allow_native and not get_capabilities(opts.forge_preset)["standard_sampling"]:
             raise HTTPException(status_code=422, detail="This native preset is not supported by the standard image generation API. Use its native API endpoint or WebUI page.")
         agent = _AGENT_TASK.get()
         owner_scope = agent[1].active(task_id) if agent is not None and agent[0] == task_id else nullcontext()

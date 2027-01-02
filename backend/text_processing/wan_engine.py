@@ -1,7 +1,5 @@
 # https://github.com/Comfy-Org/ComfyUI/blob/v0.36.0/comfy/text_encoders/wan.py
 
-import numbers
-
 import torch
 
 from backend.args import dynamic_args
@@ -82,20 +80,18 @@ def _batch_conditioning(encoder, chunks, device):
     """Group only unweighted integer-token prompts with identical lengths."""
     from backend import memory_management as mm
     from backend.physical_vram import cuda_free_bytes
-    from backend.native_prompt_batch import encode_equal_length, umt5_workspace
+    from backend.native_prompt_batch import encode_equal_length, umt5_workspace, unweighted_integer_section
     from backend.text_processing.token_cache import lookup, remember
 
     cache, tokens, tickets, groups = {}, {}, {}, {}
     for line, sections in chunks.items():
-        if len(sections) != 1 or not sections[0] or any(
-                not isinstance(token, numbers.Integral) or weight != 1.0
-                for token, weight in sections[0]):
+        row = unweighted_integer_section(sections)
+        if row is None:
             continue
         ticket, cached = lookup(encoder, sections)
         if cached is not None:
             cache[line] = cached[0]
             continue
-        row = [int(token) for token, _ in sections[0]]
         tokens[line], tickets[line] = row, ticket
         groups.setdefault(len(row), []).append(line)
 

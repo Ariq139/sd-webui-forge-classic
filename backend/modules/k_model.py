@@ -83,11 +83,8 @@ class KModel(torch.nn.Module):
                     and kwargs.keys() <= {"y", "guidance"}
                     and type(context) is torch.Tensor
                     and invariants_enabled(self.diffusion_model, context, transformer_options)):
-                from backend.nn.anima import Anima
-                from backend.nn.flux import IntegratedFluxTransformer2DModel
-                from backend.nn.lumina import NextDiT
-                # Krea text fusion has in-place residuals; keep its casts separate.
-                typed_cache = (type(self.diffusion_model) in (Anima, IntegratedFluxTransformer2DModel, NextDiT)
+                from backend.stage_architectures import execution_capability
+                typed_cache = (execution_capability(self.diffusion_model, "typed_condition")
                                and cache_dependencies_safe(self.diffusion_model))
 
             def cast_condition(value, name):
@@ -160,10 +157,10 @@ class KModel(torch.nn.Module):
 
         baseline = (area * size * multiplier * self.config.memory_usage_factor) * (1024 * 1024)
         if len(input_shape) == 5:
-            from backend.nn.wan import WanModel
+            from backend.stage_architectures import execution_capability
             from backend.single_gpu_fastpaths import single_gpu_flag
             model = self.diffusion_model
-            if type(model) is WanModel and single_gpu_flag("memory_safeguards"):
+            if execution_capability(model, "video_workspace") and single_gpu_flag("memory_safeguards"):
                 from backend.memory.pressure.video_budget import transformer_workspace
                 return max(baseline, transformer_workspace(
                     input_shape, model.patch_size, model.dim, model.ffn_dim,

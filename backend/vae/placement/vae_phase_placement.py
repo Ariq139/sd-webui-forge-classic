@@ -5,7 +5,7 @@ from functools import wraps
 
 import torch
 
-from backend.vae.vae_phase_policy import phase_prefixes, select_phase_scope
+from backend.vae.vae_phase_policy import phase_prefixes, select_phase_scope, native_vae_phase_layout
 
 _REQUEST = ContextVar("forge_vae_residency_request", default=None)
 _PLACEMENT = ContextVar("forge_vae_placement", default=None)
@@ -16,7 +16,7 @@ def native_vae_kind(vae, samples, flag):
     from backend.args import args
     from backend.single_gpu_fastpaths import single_gpu_flag
     if (not single_gpu_flag(flag) or vae.device.type != "cuda"
-            or type(samples) is not torch.Tensor or samples.ndim != (5 if vae.is_wan else 4)
+            or type(samples) is not torch.Tensor or samples.ndim != vae.latent_dim + 2
             or any(n <= 0 for n in samples.shape)
             or torch.is_grad_enabled() or torch.compiler.is_compiling()
             or torch.is_autocast_enabled("cuda") or torch.cuda.is_current_stream_capturing()
@@ -37,6 +37,10 @@ def native_vae_kind(vae, samples, flag):
     from backend.nn import qwen21_vae
     from backend.sampling.invariant_cache import cache_dependencies_safe, native_bound_method
     model, p = vae.first_stage_model, vae.patcher
+    layout = native_vae_phase_layout(model)
+    if layout is None:
+        return None
+    kind = layout[0]
     if (type(vae) is not VAE or type(p) is not ModelPatcher or p.model is not model
             or p.load_device != vae.device or p.offload_device.type != "cpu"
             or p.patches or p.backup or p.weight_wrapper_patches or p.object_patches
@@ -52,24 +56,23 @@ def native_vae_kind(vae, samples, flag):
             or any(getattr(m, "weight_function", None) or getattr(m, "bias_function", None)
                    or getattr(m, "forge_force_cast_weights", False) for m in model.modules())):
         return None
-    if type(model) is IntegratedAutoencoderKL and not vae.is_wan:
-        kind, originals = "image", (_NATIVE_INTEGRATED_ENCODE, _NATIVE_INTEGRATED_DECODE)
-    elif type(model) is AutoencoderKLFlux2 and not vae.is_wan:
-        kind, originals = "image", (_NATIVE_FLUX2_ENCODE, _NATIVE_FLUX2_DECODE)
+    if type(model) is IntegratedAutoencoderKL and not vae.temporal:
+        originals = (_NATIVE_INTEGRATED_ENCODE, _NATIVE_INTEGRATED_DECODE)
+    elif type(model) is AutoencoderKLFlux2 and not vae.temporal:
+        originals = (_NATIVE_FLUX2_ENCODE, _NATIVE_FLUX2_DECODE)
         if (IntegratedAutoencoderKL.encode is not _NATIVE_INTEGRATED_ENCODE
                 or IntegratedAutoencoderKL.decode is not _NATIVE_INTEGRATED_DECODE
                 or not native_bound_method(model.preprocess_decode, _NATIVE_FLUX2_PREPROCESS)
                 or not native_bound_method(model.postprocess_encode, _NATIVE_FLUX2_POSTPROCESS)):
             return None
     elif type(model) is Qwen2DVAE:
-        kind, originals = "qwen2d", (_NATIVE_QWEN2D_ENCODE, _NATIVE_QWEN2D_DECODE)
+        originals = (_NATIVE_QWEN2D_ENCODE, _NATIVE_QWEN2D_DECODE)
         if (not native_bound_method(model._flatten_frames, _NATIVE_QWEN2D_FLATTEN)
                 or not native_bound_method(model._restore_frames, _NATIVE_QWEN2D_RESTORE)):
             return None
-    elif type(model) is WanVAE and vae.is_wan:
-        kind, originals = "wan", (_NATIVE_WAN_ENCODE, _NATIVE_WAN_DECODE)
+    elif type(model) is WanVAE and vae.temporal:
+        originals = (_NATIVE_WAN_ENCODE, _NATIVE_WAN_DECODE)
     elif type(model) is qwen21_vae.Wan22VAE:
-        kind = "wan22"
         originals = (qwen21_vae._NATIVE_WAN22_ENCODE, qwen21_vae._NATIVE_WAN22_DECODE)
         if (qwen21_vae.patchify is not qwen21_vae._NATIVE_WAN22_PATCHIFY
                 or qwen21_vae.unpatchify is not qwen21_vae._NATIVE_WAN22_UNPATCHIFY):
@@ -111,7 +114,7 @@ def requested_vae_phase(vae, samples, *, encode):
     from backend.memory.placement.placement_scope import applied_scope, build_scope
     from backend.model_specific.wan.wan_decoder_placement import scope_sources_on_cpu, single_frame_temporal_prefixes
     kind = native_vae_kind(vae, samples, "vae_phase_residency")
-    if (kind is None and not encode and vae.is_wan and type(samples) is torch.Tensor
+    if (kind is None and not encode and vae.temporal and type(samples) is torch.Tensor
             and samples.ndim == 5 and samples.shape[2] == 1):
         # Preserve the original independently gated one-frame Wan optimization.
         if native_vae_kind(vae, samples, "wan_decoder_residency") == "wan":
@@ -119,7 +122,10 @@ def requested_vae_phase(vae, samples, *, encode):
     if kind is None:
         return ()
     model = vae.first_stage_model
-    prefixes = phase_prefixes(model, encode=encode, causal=kind in ("wan", "wan22"))
+    layout = native_vae_phase_layout(model)
+    if layout is None:
+        return ()
+    prefixes = phase_prefixes(model, encode=encode, causal=layout[1])
     if not prefixes:
         return ()
     scope = build_scope(model, prefixes, mm.module_size)
@@ -140,7 +146,7 @@ def requested_vae_phase(vae, samples, *, encode):
 
 def requested_2d_phase(vae, samples, *, encode):
     # Compatibility entry point; video callers use the common policy directly.
-    return () if vae.is_wan else requested_vae_phase(vae, samples, encode=encode)
+    return () if vae.temporal else requested_vae_phase(vae, samples, encode=encode)
 
 
 class _PhaseRequest:

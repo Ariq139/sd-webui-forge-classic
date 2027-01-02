@@ -30,13 +30,44 @@ _ARCHITECTURES = {
 _LEGACY_PREFETCH = frozenset(("backend.nn.krea", "backend.nn.flux", "backend.nn.lumina", "backend.nn.anima"))
 
 
-def stage_roots(model, *, include_fixed=False):
+# Feature evidence remains explicit. A model having stages does not prove
+# that it supports full-area CFG, invariant replay or parallel batching.
+# Keep this alongside the exact-type stage registry, not in each dispatcher.
+_EXECUTION_CAPABILITIES = {
+    "typed_condition": frozenset(("Anima", "IntegratedFluxTransformer2DModel", "NextDiT")),
+    "full_area_image": frozenset(("Anima", "IntegratedFluxTransformer2DModel", "NextDiT")),
+    "full_area_single_frame": frozenset(("Anima", "SingleStreamDiT")),
+    "parallel_batch": frozenset(("Anima", "SingleStreamDiT", "IntegratedFluxTransformer2DModel",
+                                  "IntegratedChromaTransformer2DModel", "IntegratedUNet2DConditionModel",
+                                  "MOSSImage", "QwenImageTransformer2DModel", "QwenImage21Transformer2DModel")),
+    "invariant_cache": frozenset(("Anima", "IntegratedFluxTransformer2DModel", "SingleStreamDiT", "NextDiT")),
+    "invariant_cache_remaining": frozenset(("WanModel", "QwenImage21Transformer2DModel", "IntegratedUNet2DConditionModel")),
+    "invariant_cache_experimental": frozenset(("IntegratedChromaTransformer2DModel", "QwenImageTransformer2DModel", "MOSSImage", "PidNet")),
+    "specialized_batch_workspace": frozenset(("SingleStreamDiT",)),
+    "video_workspace": frozenset(("WanModel",)),
+    "fixed_stage_prefix": frozenset(("PidNet",)),
+}
+
+
+def native_architecture_key(model):
     cls = type(model)
-    key = (cls.__module__, cls.__name__)
-    roots = _ARCHITECTURES.get(key)
-    if roots is None or getattr(sys.modules.get(key[0]), key[1], None) is not cls:
+    key = cls.__module__, cls.__name__
+    if key not in _ARCHITECTURES or getattr(sys.modules.get(key[0]), key[1], None) is not cls:
+        return None
+    return key
+
+
+def execution_capability(model, capability):
+    key = native_architecture_key(model)
+    return key is not None and key[1] in _EXECUTION_CAPABILITIES.get(capability, ())
+
+
+def stage_roots(model, *, include_fixed=False):
+    key = native_architecture_key(model)
+    if key is None:
         return ()
-    if include_fixed and key[0] == "backend.nn.pixeldit.pid":
+    roots = _ARCHITECTURES[key]
+    if include_fixed and key[1] in _EXECUTION_CAPABILITIES["fixed_stage_prefix"]:
         return ("patch_blocks", *roots)
     return roots
 

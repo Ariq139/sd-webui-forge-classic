@@ -23,8 +23,9 @@ from modules import (
     shared_items,
     ui_common,
 )
-from modules_forge.presets import Preset, PresetArch, get_capabilities, load_presets, reset_registration
-from modules.generation.video_workflow import frame_range, video_geometry, legacy_video_controls, batch_slider_args
+from modules_forge.presets import (Preset, PresetArch, get_capabilities, load_presets, reset_registration,
+                                  NATIVE_PIPELINES, native_pipeline_profile, use_distill)
+from modules.generation.video_workflow import frame_range, video_geometry, legacy_video_controls, batch_slider_args, video_profile
 from modules_forge.native.native_models import compatible_model_directories, is_compatible_model, select_model_path
 
 logger = logging.getLogger("ui_models")
@@ -51,8 +52,20 @@ module_list: dict[str, os.PathLike] = {}
 module_categories: dict[str, str] = {}
 LTX2_MODEL_DEFAULT = "diffusers/LTX-2.3-Diffusers"
 IDEOGRAM_MODEL_DEFAULT = "ideogram-ai/ideogram-v4"
-NATIVE_PIPELINE_PRESETS = {PresetArch.ltx2.name, PresetArch.ideogram.name}
-NATIVE_TAB_PRESETS = {"ltx_video": PresetArch.ltx2.name, "ideogram": PresetArch.ideogram.name}
+NATIVE_PIPELINE_PRESETS = set(NATIVE_PIPELINES)
+NATIVE_TAB_PRESETS = {profile.tab: name for name, profile in NATIVE_PIPELINES.items()}
+
+
+def has_native_decoder(preset):
+    profile = native_pipeline_profile(preset)
+    return profile is not None and profile.decoder_option is not None
+
+
+def native_decoder_controls(preset):
+    from importlib import import_module
+    profile = native_pipeline_profile(preset)
+    module = import_module(profile.module)
+    return (profile, module, getattr(module, profile.decoder_choices), getattr(module, profile.decoder_value))
 MASK_TABS = {"img2img_inpaint", "img2img_inpaint_sketch", "img2img_inpaint_upload"}
 PRESET_TAB_IDS = {*NATIVE_TAB_PRESETS, *MASK_TABS, "txt2img", "img2img", "img2img_batch"}
 
@@ -62,7 +75,9 @@ def register_native_tab(tab_id: str, tab: gr.TabItem):
 
 
 def preset_tab_visible(tab_id: str, preset: str) -> bool:
-    if tab_id in ("txt2img", "img2img") and preset == PresetArch.ltx2.name and not legacy_video_controls(preset, shared.opts):
+    profile = video_profile(preset)
+    if (tab_id in ("txt2img", "img2img") and profile is not None
+            and not profile.native_image_tabs and not legacy_video_controls(preset, shared.opts)):
         return False
     if tab_id == "txt2img":
         return get_capabilities(preset)["txt2img"]
@@ -71,13 +86,17 @@ def preset_tab_visible(tab_id: str, preset: str) -> bool:
     if tab_id == "img2img_batch":
         return get_capabilities(preset)["img2img_batch_tab"]
     if tab_id in MASK_TABS:
-        return preset != PresetArch.ltx2.name and get_capabilities(preset)["img2img"]
+        capabilities = get_capabilities(preset)
+        return capabilities["inpaint"] and capabilities["img2img"]
     expected_preset = NATIVE_TAB_PRESETS.get(tab_id)
     return expected_preset is None or expected_preset == preset
 
 
 def native_model_marker(preset: str) -> str:
-    return "LTX2" if preset == PresetArch.ltx2.name else "Ideogram4"
+    profile = native_pipeline_profile(preset)
+    if profile is None:
+        raise ValueError("No native pipeline registered for this preset")
+    return profile.marker
 
 
 def native_model_directories(preset: str) -> list[str]:
@@ -124,7 +143,7 @@ def unload_for_vram_mode_change():
     except Exception:
         logger.debug("Forge model cleanup during VRAM mode change failed", exc_info=True)
 
-    for module_name in ("modules.interface.ui_ltx2_video", "modules.interface.ui_ideogram"):
+    for module_name in (profile.module for profile in NATIVE_PIPELINES.values()):
         try:
             module = sys.modules.get(module_name)
             if module is not None:
@@ -214,12 +233,11 @@ def make_checkpoint_manager_ui():
     module_multiselect = True
     module_visible = preset not in NATIVE_PIPELINE_PRESETS
 
-    if preset == PresetArch.ltx2.name:
-        from modules import ui_ltx2_video
-
+    if has_native_decoder(preset):
+        _, _, choices, value = native_decoder_controls(preset)
         module_label = "VAE / Decoder"
-        module_choices_value = ui_ltx2_video._prunavaed_choices()
-        module_value = ui_ltx2_video._prunavaed_value()
+        module_choices_value = choices()
+        module_value = value()
         module_multiselect = False
 
     ui_forge_preset = gr.Dropdown(
@@ -299,12 +317,11 @@ def checkpoint_label(preset: str) -> str:
 
 
 def module_dropdown_update(preset: str):
-    if preset == PresetArch.ltx2.name:
-        from modules import ui_ltx2_video
-
-        choices = ui_ltx2_video._prunavaed_choices()
+    if has_native_decoder(preset):
+        _, _, get_choices, get_value = native_decoder_controls(preset)
+        choices = get_choices()
         return gr.update(
-            value = ui_ltx2_video._prunavaed_value(),
+            value = get_value(),
             choices = choices,
             label = "VAE / Decoder",
             multiselect = False,
@@ -346,7 +363,7 @@ def checkpoint_choices(preset: str, choices: list[str]) -> list[str]:
     if preset not in NATIVE_PIPELINE_PRESETS:
         return choices
 
-    model_value = ltx2_model_value() if preset == PresetArch.ltx2.name else ideogram_model_value()
+    model_value = native_model_value(preset)
     values = []
     for value in (model_value, *native_model_directories(preset)):
         if value and value not in values:
@@ -357,7 +374,7 @@ def checkpoint_choices(preset: str, choices: list[str]) -> list[str]:
 def checkpoint_value_for_preset(preset: str, choices: list[str]) -> str | None:
     choices = [str(choice) for choice in choices if choice not in (None, "")]
     if preset in NATIVE_PIPELINE_PRESETS:
-        value = ltx2_model_value() if preset == PresetArch.ltx2.name else ideogram_model_value()
+        value = native_model_value(preset)
         return value if value in choices else None
     value = preset_model_setting(preset, "checkpoint", "forge_checkpoint", None) or shared.opts.sd_model_checkpoint
     value = str(value or "").strip()
@@ -499,12 +516,11 @@ def checkpoint_change(ckpt_name: str, preset: str, save=True, refresh=True) -> b
 
 def modules_change(module_values: list, preset: str, save=True, refresh=True) -> bool:
     """Save module selections and return whether they changed."""
-    if preset == PresetArch.ltx2.name:
-        from modules import ui_ltx2_video
-
+    if has_native_decoder(preset):
+        profile, decoder, get_choices, _ = native_decoder_controls(preset)
         value = module_values[0] if isinstance(module_values, list) and module_values else module_values
-        value = value if value in ui_ltx2_video._prunavaed_choices() else ""
-        ui_ltx2_video._save_option("ltx2_prunavaed_path", value)
+        value = value if value in get_choices() else ""
+        decoder._save_option(profile.decoder_option, value)
         return True
 
     if preset in NATIVE_PIPELINE_PRESETS:
@@ -788,21 +804,20 @@ def forge_main_entry():
             show_progress = False,
         )
 
-    from modules import ui_ltx2_video
-    from modules import ui_ideogram
-
-    ui_ltx2_video.bind_preset(ui_forge_preset, ui_checkpoint, ui_vae)
-    ui_ideogram.bind_preset(ui_forge_preset, ui_checkpoint)
+    from importlib import import_module
+    for profile in NATIVE_PIPELINES.values():
+        module = import_module(profile.module)
+        components = (ui_forge_preset, ui_checkpoint, ui_vae) if profile.decoder_option else (ui_forge_preset, ui_checkpoint)
+        module.bind_preset(*components)
 
     if getattr(shared.opts, "forge_preset", "sd") not in NATIVE_PIPELINE_PRESETS:
         refresh_model_loading_parameters()
 
 
 def _load_presets(ui_checkpoint: str, ui_vae: list[str], ui_forge_unet_dtype: str, ui_forge_preset: str, *, save=True):
-    from modules import ui_ideogram, ui_ltx2_video
-
-    ui_ltx2_video.unload()
-    ui_ideogram.unload()
+    from importlib import import_module
+    for profile in NATIVE_PIPELINES.values():
+        import_module(profile.module).unload()
 
     ui_forge_preset = preset_architecture(ui_forge_preset)
     if ui_forge_preset in NATIVE_PIPELINE_PRESETS:
@@ -837,15 +852,13 @@ def on_preset_change(preset: str, checkpoint_override: str | None = None, *, app
     checkpoint_list = checkpoint_choices(preset, shared_items.list_checkpoint_tiles(shared.opts.sd_checkpoint_dropdown_use_short))
     checkpoint = checkpoint_override or checkpoint_value_for_preset(preset, checkpoint_list)
     capabilities = get_capabilities(preset, checkpoint)
-    flux_schnell = preset == PresetArch.flux.name and "schnell" in str(checkpoint).lower()
-
     defaults = _presets[selected_preset_name()]
-    is_flux = preset == PresetArch.flux.name
+    distilled = use_distill(preset)
     d_args = {
-        "visible": defaults.distill and not flux_schnell if is_flux else defaults.shift,
-        "label": "Distilled CFG Scale" if is_flux else "Shift",
+        "visible": defaults.distill and capabilities["distilled_guidance"] if distilled else defaults.shift,
+        "label": "Distilled CFG Scale" if distilled else "Shift",
     }
-    cfg2 = "dcfg" if is_flux else "shift"
+    cfg2 = "dcfg" if distilled else "shift"
 
     legacy_video = legacy_video_controls(preset, shared.opts)
     dedicated_video = video_geometry(preset) is not None and not legacy_video
@@ -855,14 +868,14 @@ def on_preset_change(preset: str, checkpoint_override: str | None = None, *, app
     if dedicated_video:
         for frame_args in (batch_args_t2i, batch_args_i2i):
             frame_args["value"] = 1
-    elif preset == PresetArch.ltx2.name and geometry:
+    elif (video := video_profile(preset)) is not None and not video.native_image_tabs and geometry:
         for frame_args in (batch_args_t2i, batch_args_i2i):
             # Bring legacy persisted frame values onto the supported UI lattice.
-            value = int(frame_args["value"] or 121)
-            frame_args["value"] = min(frame_args["maximum"], max(9, 1 + 8 * ((value - 1) // 8)))
+            value = int(frame_args["value"] or video.default_frames)
+            aligned = video.minimum + video.step * ((value - video.minimum) // video.step)
+            frame_args["value"] = min(frame_args["maximum"], max(video.minimum, aligned))
 
     native_pipeline = preset in NATIVE_PIPELINE_PRESETS
-    ideogram = preset == PresetArch.ideogram.name
     t2i_cfg = defaults.t2i.cfg
     i2i_cfg = defaults.i2i.cfg
     hr_cfg = defaults.hr.cfg
@@ -931,7 +944,7 @@ def on_preset_change(preset: str, checkpoint_override: str | None = None, *, app
         # ui_txt2img_steps, ui_txt2img_hr_steps, ui_img2img_steps
         parameter_update(value=v) if (v := defaults.t2i.step) > 0 else gr.skip(),
         parameter_update(value=v, visible=not native_pipeline, interactive=not native_pipeline) if (v := defaults.hr.step) > 0 else gr.skip(),
-        parameter_update(value=v, visible=not ideogram, interactive=not ideogram) if (v := defaults.i2i.step) > 0 else gr.skip(),
+        parameter_update(value=v, visible=capabilities["img2img"], interactive=capabilities["img2img"]) if (v := defaults.i2i.step) > 0 else gr.skip(),
         gr.update(visible=capabilities["hires"] and capabilities["txt2img"], interactive=capabilities["hires"] and capabilities["txt2img"]),
         gr.update(visible=capabilities["txt2img"], interactive=capabilities["negative_prompt"] and cfg_enabled(t2i_cfg)),
         gr.update(visible=capabilities["hires"] and capabilities["negative_prompt"], interactive=capabilities["negative_prompt"] and cfg_enabled(hr_cfg)),

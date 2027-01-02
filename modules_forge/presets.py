@@ -135,6 +135,42 @@ FRAMES = {
     PresetArch.ltx2.name: 8,
 }
 
+@dataclass(frozen=True)
+class NativePipelineProfile:
+    marker: str
+    module: str
+    tab: str
+    model_id: str
+    pipeline_classes: tuple[str, ...]
+    extra_components: tuple[str, ...]
+    decoder_option: str | None = None
+    media_kind: str = "image"
+    default_width: int = 1024
+    default_height: int = 1024
+    decoder_choices: str = "_prunavaed_choices"
+    decoder_value: str = "_prunavaed_value"
+
+
+NATIVE_PIPELINES = {
+    PresetArch.ltx2.name: NativePipelineProfile(
+        "LTX2", "modules.interface.ui_ltx2_video", "ltx_video", "diffusers/LTX-2.3-Diffusers",
+        ("LTX2Pipeline", "LTX2ImageToVideoPipeline", "LTX2ConditionPipeline"),
+        ("audio_vae", "vocoder", "connectors"), decoder_option="ltx2_prunavaed_path", media_kind="video",
+        default_width=768, default_height=512),
+    PresetArch.ideogram.name: NativePipelineProfile(
+        "Ideogram4", "modules.interface.ui_ideogram", "ideogram", "ideogram-ai/ideogram-v4",
+        ("Ideogram4Pipeline",), ("unconditional_transformer",)),
+}
+
+
+def native_pipeline_profile(architecture):
+    return NATIVE_PIPELINES.get(architecture)
+
+
+def native_pipeline_by_marker(marker):
+    return next((profile for profile in NATIVE_PIPELINES.values() if profile.marker == marker), None)
+
+
 _DEFAULT_CAPABILITIES = {
     "txt2img": True,
     "img2img": True,
@@ -148,10 +184,12 @@ _DEFAULT_CAPABILITIES = {
     "img2img_denoising": True,
     "standard_sampling": True,
     "img2img_batch_tab": True,
+    "inpaint": True,
+    "distilled_guidance": False,
 }
 
 _CAPABILITIES = {
-    PresetArch.flux.name: {"cfg": False, "negative_prompt": False},
+    PresetArch.flux.name: {"cfg": False, "negative_prompt": False, "distilled_guidance": True},
     PresetArch.klein.name: {"cfg": False, "negative_prompt": False},
     PresetArch.qwen.name: {"cfg": False, "negative_prompt": False},
     PresetArch.zit.name: {"cfg": False, "negative_prompt": False},
@@ -167,6 +205,7 @@ _CAPABILITIES = {
     PresetArch.krea.name: {"cfg": False, "negative_prompt": False},
     PresetArch.ltx2.name: {
         "standard_sampling": False,
+        "inpaint": False,
         "hires": False,
         "txt2img_batch_count": False,
         "img2img_batch_count": False,
@@ -175,6 +214,7 @@ _CAPABILITIES = {
     },
     PresetArch.ideogram.name: {
         "standard_sampling": False,
+        "inpaint": False,
         "hires": False,
         "negative_prompt": False,
         "img2img": False,
@@ -240,10 +280,17 @@ def get_capabilities(arch: str, checkpoint: str = "", model=None) -> dict[str, b
     # source of truth.  This keeps changing preset defaults from changing the
     # actual model restrictions.
     capabilities.update(_get_loaded_model_capabilities(model))
+    if model is not None:
+        if not getattr(model, "supports_txt2img", True):
+            capabilities["txt2img"] = False
+        if getattr(model, "samples_in_pixel_space", False):
+            capabilities["inpaint"] = False
 
     # Flux Schnell has no guidance embedding or distilled-CFG input.
     if model is None and arch == PresetArch.flux.name and "schnell" in str(checkpoint).lower():
-        capabilities.update({"cfg": False, "negative_prompt": False})
+        capabilities.update({"cfg": False, "negative_prompt": False, "distilled_guidance": False})
+    elif model is not None and hasattr(model, "use_distilled_cfg_scale"):
+        capabilities["distilled_guidance"] = bool(model.use_distilled_cfg_scale)
 
     return capabilities
 
@@ -271,13 +318,8 @@ def register(options_templates: dict):
     for arch in PresetArch:
         name = arch.name
 
-        checkpoint_default = (
-            "diffusers/LTX-2.3-Diffusers"
-            if arch is PresetArch.ltx2
-            else "ideogram-ai/ideogram-v4"
-            if arch is PresetArch.ideogram
-            else None
-        )
+        native = native_pipeline_profile(name)
+        checkpoint_default = native.model_id if native is not None else None
         if name in cmd_opts.disable_preset:
             continue
 
@@ -370,13 +412,17 @@ def register(options_templates: dict):
             )
 
         if (fps := FRAMES.get(arch.name, 1)) > 1:
+            from modules.generation.video_workflow import frame_range, video_profile
+            minimum, maximum, stride = frame_range(name, fps)
+            profile = video_profile(name)
+            default_frames = profile.default_frames if profile is not None and not profile.native_image_tabs else 1
             options_templates.update(
                 options_section(
                     (f"ui_{name}", name.upper(), "presets"),
                     {
                         f"{name}_batch1": OptionRow(),
-                        f"{name}_t2i_batch_size": OptionInfo(121 if arch is PresetArch.ltx2 else 1, "txt2img Frames", Slider, {"minimum": 9 if arch is PresetArch.ltx2 else 1, "maximum": fps * (30 if arch is PresetArch.ltx2 else 15) + 1, "step": 8 if arch is PresetArch.ltx2 else fps}),
-                        f"{name}_i2i_batch_size": OptionInfo(121 if arch is PresetArch.ltx2 else 1, "img2img Frames", Slider, {"minimum": 9 if arch is PresetArch.ltx2 else 1, "maximum": fps * (30 if arch is PresetArch.ltx2 else 15) + 1, "step": 8 if arch is PresetArch.ltx2 else fps}),
+                        f"{name}_t2i_batch_size": OptionInfo(default_frames, "txt2img Frames", Slider, {"minimum": minimum, "maximum": maximum, "step": stride}),
+                        f"{name}_i2i_batch_size": OptionInfo(default_frames, "img2img Frames", Slider, {"minimum": minimum, "maximum": maximum, "step": stride}),
                         f"{name}_batch0": OptionRow(),
                     },
                 )
@@ -399,12 +445,12 @@ def register(options_templates: dict):
                 (f"ui_{name}", name.upper(), "presets"),
                 {
                     f"{name}_t2i_dim1": OptionRow(),
-                    f"{name}_t2i_width": OptionInfo(768 if arch is PresetArch.ltx2 else 1024 if arch is PresetArch.ideogram else 0, "txt2img Width", Slider, {"minimum": 0, "maximum": 2048, "step": 64}),
-                    f"{name}_i2i_width": OptionInfo(768 if arch is PresetArch.ltx2 else 1024 if arch is PresetArch.ideogram else 0, "img2img Width", Slider, {"minimum": 0, "maximum": 2048, "step": 64}),
+                    f"{name}_t2i_width": OptionInfo(native.default_width if native is not None else 0, "txt2img Width", Slider, {"minimum": 0, "maximum": 2048, "step": 64}),
+                    f"{name}_i2i_width": OptionInfo(native.default_width if native is not None else 0, "img2img Width", Slider, {"minimum": 0, "maximum": 2048, "step": 64}),
                     f"{name}_t2i_dim0": OptionRow(),
                     f"{name}_i2i_dim1": OptionRow(),
-                    f"{name}_t2i_height": OptionInfo(512 if arch is PresetArch.ltx2 else 1024 if arch is PresetArch.ideogram else 0, "txt2img Height", Slider, {"minimum": 0, "maximum": 2048, "step": 64}),
-                    f"{name}_i2i_height": OptionInfo(512 if arch is PresetArch.ltx2 else 1024 if arch is PresetArch.ideogram else 0, "img2img Height", Slider, {"minimum": 0, "maximum": 2048, "step": 64}),
+                    f"{name}_t2i_height": OptionInfo(native.default_height if native is not None else 0, "txt2img Height", Slider, {"minimum": 0, "maximum": 2048, "step": 64}),
+                    f"{name}_i2i_height": OptionInfo(native.default_height if native is not None else 0, "img2img Height", Slider, {"minimum": 0, "maximum": 2048, "step": 64}),
                     f"{name}_i2i_dim0": OptionRow(),
                 },
             )

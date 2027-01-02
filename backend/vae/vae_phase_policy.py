@@ -1,14 +1,30 @@
 """Native VAE phase placement policy; no device placement occurs here."""
+import sys
+
 import torch
+
+
+_VAE_PHASE_LAYOUTS = {
+    ("backend.nn.wan_vae", "WanVAE"): ("wan", True, True),
+    ("backend.nn.wan_vae_2d", "Qwen2DVAE"): ("qwen2d", False, True),
+    ("backend.nn.vae", "IntegratedAutoencoderKL"): ("image", False, False),
+    ("backend.nn.vae", "AutoencoderKLFlux2"): ("image", False, False),
+    ("backend.nn.qwen21_vae", "Wan22VAE"): ("wan22", True, True),
+}
+
+
+def native_vae_phase_layout(model):
+    """Return (stage adapter, causal phase split, resumable encoder)."""
+    cls = type(model)
+    key = cls.__module__, cls.__name__
+    if getattr(sys.modules.get(key[0]), key[1], None) is cls:
+        return _VAE_PHASE_LAYOUTS.get(key)
+    return None
 
 
 _AUXILIARY_TYPES = frozenset({
     ("backend.patcher.clip", "JointTextEncoder"),
-    ("backend.nn.wan_vae", "WanVAE"),
-    ("backend.nn.wan_vae_2d", "Qwen2DVAE"),
-    ("backend.nn.vae", "IntegratedAutoencoderKL"),
-    ("backend.nn.vae", "AutoencoderKLFlux2"),
-    ("backend.nn.qwen21_vae", "Wan22VAE"),
+    *_VAE_PHASE_LAYOUTS,
 })
 
 

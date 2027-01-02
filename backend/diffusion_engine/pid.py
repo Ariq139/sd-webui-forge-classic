@@ -16,6 +16,11 @@ from modules.shared import opts
 
 
 class PiD(ForgeDiffusionEngine):
+    sampling_latent_dim = 2
+    video_temporal_stride = 0
+    pixel_space_sampling = True
+    supports_txt2img = False
+    legacy_model_flags = ("pid",)
     matched_guesses = [model_list.PiD]
 
     def __init__(self, estimated_config, huggingface_components):
@@ -53,6 +58,20 @@ class PiD(ForgeDiffusionEngine):
         self.use_shift = True
 
         dynamic_args.context_handler = IndexListContextHandler()
+
+    def prepare_pixel_sampling(self, processing, noise):
+        processing.init_latent = noise.detach().clone()
+        dynamic_args.context_handler.orig_lq_latent = dynamic_args.lq_latent[0].clone()
+
+    def prepare_img2img(self, processing):
+        assert processing.image_mask is None
+        dynamic_args.lq_latent[1] = torch.tensor([processing.denoising_strength], dtype=torch.float32)
+        processing.denoising_strength = 1.0
+        processing.resize_mode = 3
+        if processing.init_latent is not None:
+            dynamic_args.lq_latent[0] = processing.init_latent.squeeze(2)
+            return True
+        return False
 
     @native_text_oom_retry
     @torch.inference_mode()

@@ -77,6 +77,8 @@ def tool_definitions():
     # The stdio proxy does not import Pydantic, FastAPI, Torch, or Forge.
     from typing import Literal
     from pydantic import BaseModel, ConfigDict, Field
+    from modules.generation.video_workflow import VIDEO_PROFILES
+    video_engines = tuple(name for name, profile in VIDEO_PROFILES.items() if profile.adapter in ("wan", "ltx2"))
 
     class Args(BaseModel):
         model_config = ConfigDict(extra="forbid", strict=True)
@@ -101,7 +103,7 @@ def tool_definitions():
         denoising: float = Field(default=0.75, ge=0, le=1, allow_inf_nan=False)
 
     class VideoArgs(Prompt):
-        engine: Literal["wan", "ltx2"]
+        engine: Literal[video_engines]
         frames: int = Field(default=33, ge=5, le=241)
         fps: int | None = Field(default=None, ge=1, le=60, description="Wan export FPS; LTX uses the selected preset.")
         first: str | None = Field(default=None, max_length=MAX_REQUEST)
@@ -400,9 +402,13 @@ class AgentJobs:
             return [image_media(response.image)]
         if name == "generate_video":
             return self._video(job, args)
-        if job.preset == "ltx2":
-            raise AgentError("Use generate_video for the LTX-2 preset.")
-        if job.preset == "ideogram":
+        from modules_forge.presets import native_pipeline_profile
+        native = native_pipeline_profile(job.preset)
+        if native is not None and native.media_kind == "video":
+            raise AgentError("Use generate_video for the selected video preset.")
+        if native is not None:
+            if native.marker != "Ideogram4":
+                raise AgentError("No agent image adapter is registered for this native pipeline.")
             if name != "generate_image" or args["negative_prompt"] or args["sampler"] or args["scheduler"]:
                 raise AgentError("The native Ideogram tool supports text-to-image, not edit or custom sampler controls.")
             response = self.api.native_ideogram(native_models.IdeogramRequest(
@@ -425,42 +431,59 @@ class AgentJobs:
         return [image_media(item) for item in (response.images or ())]
 
     def _video(self, job, args):
-        from modules.shared import opts
+        from modules.generation.video_workflow import video_profile, validate_video_frames
         if job.preset != args["engine"]:
             raise AgentError("Select the matching video preset in Forge before submitting.")
-        if args["engine"] == "ltx2":
-            from modules.api.native_models import LTXRequest
-            if (args["last"] is not None or args["fps"] is not None or args["refiner"]
-                    or args["sampler"] or args["scheduler"] or args["shift"] is not None
-                    or args["denoising"] != 1):
-                raise AgentError("These controls are Wan-only; LTX uses its configured preset.")
-            if args["frames"] < 9 or (args["frames"] - 1) % 8:
-                raise AgentError("LTX frame count must follow 8n+1, starting at 9.")
-            response = self.api.native_ltx2(LTXRequest(
-                task_id=job.task_id, prompt=args["prompt"], negative_prompt=args["negative_prompt"],
-                image=args["first"], width=args["width"], height=args["height"], frames=args["frames"],
-                steps=args["steps"], guidance=args["cfg"], seed=args["seed"]))
-            filename = response["video"]
-            if not re.fullmatch(r"ltx2-[0-9a-f]{32}\.mp4", filename):
-                raise AgentError("Unexpected native video result.")
-            return [video_media(Path(opts.outdir_videos) / filename, opts.outdir_videos)]
+        profile = video_profile(args["engine"])
+        if profile is None:
+            raise AgentError("Unsupported video profile.")
+        handler = {"wan": self._video_wan, "ltx2": self._video_ltx2}.get(profile.adapter)
+        if handler is None:
+            raise AgentError("No agent video adapter is registered.")
+        try:
+            validate_video_frames(args["engine"], args["frames"])
+        except ValueError as error:
+            raise AgentError(str(error)) from None
+        if any(args[key] % profile.resolution_multiple for key in ("width", "height")):
+            raise AgentError(f"Video dimensions must be divisible by {profile.resolution_multiple}.")
+        if args["last"] is not None and not profile.last_frame:
+            raise AgentError("The selected video profile does not support last-frame conditioning.")
+        return handler(job, args, profile)
+
+    def _video_ltx2(self, job, args, profile):
+        from modules.shared import opts
+        from modules.api.native_models import LTXRequest
+        if (args["last"] is not None or args["fps"] is not None or args["refiner"]
+                or args["sampler"] or args["scheduler"] or args["shift"] is not None
+                or args["denoising"] != 1):
+            raise AgentError("These controls are Wan-only; LTX uses its configured preset.")
+        response = self.api.native_ltx2(LTXRequest(
+            task_id=job.task_id, prompt=args["prompt"], negative_prompt=args["negative_prompt"],
+            image=args["first"], width=args["width"], height=args["height"], frames=args["frames"],
+            steps=args["steps"], guidance=args["cfg"], seed=args["seed"]))
+        filename = response["video"]
+        if not re.fullmatch(r"ltx2-[0-9a-f]{32}\.mp4", filename):
+            raise AgentError("Unexpected native video result.")
+        return [video_media(Path(opts.outdir_videos) / filename, opts.outdir_videos)]
+
+    def _video_wan(self, job, args, profile):
+        from modules.shared import opts
 
         from modules.api.api import decode_base64_to_image
         from modules.generation.video_generation import generate_wan
-        from modules.generation.video_workflow import TEXT_TO_VIDEO, IMAGE_TO_VIDEO, validate_video_frames
+        from modules.generation.video_workflow import TEXT_TO_VIDEO, IMAGE_TO_VIDEO
         from modules_forge import main_thread
-        validate_video_frames("wan", args["frames"])
         first = decode_base64_to_image(args["first"]).convert("RGB") if args["first"] else None
         last = decode_base64_to_image(args["last"]).convert("RGB") if args["last"] else None
         refiner = args["refiner"]
         if refiner and refiner not in {item["title"] for item in self.api.get_sd_models()}:
             raise AgentError("Choose an exact installed refiner checkpoint title.")
-        with self.api.native_api_task(job.task_id, "wan"):
+        with self.api.native_api_task(job.task_id, job.preset):
             root = opts.outdir_samples or opts.outdir_videos
             result = main_thread.run_and_wait_result(
                 generate_wan, mode=IMAGE_TO_VIDEO if first is not None or last is not None else TEXT_TO_VIDEO,
                 first=first, last=last, prompt=args["prompt"], negative_prompt=args["negative_prompt"],
-                width=args["width"], height=args["height"], frames=args["frames"], fps=args["fps"] or 16,
+                width=args["width"], height=args["height"], frames=args["frames"], fps=args["fps"] or profile.default_fps,
                 steps=args["steps"], cfg=args["cfg"], shift=5.0 if args["shift"] is None else args["shift"],
                 seed=args["seed"], sampler=args["sampler"] or "Euler", scheduler=args["scheduler"] or "Simple",
                 denoising=args["denoising"], refiner=refiner, switch_at=args["switch_at"],

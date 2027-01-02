@@ -790,7 +790,7 @@ def create_infotext(p: "StableDiffusionProcessing", all_prompts, all_seeds, all_
             "Seed resize from": (None if p.seed_resize_from_w <= 0 or p.seed_resize_from_h <= 0 else f"{p.seed_resize_from_w}x{p.seed_resize_from_h}"),
             "Denoising strength": p.extra_generation_params.get("Denoising strength", None),
             "Conditional mask weight": getattr(p, "inpainting_mask_weight", shared.opts.inpainting_mask_weight) if p.is_using_inpainting_conditioning else None,
-            "Clip skip": clip_skip if p.sd_model.is_sd1 else None,
+            "Clip skip": clip_skip if p.sd_model.supports_clip_skip else None,
             "ENSD": opts.eta_noise_seed_delta if uses_ensd else None,
             "eps_scaling_factor": opts.scaling_factor if opts.scaling_factor > 1.0 and p.sd_model.model_config.model_type.name == "EPS" else None,
             "Token merging ratio": token_merging_ratio if token_merging_ratio > 0 else None,
@@ -867,7 +867,7 @@ def _randomized_lora_batch_plan(p):
         signatures = list(zip(signatures, map(_extra_network_signature, p.all_hr_prompts)))
     plan = batch_planning.contiguous_extra_network_batches(signatures, p.batch_size)
     if plan is not None:
-        if getattr(shared.sd_model, "is_wan", False) and args.dynamic_args.wan:
+        if shared.sd_model.video_sampling:
             raise scripts.ScriptInputError("LoRA: video frames cannot use different simultaneous adapter configurations")
         if p.scripts is not None and scripts_require_latents(p.scripts, p.script_args, "requires_original_batch"):
             raise scripts.ScriptInputError("LoRA: this script requires the original simultaneous batch; use Batch Size 1 or a single adapter configuration")
@@ -1102,15 +1102,15 @@ def process_images(p: StableDiffusionProcessing, *, conditioning_group: Optional
         set_config(p.override_settings, is_api=True, run_callbacks=False, save_config=False, disable_log=hasattr(p, "is_xyz_pass"))
 
         # load/reload model and manage prompt cache as needed
-        if getattr(p, "txt2img_upscale", False) and not (getattr(p, "hr_checkpoint_name", None) is None or args.dynamic_args.pid):
+        if getattr(p, "txt2img_upscale", False) and not (getattr(p, "hr_checkpoint_name", None) is None or getattr(shared.sd_model, "samples_in_pixel_space", args.dynamic_args.pid)):
             # avoid model load from hiresfix quickbutton, as it could be redundant
             pass
         else:
             manage_model_and_prompt_cache(p)
             apply_model_capabilities(p)
             if getattr(p, "_forge_video_request", None) is not None:
-                from modules.generation.video_generation import validate_wan_model
-                validate_wan_model(p)
+                from modules.generation.video_generation import validate_video_model
+                validate_video_model(p)
             if _vae_override is not None:
                 global _overridden_modules
                 _overridden_modules = shared.opts.forge_additional_modules.copy()
@@ -1161,17 +1161,14 @@ def process_images_inner(p: StableDiffusionProcessing, conditioning_group: Optio
 
 def _bulk_plain_txt2img(p, attribute, *, require_bulk=True, allow_krea_gallery=False):
     from modules.generation.batch.batch_resources import current_bulk
-    wan = shared.sd_model.is_wan
-    if wan and allow_krea_gallery and not args.dynamic_args.wan:
-        from backend.diffusion_engine.krea import Krea2
-        # Krea uses a Wan VAE but ordinary txt2img emits still images.
-        # Admit only this exact engine for gallery storage, not other bulk paths.
-        wan = type(shared.sd_model) is not Krea2
+    # Retain the old keyword for extension callers. The engine decides
+    # whether still-image storage/replay is safe, regardless of VAE rank.
+    image_bulk = p.sd_model.bulk_image_allowed(gallery=allow_krea_gallery)
     selected = p.script_args.get(0, 0) if isinstance(p.script_args, dict) else (p.script_args[0] if p.script_args else 0)
     return ((not require_bulk or current_bulk() is not None) and type(p) is StableDiffusionProcessingTxt2Img
             and not p.infinite_generation and not p.refiner_checkpoint_info
             and not getattr(p, "enable_hr", False) and not getattr(p, "txt2img_upscale", False)
-            and not wan and not args.dynamic_args.pid
+            and image_bulk
             and not p._retain_all_latents and not p._retain_all_pixels and not selected
             and (p.scripts is None or not scripts_require_latents(p.scripts, p.script_args, attribute)))
 
@@ -1270,18 +1267,12 @@ def _bulk_keep_models(p, shape):
 def _process_images_inner(p: StableDiffusionProcessing, conditioning_group: Optional[conditioning_batch.ConditioningBatch] = None) -> Processed:
     """this is the main loop that both txt2img and img2img use; it calls func_init once inside all the scopes and func_sample once per batch"""
 
-    _times = 1
-    _is_video = False
+    _times, p.batch_size = p.sd_model.video_batch_geometry(p.batch_size)
+    _is_video = p.sd_model.video_sampling and p.batch_size > 1
     video_path = None
-    if shared.sd_model.is_wan and args.dynamic_args.wan:
-        _times = ((getattr(p, "batch_size", 1) - 1) // 4) + 1  # https://github.com/comfyanonymous/ComfyUI/blob/v0.3.64/comfy_extras/nodes_wan.py#L41
-        p.batch_size = (_times - 1) * 4 + 1
-        _is_video: bool = _times > 1
-        if _is_video:
-            p.do_not_save_grid = True
-
-    if args.dynamic_args.pid and isinstance(p, StableDiffusionProcessingTxt2Img):
-        raise RuntimeError("PiD does not support txt2img")
+    if _is_video:
+        p.do_not_save_grid = True
+    p.sd_model.validate_generation_mode(txt2img=isinstance(p, StableDiffusionProcessingTxt2Img))
 
     if isinstance(p.prompt, list):
         assert len(p.prompt) > 0
@@ -1309,8 +1300,8 @@ def _process_images_inner(p: StableDiffusionProcessing, conditioning_group: Opti
 
     video_request = getattr(p, "_forge_video_request", None)
     if video_request is not None:
-        from modules.generation.video_generation import prepare_wan_conditioning
-        prepare_wan_conditioning(p)
+        from modules.generation.video_generation import prepare_video_conditioning
+        prepare_video_conditioning(p)
 
     p.sd_model_name = shared.sd_model.sd_checkpoint_info.name_for_extra
     p.sd_model_hash = shared.sd_model.sd_model_hash
@@ -1392,7 +1383,7 @@ def _process_images_inner(p: StableDiffusionProcessing, conditioning_group: Opti
         getattr(opts, "forge_live_gallery_mode", "haoming") == "haoming")
     grouped_img2img = isinstance(p, StableDiffusionProcessingImg2Img) and (batch_plan is not None or p.infinite_generation)
     if grouped_img2img:
-        if _is_video or args.dynamic_args.pid or getattr(p, "init_latent", None) is not None:
+        if _is_video or p.sd_model.samples_in_pixel_space or getattr(p, "init_latent", None) is not None:
             raise ValueError("Regrouped img2img requires standard image inputs, not video, PiD, or precomputed latents.")
         source_images = list(p.init_images or ())
         grouped_inputs.source_indices([], original_batch_size, len(source_images))
@@ -1541,11 +1532,7 @@ def _process_images_inner(p: StableDiffusionProcessing, conditioning_group: Opti
                 with grouped_inputs.group_sources(p, source_images, original_batch_size, indices), devices.autocast():
                     p.init(p.prompts, p.seeds, p.subseeds)
 
-            if args.dynamic_args.pid:
-                _shape = (3, p.height, p.width)
-            else:
-                latent_channels = shared.sd_model.forge_objects.vae.latent_channels
-                _shape = (latent_channels, _times, p.height // opt_f, p.width // opt_f) if shared.sd_model.is_wan else (latent_channels, p.height // opt_f, p.width // opt_f)
+            _shape = p.sd_model.noise_shape(p.width, p.height, opt_f, _times)
 
             p.rng = rng.ImageRNG(_shape, p.seeds, subseeds=p.subseeds, subseed_strength=p.subseed_strength, seed_resize_from_h=p.seed_resize_from_h, seed_resize_from_w=p.seed_resize_from_w)
 
@@ -2309,9 +2296,7 @@ class StableDiffusionProcessingTxt2Img(StableDiffusionProcessing):
         else:
             # here we generate an image normally
 
-            x = self.rng.next()
-            if shared.sd_model.is_wan and args.dynamic_args.wan:  # enforce batch_size of 1
-                x = x[0].unsqueeze(0)
+            x = self.sd_model.sampling_noise(self.rng.next())
 
             self.sd_model.forge_objects = self.sd_model.forge_objects_after_applying_lora.shallow_copy()
             apply_token_merging(self.sd_model, self.get_token_merging_ratio())
@@ -2658,17 +2643,11 @@ class StableDiffusionProcessingImg2Img(StableDiffusionProcessing):
 
         if (args.dynamic_args.kontext or args.dynamic_args.edit) and self.denoising_strength < 0.9:
             logger.warning("Edit Models require High Denoising Strength")
-        if args.dynamic_args.wan and self.denoising_strength < 1.0:
+        if self.sd_model.video_sampling and self.denoising_strength < 1.0:
             logger.warning("Video Models require High Denoising Strength")
 
-        if args.dynamic_args.pid:
-            assert self.image_mask is None
-            args.dynamic_args.lq_latent[1] = torch.tensor([self.denoising_strength], dtype=torch.float32)
-            self.denoising_strength = 1.0
-            self.resize_mode = 3  # skip resize image
-            if self.init_latent is not None:
-                args.dynamic_args.lq_latent[0] = self.init_latent.squeeze(2)
-                return
+        if self.sd_model.prepare_img2img(self):
+            return
 
         crop_region = None
 
@@ -2788,9 +2767,8 @@ class StableDiffusionProcessingImg2Img(StableDiffusionProcessing):
 
             imgs.append(image)
 
-        from backend.diffusion_engine.wan import Wan
         single_video_source = (getattr(self, "_forge_video_request", None) is not None
-                               and type(self.sd_model) is Wan and len(imgs) == 1
+                               and self.sd_model.supports_single_video_source() and len(imgs) == 1
                                and opts.sd_vae_encode_method == "Full" and image_mask is None)
         if len(imgs) == 1:
             batch_images = np.expand_dims(imgs[0], axis=0)
@@ -2868,12 +2846,8 @@ class StableDiffusionProcessingImg2Img(StableDiffusionProcessing):
         if (_shift := self.sd_model.set_shift(shift=self.distilled_cfg_scale)) is not None:
             self.extra_generation_params["Shift"] = round(_shift, 2)
 
-        if shared.sd_model.is_wan and args.dynamic_args.wan:  # enforce batch_size of 1
-            x = x[0].unsqueeze(0)
-
-        if args.dynamic_args.pid:
-            self.init_latent = x.detach().clone()
-            args.dynamic_args.context_handler.orig_lq_latent = args.dynamic_args.lq_latent[0].clone()
+        x = self.sd_model.sampling_noise(x)
+        self.sd_model.prepare_pixel_sampling(self, x)
 
         if self.initial_noise_multiplier != 1.0:
             self.extra_generation_params["Noise multiplier"] = self.initial_noise_multiplier

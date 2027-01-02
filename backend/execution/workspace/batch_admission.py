@@ -1,6 +1,6 @@
 """Pressure-based native batch admission without changing requested geometry."""
 from contextlib import contextmanager
-from backend.execution.workspace.batch_runtime import batch_guard
+from backend.batch_runtime import batch_guard
 from backend.memory.pressure.adaptive_policy import batch_pressure
 
 _BATCH_FEATURES = (
@@ -14,7 +14,13 @@ _BATCH_FEATURES = (
 )
 
 
+def uses_specialized_batch_policy(model):
+    from backend.stage_architectures import execution_capability
+    return execution_capability(model, "specialized_batch_workspace")
+
+
 def is_krea(model):
+    """Legacy identity helper; internal admission uses the audited policy."""
     cls = type(model)
     return (cls.__module__, cls.__name__) == ("backend.nn.krea", "SingleStreamDiT")
 
@@ -34,7 +40,7 @@ def native_batch_guarded(model, shape, device, workspace, *, missing_weights=0):
 
 @contextmanager
 def request_batch_guard(model, enabled, *, placement=False):
-    if is_krea(model):
+    if uses_specialized_batch_policy(model):
         from backend.model_specific.krea.krea_batch_policy import batch_guard as architecture_guard
         with architecture_guard(enabled, mode="placement" if placement else "strict"):
             yield
@@ -46,7 +52,7 @@ def request_batch_guard(model, enabled, *, placement=False):
 @contextmanager
 def native_forward_batch_guard(model, x, *, mode):
     import torch
-    if mode != "single" or not x.is_cuda or x.shape[0] <= 1 or is_krea(model.diffusion_model):
+    if mode != "single" or not x.is_cuda or x.shape[0] <= 1 or uses_specialized_batch_policy(model.diffusion_model):
         yield
         return
     from backend.modules.k_model import KModel

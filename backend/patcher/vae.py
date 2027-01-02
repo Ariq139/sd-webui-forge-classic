@@ -2,6 +2,8 @@
 
 import itertools
 import math
+from dataclasses import dataclass
+from typing import Callable
 
 import torch
 
@@ -235,59 +237,66 @@ def tiled_scale(samples, function, tile_x=64, tile_y=64, overlap=8, upscale_amou
     return tiled_scale_multidim(samples, function, (tile_y, tile_x), overlap=overlap, upscale_amount=upscale_amount, out_channels=out_channels, output_device=output_device, allow_pair=allow_pair, accumulate_into=accumulate_into, group_limit=group_limit, execution_device=execution_device)
 
 
+@dataclass(frozen=True)
+class VAEGeometry:
+    """Tensor dimensions, scale formulas and workspace estimates, not model identity."""
+    latent_dim: int
+    latent_channels: int
+    upscale_ratio: object
+    downscale_ratio: object
+    memory_used_encode: Callable
+    memory_used_decode: Callable
+    output_channels: int = 3
+    upscale_index_formula: tuple | None = None
+    downscale_index_formula: tuple | None = None
+    allowed_dtypes: tuple | None = None
+    pad_channel_value: float | None = None
+
+
+def legacy_vae_geometry(model, *, is_wan=False, is_qwen21=False, is_flux2=False, is_mugen=False):
+    """Translate the historical constructor keywords into the geometry contract."""
+    dtypes = (torch.bfloat16, torch.float16, torch.float32)
+    if is_qwen21:
+        return VAEGeometry(2, 64, 16, 16,
+                           lambda shape, dtype: 350 * shape[2] * shape[3] * memory_management.dtype_size(dtype),
+                           lambda shape, dtype: 700 * shape[2] * shape[3] * 256 * memory_management.dtype_size(dtype),
+                           output_channels=4, allowed_dtypes=dtypes, pad_channel_value=1.0)
+    if is_wan:
+        striped = hasattr(model, "conv1") and hasattr(model, "conv2")
+        channels = int(model.decoder.head[-1].out_channels) if hasattr(model.decoder, "head") else 3
+        return VAEGeometry(
+            3, int(model.config.z_dim), (lambda a: max(0, a * 4 - 3), 8, 8),
+            (lambda a: max(0, math.floor((a + 3) / 4)), 8, 8),
+            lambda shape, dtype: (400 if striped and shape[2] == 1 else 1500 if shape[2] <= 4 else 6000) * shape[3] * shape[4] * memory_management.dtype_size(dtype),
+            lambda shape, dtype: (600 if striped and shape[2] == 1 else 2200 if shape[2] <= 4 else 7000) * shape[3] * shape[4] * 64 * memory_management.dtype_size(dtype),
+            output_channels=channels, upscale_index_formula=(4, 8, 8), downscale_index_formula=(4, 8, 8),
+            allowed_dtypes=dtypes)
+    channels = getattr(model.config, "latent_channels", None)
+    if channels is None:
+        channels = getattr(model, "z_dim", None)
+    channels = 32 if is_mugen else int(channels)
+    ratio = 16 if is_flux2 else 8
+    return VAEGeometry(
+        2, 128 if is_flux2 else channels, ratio, ratio,
+        lambda shape, dtype: 1767 * shape[2] * shape[3] * memory_management.dtype_size(dtype),
+        lambda shape, dtype: 2178 * shape[2] * shape[3] * 64 * memory_management.dtype_size(dtype) * (4.0 if is_flux2 else 1))
+
+
 class VAE:
-    def __init__(self, model=None, device=None, dtype=None, no_init=False, *, is_wan=False, is_qwen21=False, is_flux2=False, is_mugen=False):
+    def __init__(self, model=None, device=None, dtype=None, no_init=False, *, is_wan=False, is_qwen21=False, is_flux2=False, is_mugen=False, geometry=None):
         if no_init:
             return
 
-        self.output_channels = 3
-        self.upscale_index_formula = None
-        self.downscale_index_formula = None
-
-        if is_qwen21:
-            self.upscale_ratio = 16
-            self.downscale_ratio = 16
-            self.latent_dim = 2
-            self.latent_channels = 64
-            self.output_channels = 4
-            self.pad_channel_value = 1.0
-            self.memory_used_encode = lambda shape, dtype: (350 * shape[2] * shape[3]) * memory_management.dtype_size(dtype)
-            self.memory_used_decode = lambda shape, dtype: (700 * shape[2] * shape[3] * (16 * 16)) * memory_management.dtype_size(dtype)
-
-            dtype = dtype or memory_management.vae_dtype(allowed_dtypes=[torch.bfloat16, torch.float16, torch.float32])
-
-        elif not is_wan:
-            self.upscale_ratio = 8
-            self.downscale_ratio = 8
-            self.latent_dim = 2
-            configured_latent_channels = getattr(model.config, "latent_channels", None)
-            if configured_latent_channels is None:
-                configured_latent_channels = getattr(model, "z_dim", None)
-            self.latent_channels = 32 if is_mugen else int(configured_latent_channels)  # 4 | 16
-            self.memory_used_encode = lambda shape, dtype: (1767 * shape[2] * shape[3]) * memory_management.dtype_size(dtype)
-            self.memory_used_decode = lambda shape, dtype: (2178 * shape[2] * shape[3] * 64) * memory_management.dtype_size(dtype)
-
-            if is_flux2:
-                self.upscale_ratio = 16
-                self.downscale_ratio = 16
-                self.latent_channels = 128
-                self.memory_used_decode = lambda shape, dtype: (2178 * shape[2] * shape[3] * 64) * memory_management.dtype_size(dtype) * 4.0
-
-        else:
-            self.upscale_ratio = (lambda a: max(0, a * 4 - 3), 8, 8)
-            self.upscale_index_formula = (4, 8, 8)
-            self.downscale_ratio = (lambda a: max(0, math.floor((a + 3) / 4)), 8, 8)
-            self.downscale_index_formula = (4, 8, 8)
-            self.latent_dim = 3
-            self.latent_channels = int(model.config.z_dim)  # 16
-            if hasattr(model.decoder, "head"):
-                self.output_channels = int(model.decoder.head[-1].out_channels)  # 3 | 4
-
-            striped = hasattr(model, "conv1") and hasattr(model, "conv2")
-            self.memory_used_encode = lambda shape, dtype: (400 if striped and shape[2] == 1 else 1500 if shape[2] <= 4 else 6000) * shape[3] * shape[4] * memory_management.dtype_size(dtype)
-            self.memory_used_decode = lambda shape, dtype: (600 if striped and shape[2] == 1 else 2200 if shape[2] <= 4 else 7000) * shape[3] * shape[4] * (8 * 8) * memory_management.dtype_size(dtype)
-
-            dtype = dtype or memory_management.vae_dtype(allowed_dtypes=[torch.bfloat16, torch.float16, torch.float32])
+        geometry = geometry if geometry is not None else legacy_vae_geometry(
+            model, is_wan=is_wan, is_qwen21=is_qwen21, is_flux2=is_flux2, is_mugen=is_mugen)
+        for name in ("latent_dim", "latent_channels", "upscale_ratio", "downscale_ratio",
+                     "memory_used_encode", "memory_used_decode", "output_channels",
+                     "upscale_index_formula", "downscale_index_formula"):
+            setattr(self, name, getattr(geometry, name))
+        if geometry.pad_channel_value is not None:
+            self.pad_channel_value = geometry.pad_channel_value
+        if geometry.allowed_dtypes is not None:
+            dtype = dtype or memory_management.vae_dtype(allowed_dtypes=list(geometry.allowed_dtypes))
 
         self.first_stage_model = model.eval()
 
@@ -313,6 +322,10 @@ class VAE:
         self.patcher = ModelPatcher(self.first_stage_model, load_device=self.device, offload_device=offload_device)
         self.is_wan = is_wan
 
+    @property
+    def temporal(self):
+        return self.latent_dim == 3
+
     def clone(self):
         n = VAE(no_init=True)
         n.patcher = self.patcher.clone()
@@ -332,6 +345,8 @@ class VAE:
         n.vae_storage_dtype = self.vae_storage_dtype
         n.output_device = self.output_device
         n.is_wan = self.is_wan
+        if hasattr(self, "pad_channel_value"):
+            n.pad_channel_value = self.pad_channel_value
         return n
 
     def _load_for_phase(self, samples, memory_used, *, encode):
@@ -350,7 +365,7 @@ class VAE:
     def _decode_model(self, samples):
         from backend.vae.placement.vae_phase_placement import vae_stage_capture
         with vae_stage_capture(self, samples, encode=False):
-            if not self.is_wan:
+            if not self.temporal:
                 return self.first_stage_model.decode(samples)
             from backend.model_specific.wan.wan_decode_transfer import single_frame_decode
             with single_frame_decode(self, samples):
@@ -370,7 +385,7 @@ class VAE:
         same_device = (target.type == self.device.type
                        and (target.index is None or self.device.index is None or target.index == self.device.index))
         estimate = self.memory_used_encode if encode else self.memory_used_decode
-        if self.is_wan:
+        if self.temporal:
             if samples.ndim != 5 or tile_t is None or not isinstance(ratio, (tuple, list)) or len(ratio) != 3:
                 return None
             return lambda x, y: video_tile_memory(
@@ -524,7 +539,7 @@ class VAE:
         if memory_management.VAE_ALWAYS_TILED:
             return finish(self.decode_tiled(samples_in, output_device=output_device, _adaptive=self._adaptive_tile_retry()))
 
-        if self.is_wan and samples_in.ndim == 5 and samples_in.shape[2] > 1 and torch.device(output_device).type == "cpu":
+        if self.temporal and samples_in.ndim == 5 and samples_in.shape[2] > 1 and torch.device(output_device).type == "cpu":
             from backend.model_specific.wan.video_memory import decode_to_host
             retry_stream = False
             try:
@@ -563,7 +578,7 @@ class VAE:
             from backend.vae.transfer.vae_output_transfer import OutputTransfer
             enabled = (type(self) is VAE and torch.device(self.device).type == "cuda"
                        and torch.device(output_device).type == "cpu"
-                       and (samples_in.ndim == 4 and not self.is_wan or samples_in.ndim == 5 and self.is_wan)
+                       and (samples_in.ndim == 4 and not self.temporal or samples_in.ndim == 5 and self.temporal)
                        and batch_number < samples_in.shape[0]
                        and single_gpu_flag("vae_host_tile_transfer")
                        and getattr(self, "process_output", None) is VAE.process_output
@@ -699,7 +714,7 @@ class VAE:
     def decode_tiled(self, samples: torch.Tensor, tile_x: int = 64, tile_y: int = 64, overlap: int = 16, output_device=None, *, _adaptive=False):
         output_device = self.output_device if output_device is None else output_device
         estimate = self._tile_estimate(samples, output_device, encode=False,
-                                       tile_t=max(2, samples.shape[2]) if self.is_wan and samples.ndim == 5 else None)
+                                       tile_t=max(2, samples.shape[2]) if self.temporal and samples.ndim == 5 else None)
         available = lambda: int(memory_management.get_free_memory(self.device) * 0.85)
         def prepare(x, y, o):
             memory_used = estimate(x, y) if estimate is not None else self.memory_used_decode(samples.shape, self.vae_dtype)
@@ -707,7 +722,7 @@ class VAE:
             return fit_tiles(x, y, o, estimate, available()) if _adaptive and estimate is not None else (x, y, o)
 
         def run(x, y, o):
-            if not self.is_wan:
+            if not self.temporal:
                 return self.decode_tiled_(samples, tile_x=x, tile_y=y, overlap=o, output_device=output_device)
             return self.decode_tiled_3d(samples, tile_x=x, tile_y=y, overlap=(1, o, o), output_device=output_device)
 
@@ -723,10 +738,10 @@ class VAE:
             return self.encode_tiled(pixel_samples, output_device=output_device, _adaptive=self._adaptive_tile_retry())
 
         _samples = pixel_samples.movedim(-1, 1)
-        if self.is_wan and _samples.ndim < 5:
+        if self.temporal and _samples.ndim < 5:
             _samples = _samples.movedim(1, 0).unsqueeze(0)
         from backend.vae.vae_chunk_recovery import eligible as chunk_recovery_eligible, can_resume, finish_remaining
-        resume = (not self.is_wan or pixel_samples.ndim == 5) and chunk_recovery_eligible(self, _samples, output_device, encode=True)
+        resume = (not self.temporal or pixel_samples.ndim == 5) and chunk_recovery_eligible(self, _samples, output_device, encode=True)
         completed = 0
         batch_number = 1
         samples = None
@@ -806,7 +821,7 @@ class VAE:
         output_device = self.output_device if output_device is None else output_device
         pixel_samples = pixel_samples.movedim(-1, 1)
         tile_t = None
-        if self.is_wan:
+        if self.temporal:
             if pixel_samples.ndim < 5:
                 pixel_samples = pixel_samples.movedim(1, 0).unsqueeze(0)
             maximum = self.upscale_ratio[0](self.downscale_ratio[0](pixel_samples.shape[2]))
@@ -815,7 +830,7 @@ class VAE:
 
         estimate = self._tile_estimate(pixel_samples, output_device, encode=True, tile_t=tile_t)
         available = lambda: int(memory_management.get_free_memory(self.device) * 0.85)
-        alignment = (max(1, int(self.downscale_ratio[-1] if self.is_wan else self.downscale_ratio))
+        alignment = (max(1, int(self.downscale_ratio[-1] if self.temporal else self.downscale_ratio))
                      if _adaptive and estimate is not None else 1)
         def prepare(x, y, o):
             memory_used = estimate(x, y) if estimate is not None else self.memory_used_encode(pixel_samples.shape, self.vae_dtype)
@@ -824,7 +839,7 @@ class VAE:
                     if _adaptive and estimate is not None else (x, y, o))
 
         def run(x, y, o):
-            if not self.is_wan:
+            if not self.temporal:
                 return self.encode_tiled_(pixel_samples, tile_x=x, tile_y=y, overlap=o, output_device=output_device)
             return self.encode_tiled_3d(pixel_samples, tile_t=tile_t, tile_x=x, tile_y=y, overlap=(1, o, o), output_device=output_device)
 

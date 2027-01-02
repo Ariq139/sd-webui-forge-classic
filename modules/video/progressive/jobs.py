@@ -42,9 +42,18 @@ def _model_stamp(value):
     return [str(root), digest.hexdigest()]
 
 
+def _progressive_profile(architecture):
+    from modules.generation.video_workflow import video_profile
+    profile = video_profile(architecture)
+    if profile is None or profile.progressive_overlap != 1 or profile.adapter not in ("wan", "ltx2"):
+        raise ValueError("Unsupported progressive video profile")
+    return profile
+
+
 def model_identity(architecture, settings):
     from modules import shared, sd_models
-    if architecture == "wan":
+    adapter = _progressive_profile(architecture).adapter
+    if adapter == "wan":
         checkpoint = sd_models.get_closet_checkpoint_match(shared.opts.sd_model_checkpoint)
         if checkpoint is None:
             raise ValueError("Select a Wan I2V checkpoint")
@@ -56,7 +65,7 @@ def model_identity(architecture, settings):
                     refiner=_model_stamp(refiner_info.filename) if refiner_info else None,
                     modules=[_model_stamp(value) for value in shared.opts.forge_additional_modules],
                     dtype=str(shared.opts.forge_unet_storage_dtype))
-    if architecture != "ltx2":
+    if adapter != "ltx2":
         raise ValueError("Unsupported progressive architecture")
     from modules.interface import ui_ltx2_video as ltx
     from modules_forge.native.native_models import resolve_model_path
@@ -116,7 +125,8 @@ def _load_request(root):
 
 
 def _new_request(root, raw, architecture, settings, request, section_frames, first, last):
-    if architecture == "wan" and (first is None and last is None or settings.get("save_frames")):
+    profile = _progressive_profile(architecture)
+    if profile.progressive_requires_endpoint and (first is None and last is None or settings.get("save_frames")):
         raise ValueError("Progressive Wan needs an I2V checkpoint, endpoint image(s), and individual frame saving disabled")
     data = dict(version=1, preset=json.loads(raw), architecture=architecture,
                 settings=settings, request=dict(frames=request.frames, width=request.width, height=request.height,
@@ -146,7 +156,7 @@ def _commands(architecture, settings, request):
     base = [executable, "-hide_banner", "-loglevel", "error", "-y",
             "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{request.width}x{request.height}",
             "-r", str(request.fps), "-i", "-"]
-    if architecture == "wan":
+    if _progressive_profile(architecture).adapter == "wan":
         extension = settings["container"]
         if extension not in ("mp4", "mkv"):
             raise ValueError("Invalid video container")
@@ -197,9 +207,10 @@ def run_job(identifier, raw, *, new=None):
         request = VideoRequest(**data["request"])
         first = _source_read(folder, "first", data["first"])
         last = _source_read(folder, "last", data["last"])
-        if architecture == "wan":
+        profile = _progressive_profile(architecture)
+        if profile.adapter == "wan":
             adapter = WanContinuation(settings, first, last, data["section_frames"])
-        elif architecture == "ltx2":
+        elif profile.adapter == "ltx2":
             adapter = LTXContinuation(settings, first, data["section_frames"],
                                       audio_rate=_audio_rate(settings) if settings["include_audio"] else 24000)
         else:

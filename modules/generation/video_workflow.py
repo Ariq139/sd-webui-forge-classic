@@ -1,5 +1,44 @@
 """Frame geometry for legacy and dedicated video controls; no model imports."""
+from dataclasses import dataclass
 from math import floor, isfinite
+
+@dataclass(frozen=True)
+class VideoProfile:
+    minimum: int
+    step: int
+    resolution_multiple: int
+    default_fps: int
+    default_frames: int
+    fps_option: str | None = None
+    max_fps: int | None = None
+    last_frame: bool = False
+    native_image_tabs: bool = True
+    adapter: str = ""
+    progressive_overlap: int | None = None
+    progressive_requires_endpoint: bool = False
+    legacy_minimum: int = 1
+    legacy_step: int | None = None
+    legacy_duration: int = 15
+
+
+VIDEO_PROFILES = {
+    "wan": VideoProfile(5, 4, 16, 16, 81, last_frame=True, adapter="wan",
+                        progressive_overlap=1, progressive_requires_endpoint=True),
+    "ltx2": VideoProfile(9, 8, 32, 24, 121, fps_option="ltx2_fps", max_fps=60,
+                         native_image_tabs=False, adapter="ltx2", progressive_overlap=1,
+                         legacy_minimum=9, legacy_step=8, legacy_duration=30),
+}
+
+
+def video_profile(architecture):
+    return VIDEO_PROFILES.get(architecture)
+
+
+def video_default_fps(architecture, options):
+    profile = video_profile(architecture)
+    if profile is None:
+        return 16
+    return getattr(options, profile.fps_option, profile.default_fps) if profile.fps_option else profile.default_fps
 
 
 def frame_range(architecture, cadence):
@@ -11,7 +50,10 @@ def frame_range(architecture, cadence):
     if not isfinite(cadence) or cadence <= 1 or int(cadence) != cadence:
         return None
     cadence = int(cadence)
-    return (9, cadence * 30 + 1, 8) if architecture == "ltx2" else (1, cadence * 15 + 1, cadence)
+    profile = video_profile(architecture)
+    if profile is None:
+        return 1, cadence * 15 + 1, cadence
+    return profile.legacy_minimum, cadence * profile.legacy_duration + 1, profile.legacy_step or cadence
 
 
 def frames_for_seconds(seconds, fps, minimum, maximum, step):
@@ -40,7 +82,7 @@ def duration_text(frames, fps, minimum, maximum, step):
 
 # The dedicated page follows the actual temporal compression lattice, not
 # the legacy image-batch slider cadence or its convenience maximum.
-VIDEO_GEOMETRY = {"wan": (5, 4), "ltx2": (9, 8)}
+VIDEO_GEOMETRY = {name: (profile.minimum, profile.step) for name, profile in VIDEO_PROFILES.items()}
 # Gradio's numeric fields use JavaScript Number. Beyond this bound integer
 # frame counts cannot be represented exactly; this is not a clip-length cap.
 MAX_SAFE_INTEGER = 2**53 - 1
@@ -49,7 +91,8 @@ IMAGE_TO_VIDEO = "Image to video"
 
 
 def video_geometry(architecture):
-    return VIDEO_GEOMETRY.get(architecture)
+    profile = video_profile(architecture)
+    return (profile.minimum, profile.step) if profile is not None else VIDEO_GEOMETRY.get(architecture)
 
 
 def legacy_video_controls(architecture, options):
@@ -69,7 +112,8 @@ def image_tab_batch_size(architecture, options, value):
     # Wan still-image requests have exactly one temporal frame. Batch Count
     # remains available. Ignore hidden/stale frame values restored from old
     # UI configs, infotext or a saved browser workspace.
-    if architecture == "wan" and not legacy_video_controls(architecture, options):
+    profile = video_profile(architecture)
+    if profile is not None and profile.native_image_tabs and not legacy_video_controls(architecture, options):
         return 1
     return value
 
@@ -80,11 +124,12 @@ def video_fps(architecture, fps):
         value = float(fps)
         if not isfinite(value) or not 1 <= value <= MAX_SAFE_INTEGER or int(value) != value:
             raise ValueError
-        if architecture == "ltx2" and value > 60:
+        profile = video_profile(architecture)
+        if profile is not None and profile.max_fps is not None and value > profile.max_fps:
             raise ValueError
         return int(value)
     except (TypeError, ValueError, OverflowError):
-        raise ValueError("FPS must be a positive integer (LTX: 1–60).") from None
+        raise ValueError("FPS must be a positive integer within the selected video profile's limits.") from None
 
 
 def align_video_frames(architecture, frames):
@@ -108,7 +153,7 @@ def validate_video_frames(architecture, frames):
     value = align_video_frames(architecture, frames)
     if float(frames) != value:
         minimum, step = video_geometry(architecture)
-        raise ValueError(f"Frames must be at least {minimum} and follow {step}n+1.")
+        raise ValueError(f"Frames must be at least {minimum} and follow {minimum}+{step}n.")
     return value
 
 
@@ -135,8 +180,9 @@ def select_video_inputs(architecture, mode, first, last):
         return None, None
     if mode != IMAGE_TO_VIDEO:
         raise ValueError("Select Text to video or Image to video.")
-    if architecture == "ltx2" and last is not None:
-        raise ValueError("The current LTX pipeline does not support last-frame conditioning.")
+    profile = video_profile(architecture)
+    if last is not None and (profile is None or not profile.last_frame):
+        raise ValueError("The selected video pipeline does not support last-frame conditioning.")
     if first is None and last is None:
         raise ValueError("Add at least one frame for Image to video.")
     return first, last

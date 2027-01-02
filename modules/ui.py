@@ -25,6 +25,7 @@ from modules.interface.ui_workspace import register_workspace
 from modules.interface import ui_generation_workflow, ui_video
 import json
 from modules_forge import main_entry
+from modules_forge.presets import get_capabilities
 from modules_forge.forge_canvas.canvas import ForgeCanvas, canvas_head
 
 create_setting_component = ui_settings.create_setting_component
@@ -515,7 +516,7 @@ def create_ui():
                     with gr.Row(variant="compact", elem_id=f"img2img_copy_to_{tab_name}"):
                         for title, name in zip(["to img2img", "to sketch", "to inpaint", "to inpaint sketch"], ["img2img", "sketch", "inpaint", "inpaint_sketch"]):
                             button = gr.Button(title, interactive=name != tab_name,
-                                               visible=opts.forge_preset != "ltx2" or name not in ("inpaint", "inpaint_sketch"))
+                                               visible=get_capabilities(opts.forge_preset)["inpaint"] or name not in ("inpaint", "inpaint_sketch"))
                             if name in ("inpaint", "inpaint_sketch"):
                                 ui_generation_workflow.register_mask_control(button)
                             if name == tab_name:
@@ -543,17 +544,17 @@ def create_ui():
                                 sketch = ForgeCanvas(elem_id="img2img_sketch", scribble_color=opts.img2img_sketch_default_brush_color, reset_drawing_on_source_change=True)
                                 add_copy_image_controls("sketch", sketch)
 
-                            with gr.TabItem("Inpaint", id="inpaint", elem_id="img2img_inpaint_tab", visible=opts.forge_preset != "ltx2") as tab_inpaint:
+                            with gr.TabItem("Inpaint", id="inpaint", elem_id="img2img_inpaint_tab", visible=get_capabilities(opts.forge_preset)["inpaint"]) as tab_inpaint:
                                 gr.Markdown("**1. Paint the area to edit** · Brush over the target; use the Eraser button or Shift to erase, undo to correct, or reset to clear the mask. Describe the replacement in the prompt.")
                                 init_img_with_mask = ForgeCanvas(elem_id="img2maskimg", contrast_scribbles=opts.img2img_inpaint_mask_high_contrast, scribble_color=opts.img2img_inpaint_mask_brush_color, scribble_color_fixed=True, scribble_alpha=opts.img2img_inpaint_mask_scribble_alpha, scribble_alpha_fixed=True, scribble_softness_fixed=True, reset_drawing_on_source_change=True)
                                 add_copy_image_controls("inpaint", init_img_with_mask)
 
-                            with gr.TabItem("Inpaint sketch", id="inpaint_sketch", elem_id="img2img_inpaint_sketch_tab", visible=opts.forge_preset != "ltx2") as tab_inpaint_color:
+                            with gr.TabItem("Inpaint sketch", id="inpaint_sketch", elem_id="img2img_inpaint_sketch_tab", visible=get_capabilities(opts.forge_preset)["inpaint"]) as tab_inpaint_color:
                                 gr.Markdown("Paint replacement colors and shapes; the painted area becomes the mask with the existing sketch dilation.")
                                 inpaint_color_sketch = ForgeCanvas(elem_id="inpaint_sketch", scribble_color=opts.img2img_inpaint_sketch_default_brush_color, reset_drawing_on_source_change=True)
                                 add_copy_image_controls("inpaint_sketch", inpaint_color_sketch)
 
-                            with gr.TabItem("Inpaint upload", id="inpaint_upload", elem_id="img2img_inpaint_upload_tab", visible=opts.forge_preset != "ltx2") as tab_inpaint_upload:
+                            with gr.TabItem("Inpaint upload", id="inpaint_upload", elem_id="img2img_inpaint_upload_tab", visible=get_capabilities(opts.forge_preset)["inpaint"]) as tab_inpaint_upload:
                                 gr.Markdown("Upload the source and a separate mask. White (or opaque alpha) selects the area to edit; black (or transparent alpha) preserves it.")
                                 with gr.Row():
                                     init_img_inpaint = gr.Image(label="Source image", sources="upload", interactive=True, type="pil", elem_id="img_inpaint_base")
@@ -755,7 +756,7 @@ def create_ui():
 
             def select_img2img_tab(tab):
                 return (
-                    gr.update(visible=tab in [2, 3, 4] and opts.forge_preset != "ltx2"),
+                    gr.update(visible=tab in [2, 3, 4] and get_capabilities(opts.forge_preset)["inpaint"]),
                     gr.update(visible=tab == 3),
                 )
 

@@ -1,6 +1,4 @@
 """Memory-admitted equal-length grouping for audited unweighted Qwen engines."""
-import numbers
-
 import torch
 
 from backend import memory_management
@@ -9,9 +7,9 @@ from backend.sampling.invariant_cache import cache_dependencies_safe
 
 
 def _resident_encoder(encoder):
-    from backend.nn.llm.llama import Qwen3_06B, Qwen3_4B, Qwen3_8B
+    from backend.text_processing.embedding_residency import native_causal_encoder
     model = encoder.transformer
-    if (type(model) not in (Qwen3_06B, Qwen3_4B, Qwen3_8B) or torch.is_grad_enabled()
+    if (not native_causal_encoder(model, require_core=False) or torch.is_grad_enabled()
             or not cache_dependencies_safe(model)
             or encoder._forward_hooks or encoder._forward_pre_hooks):
         return None
@@ -25,10 +23,9 @@ def _resident_encoder(encoder):
 def _offloaded_pair_device(encoder, count):
     # Equal-length batching amortizes ordinary per-layer transfers. Do not
     # run divergent-prefix replay across offloaded blocks (extra transfers).
-    from backend.nn.llm.llama import Qwen3_06B, Qwen3_4B, Qwen3_8B, Llama2_
+    from backend.text_processing.embedding_residency import native_causal_encoder
     if (count < 2 or not single_gpu_flag("experimental_memory_optimizations")
-            or type(encoder.transformer) not in (Qwen3_06B, Qwen3_4B, Qwen3_8B)
-            or type(encoder.transformer.model) is not Llama2_):
+            or not native_causal_encoder(encoder.transformer)):
         return None
     from backend.text_processing.embedding_residency import active_binding, patcher_safe, clean_encoder
     from backend.text_processing.prefix_reuse import batch_arithmetic_safe
@@ -40,11 +37,8 @@ def _offloaded_pair_device(encoder, count):
 
 
 def _single_unweighted_section(chunks):
-    if len(chunks) != 1 or not chunks[0]:
-        return None
-    if any(not isinstance(token, numbers.Integral) or weight != 1.0 for token, weight in chunks[0]):
-        return None
-    return [int(token) for token, _ in chunks[0]]
+    from backend.native_prompt_batch import unweighted_integer_section
+    return unweighted_integer_section(chunks)
 
 
 def encode_prompt_pairs(encoder, tokenizer, formatted_lines, format_condition, *, chunks=None):

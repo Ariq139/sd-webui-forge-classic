@@ -127,18 +127,8 @@ def _parallel_batch_callbacks_safe():
 
 
 def _parallel_batch_model_supported(unet):
-    from backend.nn.anima import Anima
-    from backend.nn.chroma import IntegratedChromaTransformer2DModel
-    from backend.nn.flux import IntegratedFluxTransformer2DModel
-    from backend.nn.krea import SingleStreamDiT
-    from backend.nn.moss_image import MOSSImage
-    from backend.nn.qwen import QwenImageTransformer2DModel
-    from backend.nn.qwen21 import QwenImage21Transformer2DModel
-    from backend.nn.unet import IntegratedUNet2DConditionModel
-
-    supported = (Anima, SingleStreamDiT, IntegratedFluxTransformer2DModel, IntegratedChromaTransformer2DModel,
-                 IntegratedUNet2DConditionModel, MOSSImage, QwenImageTransformer2DModel, QwenImage21Transformer2DModel)
-    return type(getattr(unet.model, "diffusion_model", None)) in supported
+    from backend.stage_architectures import execution_capability
+    return execution_capability(getattr(unet.model, "diffusion_model", None), "parallel_batch")
 
 
 def condition_cache_allowed(model_options):
@@ -368,15 +358,13 @@ def _native_full_area_cfg(model, x, model_options, condition_cache):
                    ("multi_gpu_devices", "parallel_cfg", "parallel_batch"))):
         return False
     from backend.modules.k_model import KModel
-    from backend.nn.anima import Anima
-    from backend.nn.flux import IntegratedFluxTransformer2DModel
-    from backend.nn.lumina import NextDiT
-    from backend.nn.krea import SingleStreamDiT
+    from backend.stage_architectures import execution_capability
     from modules import script_callbacks
 
     diffusion = getattr(model, "diffusion_model", None)
-    native_shape = (x.ndim == 4 and type(diffusion) in (Anima, IntegratedFluxTransformer2DModel, NextDiT)
-                    or x.ndim == 5 and x.shape[2] == 1 and type(diffusion) in (Anima, SingleStreamDiT))
+    native_shape = (x.ndim == 4 and execution_capability(diffusion, "full_area_image")
+                    or x.ndim == 5 and x.shape[2] == 1
+                    and execution_capability(diffusion, "full_area_single_frame"))
     return (type(model) is KModel and native_shape
             and not getattr(diffusion, "_multi_gpu_shard_devices", None)
             and not any(script_callbacks.callback_map.get(key) for key in
@@ -931,25 +919,13 @@ def sampling_function(self, denoiser_params, cond_scale, cond_composition, extra
                 and not getattr(getattr(model, "diffusion_model", None), "_multi_gpu_shard_devices", None)
                 and (not dynamic_args.ref_latents or ref_signature is not None) and context_inactive):
             from modules import script_callbacks
-            from backend.nn.anima import Anima
-            from backend.nn.flux import IntegratedFluxTransformer2DModel
-            from backend.nn.krea import SingleStreamDiT
-            from backend.nn.lumina import NextDiT
+            from backend.stage_architectures import execution_capability
             diffusion = getattr(model, "diffusion_model", None)
-            native = type(diffusion) in (Anima, IntegratedFluxTransformer2DModel, SingleStreamDiT, NextDiT)
+            native = execution_capability(diffusion, "invariant_cache")
             if not native and single_gpu_flag("remaining_experiments"):
-                from backend.nn.wan import WanModel
-                from backend.nn.qwen21 import QwenImage21Transformer2DModel
-                from backend.nn.unet import IntegratedUNet2DConditionModel
-                native = type(diffusion) in (WanModel, QwenImage21Transformer2DModel,
-                                            IntegratedUNet2DConditionModel)
+                native = execution_capability(diffusion, "invariant_cache_remaining")
                 if not native and single_gpu_flag("experimental_memory_optimizations"):
-                    from backend.nn.chroma import IntegratedChromaTransformer2DModel
-                    from backend.nn.qwen import QwenImageTransformer2DModel
-                    from backend.nn.moss_image import MOSSImage
-                    from backend.nn.pixeldit.pid import PidNet
-                    native = type(diffusion) in (IntegratedChromaTransformer2DModel,
-                                                QwenImageTransformer2DModel, MOSSImage, PidNet)
+                    native = execution_capability(diffusion, "invariant_cache_experimental")
             packed_rope_only = False
             if (not native and single_gpu_flag("nunchaku_rope_cache")
                     and type(diffusion).__module__ == "backend.nn.svdq"):
@@ -1573,7 +1549,7 @@ def sampling_prepare(unet: "UnetPatcher", x: torch.Tensor, cfg_scale=None, cfg1_
             mem_shape = [(2 if shared.batch_cond_uncond and not single_condition else 1) * shape[0]] + shape[1:]
 
             from backend.multi_gpu.workload import inference_workspace
-            from backend.execution.workspace.batch_admission import request_batch_guard, is_krea
+            from backend.batch_admission import request_batch_guard, uses_specialized_batch_policy
             # A planned ordinary fallback needs the full single-device
             # floor. Do not apply single-device batch admission to a forced
             # sharded owner with no ordinary fallback.
@@ -1582,7 +1558,7 @@ def sampling_prepare(unet: "UnetPatcher", x: torch.Tensor, cfg_scale=None, cfg1_
             with component_scope(unet.load_device, "denoiser", reserve_mode):
                 unet_inference_memory, batch_guarded, live = inference_workspace(
                     unet, mem_shape, unet.load_device, text_tokens)
-            krea_guarded = batch_guarded and is_krea(unet.model.diffusion_model)
+            specialized_guarded = batch_guarded and uses_specialized_batch_policy(unet.model.diffusion_model)
             if batch_guarded:
                 memory_management.logger.info("Native batch memory plan: batch %d, inference reserve %.0f MiB",
                                               mem_shape[0], unet_inference_memory / 1024**2)
@@ -1649,7 +1625,7 @@ def sampling_prepare(unet: "UnetPatcher", x: torch.Tensor, cfg_scale=None, cfg1_
                                             placement_minimum + additional_inference_memory)
             else:
                 try:
-                    placement_pack = (krea_guarded and single_fallback is None and not additional_model_patchers
+                    placement_pack = (specialized_guarded and single_fallback is None and not additional_model_patchers
                                       and not dynamic_args.ref_latents and dynamic_args.context_handler is None
                                       and not unet.object_patches and not unet.weight_wrapper_patches)
                     with request_batch_guard(unet.model.diffusion_model, batch_guarded, placement=placement_pack):

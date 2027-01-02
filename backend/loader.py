@@ -1234,6 +1234,10 @@ def split_state_dict(path: os.PathLike, additional_state_dicts: list[os.PathLike
 @torch.inference_mode()
 def _forge_loader_from_components(state_dicts, estimated_config, sd: os.PathLike, *, metadata_plan=False) -> "ForgeDiffusionEngine":
     repo_name: str = estimated_config.huggingface_repo
+    engine_type = next((engine for engine in possible_models
+                        if any(type(estimated_config) is guess for guess in engine.matched_guesses)), None)
+    if engine_type is None:
+        raise ModuleNotFoundError("Failed to recognize model...")
 
     backend.args.dynamic_args.reset()
     backend.args.dynamic_args.kontext = "kontext" in str(sd).lower()
@@ -1241,8 +1245,9 @@ def _forge_loader_from_components(state_dicts, estimated_config, sd: os.PathLike
     backend.args.dynamic_args.qwen21 = "Qwen-Image-2.1" in repo_name
     backend.args.dynamic_args.nunchaku = getattr(estimated_config, "nunchaku", False)
     backend.args.dynamic_args.klein = "klein" in repo_name
-    backend.args.dynamic_args.wan = "Wan" in repo_name
-    backend.args.dynamic_args.pid = "PiD" in repo_name
+    legacy_flags = engine_type.legacy_model_flags
+    backend.args.dynamic_args.wan = "wan" in legacy_flags
+    backend.args.dynamic_args.pid = "pid" in legacy_flags
     backend.args.dynamic_args.anima = "Anima" in repo_name
     backend.args.dynamic_args.krea2 = "Krea-2" in repo_name
     backend.args.dynamic_args.moss = "MOSS-Image" in repo_name
@@ -1323,11 +1328,7 @@ def _forge_loader_from_components(state_dicts, estimated_config, sd: os.PathLike
         elif estimated_config.model_type.name in PRED_TYPES:
             huggingface_components["scheduler"].config.prediction_type = PRED_TYPES[estimated_config.model_type.name]
 
-    for M in possible_models:
-        if any(type(estimated_config) is x for x in M.matched_guesses):
-            return M(estimated_config=estimated_config, huggingface_components=huggingface_components)
-
-    raise ModuleNotFoundError("Failed to recognize model...")
+    return engine_type(estimated_config=estimated_config, huggingface_components=huggingface_components)
 
 
 @torch.inference_mode()

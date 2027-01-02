@@ -7,7 +7,7 @@ import json
 
 import gradio as gr
 
-from modules.generation.video_workflow import duration_text, frame_range, frames_for_seconds, frames_from_duration, video_duration, align_video_frames, legacy_video_controls
+from modules.generation.video_workflow import duration_text, frame_range, frames_for_seconds, frames_from_duration, video_duration, align_video_frames, legacy_video_controls, video_default_fps, video_profile
 
 
 _panels = []
@@ -32,16 +32,17 @@ def preset_updates(architecture, cadence, capabilities, *, preset_name, legacy_v
             result.append(gr.update(visible=geometry is not None and capabilities["img2img"] and capabilities["img2img_denoising"]))
             continue
         if kind == "mask_control":
-            result.append(gr.update(visible=architecture != "ltx2" and capabilities["img2img"]))
+            result.append(gr.update(visible=capabilities.get("inpaint", True) and capabilities["img2img"]))
             continue
         tab = kind
         visible = geometry is not None and capabilities[tab] and capabilities[f"{tab}_batch_size"]
         spec = json.dumps([architecture, preset_name, *geometry]) if visible else ""
-        if architecture == "wan":
+        profile = video_profile(architecture)
+        if profile is not None and profile.adapter == "wan":
             guide = ("Open the Video tab for integrated first and last frames. ImageStitch remains available for legacy generation. "
                      "Use Refiner for models with separate high-noise and low-noise checkpoints."
                      if tab == "img2img" else "Use a compatible text-to-video checkpoint. For split high/low-noise models, configure Refiner.")
-        elif architecture == "ltx2":
+        elif profile is not None and profile.adapter == "ltx2":
             guide = "Choose the complete LTX Diffusers model. Audio, FPS and advanced workflows are on the LTX Video page."
         else:
             guide = "Use a video-capable checkpoint and its recommended sampling settings."
@@ -53,7 +54,7 @@ def _fps(architecture):
     from modules.shared import opts
     # Shared Wan and other native Forge video paths currently export at 16
     # FPS. The LTX pipeline uses its separate, persisted output FPS.
-    return float(getattr(opts, "ltx2_fps", 24)) if architecture == "ltx2" else 16.0
+    return float(video_default_fps(architecture, opts))
 
 
 def _spec(raw):

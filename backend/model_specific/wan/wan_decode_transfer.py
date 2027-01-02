@@ -20,7 +20,7 @@ def native_wan_decode(vae, samples, flag, *, single_frame=True):
     from backend.single_gpu_fastpaths import single_gpu_flag
 
     p, model = vae.patcher, vae.first_stage_model
-    return (single_gpu_flag(flag) and vae.is_wan
+    return (single_gpu_flag(flag) and vae.temporal
             and type(model) is WanVAE and type(p) is ModelPatcher and p.model is model
             and native_bound_method(model.decode, _NATIVE_WAN_DECODE)
             and p.load_device == vae.device and p.load_device.type == "cuda"

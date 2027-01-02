@@ -122,8 +122,9 @@ def verify_cpu_loading(pipe):
 
 
 def unload_native_pipelines(modules):
+    from modules_forge.presets import NATIVE_PIPELINES
     failures = []
-    for name in ("modules.interface.ui_ltx2_video", "modules.interface.ui_ideogram"):
+    for name in (profile.module for profile in NATIVE_PIPELINES.values()):
         module = modules.get(name)
         if module is not None:
             try:
@@ -138,18 +139,17 @@ def require_pipeline_directory(path, marker):
     import json
     import os
 
-    classes = {
-        "LTX2": ("LTX2Pipeline", "LTX2ImageToVideoPipeline", "LTX2ConditionPipeline"),
-        "Ideogram4": ("Ideogram4Pipeline",),
-    }
-    required = {"scheduler", "vae", "text_encoder", "tokenizer", "transformer"}
-    required.update({"audio_vae", "vocoder", "connectors"} if marker == "LTX2" else {"unconditional_transformer"})
+    from modules_forge.presets import native_pipeline_by_marker
+    profile = native_pipeline_by_marker(marker)
+    if profile is None:
+        raise ValueError("Unknown native pipeline marker")
+    required = {"scheduler", "vae", "text_encoder", "tokenizer", "transformer", *profile.extra_components}
     try:
         if not path or not os.path.isdir(path):
             raise ValueError("not a local directory")
         with open(os.path.join(path, "model_index.json"), encoding="utf-8") as handle:
             index = json.load(handle)
-        if not isinstance(index, dict) or index.get("_class_name") not in classes[marker]:
+        if not isinstance(index, dict) or index.get("_class_name") not in profile.pipeline_classes:
             raise ValueError("wrong pipeline class")
         missing = sorted(name for name in required if not isinstance(index.get(name), (list, tuple)) or len(index[name]) != 2 or not all(index[name]))
         if missing:

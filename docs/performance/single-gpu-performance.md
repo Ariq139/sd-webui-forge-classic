@@ -285,3 +285,35 @@ to use its native checkpoint quantization/NF4 and offload hooks. Its VAE
 decoding remains Diffusers-owned; supported RGB/audio export streams conversion
 and encoding without allocating a second full uint8 clip. These paths require
 GPU parity and performance validation on the respective models and devices.
+
+## Model capability boundaries
+
+Shared processing uses the loaded engine's sampling geometry, frame lattice,
+generation modes, independent clip batching, pixel-space initialization and
+still-image gallery contract. A temporal VAE is not a declaration that a
+model produces video. Krea's audited still-image gallery path remains
+separate from its microbatch path; PiD owns its pixel-space initialization.
+Legacy `is_wan`, `dynamic_args.wan` and `dynamic_args.pid` remain available
+for extensions. The native loader publishes these legacy flags from the
+matched engine, not a checkpoint repository-name substring.
+
+The VAE wrapper accepts an optional `VAEGeometry` describing latent rank,
+channels, scale/index formulas, workspace estimates and dtype support.
+Existing constructor keywords translate to the original geometry. Native
+phase residency, resumable encode, single-frame convolution and streamed
+decode still require the audited VAE implementation and method contracts.
+
+The Video UI, legacy controls, progressive workflow and agent tools use a
+common frame/FPS/resolution/endpoint profile. Pipeline directory validation,
+model selection, decoder controls and native lifecycle use the native
+pipeline registry. Existing Wan/LTX adapters remain distinct; registering
+a new profile alone does not authorize a new generation or continuation
+implementation. Models with different temporal lattices or packed
+audio/video latents must supply their own geometry and request adapter.
+
+The existing stage registry centralizes exact native eligibility for
+conditioning casts, full-area CFG, invariant caches, parallel batches and
+specialized workspace estimates. Text batching and placement likewise
+share exact encoder identity checks and unweighted-token admission.
+Original numerical, hook, ABI, source revision and memory safeguards are
+not relaxed by this refactor. No new model or measured speedup is implied.

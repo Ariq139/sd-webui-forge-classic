@@ -18,6 +18,11 @@ refiner_shift: float = None
 
 
 class Wan(ForgeDiffusionEngine):
+    sampling_latent_dim = 3
+    video_temporal_stride = 4
+    video_architecture = "wan"
+    pixel_space_sampling = False
+    legacy_model_flags = ("wan",)
     matched_guesses = [model_list.WAN21_T2V, model_list.WAN21_I2V]
 
     def __init__(self, estimated_config, huggingface_components):
@@ -56,6 +61,27 @@ class Wan(ForgeDiffusionEngine):
         self.end_image: torch.Tensor = None
         """last frame; cleared manually by ImageStitch"""
 
+    def supports_single_video_source(self):
+        # Preserve the audited native engine's optimized img2img path.
+        return type(self) is Wan
+
+    def supports_streamed_video_decode(self):
+        return type(self) is Wan
+
+    def validate_video_request(self, mode):
+        # Only this adapter owns the native endpoint-concat contract.
+        if type(self) is not Wan:
+            raise ValueError("The loaded checkpoint is not a supported Wan video model.")
+        expected = 36 if mode == "Image to video" else 16
+        if self.forge_objects.unet.model.diffusion_model.in_dim != expected:
+            raise ValueError("Select a Wan image-to-video checkpoint (36 channels)." if expected == 36
+                             else "Select a Wan text-to-video checkpoint (16 channels).")
+
+    def clear_video_conditioning(self):
+        self.start_image = None
+        self.end_image = None
+        dynamic_args.concat_latent = None
+
     def set_shift(self, shift: float):
         global refiner_shift
         applied_shift = super().set_shift(shift)
@@ -65,9 +91,7 @@ class Wan(ForgeDiffusionEngine):
 
     def clear_references(self):
         # called by ImageStitch
-        self.start_image = None
-        self.end_image = None
-        dynamic_args.concat_latent = None
+        self.clear_video_conditioning()
         memory_management.soft_empty_cache(force=True)
 
     @native_text_oom_retry

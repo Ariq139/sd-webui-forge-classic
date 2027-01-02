@@ -8,8 +8,8 @@ from backend.multi_gpu.selection import choose_workers, host_replica_slots, work
 
 def condition_token_bound(unet, *conditions):
     """Krea context is [batch, tokens, taps, width]; never guess from characters."""
-    from backend.nn.krea import SingleStreamDiT
-    if type(unet.model.diffusion_model) is not SingleStreamDiT:
+    from backend.batch_admission import uses_specialized_batch_policy
+    if not uses_specialized_batch_policy(unet.model.diffusion_model):
         return None
     from backend.model_specific.krea.krea_txt2img import current_text_sampling
     state = current_text_sampling()
@@ -26,10 +26,10 @@ def condition_token_bound(unet, *conditions):
 def inference_workspace(unet, shape, device, text_tokens=None, *, replica=False):
     """Retain the architecture's activation and long-prompt placement floors."""
     from backend import memory_management as mm
-    from backend.nn.krea import SingleStreamDiT
+    from backend.batch_admission import uses_specialized_batch_policy
     base = unet.memory_required(list(shape))
     dit = unet.model.diffusion_model
-    if type(dit) is not SingleStreamDiT:
+    if not uses_specialized_batch_policy(dit):
         from backend.execution.workspace.batch_admission import native_batch_guarded
         from backend.memory.pressure.adaptive_policy import incremental_batch_reserve
         guarded = (not replica and native_batch_guarded(dit, shape, device, base,

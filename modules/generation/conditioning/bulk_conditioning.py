@@ -49,8 +49,7 @@ def condition_key(p, function, prompts, params, extra_network_data):
             or len(prompts) > 4096 or sum(len(s) for s in prompts) > 256 * 1024
             or function not in (prompt_parser.get_learned_conditioning, prompt_parser.get_multicond_learned_conditioning)):
         return None
-    from backend.nn.llm.llama import Qwen3_06B, Qwen3_4B, Qwen3_8B
-    from backend.nn.t5 import IntegratedT5
+    from backend.text_processing.embedding_residency import native_text_encoder_kind
     from backend.patcher.clip import JointTextEncoder
     from backend.sampling.invariant_cache import cache_dependencies_safe
     clip = getattr(p.sd_model.forge_objects, "clip", None)
@@ -60,7 +59,7 @@ def condition_key(p, function, prompts, params, extra_network_data):
     root = patcher.model
     if (type(root) is not JointTextEncoder or patcher.patches or patcher.object_patches
             or patcher.weight_wrapper_patches or patcher.force_cast_weights
-            or not all(type(child) in (Qwen3_06B, Qwen3_4B, Qwen3_8B, IntegratedT5)
+            or not all(native_text_encoder_kind(child) in ("causal", "t5_wrapper")
                        and cache_dependencies_safe(child) for child in root.children())
             or any(getattr(m, "weight_function", None) or getattr(m, "bias_function", None)
                    for m in root.modules())):

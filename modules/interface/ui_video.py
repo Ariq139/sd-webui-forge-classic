@@ -8,6 +8,7 @@ import gradio as gr
 from modules.generation.video_workflow import (
     IMAGE_TO_VIDEO, TEXT_TO_VIDEO, align_video_frames, frames_from_duration,
     select_video_inputs, validate_video_frames, video_duration, video_fps, video_geometry,
+    video_profile, video_default_fps,
 )
 
 _fields = {}
@@ -26,8 +27,10 @@ def preset_updates(architecture, preset_name, checkpoint, defaults, *, preserve_
     if not _fields:
         return []
     from modules import shared
-    supported = video_geometry(architecture) is not None
-    wan, ltx = architecture == "wan", architecture == "ltx2"
+    profile = video_profile(architecture)
+    adapter = profile.adapter if profile is not None else None
+    wan, ltx = adapter == "wan", adapter == "ltx2"
+    supported = wan or ltx
     config = json.dumps([architecture, preset_name, checkpoint]) if supported else ""
     info = ("**Wan** · Select the matching T2V or I2V checkpoint. Both endpoints are optional in I2V; at least one is required."
             if wan else "**LTX** · Select a complete compatible Diffusers model. I2V uses a starting image; last-frame conditioning is unavailable."
@@ -36,23 +39,23 @@ def preset_updates(architecture, preset_name, checkpoint, defaults, *, preserve_
         "config": config, "guide": info, "body": gr.update(visible=supported),
         "wan": gr.update(visible=wan), "wan_output": gr.update(visible=wan),
         "ltx": gr.update(visible=ltx),
-        "last": gr.update(visible=wan),
+        "last": gr.update(visible=supported and profile.last_frame),
     }
     if supported and not preserve_values:
         sampling = defaults.t2i
         try:
-            fps = video_fps(architecture, getattr(shared.opts, "ltx2_fps", 24) if ltx else 16)
+            fps = video_fps(architecture, video_default_fps(architecture, shared.opts))
         except ValueError:
-            fps = 24 if ltx else 16
+            fps = profile.default_fps
         try:
-            frames = align_video_frames(architecture, sampling.batch_size or (121 if ltx else 81))
+            frames = align_video_frames(architecture, sampling.batch_size or profile.default_frames)
         except ValueError:
             frames = align_video_frames(architecture, fps * 5)
         if frames <= video_geometry(architecture)[0]:
             frames = align_video_frames(architecture, fps * 5)
         updates.update(
-            width=gr.update(value=sampling.width, step=32 if ltx else 16),
-            height=gr.update(value=sampling.height, step=32 if ltx else 16), frames=frames,
+            width=gr.update(value=sampling.width, step=profile.resolution_multiple),
+            height=gr.update(value=sampling.height, step=profile.resolution_multiple), frames=frames,
             fps=fps,
             duration=video_duration(architecture, frames, fps),
             steps=sampling.step, cfg=sampling.cfg,
@@ -65,13 +68,15 @@ def preset_updates(architecture, preset_name, checkpoint, defaults, *, preserve_
 
 def _summary(architecture, frames, fps):
     actual = video_duration(architecture, frames, fps)
-    return f"{int(frames)} frames · {actual:.3f} s at {int(fps)} FPS. Frame alignment: {video_geometry(architecture)[1]}n+1."
+    minimum, step = video_geometry(architecture)
+    return f"{int(frames)} frames · {actual:.3f} s at {int(fps)} FPS. Frame alignment: {minimum}+{step}n."
 
 
 def _architecture(raw):
     try:
         arch, name, checkpoint = json.loads(raw)
-        if video_geometry(arch) is None:
+        profile = video_profile(arch)
+        if profile is None or profile.adapter not in ("wan", "ltx2"):
             raise ValueError
         return arch
     except (TypeError, ValueError, OverflowError):
@@ -98,11 +103,12 @@ def _source_size(first, last, mode, raw):
     from modules import images
     try:
         arch = _architecture(raw)
-        source = first if first is not None else last if arch == "wan" else None
+        profile = video_profile(arch)
+        source = first if first is not None else last if profile.last_frame else None
         if source is None:
             return gr.skip(), gr.skip()
         source = images.fix_image(source)
-        multiple = 32 if arch == "ltx2" else 16
+        multiple = profile.resolution_multiple
         return tuple(max(64, round(side / multiple) * multiple) for side in source.size)
     except ValueError:
         return gr.skip(), gr.skip()
@@ -288,8 +294,10 @@ def create_ui():
         def run_page(session_id, raw, authority, seconds, paths, progressive_mode, section_size, identifier, *values):
             architecture = _assert_preset(raw)
             (mode, first, last, prompt, negative, width, height, frames, fps, steps, cfg, seed) = values[:len(core)]
-            # Last input is hidden for LTX; ignore stale Wan images on model switch.
-            if architecture == "ltx2":
+            profile = video_profile(architecture)
+            adapter = profile.adapter
+            # Ignore stale hidden endpoints when switching video adapters.
+            if not profile.last_frame:
                 last = None
             first, last = select_video_inputs(architecture, mode, first, last)
             fps = video_fps(architecture, fps)
@@ -310,11 +318,13 @@ def create_ui():
                 identifier = job_id(identifier)
                 section_size = positive_integer(section_size, "Section frames")
                 width, height = positive_integer(width, "Width"), positive_integer(height, "Height")
-                multiple = 16 if architecture == "wan" else 32
+                if profile.progressive_overlap != 1:
+                    raise ValueError("This video adapter has no audited progressive continuation.")
+                multiple = profile.resolution_multiple
                 if min(width, height) < 64 or width % multiple or height % multiple:
                     raise ValueError(f"Dimensions must be at least 64 and divisible by {multiple}.")
-                if architecture == "wan":
-                    if mode != IMAGE_TO_VIDEO:
+                if adapter == "wan":
+                    if profile.progressive_requires_endpoint and mode != IMAGE_TO_VIDEO:
                         raise ValueError("Wan progressive generation requires an I2V checkpoint and endpoint image(s).")
                     keys = ("shift", "sampler", "scheduler", "denoising", "refiner", "switch_at",
                             "refiner_cfg", "save_frames", "container", "crf", "preset", "profile")
@@ -324,8 +334,8 @@ def create_ui():
                     settings.update(prompt=prompt, negative_prompt=negative, width=width, height=height,
                                     fps=fps, steps=steps, cfg=cfg)
                     request = VideoRequest(frames, width, height, fps, seed)
-                    continuation_policy(request, section_size, 4, backward=first is None)
-                else:
+                    continuation_policy(request, section_size, profile.step, backward=first is None)
+                elif adapter == "ltx2":
                     keys = ("offload", "attention_backend", "precision", "auto_vae_tiling", "tile_vae", "prompt_cache",
                             "compile_enabled", "stg", "modality", "audio_guidance", "audio_stg", "audio_modality",
                             "guidance_rescale", "guidance_blocks", "include_audio", "cross_timestep_mode", "workflow",
@@ -336,7 +346,9 @@ def create_ui():
                                     fps=fps, steps=steps, guidance=cfg)
                     scale = 2 if settings["workflow"].endswith("2x") else 1
                     request = VideoRequest(frames, width*scale, height*scale, fps, seed)
-                    continuation_policy(request, section_size, 8)
+                    continuation_policy(request, section_size, profile.step)
+                else:
+                    raise ValueError("Unsupported progressive video adapter.")
                 new = (architecture, settings, request, section_size, first, last)
 
             def work():
@@ -346,13 +358,15 @@ def create_ui():
                 if new is not None:
                     from modules.video.progressive.jobs import run_job
                     return run_job(identifier, raw, new=new)
-                if architecture == "wan":
+                if adapter == "wan":
                     keys = ("shift", "sampler", "scheduler", "denoising", "refiner", "switch_at",
                             "refiner_cfg", "save_frames", "container", "crf", "preset", "profile")
                     return generate_wan(mode=mode, first=first, last=last, prompt=prompt,
                                         negative_prompt=negative, width=width, height=height,
                                         frames=frames, fps=fps, steps=steps, cfg=cfg, seed=seed,
                                         **dict(zip(keys, wan_values)))
+                if adapter != "ltx2":
+                    raise ValueError("Unsupported video adapter.")
                 (offload, attention, precision, auto_tile, tile, prompt_cache, compile_enabled,
                  stg, modality, audio_cfg, audio_stg, audio_modality, rescale, blocks,
                  include_audio, cross, workflow, quantization, upsampler, refine_lora) = ltx_values

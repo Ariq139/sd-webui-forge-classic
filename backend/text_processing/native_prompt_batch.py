@@ -4,6 +4,15 @@ from math import isfinite
 MIB = 1024 ** 2
 
 
+def unweighted_integer_section(chunks):
+    import numbers
+    if len(chunks) != 1 or not chunks[0]:
+        return None
+    if any(not isinstance(token, numbers.Integral) or weight != 1.0 for token, weight in chunks[0]):
+        return None
+    return [int(token) for token, _ in chunks[0]]
+
+
 def largest_group(count, fits):
     """The caller supplies a monotone workspace/arithmetic admission predicate."""
     lo, hi = 1, max(1, count)

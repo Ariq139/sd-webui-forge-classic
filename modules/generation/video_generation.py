@@ -24,34 +24,49 @@ class WanVideoRequest:
     preset: str
     profile: str
     frame_sink: object = None
+    architecture: str = "wan"
 
 
-def validate_wan_model(p):
-    from backend.args import dynamic_args
-    from backend.diffusion_engine.wan import Wan
+def validate_video_model(p):
     request = p._forge_video_request
     model = p.sd_model
-    if type(model) is not Wan or not dynamic_args.wan:
-        raise ValueError("The loaded checkpoint is not a supported Wan video model.")
-    in_dim = model.forge_objects.unet.model.diffusion_model.in_dim
-    expected = 36 if request.mode == IMAGE_TO_VIDEO else 16
-    if in_dim != expected:
-        raise ValueError("Select a Wan image-to-video checkpoint (36 channels)." if expected == 36
-                         else "Select a Wan text-to-video checkpoint (16 channels).")
-    validate_video_frames("wan", p.batch_size)
+    architecture = getattr(request, "architecture", "wan")
+    if getattr(model, "video_architecture", None) != architecture or not model.video_sampling:
+        raise ValueError("The loaded checkpoint does not support this video request.")
+    model.validate_video_request(request.mode)
+    validate_video_frames(architecture, p.batch_size)
     return model
 
 
-def clear_wan_conditioning(model=None):
-    """Release only Wan endpoint owners; do not invoke CUDA cleanup here."""
-    from backend.args import dynamic_args
-    from backend.diffusion_engine.wan import Wan
+def prepare_video_conditioning(p):
+    # Route the model-specific input adapter only after checking the engine.
+    model = validate_video_model(p)
+    prepare = _VIDEO_CONDITIONING.get(model.video_architecture)
+    if prepare is None:
+        raise ValueError("No native video conditioning adapter is registered.")
+    return prepare(p)
+
+
+def validate_wan_model(p):
+    """Compatibility entry point for the native Wan request."""
+    if getattr(p._forge_video_request, "architecture", "wan") != "wan":
+        raise ValueError("Expected a Wan video request.")
+    return validate_video_model(p)
+
+
+def clear_video_conditioning(architecture, model=None):
+    """Release request-local references even after an expert reload."""
     from modules import sd_models
     current = sd_models.model_data.sd_model
     for engine in (model, current):
-        if type(engine) is Wan:
-            engine.start_image = None
-            engine.end_image = None
+        if getattr(engine, "video_architecture", None) == architecture:
+            engine.clear_video_conditioning()
+
+
+def clear_wan_conditioning(model=None):
+    """Compatibility entry point for the Wan endpoint owner."""
+    from backend.args import dynamic_args
+    clear_video_conditioning("wan", model)
     dynamic_args.concat_latent = None
 
 
@@ -89,6 +104,9 @@ def prepare_wan_conditioning(p):
     # only the last image, build the latent immediately for txt2img.
     model.set_end_image(tensor, 1 if has_first else p.batch_size)
     p.extra_generation_params["Video endpoints"] = "First and last" if has_first else "Last"
+
+
+_VIDEO_CONDITIONING = {"wan": prepare_wan_conditioning}
 
 
 def _configure_refiner(p, refiner, switch_at, refiner_cfg):

@@ -3,6 +3,7 @@ import os
 from modules_forge.native.native_runtime import require_pipeline_directory
 
 from modules import paths
+from modules_forge.presets import NATIVE_PIPELINES
 
 
 MODEL_ROOTS = (
@@ -43,7 +44,7 @@ def compatible_model_directories(marker: str) -> list[str]:
     return sorted(set(values), key=str.casefold)
 
 
-DEFAULT_MODEL_IDS = {"LTX2": "diffusers/LTX-2.3-Diffusers", "Ideogram4": "ideogram-ai/ideogram-v4"}
+DEFAULT_MODEL_IDS = {profile.marker: profile.model_id for profile in NATIVE_PIPELINES.values()}
 
 
 def select_model_path(marker, *values):

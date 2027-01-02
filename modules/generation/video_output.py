@@ -66,7 +66,6 @@ def try_causal_output(p, samples, info):
     """
     from modules import shared
     from backend.diffusion_engine.base import ForgeDiffusionEngine
-    from backend.diffusion_engine.wan import Wan
     from backend.model_specific.wan.video_memory import consume_decoded_video, decoded_chunk_to_host, native_video_vae
     from backend.memory.recovery.memory_errors import is_device_allocation_oom
     from backend.memory.recovery.cuda_oom_recovery import release_retry_memory
@@ -75,7 +74,7 @@ def try_causal_output(p, samples, info):
     from backend.performance.performance_profile import feature_value, component_scope
 
     if (not direct_output_allowed(p) or shared.opts.sd_vae_decode_method != "Full"
-            or type(p.sd_model) is not Wan or type(samples) is not torch.Tensor
+            or not p.sd_model.supports_streamed_video_decode() or type(samples) is not torch.Tensor
             or samples.ndim != 5 or samples.shape[0] != 1 or samples.shape[2] <= 1
             or not native_bound_method(p.sd_model.decode_first_stage, ForgeDiffusionEngine.decode_first_stage)
             or not native_bound_method(p.sd_model.decode_first_stage_pixels, ForgeDiffusionEngine.decode_first_stage_pixels)):

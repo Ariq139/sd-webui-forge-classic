@@ -194,14 +194,14 @@ def try_shared_prefix_pair(encoder, left, right, prefix_length, device):
             or not clip_wrapper_safe(encoder) or not encoder.enable_attention_masks
             or encoder.zero_out_masked or encoder.layer_norm_hidden_state):
         return None
-    from backend.nn.llm.llama import (Qwen3_06B, Qwen3_4B, Qwen3_8B, Llama2_,
+    from backend.nn.llm.llama import (
                                       Qwen3_06BConfig, Qwen3_4BConfig, Qwen3_8BConfig,
                                       BaseLlama, TransformerBlock, Attention, MLP,
                                       precompute_freqs_cis, attention_function)
     from backend.attention import attention_pytorch
     wrapper = encoder.transformer
-    if (type(wrapper) not in (Qwen3_06B, Qwen3_4B, Qwen3_8B)
-            or type(wrapper.model) is not Llama2_ or attention_function is not attention_pytorch
+    from backend.text_processing.embedding_residency import native_causal_encoder
+    if (not native_causal_encoder(wrapper) or attention_function is not attention_pytorch
             or getattr(wrapper.forward, "__func__", None) is not BaseLlama.forward
             or getattr(wrapper.get_input_embeddings, "__func__", None) is not BaseLlama.get_input_embeddings
             or "get_input_embeddings" in vars(wrapper)):
