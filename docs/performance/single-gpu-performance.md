@@ -133,6 +133,49 @@ Eligible resident native 2D VAE decoders group adjacent equal-shaped tiles by li
 
 These paths retain their existing component-local feature gates, model/precision contracts and ordinary fallback paths. No additional launch arguments are required. Native CUDA execution, numerical equivalence and throughput on supported devices require hardware validation.
 
+## Wan causal video execution
+
+The experimental native Wan path extends the existing one-stage VAE prefetch
+scope across recurrent encoder/decoder windows. A deferred encoder tail or a
+recursive temporal upsample branch may revisit a stage; unused lookahead is
+retired through the existing transfer owner. Native dense causal convolutions
+may reuse an admitted staged weight across spatial strips and completed
+transfer contents within the same VAE invocation. Streaming uses the causal
+window workspace estimate; ordinary full-output decode keeps its full
+geometry estimate. Other VAE architectures retain their existing admission.
+
+Native CUDA causal feature history retains a small, live-headroom-admitted
+spare-buffer pool (at most 32 MiB per clip). An old cache allocation becomes
+eligible only after every overlapping spatial strip has consumed it. Reuse
+requires exact shape, dtype, device and compute stream. No temporal history
+is shared between clips, tiles or model revisions; the first-frame and
+two-frame causal sequence is unchanged.
+
+Wan self-attention can use the existing packed quantized QKV projection
+dispatcher when its ABI, geometry, live-memory and hook contracts admit the
+combined projection. Otherwise the original sequential Q/K/V path remains
+authoritative. Native long-sequence SDPA retains every key and value while
+bounding query workspace when a full score matrix would exceed headroom,
+or after a genuine device allocation OOM. Admitted fused kernels are
+preferred; explicit CK/Sage/Flash/xformers, extension overrides, masks and
+causal contracts are not replaced.
+
+Native dense UMT5 equal-length, unweighted integer-token prompts using
+native SDPA or basic attention can be encoded in groups up to eight under the existing physical VRAM and
+allocation-retry policy. The original per-prompt EOS/padding mask, output
+zeroing, token cache and conditioning order are preserved. Weighted,
+embedded, multi-section, quantized or otherwise unaudited prompts retain
+the original encode path. Quantizing or custom attention backends are not
+assumed to have independent per-row quantization statistics.
+
+Dense Wan safetensors experts can use the existing metadata-first component
+loader and streamed transformer parameter consumption, reducing the eager
+checkpoint materialization peak. Outgoing Wan refiner experts do not publish
+a warm replica immediately before full model retirement. GGUF and
+value-dependent quantized checkpoint paths remain unchanged; experts are
+not simultaneously retained and auxiliary components are not assumed
+identical across checkpoint revisions.
+
 ## Multiple GPUs
 
 Forge does not automatically enlist an unused GPU. `--multi-gpu` selects all visible CUDA devices by default, or an explicit comma-separated list of additional indexes. The memory-based planner selects replicas, N-device sharding, or single-device fallback; replica mode uses only as many devices as there are independent predictions and can measure adaptive CFG-1 batch allocation. Precision and quantization guards remain authoritative. See the [Multi-GPU guide](../guides/multi-gpu.md).

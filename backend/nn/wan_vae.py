@@ -3,7 +3,7 @@
 # Reference: https://github.com/Wan-Video/Wan2.1/blob/main/wan/modules/vae.py
 
 import torch
-from backend.vae.transfer.vae_stage_prefetch import run_vae_stage
+from backend.vae_stage_prefetch import run_vae_stage
 import torch.nn as nn
 import torch.nn.functional as F
 from diffusers.configuration_utils import ConfigMixin, register_to_config
@@ -15,6 +15,7 @@ from backend.nn._wan_cache import (
     CACHE_T,
     CausalConv3d,
     cached_chain,
+    feature_history,
     strip_apply,
     strip_down,
     strip_residual,
@@ -190,7 +191,7 @@ class Encoder3d(nn.Module):
         if feat_cache is not None:
             idx = feat_idx[0]
             cache_x = x[:, :, -CACHE_T:, :, :]
-            x = self.conv1(x, feat_cache[idx])
+            x = run_vae_stage(self.conv1, x, feat_cache[idx])
             feat_cache[idx] = cache_x
             feat_idx[0] += 1
         else:
@@ -198,7 +199,7 @@ class Encoder3d(nn.Module):
 
         for layer in self.downsamples:
             if feat_cache is not None:
-                x = layer(x, feat_cache, feat_idx, final=final)
+                x = run_vae_stage(layer, x, feat_cache, feat_idx, final=final)
                 if x is None:
                     return None
             else:
@@ -206,7 +207,7 @@ class Encoder3d(nn.Module):
 
         for layer in self.middle:
             if feat_cache is not None:
-                x = layer(x, feat_cache, feat_idx, final=final)
+                x = run_vae_stage(layer, x, feat_cache, feat_idx, final=final)
             else:
                 x = run_vae_stage(layer, x)
 
@@ -258,7 +259,7 @@ class Decoder3d(nn.Module):
 
         layer = self.upsamples[layer_idx]
         if feat_cache is not None:
-            x = layer(x, feat_cache, feat_idx)
+            x = run_vae_stage(layer, x, feat_cache, feat_idx)
         else:
             x = run_vae_stage(layer, x)
 
@@ -282,7 +283,7 @@ class Decoder3d(nn.Module):
         if feat_cache is not None:
             idx = feat_idx[0]
             cache_x = x[:, :, -CACHE_T:, :, :]
-            x = self.conv1(x, feat_cache[idx])
+            x = run_vae_stage(self.conv1, x, feat_cache[idx])
             feat_cache[idx] = cache_x
             feat_idx[0] += 1
         else:
@@ -290,7 +291,7 @@ class Decoder3d(nn.Module):
 
         for layer in self.middle:
             if feat_cache is not None:
-                x = layer(x, feat_cache, feat_idx)
+                x = run_vae_stage(layer, x, feat_cache, feat_idx)
             else:
                 x = run_vae_stage(layer, x)
 
@@ -337,7 +338,7 @@ class WanVAE(nn.Module, ProcessLatent, ConfigMixin):
         iter_ = 1 + (t - 1) // 2
         feat_map = None
         if iter_ > 1:
-            feat_map = [None] * count_cache_layers(self.encoder)
+            feat_map = feature_history(self.encoder, count_cache_layers(self.encoder), x.device)
         parts = []
         for i in range(iter_):
             conv_idx = [0]
@@ -361,7 +362,7 @@ class WanVAE(nn.Module, ProcessLatent, ConfigMixin):
         iter_ = 1 + z.shape[2] // 2
         feat_map = None
         if iter_ > 1:
-            feat_map = [None] * count_cache_layers(self.decoder)
+            feat_map = feature_history(self.decoder, count_cache_layers(self.decoder), z.device)
         x = self.conv2(z)
         for i in range(iter_):
             conv_idx = [0]
@@ -381,3 +382,26 @@ _NATIVE_WAN_DECODER_FORWARD = Decoder3d.forward
 _NATIVE_WAN_RUN_UP = Decoder3d.run_up
 _NATIVE_WAN_RESAMPLE_FORWARD = Resample.forward
 _NATIVE_WAN_ENCODER_FORWARD = Encoder3d.forward
+_NATIVE_WAN_RESIDUAL_FORWARD = ResidualBlock.forward
+_NATIVE_WAN_ATTENTION_FORWARD = AttentionBlock.forward
+
+
+def native_history_owner(owner):
+    """The recurrent dispatcher accepts only the original Wan stage methods."""
+    from backend.nn._wan_cache import _NATIVE_CAUSAL_CONV_FORWARD
+    from backend.sampling.invariant_cache import native_bound_method
+    if type(owner) is Encoder3d and native_bound_method(owner.forward, _NATIVE_WAN_ENCODER_FORWARD):
+        stages = (*owner.downsamples, *owner.middle)
+    elif (type(owner) is Decoder3d and native_bound_method(owner.forward, _NATIVE_WAN_DECODER_FORWARD)
+          and native_bound_method(owner.run_up, _NATIVE_WAN_RUN_UP)):
+        stages = (*owner.middle, *owner.upsamples)
+    else:
+        return False
+    methods = {ResidualBlock: _NATIVE_WAN_RESIDUAL_FORWARD,
+               AttentionBlock: _NATIVE_WAN_ATTENTION_FORWARD,
+               Resample: _NATIVE_WAN_RESAMPLE_FORWARD}
+    return (all(type(stage) in methods and native_bound_method(stage.forward, methods[type(stage)])
+                for stage in stages)
+            and all(type(module) is CausalConv3d
+                    and native_bound_method(module.forward, _NATIVE_CAUSAL_CONV_FORWARD)
+                    for module in owner.modules() if isinstance(module, CausalConv3d)))

@@ -9,7 +9,7 @@ from backend.misc.image_resize import adaptive_resize, resize_reference
 from backend.patcher.clip import CLIP
 from backend.patcher.unet import UnetPatcher
 from backend.patcher.vae import VAE
-from backend.text_processing.wan_engine import UMT5XXLEngine
+from backend.text_processing.wan_engine import UMT5XXLEngine, _NATIVE_UMT5_CALL
 from backend.utils import resize_to_batch_size
 
 # get_learned_conditioning is not called in the Refiner pass;
@@ -75,7 +75,10 @@ class Wan(ForgeDiffusionEngine):
     def get_learned_conditioning(self, prompt: list[str]):
         from backend.text_processing.embedding_residency import text_encoder_scope
         engine = self.text_processing_engine_t5
-        with text_encoder_scope(self.forge_objects.clip.patcher, engine.text_encoder, "umt5xxl"):
+        patcher = self.forge_objects.clip.patcher
+        with text_encoder_scope(patcher, engine.text_encoder, "umt5xxl"):
+            if type(engine) is UMT5XXLEngine and type(engine).__call__ is _NATIVE_UMT5_CALL:
+                return engine(prompt, patcher=patcher)
             return engine(prompt)
 
     @torch.inference_mode()

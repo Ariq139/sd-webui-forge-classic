@@ -24,6 +24,9 @@ def attention(*args, **kwargs):  # for Radial Attention
     return attention_function(*args, **kwargs)
 
 
+_NATIVE_WAN_ATTENTION = attention
+
+
 def sinusoidal_embedding_1d(dim, position):
     # preprocess
     assert dim % 2 == 0
@@ -74,22 +77,36 @@ class WanSelfAttention(nn.Module):
 
         from backend.single_gpu_fastpaths import single_gpu_flag
         from backend.quantization.layouts.activation_quantization import shared_activation_scope
-        # Reuse exact activation quantization while preserving the sequential
-        # projection/normalization order. Avoid a combined QKV allocation on
-        # long video sequences unless the packed path can afford it.
-        scope = shared_activation_scope(x, (self.q, self.k, self.v)) if (
-            type(self) is WanSelfAttention and single_gpu_flag("remaining_experiments")) else nullcontext()
+        native = type(self) is WanSelfAttention and single_gpu_flag("remaining_experiments")
+        scope = shared_activation_scope(x, (self.q, self.k, self.v)) if native else nullcontext()
         with scope:
-            q = qkv_fn_q(x)
-            k = qkv_fn_k(x)
-            v = self.v(x)
-        x = attention(
-            q.view(b, s, n * d),
-            k.view(b, s, n * d),
-            v.view(b, s, n * d),
-            heads=self.num_heads,
-            transformer_options=transformer_options,
-        )
+            packed = None
+            if native and single_gpu_flag("pack_int8_qkv"):
+                from backend.device_capability import cuda_inference_context
+                from backend.sampling.invariant_cache import cache_dependencies_safe
+                from backend.gate_up_packing import try_packed_projection_group
+                if cuda_inference_context(x.device) and cache_dependencies_safe(self):
+                    # The shared packed path owns live QKV output, transfer,
+                    # LoRA, ABI and GEMM admission. No full-size extra pack
+                    # when the actual video token geometry cannot afford it.
+                    packed = try_packed_projection_group(x, self.q, self.k, self.v)
+            if packed is None:
+                q = qkv_fn_q(x)
+                k = qkv_fn_k(x)
+                v = self.v(x)
+            else:
+                q, k, v = packed
+                del packed
+                q = ck.apply_rope1(self.norm_q(q).view(b, s, n, d), freqs)
+                k = ck.apply_rope1(self.norm_k(k).view(b, s, n, d), freqs)
+        q, k, v = (value.view(b, s, n * d) for value in (q, k, v))
+        out = None
+        if native and attention is _NATIVE_WAN_ATTENTION and single_gpu_flag("memory_safeguards"):
+            from backend.attention_policy import try_video_attention
+            out = try_video_attention(attention_function, q, k, v, self.num_heads, transformer_options)
+        x = (attention(q, k, v, heads=self.num_heads, transformer_options=transformer_options)
+             if out is None else out)
+        del out
 
         del q, k, v
         x = self.o(x)

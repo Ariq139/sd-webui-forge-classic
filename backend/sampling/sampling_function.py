@@ -1689,10 +1689,10 @@ def sampling_prepare(unet: "UnetPatcher", x: torch.Tensor, cfg_scale=None, cfg1_
             raise
 
 
-def sampling_cleanup(unet: "UnetPatcher"):
-    from backend.memory.transfer.prefetch_runtime import reset_sampling_prefetch
+def sampling_cleanup(unet: "UnetPatcher", *, preserve_cpu=True):
+    from backend.prefetch_runtime import reset_sampling_prefetch
     reset_sampling_prefetch()
-    release_sampling_replicas(unet, preserve_cpu=True)
+    release_sampling_replicas(unet, preserve_cpu=preserve_cpu)
     for cnet in unet.list_controlnets():
         cnet.cleanup()
 

@@ -69,6 +69,7 @@ def encode_endpoint_clip(vae, clip):
     """
     from backend import memory_management as mm
     from backend.nn.wan_vae import count_cache_layers
+    from backend.nn._wan_cache import feature_history
     from backend.vae.placement.vae_phase_placement import vae_stage_capture
     from backend.performance.performance_profile import execution_component_scope
     from backend.memory.recovery.memory_errors import is_device_allocation_oom
@@ -88,9 +89,9 @@ def encode_endpoint_clip(vae, clip):
         with execution_component_scope(vae.device, "vae"):
             memory = vae.memory_used_encode((1, 3, min(clip.length, 4), clip.height, clip.width), vae.vae_dtype)
             vae._load_for_phase(geometry, memory, encode=True)
-            history = [None] * count_cache_layers(model.encoder)
+            history = feature_history(model.encoder, count_cache_layers(model.encoder), vae.device)
             parts = []
-            with vae_stage_capture(vae, geometry, encode=True):
+            with vae_stage_capture(vae, geometry, encode=True, streaming=True):
                 for start in chain((0,), range(1, clip.length, 2)):
                     end = min(clip.length, start + (1 if start == 0 else 2))
                     raw = clip.read(start, end).movedim(-1, 0).unsqueeze(0)
@@ -128,8 +129,9 @@ def encode_endpoint_clip(vae, clip):
 def decoded_chunks(model, z):
     """The native Wan decoder's causal order, with immediate chunk retirement."""
     from backend.nn.wan_vae import count_cache_layers
+    from backend.nn._wan_cache import feature_history
     iterations = 1 + z.shape[2] // 2
-    history = [None] * count_cache_layers(model.decoder) if iterations > 1 else None
+    history = feature_history(model.decoder, count_cache_layers(model.decoder), z.device) if iterations > 1 else None
     x = model.conv2(z)
     for i in range(iterations):
         start = 0 if i == 0 else 1 + 2*(i-1)
@@ -159,7 +161,7 @@ def consume_decoded_video(vae, samples, consume):
                                       channels=vae.output_channels)
         vae._load_for_decode(samples, memory)
         value = samples.to(device=vae.device, dtype=vae.vae_dtype)
-        with vae_stage_capture(vae, samples, encode=False):
+        with vae_stage_capture(vae, samples, encode=False, streaming=True):
             with closing(decoded_chunks(vae.first_stage_model, value)) as chunks:
                 return consume(chunks)
 

@@ -214,7 +214,7 @@ def vae_placement_plan(patcher):
 
 
 @contextmanager
-def vae_stage_capture(vae, samples, *, encode):
+def vae_stage_capture(vae, samples, *, encode, streaming=False):
     from backend.memory.placement.placement_scope import applied_scope
     request = _REQUEST.get()
     plan = request.plan if request is not None and request.vae is vae else None
@@ -234,5 +234,5 @@ def vae_stage_capture(vae, samples, *, encode):
         return
     request.captures += 1
     with capture_residency(plan[1], vae.device, plan[3], prefixes=("",)), \
-            vae_prefetch_scope(vae, samples, plan[1], kind, encode):
+            vae_prefetch_scope(vae, samples, plan[1], kind, encode, streaming=streaming):
         yield

@@ -505,7 +505,12 @@ def apply_refiner(cfg_denoiser: "CFGDenoiser", x: torch.Tensor, sigma: torch.Ten
 
         return True
 
-    sampling_cleanup(shared.sd_model.forge_objects.unet)
+    # A Wan expert switch immediately retires the outgoing engine. Do not
+    # populate its warm replica cache just to discard it during model reload.
+    if getattr(shared.sd_model, "is_wan", False):
+        sampling_cleanup(shared.sd_model.forge_objects.unet, preserve_cpu=False)
+    else:
+        sampling_cleanup(shared.sd_model.forge_objects.unet)
 
     original_checkpoint = getattr(shared.opts, "sd_model_checkpoint")
     checkpoint_changed = main_entry.checkpoint_change(refiner_checkpoint_info.short_title, preset=None, save=False, refresh=False)

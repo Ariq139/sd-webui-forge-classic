@@ -1203,7 +1203,7 @@ _AIMDO_NATIVE_KERNELS = {
 _AIMDO_NATIVE_WORKER = main_stream_worker
 
 
-def native_aimdo_consumer(layer):
+def native_aimdo_consumer(layer, *, allow_wan_causal=False):
     from backend.sampling.invariant_cache import cache_dependencies_safe
     if (not cache_dependencies_safe(layer) or weights_manual_cast is not _NATIVE_WEIGHTS_MANUAL_CAST
             or main_stream_worker is not _AIMDO_NATIVE_WORKER
@@ -1212,6 +1212,13 @@ def native_aimdo_consumer(layer):
             or any(name in vars(layer) for name in ("_conv_forward", "_slow_forward"))):
         return False
     cls = type(layer)
+    if allow_wan_causal:
+        from backend.nn._wan_cache import CausalConv3d, _NATIVE_CAUSAL_CONV_FORWARD
+        if cls is CausalConv3d:
+            forward, conv = _AIMDO_NATIVE_FORWARDS[ForgeOperations.Conv3d]
+            return (getattr(layer.forward, "__func__", None) is _NATIVE_CAUSAL_CONV_FORWARD
+                    and ForgeOperations.Conv3d.forward is forward
+                    and getattr(cls, "_conv_forward", None) is conv)
     if cls in _AIMDO_NATIVE_FORWARDS:
         forward, conv = _AIMDO_NATIVE_FORWARDS[cls]
         return (getattr(layer.forward, "__func__", None) is forward

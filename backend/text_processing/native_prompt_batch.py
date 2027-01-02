@@ -26,6 +26,14 @@ def qwen_workspace(cfg, length, count, outputs):
              + cfg.num_attention_heads * length * length))
 
 
+def umt5_workspace(cfg, length, count):
+    # FP32 embeddings/residuals, relative bias per layer, additive mask,
+    # dense FFN and a conservative full attention workspace.
+    width, hidden, heads = cfg["d_model"], cfg["d_ff"], cfg["num_heads"]
+    return 512 * MIB + 4 * count * (length * (12 * width + 8 * hidden)
+                                    + 3 * heads * length * length)
+
+
 def encode_equal_length(names, *, fits, run, commit, device, cleanup, snapshot=None):
     """Try the largest admitted group; shrink on a CUDA allocation failure.
 

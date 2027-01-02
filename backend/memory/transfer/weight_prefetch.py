@@ -105,6 +105,9 @@ class WeightPrefetch:
         self.krea_offloaded = None
         self.activation_memory_margin = 0  # live native activation reserve, also used by other denoisers
         self.keep_native_contents = False
+        # Only the exact native recurrent VAE dispatch enables this. One
+        # staged convolution may consume the same weight for several strips.
+        self.reuse_consumed_dense = False
         # A native model may identify weights whose invariant outputs are
         # already cached. This is a look-ahead hint, not a compute shortcut.
         self.cached_module_filter = None
@@ -545,6 +548,20 @@ class WeightPrefetch:
         entry = self.pending.get(module)
         ticket = self._residency_samples.pop(module, None)
         if entry is None:
+            if self.reuse_consumed_dense:
+                used = self.in_use.get(module)
+                if used is not None:
+                    previous, stream = used
+                    original, version, value, _, packed, _ = previous
+                    if (packed is False and original is source and dtype in (None, value.dtype)
+                            and stream == torch.cuda.current_stream(device)):
+                        try:
+                            if version.matches(source, source):
+                                return value
+                        except RuntimeError as error:
+                            from backend.memory_errors import fatal_cuda_error
+                            if fatal_cuda_error(error):
+                                raise
             return None
         original, version, value, ready, packed, _ = entry
         try:
@@ -599,7 +616,9 @@ class WeightPrefetch:
             used = self.in_use.get(module)
             if used is not None:
                 entry, current = used
-                consumed.setdefault(current, []).append((module, entry, module in self._completed_consumers))
+                reusable = (module in self._completed_consumers
+                            or self.reuse_consumed_dense and entry[4] is False)
+                consumed.setdefault(current, []).append((module, entry, reusable))
         for current, entries in consumed.items():
             done = record_owned(current, (self, entries), "Weight prefetch consumer retirement")
             for module, entry, reusable in entries:

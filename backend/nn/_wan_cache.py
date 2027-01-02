@@ -9,6 +9,78 @@ CACHE_T = 2
 STRIP_ELEMS = 2**24
 
 
+class FeatureHistory(list):
+    """Clip-local spare buffers; never overwrite history still read by a strip."""
+
+    def __init__(self, count, device, budget):
+        super().__init__([None] * count)
+        self.stream = torch.cuda.current_stream(device)
+        self.device = device
+        self.budget = budget
+        self.spares = {}
+        self.bytes = 0
+
+    def buffer(self, x, shape):
+        if self.budget and (x.device != self.device or torch.cuda.current_stream(x.device) != self.stream):
+            self.spares.clear()
+            self.bytes = self.budget = 0
+        key = (tuple(shape), x.dtype)
+        rows = self.spares.get(key)
+        if rows:
+            value = rows.pop()
+            self.bytes -= value.numel() * value.element_size()
+            if not rows:
+                del self.spares[key]
+            return value
+        try:
+            return x.new_empty(shape)
+        except torch.OutOfMemoryError as error:
+            from backend.memory_errors import is_device_allocation_oom
+            if not self.spares or not is_device_allocation_oom(error, x.device):
+                raise
+        # Do not let optional idle spares trigger a VAE-wide retry.
+        self.spares.clear()
+        self.bytes = self.budget = 0
+        return x.new_empty(shape)
+
+    def retire(self, values):
+        # Only completed native cached_chain allocations are offered. The
+        # same compute stream orders their last reads before later writes.
+        if not self.budget:
+            return
+        if torch.cuda.current_stream(self.device) != self.stream:
+            self.spares.clear()
+            self.bytes = self.budget = 0
+            return
+        for value in values:
+            if (type(value) is not torch.Tensor or value.device != self.device
+                    or not value.is_contiguous() or value.storage_offset()):
+                continue
+            size = value.numel() * value.element_size()
+            if (not size or self.bytes + size > self.budget
+                    or value.untyped_storage().nbytes() != size):
+                continue
+            self.spares.setdefault((tuple(value.shape), value.dtype), []).append(value)
+            self.bytes += size
+
+
+def feature_history(owner, count, device):
+    """Leave ordinary lists authoritative outside audited CUDA inference."""
+    from backend.single_gpu_fastpaths import single_gpu_flag
+    from backend.device_capability import cuda_inference_context
+    from backend.sampling.invariant_cache import cache_dependencies_safe
+    if (device.type == "cuda" and single_gpu_flag("experimental_memory_optimizations")
+            and cuda_inference_context(device) and cache_dependencies_safe(owner)):
+        from backend.nn.wan_vae import native_history_owner
+        if not native_history_owner(owner):
+            return [None] * count
+        from backend.physical_vram import cuda_free_bytes
+        budget = min(32 * 1024**2, max(0, cuda_free_bytes(device) - 1024**3) // 16)
+        if budget:
+            return FeatureHistory(count, device, budget)
+    return [None] * count
+
+
 def torch_cat_if_needed(xl, dim):
     xl = [x for x in xl if x is not None and x.shape[dim] > 0]
     if len(xl) > 1:
@@ -40,16 +112,29 @@ class CausalConv3d(ops.Conv3d):
             if cache_x is not None:
                 cache_x = cache_x.to(x.device)
                 padding_needed = max(0, padding_needed - cache_x.shape[2])
-            padding_shape = list(x.shape)
-            padding_shape[2] = padding_needed
-            padding = torch.zeros(padding_shape, device=x.device, dtype=x.dtype)
+            padding = None
+            if padding_needed:
+                padding_shape = list(x.shape)
+                padding_shape[2] = padding_needed
+                padding = torch.zeros(padding_shape, device=x.device, dtype=x.dtype)
             x = torch_cat_if_needed([padding, cache_x, x], dim=2)
             del cache_x
 
         return super().forward(x)
 
 
+_NATIVE_CAUSAL_CONV_FORWARD = CausalConv3d.forward
+
+
 def strip_apply(fn, x, scale=1, halo=1, out=None, accumulate=False):
+    result = _strip_apply(fn, x, scale, halo, out, accumulate)
+    retire = getattr(fn, "_forge_retire_history", None)
+    if retire is not None:
+        retire()
+    return result
+
+
+def _strip_apply(fn, x, scale=1, halo=1, out=None, accumulate=False):
     n = -(-x.numel() * scale * scale // STRIP_ELEMS)
     if n <= 1 and out is None:
         return fn(x, 0)
@@ -84,7 +169,9 @@ def cached_chain(layers, x, feat_cache=None, feat_idx=[0]):
         i = feat_idx[0]
         feat_idx[0] += len(convs)
         old = feat_cache[i : i + len(convs)]
-        new = [x.new_empty(x.shape[0], conv.in_channels, min(CACHE_T, x.shape[2]), *x.shape[-2:]) for conv in convs]
+        shapes = [(x.shape[0], conv.in_channels, min(CACHE_T, x.shape[2]), *x.shape[-2:]) for conv in convs]
+        new = ([feat_cache.buffer(x, shape) for shape in shapes] if type(feat_cache) is FeatureHistory
+               else [x.new_empty(shape) for shape in shapes])
         feat_cache[i : i + len(convs)] = new
 
     def fn(s, lo):
@@ -100,6 +187,12 @@ def cached_chain(layers, x, feat_cache=None, feat_idx=[0]):
                 s = layer(s)
         return s
 
+    if type(feat_cache) is FeatureHistory:
+        def retire():
+            # Old buffers must survive ALL overlapping spatial strips.
+            feat_cache.retire(old)
+            old.clear()
+        fn._forge_retire_history = retire
     return fn
 
 
@@ -108,7 +201,12 @@ def strip_residual(block, x, feat_cache=None, feat_idx=[0]):
     if block.in_dim == block.out_dim:
         return strip_apply(fn, x, halo=2, out=x, accumulate=True)
     out = x.narrow(1, 0, block.out_dim) if block.in_dim > block.out_dim else None
-    return strip_apply(lambda s, lo: fn(s, lo).add_(block.shortcut(s)), x, halo=2, out=out)
+
+    def residual(s, lo):
+        return fn(s, lo).add_(block.shortcut(s))
+    if hasattr(fn, "_forge_retire_history"):
+        residual._forge_retire_history = fn._forge_retire_history
+    return strip_apply(residual, x, halo=2, out=out)
 
 
 def strip_down(resample, x):

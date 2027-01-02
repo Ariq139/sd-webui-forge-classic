@@ -40,7 +40,7 @@ def sdpa_dispatch_scope(backends=None, *, set_priority=False):
 
 
 def native_gqa_backend(q, k, v, mask, *, dropout_p=0.0, is_causal=False,
-                       flash=True, cudnn=False, efficient=True):
+                       flash=True, cudnn=False, efficient=True, enable_gqa=True):
     """Select only a kernel that admits the actual compact Q/K/V layout.
 
     Shared by ordinary SDPA (including text encoders) and the audited native
@@ -52,7 +52,7 @@ def native_gqa_backend(q, k, v, mask, *, dropout_p=0.0, is_causal=False,
         from torch.nn.attention import SDPBackend
         cuda = torch.backends.cuda
         with torch.cuda.device(q.device):
-            params = cuda.SDPAParams(q, k, v, mask, dropout_p, is_causal, True)
+            params = cuda.SDPAParams(q, k, v, mask, dropout_p, is_causal, enable_gqa)
             for requested, name, flag, probe in (
                 (flash, "FLASH_ATTENTION", "flash_sdp_enabled", "can_use_flash_attention"),
                 (cudnn, "CUDNN_ATTENTION", "cudnn_sdp_enabled", "can_use_cudnn_attention"),
@@ -356,3 +356,91 @@ def can_inplace_ck_rope(owner, q, k, *source_modules):
         return False
     from backend.sampling.invariant_cache import cache_dependencies_safe
     return cache_dependencies_safe(*source_modules)
+
+
+def try_video_attention(attention_fn, q, k, v, heads, options):
+    """Bound full-context query workspace only for exact, unmasked SDPA.
+
+    A fused native kernel wins whenever it is available and succeeds. Query
+    tiles retain every key/value, the original scale and output dtype. They
+    are not temporal windows and cannot change frame visibility.
+    """
+    from backend import attention as attention_backend
+    if (attention_fn is not attention_backend.attention_pytorch
+            or type(options) is not dict or not options.keys() <= _SAFE_OPTIONS
+            or any(type(t) is not torch.Tensor or t.ndim != 3 for t in (q, k, v))
+            or q.shape != k.shape or q.shape != v.shape
+            or q.device != k.device or q.device != v.device
+            or q.dtype != k.dtype or q.dtype != v.dtype
+            or q.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+            or q.shape[1] < 4096 or heads <= 0 or q.shape[-1] % heads
+            or not torch.version.cuda or torch.version.hip
+            or not cuda_inference_context(q.device)):
+        return None
+    from backend import memory_management as mm
+    from backend.compute_capacity import affordable_rows
+    from backend.memory_errors import is_device_allocation_oom
+    from backend.physical_vram import cuda_free_bytes
+
+    batch, length, width = q.shape
+    # Math SDPA can promote half inputs and materialize score/softmax
+    # intermediates. Charge three FP32 matrices plus the complete output.
+    row_bytes = 12 * batch * heads * length + batch * width * q.element_size()
+    fixed = q.numel() * q.element_size()
+    margin = 384 * 1024**2
+
+    def native():
+        return attention_fn(q, k, v, heads=heads, transformer_options=options)
+
+    def tile_rows(maximum=None, free=None):
+        available = (mm.get_free_memory(q.device) if free is None else free) - margin - fixed
+        return affordable_rows(length, row_bytes, available, alignment=32,
+                               minimum=32, max_rows=maximum)
+
+    def tiled(rows):
+        out = torch.empty(q.shape, device=q.device, dtype=v.dtype)
+        for start in range(0, length, rows):
+            stop = min(start + rows, length)
+            part = attention_fn(q[:, start:stop], k, v, heads=heads,
+                                transformer_options=options)
+            out[:, start:stop].copy_(part)
+            del part
+        return out
+
+    # Probe the actual layout and current kernel flags; never select a
+    # different backend on behalf of a CK/Sage/Flash/xformers caller.
+    query, key, value = (t.unflatten(-1, (heads, width // heads)).transpose(1, 2)
+                         for t in (q, k, v))
+    fused = native_gqa_backend(query, key, value, None, cudnn=True, enable_gqa=False)
+    del query, key, value
+    def retry_tiles(rows, failure=None):
+        while rows >= 32:
+            try:
+                return tiled(rows)
+            except RuntimeError as error:
+                if not is_device_allocation_oom(error, q.device):
+                    raise
+                failure = error.with_traceback(None)
+            mm.soft_empty_cache(force=True)
+            rows = (rows // 64) * 32
+        raise failure
+
+    native_bytes = row_bytes * length + fixed + margin
+    if fused is None and native_bytes > cuda_free_bytes(q.device):
+        free = mm.get_free_memory(q.device)
+        if native_bytes > free:
+            rows = tile_rows(free=free)
+            if rows:
+                return retry_tiles(rows)
+
+    try:
+        return native()
+    except RuntimeError as error:
+        if not is_device_allocation_oom(error, q.device):
+            raise
+        failure = error.with_traceback(None)
+
+    # The failed native call is unwound. Retry only a real allocation OOM
+    # with a smaller query workspace, not a host or poisoned CUDA failure.
+    mm.soft_empty_cache(force=True)
+    return retry_tiles(tile_rows(maximum=min(2048, length // 2)), failure)
